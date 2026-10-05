@@ -2,7 +2,7 @@
 //! (DESIGN.md §6 Phase 2, erratum B7). The Python counterpart is
 //! `scripts/shadow_python.py`; both must produce the same `decision` strings.
 
-use nagi::{replay, Decision, ReplayDecision, Sample};
+use nagi::{replay, ReplayDecision, Sample};
 use nagi_core::{Curve, Observed, Params};
 
 fn sample(now: u64, temp_c: i32, fan: &str) -> Sample {
@@ -14,25 +14,36 @@ fn sample(now: u64, temp_c: i32, fan: &str) -> Sample {
     }
 }
 
-fn decisions(samples: &[Sample]) -> Vec<ReplayDecision> {
-    replay(samples, &Params::default())
-        .into_iter()
-        .map(|d: Decision| d.decision)
-        .collect()
-}
-
 #[test]
-fn cold_walk_bootstraps_then_noops() {
-    // 35C from t=1000. First tick starts the cold timer (noop: claim == desired).
-    // From tick 9 (elapsed >= 45) the bootstrap path fires every tick because a
-    // replay never marks points done.
+fn cold_walk_bootstraps_once_then_settles() {
+    // 35C from t=1000. Bootstrap@45 fires once, then the cold timer reaches
+    // QUIET_HOLD at t=1180 (tick 36), where bootstrap@180 also fires; afterwards
+    // the claim (auto:cool) no longer matches the desire (quiet) -> reconcile.
     let samples: Vec<_> = (0..40)
         .map(|i| sample(1000 + i * 5, 35, "auto:cool"))
         .collect();
-    let got = decisions(&samples);
+    let out = replay(&samples, &Params::default());
+    let got: Vec<_> = out.iter().map(|d| d.decision).collect();
+
     assert_eq!(got[0], ReplayDecision::Noop);
-    assert!(got[9..].iter().all(|d| *d == ReplayDecision::ForceBoot));
-    assert!(got.iter().all(|d| *d != ReplayDecision::Reconcile));
+    assert_eq!(got[9], ReplayDecision::ForceBoot, "bootstrap@45");
+    assert!(
+        got[10..36].iter().all(|d| *d == ReplayDecision::Noop),
+        "between the two bootstrap points it is steady: {:?}",
+        &got[10..36]
+    );
+    assert_eq!(got[36], ReplayDecision::ForceBoot, "bootstrap@180");
+    assert!(
+        got[37..].iter().all(|d| *d == ReplayDecision::Reconcile),
+        "after quiet is desired but the claim is still cool: {:?}",
+        &got[37..]
+    );
+    assert_eq!(out[36].desired, Curve::Quiet);
+    // Exactly two bootstrap writes, never repeated.
+    assert_eq!(
+        got.iter().filter(|d| **d == ReplayDecision::ForceBoot).count(),
+        2
+    );
 }
 
 #[test]
@@ -47,17 +58,20 @@ fn hot_goes_cool_and_reconciles() {
 }
 
 #[test]
-fn manual_yields_and_manual_at_boot_is_skip_boot() {
+fn manual_yields_and_consumes_the_bootstrap_point() {
     let samples = vec![
         sample(1000, 52, "override:60"),
         sample(1050, 52, "override:60"),
         sample(1100, 52, "override:60"),
     ];
-    let got = decisions(&samples);
-    // Before the 45s point and after: manual still yields. Once the point is
-    // due, manual consumes it (skip-boot).
-    assert!(got[0] == ReplayDecision::Yield || got[0] == ReplayDecision::SkipBoot);
-    assert_eq!(got[2], ReplayDecision::SkipBoot);
+    let got: Vec<_> = replay(&samples, &Params::default())
+        .into_iter()
+        .map(|d| d.decision)
+        .collect();
+    // tick 0: before the 45s point -> plain yield.
+    // tick 1: the 45s point is due -> manual consumes it (skip-boot), once.
+    // tick 2: point consumed -> yield again (never replayed).
+    assert_eq!(got, vec![ReplayDecision::Yield, ReplayDecision::SkipBoot, ReplayDecision::Yield]);
 }
 
 #[test]

@@ -27,6 +27,9 @@ pub struct GovernorConfig {
     /// If set, touch this file every tick so the external sentinel can detect a
     /// hung-but-alive process (DESIGN.md §11.3(a)). `None` disables it.
     pub heartbeat: Option<PathBuf>,
+    /// Non-fatal parse problems collected during [`GovernorConfig::load`]
+    /// (e.g. an unparseable value keeps its default). Empty when clean.
+    pub warnings: Vec<String>,
 }
 
 impl Default for GovernorConfig {
@@ -37,6 +40,7 @@ impl Default for GovernorConfig {
             dry_run: false,
             max_ticks: None,
             heartbeat: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -110,38 +114,34 @@ fn strip_inline_comment(line: &str) -> &str {
 
 impl GovernorConfig {
     /// Load governor tunables from an INI file, falling back to defaults.
+    ///
+    /// Values that are present but unparseable keep their default and record a
+    /// warning (visible via [`GovernorConfig::warnings`]); semantic mistakes are
+    /// caught by [`GovernorConfig::validate`].
     #[must_use]
     pub fn load(path: &Path) -> Self {
         let ini = Ini::load(path);
         let mut cfg = Self::default();
-        let p = &mut cfg.params;
-        if let Some(v) = ini.get("governor", "high").and_then(parse_int) {
-            p.high = v;
-        }
-        if let Some(v) = ini.get("governor", "low").and_then(parse_int) {
-            p.low = v;
-        }
-        if let Some(v) = ini.get("governor", "reset_band").and_then(parse_int) {
-            p.reset_band = v;
-        }
-        if let Some(v) = ini.get("governor", "quiet_hold").and_then(parse_u64) {
-            p.quiet_hold = v;
-        }
-        if let Some(v) = ini.get("governor", "interval").and_then(parse_u64) {
-            p.interval = v;
-        }
-        if let Some(v) = ini.get("governor", "gap_reset").and_then(parse_u64) {
-            p.gap_reset = v;
-        }
-        if let Some(v) = ini.get("governor", "reassert_cool").and_then(parse_u64) {
-            p.reassert_cool = v;
-        }
-        if let Some(v) = ini.get("governor", "reassert_quiet").and_then(parse_u64) {
-            p.reassert_quiet = v;
-        }
-        if let Some(v) = ini.get("governor", "bootstrap_at") {
-            if let Some(list) = parse_list(v) {
-                p.bootstrap_at = list;
+        let mut warnings = Vec::new();
+        {
+            let p = &mut cfg.params;
+            set_int(&ini, "high", &mut p.high, &mut warnings);
+            set_int(&ini, "low", &mut p.low, &mut warnings);
+            set_int(&ini, "reset_band", &mut p.reset_band, &mut warnings);
+            set_u64(&ini, "quiet_hold", &mut p.quiet_hold, &mut warnings);
+            set_u64(&ini, "interval", &mut p.interval, &mut warnings);
+            set_u64(&ini, "gap_reset", &mut p.gap_reset, &mut warnings);
+            set_u64(&ini, "reassert_cool", &mut p.reassert_cool, &mut warnings);
+            set_u64(&ini, "reassert_quiet", &mut p.reassert_quiet, &mut warnings);
+            if let Some(raw) = ini.get("governor", "bootstrap_at") {
+                match parse_list(raw) {
+                    Some(list) => p.bootstrap_at = list,
+                    None => warnings.push(format!(
+                        "[governor] bootstrap_at={raw:?} is not a list of integers; \
+                         keeping {:?}",
+                        p.bootstrap_at
+                    )),
+                }
             }
         }
         if let Some(v) = ini.get("governor", "socket") {
@@ -150,10 +150,33 @@ impl GovernorConfig {
         if let Some(v) = ini.get("governor", "heartbeat") {
             cfg.heartbeat = Some(PathBuf::from(v));
         }
-        if let Some(v) = ini.get("governor", "dry_run").and_then(parse_bool) {
-            cfg.dry_run = v;
+        if let Some(v) = ini.get("governor", "dry_run") {
+            match parse_bool(v) {
+                Some(b) => cfg.dry_run = b,
+                None => warnings.push(format!(
+                    "[governor] dry_run={v:?} is not a boolean; keeping {}",
+                    cfg.dry_run
+                )),
+            }
         }
+        cfg.warnings = warnings;
         cfg
+    }
+
+    /// Validate the loaded configuration. Returns every problem found.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = self.params.validate().err().unwrap_or_default();
+        if self.socket.as_os_str().is_empty() {
+            errors.push("socket path must not be empty".to_owned());
+        }
+        if matches!(&self.heartbeat, Some(p) if p.as_os_str().is_empty()) {
+            errors.push("heartbeat path must not be empty when set".to_owned());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     /// Runtime knobs from the command line override the file.
@@ -179,12 +202,26 @@ impl GovernorConfig {
     }
 }
 
-fn parse_int(s: &str) -> Option<i32> {
-    s.trim().parse().ok()
+fn set_int(ini: &Ini, key: &str, field: &mut i32, warnings: &mut Vec<String>) {
+    if let Some(raw) = ini.get("governor", key) {
+        match raw.trim().parse::<i32>() {
+            Ok(v) => *field = v,
+            Err(_) => warnings.push(format!(
+                "[governor] {key}={raw:?} is not an integer; keeping {field}"
+            )),
+        }
+    }
 }
 
-fn parse_u64(s: &str) -> Option<u64> {
-    s.trim().parse().ok()
+fn set_u64(ini: &Ini, key: &str, field: &mut u64, warnings: &mut Vec<String>) {
+    if let Some(raw) = ini.get("governor", key) {
+        match raw.trim().parse::<u64>() {
+            Ok(v) => *field = v,
+            Err(_) => warnings.push(format!(
+                "[governor] {key}={raw:?} is not a non-negative integer; keeping {field}"
+            )),
+        }
+    }
 }
 
 fn parse_bool(s: &str) -> Option<bool> {

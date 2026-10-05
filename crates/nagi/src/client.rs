@@ -3,8 +3,7 @@
 //! Ported from the Python `send` / `status_value` / `apply_profile`. The
 //! transport is a trait so the whole thing is testable without a socket.
 
-use crate::clock::Clock;
-use nagi_core::{Curve, WriteCause};
+use nagi_core::Curve;
 use nagi_ipc::{ClientCommand, LegacyResponse};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -160,16 +159,4 @@ impl<T: Transport> HwClient for Client<T> {
 #[must_use]
 pub fn unix_client(socket: &Path) -> Client<UnixTransport> {
     Client::new(UnixTransport::new(socket))
-}
-
-/// Map a write cause to the ledger record. Kept here so callers never forget
-/// to stamp the cause (DESIGN.md §4.8).
-#[must_use]
-pub fn stamp(curve: Curve, at: nagi_core::BootTime, cause: WriteCause) -> nagi_core::LastWrite {
-    nagi_core::LastWrite { curve, at, cause }
-}
-
-/// Convenience: sleep for the governor interval through a [`Clock`].
-pub fn tick(clock: &dyn Clock, interval: Duration) {
-    clock.sleep(interval);
 }

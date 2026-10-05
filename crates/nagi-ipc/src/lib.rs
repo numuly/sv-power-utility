@@ -14,6 +14,7 @@
 
 pub mod legacy;
 pub mod status;
+#[cfg(feature = "m4")]
 pub mod typed;
 
 pub use legacy::{
@@ -21,4 +22,5 @@ pub use legacy::{
     ClientCommand, LegacyResponse,
 };
 pub use status::{HwStatus, LastWriteWire};
+#[cfg(feature = "m4")]
 pub use typed::{FanSpeed, Push, Request};

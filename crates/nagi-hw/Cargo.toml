@@ -20,7 +20,7 @@ ppd = ["dep:zbus", "dep:tokio"]
 
 [dependencies]
 nagi-core = { workspace = true }
-nagi-ipc = { workspace = true }
+nagi-ipc = { workspace = true, features = ["m4"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

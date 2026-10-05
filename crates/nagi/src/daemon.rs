@@ -226,8 +226,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         verdict: Verdict,
         disposition: BootstrapDisposition,
     ) -> bool {
-        let desired = match verdict {
-            Verdict::Apply(c) | Verdict::Reassert(c) => c,
+        match verdict {
             Verdict::Yield => {
                 // A manual override consumes a pending bootstrap point without
                 // re-issuing it later (A6); otherwise clearing the override
@@ -238,13 +237,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     ));
                     self.gov.ledger.bootstrap.mark_done(at);
                 }
-                return false;
+                false
             }
-            Verdict::Noop => return false,
-        };
-        match verdict {
-            Verdict::Yield | Verdict::Noop => unreachable!("handled above"),
-            Verdict::Apply(_) => match disposition {
+            Verdict::Noop => false,
+            Verdict::Apply(desired) => match disposition {
                 BootstrapDisposition::Attempt(at) => {
                     self.journal.event(&format!(
                         "temp={t}C bootstrap@{at}s: forcing desired={desired}"
@@ -270,7 +266,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     outcome.ok
                 }
             },
-            Verdict::Reassert(_) => {
+            Verdict::Reassert(desired) => {
                 let resume = self.pending_resume;
                 let why = if resume { "resume" } else { "periodic re-assert" };
                 let cause = if resume {
@@ -407,10 +403,12 @@ pub enum ReplayDecision {
 
 /// Replay a recorded sample stream through the pure state machine.
 ///
-/// This is deliberately the same decision sequence the live loop runs, with one
-/// simplification permitted by the shared-samples protocol: a bootstrap point is
-/// never marked done here, so `due_bootstrap` reports the earliest pending point
-/// every tick. The Python counterpart does the same, so both agree.
+/// This mirrors the live loop's decision sequence: like the live loop, a
+/// bootstrap point is **marked done** after the decision that would write it
+/// (or consume it), so `due_bootstrap` advances to the next point and the
+/// stream settles into `reconcile`/`noop`/`yield` instead of repeating
+/// `force-boot` forever. The Python counterpart (`scripts/shadow_python.py`)
+/// does the same, so both remain comparable (erratum B7).
 #[must_use]
 pub fn replay(samples: &[Sample], params: &nagi_core::Params) -> Vec<Decision> {
     let mut out = Vec::with_capacity(samples.len());
@@ -449,6 +447,14 @@ pub fn replay(samples: &[Sample], params: &nagi_core::Params) -> Vec<Decision> {
             (Verdict::Reassert(_), _) => ReplayDecision::ForceExternal,
             (Verdict::Noop, _) => ReplayDecision::Noop,
         };
+        // Mirror the live loop: a bootstrap point is consumed once the round
+        // that writes (or yields on) it is decided.
+        match disposition {
+            BootstrapDisposition::Attempt(at) | BootstrapDisposition::Consumed(at) => {
+                gov.ledger.bootstrap.mark_done(at);
+            }
+            BootstrapDisposition::None => {}
+        }
         let applied = matches!(
             decision,
             ReplayDecision::ForceBoot | ReplayDecision::ForceExternal | ReplayDecision::Reconcile

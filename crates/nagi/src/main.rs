@@ -5,7 +5,7 @@
 //!   `ctl ...`: proxy one command to the existing socket and print the reply.
 
 use anyhow::{Context, Result};
-use nagi::client::{unix_client, Transport};
+use nagi::client::unix_client;
 use nagi::config::GovernorConfig;
 use nagi::daemon::DaemonError;
 use nagi::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
@@ -123,11 +123,19 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         return cli(&cmd, extra, socket_override, config.socket);
     }
 
-    if config.params.interval == 0 {
-        anyhow::bail!("interval must be > 0");
-    }
     config.apply_cli(false, socket_override, heartbeat, once);
     init_logging();
+    // Surface parse problems (typos keep their default) and refuse to start on
+    // semantic mistakes that could cause a write storm (DESIGN.md §4.6).
+    for warning in &config.warnings {
+        eprintln!("nagi: warn: {warning}");
+    }
+    if let Err(errors) = config.validate() {
+        for error in &errors {
+            eprintln!("nagi: FATAL: invalid configuration: {error}");
+        }
+        anyhow::bail!("refusing to start with an invalid [governor] configuration");
+    }
     let client = unix_client(&config.socket);
     match run(
         SystemClock::new(),
@@ -204,25 +212,19 @@ fn parse_curve(value: &str) -> Result<Curve> {
     }
 }
 
-/// `nagi replay [--config PATH] [--samples FILE] [--decisions]`
+/// `nagi replay [--samples FILE]`
 ///
 /// Replays a recorded shadow-soak sample stream through the pure state machine
 /// and prints the decision JSONL. Used by `scripts/shadow-soak.sh` so both the
 /// Python oracle and nagi consume byte-identical samples (erratum B7).
 fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
     let mut path: Option<String> = None;
-    let mut decisions = false;
     let mut idx = 0;
     while idx < extra.len() {
         match extra[idx].as_str() {
             "--samples" => {
                 idx += 1;
                 path = Some(extra.get(idx).context("--samples needs a path")?.clone());
-            }
-            "--decisions" => decisions = true,
-            "--config" => {
-                idx += 1;
-                let _ = extra.get(idx).context("--config needs a path")?;
             }
             other => anyhow::bail!("unknown replay option {other:?}"),
         }
@@ -245,11 +247,5 @@ fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
         serde_json::to_writer(&mut stdout, decision)?;
         writeln!(stdout)?;
     }
-    let _ = decisions;
     Ok(ExitCode::SUCCESS)
 }
-
-// Keep the trait in scope for the `Transport`-based client in future use.
-const _: fn() = || {
-    fn _assert<T: Transport>() {}
-};

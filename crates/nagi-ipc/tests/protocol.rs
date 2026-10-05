@@ -4,8 +4,9 @@
 use nagi_core::Observed;
 use nagi_ipc::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
-    FanSpeed, Request,
 };
+#[cfg(feature = "m4")]
+use nagi_ipc::{FanSpeed, Request};
 use serde_json::json;
 
 #[test]
@@ -115,6 +116,7 @@ fn fingerprint_port() {
 }
 
 #[test]
+#[cfg(feature = "m4")]
 fn typed_protocol_roundtrips() {
     let req = Request::SetFanSpeed {
         value: FanSpeed::try_from(100).unwrap(),

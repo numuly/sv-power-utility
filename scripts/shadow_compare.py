@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,6 +106,7 @@ def main() -> int:
     agreement = 0.0 if not py else (len(py) - len(mismatches)) / len(py)
     summary = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "revision": os.environ.get("NAGI_REVISION", ""),
         "note": args.note,
         "ticks": len(py),
         "agree": len(py) - len(mismatches),

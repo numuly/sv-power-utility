@@ -11,7 +11,7 @@
 # deciders only), so it is safe to run alongside the production service, which
 # keeps owning the actual EC writes.
 #
-#   * Rust side  : `nagi replay --decisions` (deterministic, offline replay).
+#   * Rust side  : `nagi replay --samples FILE` (deterministic, offline replay).
 #   * Python side: `scripts/shadow_python.py` (imports nagi.py, injected clock).
 #
 # Output: tests/shadow/decisions.jsonl (rust) + tests/shadow/decisions_py.jsonl
@@ -45,11 +45,12 @@ done
 python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
   --out "$OUTDIR/decisions_py.jsonl"
 "$ROOT/target/release/nagi" replay --samples "$OUT" \
-  --decisions > "$OUTDIR/decisions.jsonl"
+  > "$OUTDIR/decisions.jsonl"
 
 # 3) Compare, and append a committed summary (counts/hashes/timestamp) so the
 #    Phase-2 evidence is auditable from the repository rather than ephemeral.
 SUMMARY="${SUMMARY:-$ROOT/tests/shadow-summary.jsonl}"
+export NAGI_REVISION="${NAGI_REVISION:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 mkdir -p "$(dirname "$SUMMARY")"
 python3 "$ROOT/scripts/shadow_compare.py" \
   --python "$OUTDIR/decisions_py.jsonl" \

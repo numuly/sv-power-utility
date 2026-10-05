@@ -55,6 +55,7 @@ def main() -> int:
     last_tick = None
     last_reassert = samples[0]["now"] if samples else 0
     pending_resume = False
+    boot_done: set[int] = set()
 
     with Path(args.out).open("w") as fh:
         for s in samples:
@@ -70,10 +71,14 @@ def main() -> int:
                 desired, cold, event = mod.step(temp, desired, cold, now)
 
             cur = observed_of(s.get("fan", ""))
-            boot = mod.due_bootstrap(now, samples[0]["now"], set())
+            boot = mod.due_bootstrap(now, samples[0]["now"], boot_done)
             periodic = now - last_reassert >= mod.reassert_period(desired, temp)
             external = pending_resume or periodic
             decision = mod.plan_action(cur, desired, boot, external)
+            # Mirror the live loop: consume a bootstrap point once the round
+            # that writes (or yields on) it is decided.
+            if boot is not None and decision in ("force-boot", "skip-boot"):
+                boot_done.add(boot)
             applied = decision in ("force-boot", "force-external", "reconcile")
             if applied:
                 pending_resume = False

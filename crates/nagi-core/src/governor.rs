@@ -47,6 +47,77 @@ impl Default for Params {
     }
 }
 
+impl Params {
+    /// Validate the tunables, returning **all** problems (empty = OK).
+    ///
+    /// Config values are operator-supplied, so a typo must fail loudly rather
+    /// than silently produce a write storm. The dangerous shapes are:
+    /// * `gap_reset == 0` (or `< interval`): every adjacent tick looks like a
+    ///   suspend/resume, forcing a re-assert write each tick;
+    /// * `reassert_cool == 0` / `reassert_quiet == 0`: the heartbeat fires every
+    ///   tick instead of every few minutes;
+    /// * `interval == 0`: a busy loop;
+    /// * `low + reset_band > high` (or `high <= low`): breaks the hysteresis
+    ///   invariant the compile-time assert enforces for the defaults;
+    /// * `bootstrap_at` not strictly ascending: a later point can fire first.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.interval == 0 {
+            errors.push("interval must be > 0 (else the loop is a busy loop)".to_owned());
+        }
+        if self.gap_reset == 0 {
+            errors.push(
+                "gap_reset must be > 0 (else every tick looks like a resume and \
+                 forces a write each tick)"
+                    .to_owned(),
+            );
+        } else if self.gap_reset < self.interval {
+            errors.push(format!(
+                "gap_reset ({}) must be >= interval ({}) (else every tick looks like a resume)",
+                self.gap_reset, self.interval
+            ));
+        }
+        if self.reassert_cool == 0 {
+            errors.push(
+                "reassert_cool must be > 0 (else the danger-direction heartbeat \
+                 fires every tick)"
+                    .to_owned(),
+            );
+        }
+        if self.reassert_quiet == 0 {
+            errors.push(
+                "reassert_quiet must be > 0 (else the safe-direction heartbeat \
+                 fires every tick)"
+                    .to_owned(),
+            );
+        }
+        if self.high <= self.low {
+            errors.push(format!(
+                "high ({}) must be > low ({})",
+                self.high, self.low
+            ));
+        } else if self.low + self.reset_band > self.high {
+            errors.push(format!(
+                "low + reset_band ({} + {}) must be <= high ({}); otherwise the \
+                 noise dead-zone overlaps the danger threshold",
+                self.low, self.reset_band, self.high
+            ));
+        }
+        if self.bootstrap_at.windows(2).any(|w| w[0] >= w[1]) {
+            errors.push(format!(
+                "bootstrap_at {:?} must be strictly ascending (a later point could \
+                 otherwise fire before an earlier one)",
+                self.bootstrap_at
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
 // Compile-time sanity: the dead-zone band must not overlap the danger threshold.
 const _: () = assert!(40 + 3 <= 50); // LOW + RESET_BAND <= HIGH
 
@@ -270,5 +341,64 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
         p.reassert_cool
     } else {
         p.reassert_quiet
+    }
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        assert!(Params::default().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_write_storm_shapes() {
+        let mut p = Params::default();
+        p.gap_reset = 0;
+        p.reassert_cool = 0;
+        p.reassert_quiet = 0;
+        p.interval = 0;
+        let errs = p.validate().unwrap_err();
+        assert_eq!(errs.len(), 4, "{errs:?}");
+    }
+
+    #[test]
+    fn rejects_gap_reset_below_interval() {
+        let mut p = Params::default();
+        p.interval = 10;
+        p.gap_reset = 5;
+        assert!(p.validate().unwrap_err()[0].contains(">= interval"));
+    }
+
+    #[test]
+    fn rejects_broken_hysteresis() {
+        let mut p = Params::default();
+        p.low = 48; // 48 + 3 > 50
+        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("dead-zone")));
+
+        let mut p = Params::default();
+        p.high = 39;
+        p.low = 40;
+        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("> low")));
+    }
+
+    #[test]
+    fn rejects_unsorted_bootstrap() {
+        let mut p = Params::default();
+        p.bootstrap_at = vec![180, 45];
+        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("ascending")));
+
+        let mut p = Params::default();
+        p.bootstrap_at = vec![45, 45];
+        assert!(p.validate().is_err(), "duplicates must be rejected");
+    }
+
+    #[test]
+    fn empty_bootstrap_is_allowed() {
+        let mut p = Params::default();
+        p.bootstrap_at = vec![];
+        assert!(p.validate().is_ok(), "empty = bootstrap disabled, which is legal");
     }
 }

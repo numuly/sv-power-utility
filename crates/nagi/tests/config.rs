@@ -1,8 +1,8 @@
 //! Ported config/CLI behavior tests (DESIGN.md §4.6): the INI parser must read
-//! the shipped example, tolerate comments and section ordering, and the CLI
-//! overrides must win.
+//! the shipped example, tolerate comments and section ordering, the CLI
+//! overrides must win, and invalid tunables must be rejected loudly.
 
-use nagi::config::GovernorConfig;
+use nagi::config::{GovernorConfig, Ini};
 use nagi_core::Params;
 use std::path::PathBuf;
 
@@ -14,6 +14,8 @@ fn example_config_parses_to_defaults() {
     assert_eq!(cfg.params, default, "example must document the real defaults");
     assert_eq!(cfg.socket, PathBuf::from("/run/panafanpwr.sock"));
     assert!(!cfg.dry_run);
+    assert!(cfg.warnings.is_empty(), "example must parse cleanly: {:?}", cfg.warnings);
+    assert!(cfg.validate().is_ok(), "example must be valid");
 }
 
 #[test]
@@ -35,4 +37,59 @@ fn cli_overrides_file() {
 fn missing_file_is_all_defaults() {
     let cfg = GovernorConfig::load(PathBuf::from("/nonexistent/nagi.conf").as_path());
     assert_eq!(cfg, GovernorConfig::default());
+    assert!(cfg.warnings.is_empty());
+}
+
+#[test]
+fn unparseable_value_warns_and_keeps_default() {
+    let cfg = parse("[governor]\nhigh = 5O\ninterval = five\n");
+    assert_eq!(cfg.params.high, Params::default().high, "typo keeps the default");
+    assert_eq!(cfg.params.interval, Params::default().interval);
+    assert_eq!(cfg.warnings.len(), 2, "{:?}", cfg.warnings);
+    assert!(cfg.warnings[0].contains("high"));
+    assert!(cfg.warnings[1].contains("interval"));
+}
+
+#[test]
+fn write_storm_config_is_rejected() {
+    // gap_reset = 0 would force a re-assert write every tick.
+    let cfg = parse("[governor]\ngap_reset = 0\n");
+    let errors = cfg.validate().unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("gap_reset")), "{errors:?}");
+}
+
+#[test]
+fn broken_hysteresis_is_rejected() {
+    let cfg = parse("[governor]\nlow = 49\nreset_band = 3\nhigh = 50\n");
+    let errors = cfg.validate().unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("dead-zone")), "{errors:?}");
+}
+
+#[test]
+fn unsorted_bootstrap_is_rejected() {
+    let cfg = parse("[governor]\nbootstrap_at = 180, 45\n");
+    let errors = cfg.validate().unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("ascending")), "{errors:?}");
+}
+
+fn parse(text: &str) -> GovernorConfig {
+    // Exercise the real load path via a temp file, so comments/formatting are
+    // handled exactly as in production. Unique name: tests run in parallel.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nagi-cfg-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nagi.conf");
+    std::fs::write(&path, text).unwrap();
+    let cfg = GovernorConfig::load(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    cfg
+}
+
+#[test]
+fn ini_parser_handles_inline_comments() {
+    let ini = Ini::parse("[governor]\nhigh = 50  # hot threshold\n# full line\nlow = 40\n");
+    assert_eq!(ini.get("governor", "high"), Some("50"));
+    assert_eq!(ini.get("governor", "low"), Some("40"));
 }
