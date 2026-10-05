@@ -136,7 +136,9 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
    `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。
 3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
 4. **M4 未实现**：`nagi-hw` 仅在 cargo 中保持可编译骨架，单元为草稿；
-   强类型 `Request/Push` 已就绪，接线属独立决策。
+   强类型 `Request/Push`/`FanSpeed` 已就绪，但**用 `nagi-ipc` 的 `m4` feature 门控**
+   （默认关闭，仅 `nagi-hw` 与 `--all-features` 打开），对应设计"§5：M1–M3 不强依赖"。
+   接线属独立决策。
 5. 配置默认独立 `/etc/nagi.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
    两者可共存，`--config` 可切回共享文件。
 6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀
