@@ -70,7 +70,11 @@ python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
 #    Phase-2 evidence is auditable from the repository rather than ephemeral.
 SUMMARY="${SUMMARY:-$ROOT/tests/shadow-summary.jsonl}"
 _rev="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+# Mark a dirty tree, but ignore the summary file itself (writing it is what we
+# are doing) and the ignored shadow output dir.
+_dirty="$(git -C "$ROOT" status --porcelain 2>/dev/null \
+  | grep -v 'tests/shadow-summary.jsonl' || true)"
+if [ -n "$_dirty" ]; then
   _rev="${_rev}-dirty"
 fi
 export NAGI_REVISION="${NAGI_REVISION:-$_rev}"
