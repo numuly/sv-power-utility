@@ -407,4 +407,65 @@ mod tests {
         assert!(!unknown.is_known());
         assert_eq!(unknown.known(), None);
     }
+
+    #[test]
+    fn write_cause_display_matches_serde() {
+        // `Display` and the serde `snake_case` rename are two separate mappings;
+        // this locks them together so they cannot drift. It also exercises every
+        // variant (including ProfileChange/Startup, which M1–M3 does not emit).
+        for cause in [
+            WriteCause::Bootstrap,
+            WriteCause::Reconcile,
+            WriteCause::Reassert,
+            WriteCause::Resume,
+            WriteCause::ProfileChange,
+            WriteCause::Startup,
+        ] {
+            let serde = serde_json::to_string(&cause).unwrap();
+            assert_eq!(
+                cause.to_string(),
+                serde.trim_matches('"'),
+                "Display/serde drift for {cause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spp_display_matches_serde() {
+        for spp in [Spp::Performance, Spp::Balanced, Spp::PowerSaver] {
+            let serde = serde_json::to_string(&spp).unwrap();
+            assert_eq!(
+                spp.to_string(),
+                serde.trim_matches('"'),
+                "Display/serde drift for {spp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_serde_roundtrips() {
+        // The M4 event contract must at least round-trip.
+        let events = [
+            Event::Wrote {
+                curve: Curve::Cool,
+                at: BootTime(1),
+                cause: WriteCause::Reconcile,
+            },
+            Event::ProfileChanged {
+                spp: Spp::Balanced,
+                applied_curve: Some(Curve::Quiet),
+                at: BootTime(2),
+            },
+            Event::EcInitialized,
+            Event::ManualOverride {
+                speed: 60.try_into().unwrap(),
+            },
+            Event::ManualReleased,
+        ];
+        for event in events {
+            let text = serde_json::to_string(&event).unwrap();
+            let back: Event = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, event, "roundtrip for {text}");
+        }
+    }
 }

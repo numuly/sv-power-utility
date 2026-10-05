@@ -53,3 +53,54 @@ fn file_trim(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Build a fake `<root>/class/{hwmon,thermal}` tree. `None` writes a
+    /// non-matching sensor so it is ignored.
+    fn fake_sys(coretemp_milli: Option<i64>, tcpu_milli: Option<i64>) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("nagi-sys-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let hw = root.join("class/hwmon/hwmon0");
+        std::fs::create_dir_all(&hw).unwrap();
+        match coretemp_milli {
+            Some(m) => {
+                std::fs::write(hw.join("name"), "coretemp").unwrap();
+                std::fs::write(hw.join("temp1_input"), m.to_string()).unwrap();
+            }
+            None => std::fs::write(hw.join("name"), "acpitz").unwrap(),
+        }
+
+        let tz = root.join("class/thermal/thermal_zone0");
+        std::fs::create_dir_all(&tz).unwrap();
+        match tcpu_milli {
+            Some(m) => {
+                std::fs::write(tz.join("type"), "TCPU").unwrap();
+                std::fs::write(tz.join("temp"), m.to_string()).unwrap();
+            }
+            None => std::fs::write(tz.join("type"), "acpitz").unwrap(),
+        }
+        root
+    }
+
+    #[test]
+    fn takes_the_max_of_coretemp_and_tcpu() {
+        let root = fake_sys(Some(45_000), Some(50_000));
+        assert_eq!(read_temp_c_in(&root), Some(50));
+        let root = fake_sys(Some(52_000), Some(48_000));
+        assert_eq!(read_temp_c_in(&root), Some(52));
+    }
+
+    #[test]
+    fn ignores_non_matching_sensors_and_returns_none() {
+        // Only acpitz/non-TCPU present -> no usable temperature.
+        let root = fake_sys(None, None);
+        assert_eq!(read_temp_c_in(&root), None);
+    }
+}

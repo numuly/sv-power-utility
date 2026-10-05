@@ -58,3 +58,15 @@ impl Clock for SystemClock {
         std::thread::sleep(d);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_clock_reports_a_positive_boot_time() {
+        let clock = SystemClock::new();
+        assert!(clock.boot_time().0 > 0, "boot time must be positive");
+        assert!(!clock.should_stop());
+    }
+}

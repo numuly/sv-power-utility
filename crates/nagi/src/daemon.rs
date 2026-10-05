@@ -293,7 +293,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         }
     }
 
-    fn apply(&mut self, curve: Curve, cause: WriteCause) -> ApplyOutcome {
+    fn apply(&self, curve: Curve, cause: WriteCause) -> ApplyOutcome {
         if self.config.dry_run {
             self.journal
                 .event(&format!("would apply {curve} (cause={cause})"));

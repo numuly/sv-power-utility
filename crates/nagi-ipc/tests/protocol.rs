@@ -6,7 +6,7 @@ use nagi_ipc::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
 };
 #[cfg(feature = "m4")]
-use nagi_ipc::{FanSpeed, Request};
+use nagi_ipc::{FanSpeed, Push, Request};
 use serde_json::json;
 
 #[test]
@@ -181,6 +181,21 @@ fn parse_observed_matches_python_with_locked_divergence() {
             _ => assert_eq!(got, Observed::Unknown, "parity mismatch for {value}"),
         }
     }
+}
+
+/// The M4 push wrapper must round-trip too (it wraps the shared `Event`).
+#[test]
+#[cfg(feature = "m4")]
+fn push_wraps_event_roundtrip() {
+    use nagi_core::{BootTime, Curve, Event, WriteCause};
+    let push = Push::Event(Event::Wrote {
+        curve: Curve::Cool,
+        at: BootTime(5),
+        cause: WriteCause::Reconcile,
+    });
+    let text = serde_json::to_string(&push).unwrap();
+    let back: Push = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, push, "roundtrip for {text}");
 }
 
 /// A suffix Python's `profile_of` accepts as manual but Rust rejects because it
