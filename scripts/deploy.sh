@@ -34,11 +34,11 @@ done
 require_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }; }
 
 save() {
-  local src="$1" dst="$BACKUP$src"
-  if [ -e "$src" ] && [ ! -e "$dst" ]; then
-    mkdir -p "$(dirname "$dst")"
-    cp -a "$src" "$dst"
-    echo "saved $src -> $dst"
+  local from="$1" to="$BACKUP$1"
+  if [ -e "$from" ] && [ ! -e "$to" ]; then
+    mkdir -p "$(dirname "$to")"
+    cp -a "$from" "$to"
+    echo "saved $from -> $to"
   fi
 }
 
