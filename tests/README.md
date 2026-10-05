@@ -61,6 +61,3 @@ sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
 
 > 影子采样只读：它调用 `nagi status` 与温度 sysfs，**从不写 EC**。生产写路径由正在
 > 运行的 `nagi.service` 持有。
-
-> 影子采样只读：它调用 `nagi status` 与温度 sysfs，**从不写 EC**。生产写路径由正在
-> 运行的 `nagi.service` 持有。

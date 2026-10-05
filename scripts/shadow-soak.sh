@@ -23,16 +23,35 @@ SOCK="${SOCK:-/run/panafanpwr.sock}"
 TICKS="${TICKS:-120}"
 INTERVAL="${INTERVAL:-5}"
 OUTDIR="${OUTDIR:-$ROOT/tests/shadow}"
+CONFIG="${NAGI_CONFIG:-/etc/nagi.conf}"
 OUT="$OUTDIR/samples.jsonl"
 mkdir -p "$OUTDIR"
 
-echo "shadow soak: $TICKS ticks @ ${INTERVAL}s (no writes) -> $OUTDIR"
+echo "shadow soak: $TICKS ticks @ ${INTERVAL}s (no writes) -> $OUTDIR (config=$CONFIG)"
+
+# Temperature sampled EXACTLY like the governor (coretemp + TCPU max, F4/F6), so
+# the evidence reflects the governor's real input rather than some other sensor.
+read_temp_milli() {
+  local t="" f v
+  for f in /sys/class/hwmon/hwmon*/; do
+    [ "$(cat "${f}name" 2>/dev/null)" = coretemp ] || continue
+    v=$(cat "${f}temp1_input" 2>/dev/null) || continue
+    case "$v" in ''|*[!0-9]*) continue;; esac
+    if [ -z "$t" ] || [ "$v" -gt "$t" ]; then t=$v; fi
+  done
+  for f in /sys/class/thermal/thermal_zone*/; do
+    [ "$(cat "${f}type" 2>/dev/null)" = TCPU ] || continue
+    v=$(cat "${f}temp" 2>/dev/null) || continue
+    case "$v" in ''|*[!0-9]*) continue;; esac
+    if [ -z "$t" ] || [ "$v" -gt "$t" ]; then t=$v; fi
+  done
+  printf '%s' "${t:-0}"
+}
 
 # 1) Record one sample per tick (status claim + temperature), reading only.
 for i in $(seq 1 "$TICKS"); do
   now="$(awk '{print int($1)}' /proc/uptime)"
-  temp="$(cat /sys/class/hwmon/hwmon*/temp1_input 2>/dev/null | sort -n | tail -1)"
-  temp="${temp:-0}"
+  temp="$(read_temp_milli)"
   status="$("$ROOT/target/release/nagi" status 2>/dev/null || echo '{}')"
   fan="$(printf '%s' "$status" | sed -n 's/.*"fan": *"\([^"]*\)".*/\1/p')"
   spp="$(printf '%s' "$status" | sed -n 's/.*"system_power_profile": *"\([^"]*\)".*/\1/p')"
@@ -41,16 +60,18 @@ for i in $(seq 1 "$TICKS"); do
   sleep "$INTERVAL"
 done
 
-# 2) Replay the identical samples through both deciders.
+# 2) Replay the identical samples through both deciders, with the SAME tunables
+#    (F6): a tuned /etc/nagi.conf must not silently invalidate the comparison.
 python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
-  --out "$OUTDIR/decisions_py.jsonl"
-"$ROOT/target/release/nagi" replay --samples "$OUT" \
+  --config "$CONFIG" --out "$OUTDIR/decisions_py.jsonl"
+"$ROOT/target/release/nagi" replay --samples "$OUT" --config "$CONFIG" \
   > "$OUTDIR/decisions.jsonl"
 
 # 3) Compare, and append a committed summary (counts/hashes/timestamp) so the
 #    Phase-2 evidence is auditable from the repository rather than ephemeral.
 SUMMARY="${SUMMARY:-$ROOT/tests/shadow-summary.jsonl}"
 export NAGI_REVISION="${NAGI_REVISION:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+export NAGI_RUST_BIN="${NAGI_RUST_BIN:-$ROOT/target/release/nagi}"
 mkdir -p "$(dirname "$SUMMARY")"
 python3 "$ROOT/scripts/shadow_compare.py" \
   --python "$OUTDIR/decisions_py.jsonl" \

@@ -21,7 +21,7 @@ import json
 import sys
 from pathlib import Path
 
-DEFAULT_ORACLE = "/root/nagi-backup/deployed/usr/local/bin/nagi.py"
+DEFAULT_ORACLE = "/usr/local/bin/nagi.py"  # the deployed Python governor
 
 
 def load_module(path: str):
@@ -40,14 +40,49 @@ def observed_of(fan: str) -> str:
     }.get(fan, "manual" if fan.startswith("override:") and fan not in ("override:", "override:0") else "unknown")
 
 
+def apply_config(mod, path: str) -> None:
+    """Override the oracle's hard-coded tunables from an INI [governor] section.
+
+    Keeps the Python oracle on the SAME parameters as `nagi replay --config`
+    (F6), so a tuned /etc/nagi.conf does not silently invalidate the comparison.
+    """
+    import configparser
+
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    parser.read(path)
+    if not parser.has_section("governor"):
+        return
+    int_keys = {
+        "high": "HIGH",
+        "low": "LOW",
+        "reset_band": "RESET_BAND",
+        "quiet_hold": "QUIET_HOLD",
+        "interval": "INTERVAL",
+        "gap_reset": "GAP_RESET",
+        "reassert_cool": "REASSERT_PERIOD_COOL",
+        "reassert_quiet": "REASSERT_PERIOD_QUIET",
+    }
+    for key, attr in int_keys.items():
+        if parser.has_option("governor", key):
+            setattr(mod, attr, parser.getint("governor", key))
+    if parser.has_option("governor", "bootstrap_at"):
+        raw = parser.get("governor", "bootstrap_at")
+        points = [int(p) for p in raw.replace(",", " ").split() if p]
+        if points:
+            setattr(mod, "BOOTSTRAP_AT", tuple(points))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--oracle", default=DEFAULT_ORACLE)
     ap.add_argument("--samples", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--config", help="INI file with [governor] tunables to mirror nagi replay")
     args = ap.parse_args()
 
     mod = load_module(args.oracle)
+    if args.config and Path(args.config).exists():
+        apply_config(mod, args.config)
     samples = [json.loads(line) for line in Path(args.samples).read_text().splitlines() if line.strip()]
 
     desired = "cool"
@@ -60,7 +95,7 @@ def main() -> int:
     with Path(args.out).open("w") as fh:
         for s in samples:
             now = s["now"]
-            temp = int(s["temp_milli"]) // 1000 if s.get("temp_milli") else None
+            temp = int(s["temp_milli"]) // 1000 if s.get("temp_milli") is not None else None
             if last_tick is not None and now - last_tick > mod.GAP_RESET:
                 cold = None
                 pending_resume = True

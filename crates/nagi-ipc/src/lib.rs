@@ -13,6 +13,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod legacy;
+#[cfg(feature = "m4")]
 pub mod status;
 #[cfg(feature = "m4")]
 pub mod typed;
@@ -21,6 +22,7 @@ pub use legacy::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
     ClientCommand, LegacyResponse,
 };
+#[cfg(feature = "m4")]
 pub use status::{HwStatus, LastWriteWire};
 #[cfg(feature = "m4")]
 pub use typed::{FanSpeed, Push, Request};

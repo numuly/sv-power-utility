@@ -13,6 +13,18 @@ AUTHORITATIVE="${NAGI_AUTHORITATIVE:-/root/nagi-backup/deployed}"
 require_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }; }
 require_root
 
+# The thermal sentinel only makes sense for the Rust governor (it is the only
+# one that writes the heartbeat). Leaving it armed after rollback would, once
+# the heartbeat goes stale, force `fan-profile cool` and stop the freshly
+# restored Python governor every cooldown window (F1). Disable it first.
+if systemctl is-enabled nagi-sentinel.timer >/dev/null 2>&1 \
+   || systemctl is-active nagi-sentinel.timer >/dev/null 2>&1; then
+  echo "disabling thermal sentinel (Rust-only) before restoring Python governor"
+  systemctl disable --now nagi-sentinel.timer 2>/dev/null || true
+  systemctl stop nagi-sentinel.service 2>/dev/null || true
+fi
+rm -rf /run/nagi-sentinel
+
 restore() {
   local dest="$1" rel="$2"
   local src="$BACKUP$dest"

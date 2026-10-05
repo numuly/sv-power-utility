@@ -37,6 +37,7 @@ COMMANDS:
     fan-speed <0-100>            override fan speed (0 releases to auto)
     power-modes                  list available power modes
     fan-profiles                 list available fan profiles
+    replay --samples FILE        replay a shadow-soak sample stream (offline)
     version                      print version
 ";
 
@@ -219,19 +220,32 @@ fn parse_curve(value: &str) -> Result<Curve> {
     }
 }
 
-/// `nagi replay [--samples FILE]`
+/// `nagi replay [--samples FILE] [--config PATH]`
 ///
 /// Replays a recorded shadow-soak sample stream through the pure state machine
 /// and prints the decision JSONL. Used by `scripts/shadow-soak.sh` so both the
 /// Python oracle and nagi consume byte-identical samples (erratum B7).
+///
+/// `--config` (defaults to the value already parsed by the top level) makes the
+/// replay use the SAME tunables as the running governor, so a tuned
+/// `/etc/nagi.conf` does not silently invalidate the comparison.
 fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
     let mut path: Option<String> = None;
+    let mut cfg = config.clone();
     let mut idx = 0;
     while idx < extra.len() {
         match extra[idx].as_str() {
             "--samples" => {
                 idx += 1;
                 path = Some(extra.get(idx).context("--samples needs a path")?.clone());
+            }
+            "--config" => {
+                idx += 1;
+                let p = extra.get(idx).context("--config needs a path")?;
+                cfg = GovernorConfig::load(std::path::Path::new(p));
+                for warning in &cfg.warnings {
+                    eprintln!("nagi: warn: {warning}");
+                }
             }
             other => anyhow::bail!("unknown replay option {other:?}"),
         }
@@ -248,7 +262,7 @@ fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
             .with_context(|| format!("{path}:{}: bad sample line", lineno + 1))?;
         samples.push(sample);
     }
-    let results = replay(&samples, &config.params);
+    let results = replay(&samples, &cfg.params);
     let mut stdout = std::io::stdout().lock();
     for decision in &results {
         serde_json::to_writer(&mut stdout, decision)?;

@@ -3,9 +3,12 @@
 #
 # Sandbox stubs `nagi` and `systemctl` so the sentinel's fail-safe actions are
 # recorded, never executed against the real unit. Cases:
-#   1. over-temperature  -> must force cool + stop
-#   2. governor failed   -> must force cool + stop
-#   3. healthy governor  -> must do NOTHING (the false-positive regression)
+#   1. over-temperature        -> must force cool + stop
+#   2. governor failed         -> must force cool + stop
+#   3. healthy governor        -> must do NOTHING (false-positive regression)
+#   4. hung-but-alive (stale heartbeat) -> must force cool + stop
+#   5. fresh heartbeat         -> must do NOTHING
+#   6. cooldown                -> a second trip within COOLDOWN is suppressed
 set -euo pipefail
 
 SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
@@ -29,6 +32,7 @@ export DRILL_LOG="$SB/drill.log"
 run_case() {
   local name="$1"; shift
   : > "$DRILL_LOG"
+  rm -f "$SB/state/last_trip" "$SB/state/streak"   # no cooldown bleed between cases
   echo "== case: $name"
   env "$@" \
     NAGI_SENTINEL_STATE="$SB/state" \
@@ -42,7 +46,7 @@ run_case() {
   sed 's/^/     /' "$DRILL_LOG" || true
 }
 
-# 1. Over-temperature: real sysfs (~40C) trips with ceiling 0.
+# 1. Over-temperature: real sysfs trips with ceiling 0.
 run_case "over-temperature" NAGI_SENTINEL_CEIL_C=0 NAGI_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active
 # 2. Governor failed (unit state drives the liveness check).
 run_case "governor-failed" NAGI_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=failed
@@ -66,6 +70,22 @@ run_case "heartbeat-fresh" \
   NAGI_SENTINEL_STALE_SECS=60 \
   NAGI_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
   DRILL_UNIT_STATE=active
+
+# 6. Cooldown: run the over-temperature case twice in a row without clearing
+#    state. The first must trip, the second must be suppressed.
+echo "== case: cooldown (second run suppressed)"
+: > "$DRILL_LOG"
+rm -f "$SB/state/last_trip" "$SB/state/streak"
+for i in 1 2; do
+  env NAGI_SENTINEL_STATE="$SB/state" \
+      NAGI_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+      NAGI_SENTINEL_CEIL_C=0 NAGI_SENTINEL_STREAK=1 NAGI_SENTINEL_COOLDOWN_SECS=300 \
+      NAGI_BIN="$BIN/nagi" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
+      bash /root/nagi-v2/sentinel/nagi-sentinel.sh
+done
+n=$(wc -l < "$DRILL_LOG")
+echo "   actions recorded: $n (expected 2: one trip only)"
+sed 's/^/     /' "$DRILL_LOG" || true
 
 echo
 echo "sandbox: $SB"

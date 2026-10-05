@@ -9,11 +9,14 @@
 //! Here every parse goes through these functions, which return typed
 //! [`nagi_core::Observed`] values and never panic on protocol drift.
 
-use nagi_core::{Curve, NonZeroU16, Observed, Spp};
+use nagi_core::{Curve, NonZeroU16, Observed};
 use serde::Serialize;
 use serde_json::Value;
 
 /// A command the governor/CLI can send on the legacy socket.
+///
+/// Deliberately minimal: only what the fan governor and its troubleshooting CLI
+/// actually use. Power-mode setting lives with the executor's own CLI, not here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum ClientCommand {
@@ -22,8 +25,6 @@ pub enum ClientCommand {
     FanProfile { name: Curve },
     PowerModes,
     FanProfiles,
-    PowerMode { name: String },
-    ApplySystemPowerProfile { profile: Spp },
     Reset,
     Resume,
 }
@@ -72,17 +73,6 @@ pub fn parse_observed(value: &Value) -> Observed {
         };
     }
     Observed::Unknown
-}
-
-/// Parse the active system power profile, if present and recognised.
-#[must_use]
-pub fn parse_spp(value: &Value) -> Option<Spp> {
-    match value.get("system_power_profile").and_then(Value::as_str) {
-        Some("performance") => Some(Spp::Performance),
-        Some("balanced") => Some(Spp::Balanced),
-        Some("power-saver") => Some(Spp::PowerSaver),
-        _ => None,
-    }
 }
 
 /// Handshake: does `status.value` still have the shape the governor depends on?

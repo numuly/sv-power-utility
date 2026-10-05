@@ -18,7 +18,7 @@ import random
 import sys
 from pathlib import Path
 
-DEFAULT_ORACLE = "/root/nagi-backup/deployed/usr/local/bin/nagi.py"
+DEFAULT_ORACLE = "/usr/local/bin/nagi.py"  # the deployed Python governor
 
 
 def load_module(path: str):

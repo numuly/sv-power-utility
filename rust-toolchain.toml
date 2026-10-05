@@ -1,6 +1,11 @@
 # Pinned toolchain for reproducible builds (DESIGN.md §11.3(c)).
-# The local registry is populated for this toolchain; build offline with `--locked`.
+#
+# NOTE: this machine has NO rustup — rustc/cargo come from the Ubuntu packages
+# (/usr/lib/rust-1.93, version 1.93.1). `rust-toolchain.toml` is therefore
+# inert here; it only takes effect under rustup. The effective pin is the
+# installed rustc version plus Cargo.lock, enforced by `--locked` in every
+# build/test invocation. lint tooling (rustfmt/clippy) is installed from the
+# matching apt packages — see REPRODUCIBLE.md.
 [toolchain]
 channel = "1.93.1"
-components = ["rustfmt", "clippy"]
 profile = "minimal"

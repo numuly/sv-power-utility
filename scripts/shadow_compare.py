@@ -51,8 +51,7 @@ def scenarios(stream: list[dict]) -> dict:
     seen = {
         "yield_manual": 0,
         "force_boot": 0,
-        "force_external_resume": 0,
-        "force_external_profile": 0,
+        "force_external": 0,
         "reconcile": 0,
         "noop": 0,
     }
@@ -63,8 +62,8 @@ def scenarios(stream: list[dict]) -> dict:
         elif d == "force-boot":
             seen["force_boot"] += 1
         elif d == "force-external":
-            # Replay collapses resume/profile-change into force-external.
-            seen["force_external_resume"] += 1
+            # Replay collapses resume and profile-change into force-external.
+            seen["force_external"] += 1
         elif d == "reconcile":
             seen["reconcile"] += 1
         elif d == "noop":
@@ -104,9 +103,13 @@ def main() -> int:
             mismatches.append((i, diffs, a, b))
 
     agreement = 0.0 if not py else (len(py) - len(mismatches)) / len(py)
+    rust_bin = os.environ.get("NAGI_RUST_BIN", "")
     summary = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "revision": os.environ.get("NAGI_REVISION", ""),
+        # The artifact that actually produced the Rust decisions — unambiguous
+        # even when the working tree is dirty.
+        "rust_bin_sha256": sha256_file(rust_bin) if rust_bin and os.path.exists(rust_bin) else "",
         "note": args.note,
         "ticks": len(py),
         "agree": len(py) - len(mismatches),
