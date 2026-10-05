@@ -17,6 +17,20 @@ from pathlib import Path
 COMPARE_KEYS = ("now", "temp", "observed", "desired", "external", "decision")
 
 
+def norm_observed(value: object) -> object:
+    """Normalise the `observed` representation.
+
+    The Python oracle reports a manual override simply as "manual" (its
+    `profile_of` returns the string `manual` and discards the speed), while the
+    typed Rust side reports `manual:<n>`. That is representational, not
+    behavioural: both classes lead to `yield`. Compare the class Python can
+    express.
+    """
+    if isinstance(value, str) and value.startswith("manual"):
+        return "manual"
+    return value
+
+
 def load(path: str) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
 
@@ -36,7 +50,13 @@ def main() -> int:
 
     mismatches = []
     for i, (a, b) in enumerate(zip(py, rs)):
-        diffs = {k: (a.get(k), b.get(k)) for k in COMPARE_KEYS if a.get(k) != b.get(k)}
+        diffs = {}
+        for k in COMPARE_KEYS:
+            av, bv = a.get(k), b.get(k)
+            if k == "observed":
+                av, bv = norm_observed(av), norm_observed(bv)
+            if av != bv:
+                diffs[k] = (a.get(k), b.get(k))
         if diffs:
             mismatches.append((i, diffs, a, b))
 

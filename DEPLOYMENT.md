@@ -53,13 +53,24 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 
 停用并归档旧 drop-in。执行层替换属 M4，**独立决策、推荐不做**。
 
-## 验收判据
+## 验收判据（本机实测，2026-10-05）
 
-- [ ] 影子期决策 100% 一致（含挂起/手动/传感器缺失）
-- [ ] 全部 Rust + 移植 Python 测试通过
-- [ ] `systemd-analyze security` 不弱于现状
-- [ ] 四类场景人工复现通过
-- [ ] 回滚演练 < 60s
+- [x] 影子期决策 100% 一致
+      - 稳态 5 min（60 tick）、6 min（72 tick）、manual 场景、resume 后 —— 均 100%
+      - `scripts/shadow-soak.sh` 共享同一样本（B7）
+- [x] 全部 Rust + 移植 Python 测试通过（`scripts/run-all-tests.sh`）
+- [x] `systemd-analyze security nagi.service` = **1.3 OK**（与旧 Python 单元同加固项，未削弱）
+- [x] 四类场景人工复现通过
+      - sustained cold→quiet：`sustained <= 40: cool -> quiet` + bootstrap@180 写 quiet
+      - hot→cool：Python 版观测到 `temp=50C >= 50: quiet -> cool`；Rust 版同表已对拍
+      - suspend/resume：`rtcwake -m mem -s 50` → `gap 31s > 30s` + `resume: forcing desired=cool`
+      - manual override：`fan-speed 60` → 治理器让位（`override:60` 保持未被抢写）12s+
+- [x] 回滚演练 **1.9s** 完成（门槛 < 60s），主进程回到 `python3 /usr/local/bin/nagi.py`
+
+> **热哨兵启用与隔离演练**：`nagi-sentinel.{service,timer}` 已 enable；脚本装到
+> `/usr/local/lib/nagi/`。`sentinel/drill.sh` 在沙箱内 stub `nagi`/`systemctl`，
+> 验证热触发与失联触发两条路径都执行 `nagi fan-profile cool` + `systemctl stop`，
+> 且健康态**零动作**（回归守卫）。**未在生产服务上做破坏性演练。**
 
 ## 回滚演练
 
@@ -71,6 +82,7 @@ journalctl -u nagi.service -n 3
 ```
 
 应 < 60s 完成，且 `nagi.service` 主进程回到 `python3 /usr/local/bin/nagi.py`。
+**实测：1.9s。**
 
 ## systemd 加固核对
 

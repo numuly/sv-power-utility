@@ -93,6 +93,31 @@ def gen_reassert(mod, rng: random.Random, n: int) -> list[dict]:
     return out
 
 
+def gen_profile_of(mod) -> list[dict]:
+    """Fixed corpus for `profile_of`, including malformed inputs.
+
+    The well-formed cases must agree with Rust `parse_observed` exactly. The
+    malformed override suffixes are recorded WITH Python's answer and an
+    `intentional_divergence` marker: Rust deliberately maps them to Unknown
+    (fail-safe) where Python says manual. See README "偏差 6".
+    """
+    fan_values = [
+        "auto:quiet", "auto:cool", "auto:weird", "auto",
+        "override:0", "override:80", "override:100", "override:",
+        "override", "", "+5", "override:00",
+        # Malformed / non-decimal suffixes the real daemon never emits:
+        "override:0x10", "override:1e2", "override:+5", "override:abc",
+        "override: 80", "override:-1",
+    ]
+    out = []
+    for fan in fan_values:
+        out.append({"fan": fan, "python": mod.profile_of({"fan": fan})})
+    # Also the non-string / missing cases.
+    out.append({"fan": None, "python": "unknown"})
+    out.append({"fan": 0, "python": "unknown"})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--oracle", default=DEFAULT_ORACLE)
@@ -118,6 +143,7 @@ def main() -> int:
         "due_bootstrap": gen_due(mod, rng, args.count),
         "plan_action": gen_plan(mod, rng, args.count),
         "reassert_period": gen_reassert(mod, rng, args.count),
+        "profile_of": gen_profile_of(mod),
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

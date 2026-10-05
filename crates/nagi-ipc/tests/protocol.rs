@@ -4,6 +4,7 @@
 use nagi_core::Observed;
 use nagi_ipc::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
+    FanSpeed, Request,
 };
 use serde_json::json;
 
@@ -115,7 +116,6 @@ fn fingerprint_port() {
 
 #[test]
 fn typed_protocol_roundtrips() {
-    use nagi_ipc::{FanSpeed, Request};
     let req = Request::SetFanSpeed {
         value: FanSpeed::try_from(100).unwrap(),
     };
@@ -129,4 +129,61 @@ fn typed_protocol_roundtrips() {
     assert!(serde_json::from_str::<Request>(r#"{"command":"set-fan-speed","value":200}"#).is_err());
     // Unknown fields are rejected (protocol drift fails loudly).
     assert!(serde_json::from_str::<Request>(r#"{"command":"status","extra":1}"#).is_err());
+}
+
+/// `parse_observed` parity with Python `profile_of`, plus the *intentional*
+/// divergence on malformed override suffixes (README "偏差 6").
+///
+/// The real daemon only ever emits `override:<decimal>` with the value in
+/// 0..=100, so malformed forms are unreachable on the wire. Python maps any
+/// non-empty non-"0" suffix to `manual`; Rust maps a non-`NonZeroU16` suffix to
+/// `Unknown`, the fail-safe direction (the governor keeps control instead of
+/// yielding to a bogus "manual speed"). This locks that in so a future
+/// "align with Python" change cannot silently regress it.
+#[test]
+fn parse_observed_matches_python_with_locked_divergence() {
+    let text = include_str!("../../nagi-core/tests/fixtures/oracle.json");
+    let fx: serde_json::Value = serde_json::from_str(text).unwrap();
+    for case in fx["profile_of"].as_array().unwrap() {
+        let fan = &case["fan"]; // may be null or a number
+        let python = case["python"].as_str().unwrap();
+        let value = match fan.as_str() {
+            Some(s) => json!({ "fan": s }),
+            None => json!({ "fan": fan.clone() }),
+        };
+        let got = parse_observed(&value);
+
+        if is_malformed_override(fan.as_str()) {
+            // Python says manual; Rust must stay Unknown (locked divergence).
+            assert_eq!(python, "manual", "fixture marker drifted: {value}");
+            assert_eq!(
+                got,
+                Observed::Unknown,
+                "intentional-divergence regression for {value}: Rust must stay Unknown"
+            );
+            continue;
+        }
+
+        // Well-formed inputs agree exactly with Python.
+        match python {
+            "quiet" => assert_eq!(got, Observed::Quiet, "parity mismatch for {value}"),
+            "cool" => assert_eq!(got, Observed::Cool, "parity mismatch for {value}"),
+            "manual" => assert!(
+                matches!(got, Observed::Manual(_)),
+                "parity mismatch for {value}: expected a manual class"
+            ),
+            _ => assert_eq!(got, Observed::Unknown, "parity mismatch for {value}"),
+        }
+    }
+}
+
+/// A suffix Python's `profile_of` accepts as manual but Rust rejects because it
+/// is not a plain non-zero `u16`.
+fn is_malformed_override(fan: Option<&str>) -> bool {
+    let Some(fan) = fan else { return false };
+    let Some(rest) = fan.strip_prefix("override") else {
+        return false;
+    };
+    let suffix = rest.strip_prefix(':').unwrap_or(rest);
+    !suffix.is_empty() && suffix != "0" && suffix.parse::<u16>().map_or(true, |n| n == 0)
 }

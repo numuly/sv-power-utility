@@ -11480,5 +11480,87 @@
    "t": null,
    "expect": 300
   }
+ ],
+ "profile_of": [
+  {
+   "fan": "auto:quiet",
+   "python": "quiet"
+  },
+  {
+   "fan": "auto:cool",
+   "python": "cool"
+  },
+  {
+   "fan": "auto:weird",
+   "python": "unknown"
+  },
+  {
+   "fan": "auto",
+   "python": "unknown"
+  },
+  {
+   "fan": "override:0",
+   "python": "unknown"
+  },
+  {
+   "fan": "override:80",
+   "python": "manual"
+  },
+  {
+   "fan": "override:100",
+   "python": "manual"
+  },
+  {
+   "fan": "override:",
+   "python": "unknown"
+  },
+  {
+   "fan": "override",
+   "python": "unknown"
+  },
+  {
+   "fan": "",
+   "python": "unknown"
+  },
+  {
+   "fan": "+5",
+   "python": "unknown"
+  },
+  {
+   "fan": "override:00",
+   "python": "manual"
+  },
+  {
+   "fan": "override:0x10",
+   "python": "manual"
+  },
+  {
+   "fan": "override:1e2",
+   "python": "manual"
+  },
+  {
+   "fan": "override:+5",
+   "python": "manual"
+  },
+  {
+   "fan": "override:abc",
+   "python": "manual"
+  },
+  {
+   "fan": "override: 80",
+   "python": "manual"
+  },
+  {
+   "fan": "override:-1",
+   "python": "manual"
+  },
+  {
+   "fan": null,
+   "python": "unknown"
+  },
+  {
+   "fan": 0,
+   "python": "unknown"
+  }
  ]
 }

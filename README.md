@@ -97,9 +97,9 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 
 | 设计/勘误 | 实现 |
 |---|---|
-| B1 claim ≠ fact | `nagi-core::model::{Observed, Fact（空枚举）, Belief, WriteOnly}` |
-| B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳 + `Event` 仅提前触发 |
-| B3 `override:0` → Unknown | `nagi-ipc::legacy::parse_observed` |
+| B1 claim ≠ fact | `nagi-core::model::Observed`（运行时）；`Fact`/`Belief`/`WriteOnly` 为**设计预留的类型演示**（§10.1），不参与运行时 |
+| B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳**已在生产生效**；`Event` 类型已定义，**仅 M4 强类型 IPC 才投递**（M1–M3 走 legacy JSON，无事件流） |
+| B3 `override:0` → Unknown | `nagi-ipc::legacy::parse_observed`（见 §4 的"故意更严格"） |
 | B4 `last_write_ok` 只是提示 | `Ledger::record_write`，从不据此判定 EC 状态 |
 | B5 结构性串行化 | 执行层仍为上游单线程 actor；治理器只读 sysfs |
 | B6 冷启动绑定 EC 生命周期 | `Bootstrap::reset` 于 `EcInitialized`/重连时重绑 |
@@ -110,7 +110,18 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 
 - 治理器 `#![forbid(unsafe_code)]`，无特权，沿用 `10-hardening.conf` 沙箱。
 - 基线 cool；`ExecStopPost` 拉回 cool；`RestartSteps` 防抖；`panic=abort`。
-- 独立热哨兵（`sentinel/` + timer）在 ≥90°C 持续或治理器失联时强制 cool 并停治理器。
+- 独立热哨兵（`sentinel/` + timer）在 ≥90°C 持续、治理器进入 failed、或
+  （可选的）心跳文件超时时强制 cool 并停治理器。**存活判定用 `systemctl is-active`
+  而非日志新旧**——健康治理器稳态下可长时间无日志（见 `sentinel/drill.sh` 回归守卫）。
+
+## 设计要点的运行时状态（避免高估）
+
+| 类型/机制 | 运行时状态 |
+|---|---|
+| `Observed` / `parse_observed` / `Verdict` / 心跳 | **已在生产生效** |
+| `Fact` / `Belief` / `WriteOnly` | 定义 + 单测；**设计预留**（§10.1 明确警告不要全铺），不接线 |
+| `Event` / `Push` | 类型已定义；**M4 强类型 IPC 才投递**。M1–M3 走 legacy JSON，执行层不推事件 |
+| `nagi-hw` | 骨架，未接线 |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
 
@@ -122,3 +133,10 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
    强类型 `Request/Push` 已就绪，接线属独立决策。
 5. 配置默认独立 `/etc/nagi.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
    两者可共存，`--config` 可切回共享文件。
+6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀
+   （`override:0x10` / `override:1e2` / `override:+5` / `override:abc`）Python 归
+   `manual`（让位），Rust 归 `Unknown`（接管）。真实 daemon 只发十进制
+   `override:0..=100`，因此该分叉当前不可达；但方向是 **fail-safe＝更凉**——
+   Python 的宽容会让治理器把控制权让给一个并不存在的"手动速度"，Rust 则强制对账。
+   此行为由 `oracle.rs` 的畸形用例锁定，防止未来被"对齐"回去。
+
