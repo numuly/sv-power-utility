@@ -44,12 +44,13 @@ sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
 
 | note | ticks | 一致率 | scenarios（决策类别） |
 |---|---|---|---|
-| baseline-steady 5min | 60 | 100% | force_boot 2, noop 58 |
+| baseline-steady 5min | 60 | 100% | force_boot 2, force_external 1, reconcile 2, noop 55 |
 | manual-override | 10 | 100% | yield_manual 10 |
 | hot-load（全核满载） | 6 | 100% | noop 6 |
 
-合计 3 次运行、76 tick、全部 `OK`。摘要记录 `revision`（git 短哈希）与
-`rust_bin_sha256`（实际产出决策的二进制哈希，脏工作区下也无歧义）。
+合计 3 次运行、76 tick、全部 `OK`（`revision=51bd63b`，`rust_bin_sha256=c13805ac…`）。
+摘要记录 `revision`（git 短哈希，脏工作区加 `-dirty`）与 `rust_bin_sha256`
+（实际产出决策的二进制哈希，脏工作区下也无歧义）。
 
 温度采样与参数都与线上治理器**一致**：`shadow-soak.sh` 用 coretemp+TCPU（同
 `read_temp_c`），并把 `--config` 同时传给 `nagi replay` 与 `shadow_python.py`，

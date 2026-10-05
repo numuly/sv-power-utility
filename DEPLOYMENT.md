@@ -56,7 +56,7 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 ## 验收判据（本机实测，2026-10-05）
 
 - [x] 影子期决策 100% 一致
-      - 归档 3 次运行 / 76 tick（revision f67d5ca）：baseline-steady 5min（60）、
+      - 归档 3 次运行 / 76 tick（revision 51bd63b）：baseline-steady 5min（60）、
         manual-override（10）、hot-load（6）—— 均 100%
       - `replay` 与 Python 脚本均**在决策后标记 bootstrap 点完成**（与主循环一致），
         故决策流收敛到 reconcile/noop/yield，真正覆盖稳态路径
@@ -65,6 +65,8 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
         UTC 时间戳、git revision、**rust 二进制 sha256**、两侧决策流 sha256），
         复现与字段说明见 `tests/README.md`
       - 覆盖不到的 `force-external`/hot→cool 由单元测试 + 线上日志覆盖（见上）
+- [x] 传感器缺失：单元测试 `s6_missing_sensor_skips_then_recovers`
+      （缺传感器→跳过决策，恢复后补发 pending 的 bootstrap 点）
 - [x] 全部 Rust + 移植 Python 测试通过（`scripts/run-all-tests.sh`）
 - [x] `systemd-analyze security nagi.service` = **1.3 OK**（与旧 Python 单元同加固项，未削弱）
 - [x] 四类场景人工复现通过
