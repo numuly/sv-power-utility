@@ -79,14 +79,41 @@ else
   echo 0 > "$STREAK_FILE"
 fi
 
-# Governor liveness: if its journal line is older than STALE_SECS, it is silent.
-if command -v journalctl >/dev/null 2>&1; then
-  last_line=$(journalctl -u "$GOVERNOR_UNIT" -n 1 --output=short-unix 2>/dev/null | head -1)
-  last_ts=$(printf '%s' "$last_line" | awk '{print int($1)}')
-  if [ -n "$last_ts" ] && [ "$last_ts" -gt 0 ]; then
+# Governor liveness. Log recency is NOT a liveness signal: a healthy governor
+# at steady state (constant temperature) logs nothing for many minutes, so an
+# "old last log line" must never trip the sentinel. We instead ask systemd
+# whether the unit is actually running, and only use a heartbeat file (written
+# by a --heartbeat run of the governor, or by the timeout wrapper) to detect a
+# hung-but-not-dead process. The default unit-state check is authoritative.
+if command -v systemctl >/dev/null 2>&1; then
+  state=$(systemctl is-active "$GOVERNOR_UNIT" 2>/dev/null || true)
+  case "$state" in
+    active|activating|"")
+      : # running (or unit absent — nothing to watchdog)
+      ;;
+    failed)
+      trip "$GOVERNOR_UNIT is in failed state"
+      ;;
+    *)
+      # inactive/deactivating: the governor is down while we are in the danger
+      # window only if the machine is also warm; a stopped governor is itself
+      # fail-safe (ExecutorStartPost pins cool). Only trip if it was expected up.
+      log "note: $GOVERNOR_UNIT is $state (not tripping; fail-safe baseline holds)"
+      ;;
+  esac
+fi
+
+# Optional heartbeat file: if the operator wires the governor to touch
+# $STATE_DIR/heartbeat periodically, a stale file means a hung process. This is
+# opt-in precisely because log recency is not a valid heartbeat.
+HEARTBEAT_FILE="${NAGI_SENTINEL_HEARTBEAT:-$STATE_DIR/heartbeat}"
+if [ -f "$HEARTBEAT_FILE" ]; then
+  hb=$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
+  case "$hb" in ''|*[!0-9]*) hb=0;; esac
+  if [ "$hb" -gt 0 ]; then
     now=$(date +%s)
-    if [ $((now - last_ts)) -gt "$STALE_SECS" ]; then
-      trip "governor silent for $((now - last_ts))s"
+    if [ $((now - hb)) -gt "$STALE_SECS" ]; then
+      trip "governor heartbeat stale for $((now - hb))s"
     fi
   fi
 fi

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Isolated sentinel drill (does NOT touch production nagi.service).
+#
+# Sandbox stubs `nagi` and `systemctl` so the sentinel's fail-safe actions are
+# recorded, never executed against the real unit. Cases:
+#   1. over-temperature  -> must force cool + stop
+#   2. governor failed   -> must force cool + stop
+#   3. healthy governor  -> must do NOTHING (the false-positive regression)
+set -euo pipefail
+
+SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
+BIN="$SB/bin"
+mkdir -p "$BIN" "$SB/state"
+
+cat > "$BIN/nagi" <<'EOF'
+#!/usr/bin/env bash
+echo "nagi $*" >> "$DRILL_LOG"
+EOF
+cat > "$BIN/systemctl" <<'EOF'
+#!/usr/bin/env bash
+# `systemctl is-active <unit>` answers per the case; start/stop are recorded.
+if [ "$1" = "is-active" ]; then echo "${DRILL_UNIT_STATE:-active}"; exit 0; fi
+echo "systemctl $*" >> "$DRILL_LOG"
+EOF
+chmod +x "$BIN"/*
+
+export DRILL_LOG="$SB/drill.log"
+
+run_case() {
+  local name="$1"; shift
+  : > "$DRILL_LOG"
+  echo "== case: $name"
+  env "$@" \
+    NAGI_SENTINEL_STATE="$SB/state" \
+    NAGI_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    NAGI_BIN="$BIN/nagi" \
+    PATH="$BIN:$PATH" \
+    bash /root/nagi-v2/sentinel/nagi-sentinel.sh
+  local n
+  n=$(wc -l < "$DRILL_LOG")
+  echo "   actions recorded: $n"
+  sed 's/^/     /' "$DRILL_LOG" || true
+}
+
+# 1. Over-temperature: real sysfs (~40C) trips with ceiling 0.
+run_case "over-temperature" NAGI_SENTINEL_CEIL_C=0 NAGI_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active
+# 2. Governor failed (unit state drives the liveness check).
+run_case "governor-failed" NAGI_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=failed
+# 3. Healthy governor, cool machine -> no action (regression guard).
+run_case "healthy" NAGI_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=active
+
+echo
+echo "sandbox: $SB"
