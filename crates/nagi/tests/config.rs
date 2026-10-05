@@ -11,10 +11,17 @@ fn example_config_parses_to_defaults() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../systemd/nagi.conf.example");
     let cfg = GovernorConfig::load(&path);
     let default = Params::default();
-    assert_eq!(cfg.params, default, "example must document the real defaults");
+    assert_eq!(
+        cfg.params, default,
+        "example must document the real defaults"
+    );
     assert_eq!(cfg.socket, PathBuf::from("/run/panafanpwr.sock"));
     assert!(!cfg.dry_run);
-    assert!(cfg.warnings.is_empty(), "example must parse cleanly: {:?}", cfg.warnings);
+    assert!(
+        cfg.warnings.is_empty(),
+        "example must parse cleanly: {:?}",
+        cfg.warnings
+    );
     assert!(cfg.validate().is_ok(), "example must be valid");
 }
 
@@ -43,7 +50,11 @@ fn missing_file_is_all_defaults() {
 #[test]
 fn unparseable_value_warns_and_keeps_default() {
     let cfg = parse("[governor]\nhigh = 5O\ninterval = five\n");
-    assert_eq!(cfg.params.high, Params::default().high, "typo keeps the default");
+    assert_eq!(
+        cfg.params.high,
+        Params::default().high,
+        "typo keeps the default"
+    );
     assert_eq!(cfg.params.interval, Params::default().interval);
     assert_eq!(cfg.warnings.len(), 2, "{:?}", cfg.warnings);
     assert!(cfg.warnings[0].contains("high"));

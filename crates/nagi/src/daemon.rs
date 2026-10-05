@@ -13,7 +13,9 @@ use crate::sensors;
 use nagi_core::{
     plan_action, BootstrapDisposition, Curve, Governor, Observed, Transition, Verdict, WriteCause,
 };
-use nagi_ipc::{check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint};
+use nagi_ipc::{
+    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -192,8 +194,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.journal.event("daemon reachable again");
             self.daemon_down = false;
             self.checked = false; // re-run self-check after reconnect
-            // Erratum B6: a reconnect means the executor (and thus the EC
-            // lifecycle) restarted, so rebind the cold-boot schedule.
+                                  // Erratum B6: a reconnect means the executor (and thus the EC
+                                  // lifecycle) restarted, so rebind the cold-boot schedule.
             self.gov.ledger.bootstrap.reset(now);
         }
 
@@ -250,8 +252,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                         self.gov.ledger.bootstrap.mark_done(at);
                         true
                     } else {
-                        self.journal
-                            .event(&format!("bootstrap@{at}s apply failed; will retry next loop"));
+                        self.journal.event(&format!(
+                            "bootstrap@{at}s apply failed; will retry next loop"
+                        ));
                         false
                     }
                 }
@@ -261,14 +264,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     ));
                     let outcome = self.apply(desired, WriteCause::Reconcile, now);
                     if !outcome.ok {
-                        self.journal.event("apply_profile failed (daemon not ready?)");
+                        self.journal
+                            .event("apply_profile failed (daemon not ready?)");
                     }
                     outcome.ok
                 }
             },
             Verdict::Reassert(desired) => {
                 let resume = self.pending_resume;
-                let why = if resume { "resume" } else { "periodic re-assert" };
+                let why = if resume {
+                    "resume"
+                } else {
+                    "periodic re-assert"
+                };
                 let cause = if resume {
                     WriteCause::Resume
                 } else {
@@ -286,12 +294,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         }
     }
 
-    fn apply(
-        &mut self,
-        curve: Curve,
-        cause: WriteCause,
-        now: nagi_core::BootTime,
-    ) -> ApplyOutcome {
+    fn apply(&mut self, curve: Curve, cause: WriteCause, now: nagi_core::BootTime) -> ApplyOutcome {
         if self.config.dry_run {
             self.journal
                 .event(&format!("would apply {curve} (cause={cause})"));
@@ -326,8 +329,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
 
     fn preflight(&self, value: &Value) -> Result<(), DaemonError> {
         if let Err(why) = check_protocol(value) {
-            self.journal
-                .fatal(&format!("protocol check failed: {why} — refusing to drive the fan"));
+            self.journal.fatal(&format!(
+                "protocol check failed: {why} — refusing to drive the fan"
+            ));
             return Err(DaemonError::Protocol(why));
         }
         let (covered, missing) = check_fan_profile_covers_profiles(value);

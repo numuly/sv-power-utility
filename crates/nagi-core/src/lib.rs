@@ -18,11 +18,11 @@
 pub mod governor;
 pub mod model;
 
+pub use core::num::NonZeroU16;
 pub use governor::{
     due_bootstrap, plan_action, reassert_period, step, Bootstrap, BootstrapDisposition, Governor,
     Ledger, Params,
 };
-pub use core::num::NonZeroU16;
 pub use model::{
     Belief, BootTime, Curve, Event, Fact, LastWrite, Observed, Spp, Transition, Verdict,
     WriteCause, WriteOnly,

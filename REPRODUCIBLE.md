@@ -15,6 +15,25 @@ sha256。
 | strip | `[profile.release] strip = "symbols"` |
 | panic | `panic = "abort"`（崩溃即由 systemd 接手，§4.10） |
 
+## 工具链与 lint（`scripts/run-all-tests.sh` 的硬门禁）
+
+本机 rustc 是 Ubuntu 打包的 1.93.1（非 rustup）。对应的 lint 工具由同版本 apt
+包提供：
+
+```sh
+sudo apt-get install -y rustfmt rust-clippy   # 1.93.1ubuntu1，与 rustc 同版本
+```
+
+装好后 `run-all-tests.sh` 会真正执行并作为**硬门禁**（任一失败即整体失败）：
+
+```sh
+cargo clippy --offline --locked --all-features --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+未安装时脚本会打印 `clippy: NOT INSTALLED, SKIPPED`，且结尾明确写
+`ALL GATES PASSED (lint: clippy=skipped, ...)`——**不会**在未执行时谎报 lint 通过。
+
 ## 用法
 
 ```sh

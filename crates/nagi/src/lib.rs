@@ -14,8 +14,10 @@ pub mod daemon;
 pub mod journal;
 pub mod sensors;
 
-pub use client::{ApplyOutcome, Client, HwClient, Transport, UnixTransport, unix_client};
+pub use client::{unix_client, ApplyOutcome, Client, HwClient, Transport, UnixTransport};
 pub use clock::{Clock, SystemClock};
 pub use config::GovernorConfig;
-pub use daemon::{Daemon, DaemonError, Decision, ReplayDecision, Sample, SysfsTemps, TempSource, replay, run};
-pub use journal::{Journal, StderrJournal, init_logging};
+pub use daemon::{
+    replay, run, Daemon, DaemonError, Decision, ReplayDecision, Sample, SysfsTemps, TempSource,
+};
+pub use journal::{init_logging, Journal, StderrJournal};

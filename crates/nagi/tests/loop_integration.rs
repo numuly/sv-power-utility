@@ -9,7 +9,7 @@ use nagi::config::GovernorConfig;
 use nagi::daemon::{run, TempSource};
 use nagi::journal::Journal;
 use nagi_core::{BootTime, Curve, Params};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -180,8 +180,10 @@ fn setup(
         ec: Some(Curve::Cool),
         applies: Vec::new(),
     }));
-    let mut params = Params::default();
-    params.interval = interval;
+    let mut params = Params {
+        interval,
+        ..Params::default()
+    };
     if let Some(cool) = cool {
         params.reassert_cool = cool;
     }
@@ -256,10 +258,7 @@ fn s2_manual_holds_across_bootstrap() {
     events.insert(2, EventKind::Manual);
     let (state, log) = drive(setup(vec![35], events, 40, None, None));
     assert!(applies(&state).is_empty());
-    assert!(
-        log.contains("manual override active, skipping"),
-        "{log}"
-    );
+    assert!(log.contains("manual override active, skipping"), "{log}");
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +298,13 @@ fn s4_manual_blocks_periodic_and_bootstrap() {
 
 #[test]
 fn s5_no_periodic_in_safe_direction() {
-    let (state, log) = drive(setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000)));
+    let (state, log) = drive(setup(
+        vec![35],
+        BTreeMap::new(),
+        90,
+        Some(30),
+        Some(100_000),
+    ));
     assert!(!log.contains("periodic re-assert"), "{log}");
     // Only the two bootstrap points fire.
     assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");

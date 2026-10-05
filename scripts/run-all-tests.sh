@@ -20,19 +20,24 @@ echo "== Rust tests (--all-features)"
 echo "== offline locked build"
 (cd "$ROOT" && cargo build --offline --locked --all-features -p nagi)
 
-# Lint/format are optional because the pinned offline toolchain may not include
-# them. When present they are hard gates.
+# Lint/format are hard gates when the tools are present. When absent they are
+# skipped, but the final message says so explicitly (we do not claim a gate ran
+# if it did not).
+CLIPPY_RAN=0
+FMT_RAN=0
 if cargo clippy --version >/dev/null 2>&1; then
   echo "== clippy -D warnings"
   (cd "$ROOT" && cargo clippy --offline --locked --all-features --all-targets -- -D warnings)
+  CLIPPY_RAN=1
 else
-  echo "== clippy: not installed, skipped (run 'cargo clippy --all-targets --all-features -- -D warnings' when available)"
+  echo "== clippy: NOT INSTALLED, SKIPPED (apt install rust-clippy; then it is a hard gate)"
 fi
 if rustfmt --version >/dev/null 2>&1; then
   echo "== rustfmt --check"
   (cd "$ROOT" && cargo fmt --all -- --check)
+  FMT_RAN=1
 else
-  echo "== rustfmt: not installed, skipped (run 'cargo fmt --all -- --check' when available)"
+  echo "== rustfmt: NOT INSTALLED, SKIPPED (apt install rustfmt; then it is a hard gate)"
 fi
 
 echo "== platform table drift"
@@ -50,4 +55,5 @@ else
   echo "note: $PY_ORACLE absent; skipping Python oracle suites"
 fi
 
-echo "ALL GATES PASSED"
+lint_status="clippy=$([ "$CLIPPY_RAN" = 1 ] && echo ran || echo skipped), rustfmt=$([ "$FMT_RAN" = 1 ] && echo ran || echo skipped)"
+echo "ALL GATES PASSED (lint: $lint_status)"

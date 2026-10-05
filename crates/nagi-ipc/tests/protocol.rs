@@ -86,7 +86,10 @@ fn coverage_precondition_port() {
 
 #[test]
 fn protocol_handshake_port() {
-    assert!(check_protocol(&json!({"fan": "auto:cool", "profile_config": {"balanced": {"fan_profile": "cool"}}})).is_ok());
+    assert!(check_protocol(
+        &json!({"fan": "auto:cool", "profile_config": {"balanced": {"fan_profile": "cool"}}})
+    )
+    .is_ok());
     assert!(check_protocol(&json!({"fan": "override:80", "profile_config": {}})).is_ok());
     assert!(check_protocol(&json!({"fan": "override:0", "profile_config": {}})).is_ok());
     assert!(check_protocol(&json!({"fan": "auto", "profile_config": {}})).is_ok());
@@ -98,7 +101,8 @@ fn protocol_handshake_port() {
 
 #[test]
 fn fingerprint_port() {
-    let a = status_fingerprint(&json!({"profile_config": {"performance": {"fan_profile": "cool"}}}));
+    let a =
+        status_fingerprint(&json!({"profile_config": {"performance": {"fan_profile": "cool"}}}));
     let b = status_fingerprint(&json!({"profile_config": {
         "performance": {"fan_profile": "cool"},
         "balanced": {"fan_profile": "cool"},
@@ -112,7 +116,7 @@ fn fingerprint_port() {
     );
     assert_eq!(a, a);
     assert!(status_fingerprint(&json!({"profile_config": ["x"]})).contains('['));
-    assert!(status_fingerprint(&json!({})).len() > 0);
+    assert!(!status_fingerprint(&json!({})).is_empty());
 }
 
 #[test]

@@ -22,7 +22,9 @@ pub fn read_temp_c_in(sys: &Path) -> Option<i32> {
         for entry in entries.flatten() {
             let dir = entry.path();
             if file_trim(&dir.join("name")).as_deref() == Some("coretemp") {
-                if let Some(milli) = file_trim(&dir.join("temp1_input")).and_then(|s| s.parse::<i64>().ok()) {
+                if let Some(milli) =
+                    file_trim(&dir.join("temp1_input")).and_then(|s| s.parse::<i64>().ok())
+                {
                     values.push((milli / 1000) as i32);
                 }
             }
@@ -34,7 +36,9 @@ pub fn read_temp_c_in(sys: &Path) -> Option<i32> {
         for entry in entries.flatten() {
             let dir = entry.path();
             if file_trim(&dir.join("type")).as_deref() == Some("TCPU") {
-                if let Some(milli) = file_trim(&dir.join("temp")).and_then(|s| s.parse::<i64>().ok()) {
+                if let Some(milli) =
+                    file_trim(&dir.join("temp")).and_then(|s| s.parse::<i64>().ok())
+                {
                     values.push((milli / 1000) as i32);
                 }
             }

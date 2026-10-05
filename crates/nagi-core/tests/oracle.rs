@@ -5,7 +5,7 @@
 //! `/usr/local/bin/nagi.py` and records its answers for a seeded random corpus.
 
 use nagi_core::{
-    due_bootstrap, plan_action, reassert_period, step, BootstrapDisposition, BootTime, Curve,
+    due_bootstrap, plan_action, reassert_period, step, BootTime, BootstrapDisposition, Curve,
     Ledger, Observed, Params, Transition, Verdict,
 };
 use serde_json::Value;
@@ -68,7 +68,10 @@ fn step_matches_python_oracle() {
         );
         let want = want_transition(&case["event"]);
         match want {
-            None => assert!(got.is_empty(), "expected no transition for {case}, got {got:?}"),
+            None => assert!(
+                got.is_empty(),
+                "expected no transition for {case}, got {got:?}"
+            ),
             Some(w) => assert_eq!(got, vec![w], "transition mismatch for {case}"),
         }
     }

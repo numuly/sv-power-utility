@@ -6,7 +6,7 @@
 use nagi::client::{Client, Transport};
 use nagi_core::Curve;
 use nagi_ipc::ClientCommand;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -61,7 +61,8 @@ fn apply_releases_fsl_then_sets_curve_then_checks_status() {
 
 #[test]
 fn apply_failure_is_reported_and_warns_on_release_failure() {
-    let (transport, _) = Scripted::new(vec![Some(json!({"ok": false})), Some(json!({"ok": false}))]);
+    let (transport, _) =
+        Scripted::new(vec![Some(json!({"ok": false})), Some(json!({"ok": false}))]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Cool);
     assert!(!outcome.ok);

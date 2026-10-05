@@ -74,12 +74,16 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
             }
             "--socket" => {
                 idx += 1;
-                socket_override = Some(PathBuf::from(args.get(idx).context("--socket needs a path")?));
+                socket_override = Some(PathBuf::from(
+                    args.get(idx).context("--socket needs a path")?,
+                ));
                 idx += 1;
             }
             "--heartbeat" => {
                 idx += 1;
-                heartbeat = Some(PathBuf::from(args.get(idx).context("--heartbeat needs a path")?));
+                heartbeat = Some(PathBuf::from(
+                    args.get(idx).context("--heartbeat needs a path")?,
+                ));
                 idx += 1;
             }
             "--dry-run" | "--shadow" => {
@@ -168,7 +172,10 @@ fn cli(
         .send(command.clone())
         .with_context(|| format!("no response from {socket:?} (is panafanpwrd running?)"))?;
     println!("{}", serde_json::to_string_pretty(&response)?);
-    let ok = response.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let ok = response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Ok(if ok {
         ExitCode::SUCCESS
     } else {

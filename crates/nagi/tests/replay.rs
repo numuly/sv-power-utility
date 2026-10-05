@@ -41,7 +41,9 @@ fn cold_walk_bootstraps_once_then_settles() {
     assert_eq!(out[36].desired, Curve::Quiet);
     // Exactly two bootstrap writes, never repeated.
     assert_eq!(
-        got.iter().filter(|d| **d == ReplayDecision::ForceBoot).count(),
+        got.iter()
+            .filter(|d| **d == ReplayDecision::ForceBoot)
+            .count(),
         2
     );
 }
@@ -50,7 +52,10 @@ fn cold_walk_bootstraps_once_then_settles() {
 fn hot_goes_cool_and_reconciles() {
     // Daemon claims quiet but we want cool at 52C -> reconcile (bootstrap not
     // due yet at t=1005, 5s after the replay origin).
-    let samples = vec![sample(1000, 52, "auto:quiet"), sample(1005, 52, "auto:quiet")];
+    let samples = vec![
+        sample(1000, 52, "auto:quiet"),
+        sample(1005, 52, "auto:quiet"),
+    ];
     let out = replay(&samples, &Params::default());
     assert_eq!(out[1].observed, Observed::Quiet);
     assert_eq!(out[1].desired, Curve::Cool);
@@ -71,7 +76,14 @@ fn manual_yields_and_consumes_the_bootstrap_point() {
     // tick 0: before the 45s point -> plain yield.
     // tick 1: the 45s point is due -> manual consumes it (skip-boot), once.
     // tick 2: point consumed -> yield again (never replayed).
-    assert_eq!(got, vec![ReplayDecision::Yield, ReplayDecision::SkipBoot, ReplayDecision::Yield]);
+    assert_eq!(
+        got,
+        vec![
+            ReplayDecision::Yield,
+            ReplayDecision::SkipBoot,
+            ReplayDecision::Yield
+        ]
+    );
 }
 
 #[test]

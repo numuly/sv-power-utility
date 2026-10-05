@@ -268,7 +268,9 @@ pub enum Event {
     /// Cold-start window closed, or the executor restarted. Binds the cold-boot
     /// bootstrap to the **EC lifecycle** (erratum B6), not the governor's.
     EcInitialized,
-    ManualOverride { speed: NonZeroU16 },
+    ManualOverride {
+        speed: NonZeroU16,
+    },
     ManualReleased,
 }
 
@@ -371,7 +373,10 @@ mod tests {
             let back: Observed = serde_json::from_str(&text).unwrap();
             assert_eq!(back, value, "roundtrip for {text}");
         }
-        assert_eq!(serde_json::to_string(&Observed::Unknown).unwrap(), "\"unknown\"");
+        assert_eq!(
+            serde_json::to_string(&Observed::Unknown).unwrap(),
+            "\"unknown\""
+        );
         assert_eq!(
             serde_json::to_string(&Observed::Manual(42.try_into().unwrap())).unwrap(),
             "\"manual:42\""
@@ -396,4 +401,3 @@ mod tests {
         assert_eq!(unknown.known(), None);
     }
 }
-

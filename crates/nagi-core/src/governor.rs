@@ -5,7 +5,7 @@
 //! state makes them replayable and directly testable against the Python oracle
 //! (DESIGN.md §6 Phase 1).
 
-use crate::model::{BootTime, Curve, LastWrite, Observed, Transition, WriteCause, Verdict};
+use crate::model::{BootTime, Curve, LastWrite, Observed, Transition, Verdict, WriteCause};
 use std::collections::BTreeSet;
 
 /// Governor tuning parameters (defaults match the deployed `nagi.py`).
@@ -92,10 +92,7 @@ impl Params {
             );
         }
         if self.high <= self.low {
-            errors.push(format!(
-                "high ({}) must be > low ({})",
-                self.high, self.low
-            ));
+            errors.push(format!("high ({}) must be > low ({})", self.high, self.low));
         } else if self.low + self.reset_band > self.high {
             errors.push(format!(
                 "low + reset_band ({} + {}) must be <= high ({}); otherwise the \
@@ -119,6 +116,8 @@ impl Params {
 }
 
 // Compile-time sanity: the dead-zone band must not overlap the danger threshold.
+// (`Params::validate` enforces the same invariant for operator-supplied config.)
+#[allow(clippy::assertions_on_constants)] // this is a deliberate compile-time check
 const _: () = assert!(40 + 3 <= 50); // LOW + RESET_BAND <= HIGH
 
 /// The cold-boot compensation schedule (issue #12, erratum B6).
@@ -328,9 +327,17 @@ pub fn plan_action(
 /// The earliest bootstrap point due at `now`, or `None` (ported from Python
 /// `due_bootstrap`). Points fire once; a delayed loop catches up one per round.
 #[must_use]
-pub fn due_bootstrap(now: BootTime, origin: BootTime, done: &BTreeSet<u64>, points: &[u64]) -> Option<u64> {
+pub fn due_bootstrap(
+    now: BootTime,
+    origin: BootTime,
+    done: &BTreeSet<u64>,
+    points: &[u64],
+) -> Option<u64> {
     let elapsed = now.saturating_since(origin);
-    points.iter().copied().find(|at| !done.contains(at) && elapsed >= *at)
+    points
+        .iter()
+        .copied()
+        .find(|at| !done.contains(at) && elapsed >= *at)
 }
 
 /// Asymmetric heartbeat period (DESIGN.md §4.2): tighten when the danger
@@ -355,50 +362,79 @@ mod validate_tests {
 
     #[test]
     fn rejects_write_storm_shapes() {
-        let mut p = Params::default();
-        p.gap_reset = 0;
-        p.reassert_cool = 0;
-        p.reassert_quiet = 0;
-        p.interval = 0;
+        let p = Params {
+            gap_reset: 0,
+            reassert_cool: 0,
+            reassert_quiet: 0,
+            interval: 0,
+            ..Params::default()
+        };
         let errs = p.validate().unwrap_err();
         assert_eq!(errs.len(), 4, "{errs:?}");
     }
 
     #[test]
     fn rejects_gap_reset_below_interval() {
-        let mut p = Params::default();
-        p.interval = 10;
-        p.gap_reset = 5;
+        let p = Params {
+            interval: 10,
+            gap_reset: 5,
+            ..Params::default()
+        };
         assert!(p.validate().unwrap_err()[0].contains(">= interval"));
     }
 
     #[test]
     fn rejects_broken_hysteresis() {
-        let mut p = Params::default();
-        p.low = 48; // 48 + 3 > 50
-        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("dead-zone")));
+        let p = Params {
+            low: 48, // 48 + 3 > 50
+            ..Params::default()
+        };
+        assert!(p
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("dead-zone")));
 
-        let mut p = Params::default();
-        p.high = 39;
-        p.low = 40;
-        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("> low")));
+        let p = Params {
+            high: 39,
+            low: 40,
+            ..Params::default()
+        };
+        assert!(p
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("> low")));
     }
 
     #[test]
     fn rejects_unsorted_bootstrap() {
-        let mut p = Params::default();
-        p.bootstrap_at = vec![180, 45];
-        assert!(p.validate().unwrap_err().iter().any(|e| e.contains("ascending")));
+        let p = Params {
+            bootstrap_at: vec![180, 45],
+            ..Params::default()
+        };
+        assert!(p
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("ascending")));
 
-        let mut p = Params::default();
-        p.bootstrap_at = vec![45, 45];
+        let p = Params {
+            bootstrap_at: vec![45, 45],
+            ..Params::default()
+        };
         assert!(p.validate().is_err(), "duplicates must be rejected");
     }
 
     #[test]
     fn empty_bootstrap_is_allowed() {
-        let mut p = Params::default();
-        p.bootstrap_at = vec![];
-        assert!(p.validate().is_ok(), "empty = bootstrap disabled, which is legal");
+        let p = Params {
+            bootstrap_at: vec![],
+            ..Params::default()
+        };
+        assert!(
+            p.validate().is_ok(),
+            "empty = bootstrap disabled, which is legal"
+        );
     }
 }
