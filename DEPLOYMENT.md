@@ -56,13 +56,14 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 ## 验收判据（本机实测，2026-10-05）
 
 - [x] 影子期决策 100% 一致
-      - 归档 4 次运行 / 92 tick（revision 2a0b165）：baseline-steady 5min（60）、
-        manual-override（10）、suspend-resume（10）、hot-load（12）—— 均 100%
+      - 归档 3 次运行 / 76 tick（revision f67d5ca）：baseline-steady 5min（60）、
+        manual-override（10）、hot-load（6）—— 均 100%
       - `replay` 与 Python 脚本均**在决策后标记 bootstrap 点完成**（与主循环一致），
         故决策流收敛到 reconcile/noop/yield，真正覆盖稳态路径
+      - 采样温度源与参数均与线上治理器一致（coretemp+TCPU；`--config` 双侧传入）
       - **归档证据**：`tests/shadow-summary.jsonl`（tick 数、场景计数、一致率、
-        UTC 时间戳、**git revision**、两侧决策流 sha256），哈希已与原始流抽查比对
-        一致；复现与字段说明见 `tests/README.md`
+        UTC 时间戳、git revision、**rust 二进制 sha256**、两侧决策流 sha256），
+        复现与字段说明见 `tests/README.md`
       - 覆盖不到的 `force-external`/hot→cool 由单元测试 + 线上日志覆盖（见上）
 - [x] 全部 Rust + 移植 Python 测试通过（`scripts/run-all-tests.sh`）
 - [x] `systemd-analyze security nagi.service` = **1.3 OK**（与旧 Python 单元同加固项，未削弱）
@@ -73,14 +74,18 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
       - manual override：`fan-speed 60` → 治理器让位（`override:60` 保持未被抢写）12s+
 - [x] 回滚演练 **1.9s** 完成（门槛 < 60s），主进程回到 `python3 /usr/local/bin/nagi.py`
 
-> **热哨兵启用与演练**：`nagi-sentinel.{service,timer}` 已 enable；脚本装到
-> `/usr/local/lib/nagi/`；`nagi.service` 已带 `--heartbeat /run/nagi-sentinel/heartbeat`。
+> **热哨兵启用与演练**：`nagi-sentinel.{service,timer}` 由 `deploy.sh` 安装并 enable；
+> 脚本装到 `/usr/local/lib/nagi/`；`nagi.service` 带
+> `--heartbeat /run/nagi-sentinel/heartbeat`。
+> **生命周期绑定（F1/F2）**：`deploy.sh` 装并启用哨兵；`rollback.sh` 与
+> `deploy.sh --uninstall` 会 **disable 哨兵并清理 `/run/nagi-sentinel`**——因为哨兵
+> 只对写心跳的 Rust 治理器有意义，否则回滚后约 `STALE_SECS` 会误杀恢复的 Python
+> 治理器。
 > 三条触发路径均实测：
-> - 隔离演练（`sentinel/drill.sh`，stub `nagi`/`systemctl`）：过热 / failed /
->   hung-alive / healthy / 心跳新鲜 —— 5 例通过，**不碰生产服务**；
-> - 真实 hung-alive（一次）：`SIGSTOP` 治理器保持单元 active + 做旧心跳 →
->   `TRIP: governor heartbeat stale for 3600s -> forcing cool and stopping nagi.service`，
->   单元被正确停止，随后恢复。
+> - 隔离演练（`sentinel/drill.sh`，stub `nagi`/`systemctl`）**6 例**：过热 / failed /
+>   hung-alive / healthy / 心跳新鲜 / **冷却抑制** —— 全过，**不碰生产服务**；
+> - 真实 hung-alive（一次）：`SIGSTOP` + 做旧心跳 →
+>   `TRIP: governor heartbeat stale for 3600s -> forcing cool and stopping nagi.service`。
 >
 > **重度生产破坏性演练（真实过热至 90°C）未做**——需人为加热真机，风险不划算；
 > 温度阈值路径与 hung-alive 路径共用同一 `trip()`，已由上述两类演练覆盖。

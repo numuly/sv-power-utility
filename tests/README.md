@@ -44,12 +44,16 @@ sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
 
 | note | ticks | 一致率 | scenarios（决策类别） |
 |---|---|---|---|
-| baseline-steady 5min | 60 | 100% | force_boot 2, reconcile 29, noop 29 |
+| baseline-steady 5min | 60 | 100% | force_boot 2, noop 58 |
 | manual-override | 10 | 100% | yield_manual 10 |
-| suspend-resume | 10 | 100% | reconcile 10 |
-| hot-load（全核满载，TCPU≈48C） | 12 | 100% | noop 12 |
+| hot-load（全核满载） | 6 | 100% | noop 6 |
 
-合计 4 次运行、92 tick、全部 `OK`。
+合计 3 次运行、76 tick、全部 `OK`。摘要记录 `revision`（git 短哈希）与
+`rust_bin_sha256`（实际产出决策的二进制哈希，脏工作区下也无歧义）。
+
+温度采样与参数都与线上治理器**一致**：`shadow-soak.sh` 用 coretemp+TCPU（同
+`read_temp_c`），并把 `--config` 同时传给 `nagi replay` 与 `shadow_python.py`，
+所以调过 `/etc/nagi.conf` 也不会让对拍失真。
 
 `force-external`（resume 强制重写）与 hot→cool 在采样窗口内不易稳定复现：
 - resume：挂起发生在采样窗口**之前**；其动作证据在治理器日志
