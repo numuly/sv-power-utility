@@ -6,5 +6,9 @@ Documentation=file:/root/nagi-v2/DESIGN.md
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/nagi/nagi-sentinel.sh
+# Heartbeat file written by nagi.service (--heartbeat). A stale file means the
+# governor is hung but alive. Unit-state (systemctl is-active) remains the
+# authoritative liveness signal; the heartbeat refines "alive but stuck".
+Environment=NAGI_SENTINEL_HEARTBEAT=/run/nagi-sentinel/heartbeat
 # The sentinel only reads sysfs, calls `nagi fan-profile cool` and systemctl;
 # it does not need privileges beyond controlling nagi.service.

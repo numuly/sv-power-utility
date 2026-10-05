@@ -49,5 +49,23 @@ run_case "governor-failed" NAGI_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=failed
 # 3. Healthy governor, cool machine -> no action (regression guard).
 run_case "healthy" NAGI_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=active
 
+# 4. Hung-but-alive: unit active, but the heartbeat file's mtime is old. The
+#    governor writes an EMPTY file, so the reader must use mtime (not content).
+: > "$SB/state/heartbeat"
+touch -d "2 hours ago" "$SB/state/heartbeat"
+run_case "hung-alive" \
+  NAGI_SENTINEL_CEIL_C=999 \
+  NAGI_SENTINEL_STALE_SECS=60 \
+  NAGI_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+  DRILL_UNIT_STATE=active
+
+# 5. Fresh heartbeat -> must NOT trip (the counterpart guard).
+touch "$SB/state/heartbeat"
+run_case "heartbeat-fresh" \
+  NAGI_SENTINEL_CEIL_C=999 \
+  NAGI_SENTINEL_STALE_SECS=60 \
+  NAGI_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+  DRILL_UNIT_STATE=active
+
 echo
 echo "sandbox: $SB"

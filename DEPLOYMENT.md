@@ -58,6 +58,8 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 - [x] 影子期决策 100% 一致
       - 稳态 5 min（60 tick）、6 min（72 tick）、manual 场景、resume 后 —— 均 100%
       - `scripts/shadow-soak.sh` 共享同一样本（B7）
+      - **归档证据**：`tests/shadow-summary.jsonl`（tick 数、场景计数、一致率、
+        UTC 时间戳、两侧决策流 sha256），可独立校验，见 `tests/README.md`
 - [x] 全部 Rust + 移植 Python 测试通过（`scripts/run-all-tests.sh`）
 - [x] `systemd-analyze security nagi.service` = **1.3 OK**（与旧 Python 单元同加固项，未削弱）
 - [x] 四类场景人工复现通过
@@ -67,10 +69,18 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
       - manual override：`fan-speed 60` → 治理器让位（`override:60` 保持未被抢写）12s+
 - [x] 回滚演练 **1.9s** 完成（门槛 < 60s），主进程回到 `python3 /usr/local/bin/nagi.py`
 
-> **热哨兵启用与隔离演练**：`nagi-sentinel.{service,timer}` 已 enable；脚本装到
-> `/usr/local/lib/nagi/`。`sentinel/drill.sh` 在沙箱内 stub `nagi`/`systemctl`，
-> 验证热触发与失联触发两条路径都执行 `nagi fan-profile cool` + `systemctl stop`，
-> 且健康态**零动作**（回归守卫）。**未在生产服务上做破坏性演练。**
+> **热哨兵启用与演练**：`nagi-sentinel.{service,timer}` 已 enable；脚本装到
+> `/usr/local/lib/nagi/`；`nagi.service` 已带 `--heartbeat /run/nagi-sentinel/heartbeat`。
+> 三条触发路径均实测：
+> - 隔离演练（`sentinel/drill.sh`，stub `nagi`/`systemctl`）：过热 / failed /
+>   hung-alive / healthy / 心跳新鲜 —— 5 例通过，**不碰生产服务**；
+> - 真实 hung-alive（一次）：`SIGSTOP` 治理器保持单元 active + 做旧心跳 →
+>   `TRIP: governor heartbeat stale for 3600s -> forcing cool and stopping nagi.service`，
+>   单元被正确停止，随后恢复。
+>
+> **重度生产破坏性演练（真实过热至 90°C）未做**——需人为加热真机，风险不划算；
+> 温度阈值路径与 hung-alive 路径共用同一 `trip()`，已由上述两类演练覆盖。
+
 
 ## 回滚演练
 

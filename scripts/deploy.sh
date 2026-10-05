@@ -78,6 +78,10 @@ if [ ! -e /etc/nagi.conf ]; then
   echo "installed /etc/nagi.conf (defaults; edit [governor] to tune)"
 fi
 
+# 4) Heartbeat directory (tmpfiles) so the governor can write it at boot.
+install -m 0644 "$ROOT/systemd/nagi-sentinel.tmpfiles.conf" /etc/tmpfiles.d/nagi-sentinel.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/nagi-sentinel.conf 2>/dev/null || true
+
 systemctl daemon-reload
 
 if [ "$DRY" -eq 1 ]; then

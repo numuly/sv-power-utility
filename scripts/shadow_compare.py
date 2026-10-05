@@ -9,12 +9,22 @@ mismatch, which is the Phase-2 acceptance gate ("影子期决策 100% 一致").
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Fields that must match exactly for a tick to count as equivalent.
 COMPARE_KEYS = ("now", "temp", "observed", "desired", "external", "decision")
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def norm_observed(value: object) -> object:
@@ -35,11 +45,43 @@ def load(path: str) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
 
 
+def scenarios(stream: list[dict]) -> dict:
+    """Classify the ticks actually observed, for the archived summary."""
+    seen = {
+        "yield_manual": 0,
+        "force_boot": 0,
+        "force_external_resume": 0,
+        "force_external_profile": 0,
+        "reconcile": 0,
+        "noop": 0,
+    }
+    for t in stream:
+        d = t.get("decision")
+        if d == "yield" or d == "skip-boot":
+            seen["yield_manual"] += 1
+        elif d == "force-boot":
+            seen["force_boot"] += 1
+        elif d == "force-external":
+            # Replay collapses resume/profile-change into force-external.
+            seen["force_external_resume"] += 1
+        elif d == "reconcile":
+            seen["reconcile"] += 1
+        elif d == "noop":
+            seen["noop"] += 1
+    # Keep only non-zero buckets for a compact summary.
+    return {k: v for k, v in seen.items() if v}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--python", required=True)
     ap.add_argument("--rust", required=True)
     ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument(
+        "--summary",
+        help="append a JSON summary line (counts/hashes/timestamp) to this file",
+    )
+    ap.add_argument("--note", default="", help="free-text label for the summary")
     args = ap.parse_args()
 
     py = load(args.python)
@@ -60,15 +102,37 @@ def main() -> int:
         if diffs:
             mismatches.append((i, diffs, a, b))
 
+    agreement = 0.0 if not py else (len(py) - len(mismatches)) / len(py)
+    summary = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "note": args.note,
+        "ticks": len(py),
+        "agree": len(py) - len(mismatches),
+        "agreement": round(agreement, 6),
+        "scenarios": scenarios(py),
+        "python_sha256": sha256_file(args.python),
+        "rust_sha256": sha256_file(args.rust),
+    }
+
     if mismatches:
         print(f"FAIL: {len(mismatches)}/{len(py)} ticks disagree")
+        summary["result"] = "FAIL"
+        summary["mismatches"] = len(mismatches)
         for i, diffs, a, b in mismatches[: args.limit]:
             print(f"  tick {i}: {diffs}")
             print(f"    python: {a}")
             print(f"    rust  : {b}")
+        if args.summary:
+            with open(args.summary, "a") as fh:
+                fh.write(json.dumps(summary) + "\n")
         return 1
 
     print(f"OK: {len(py)} ticks, 100% decision agreement")
+    summary["result"] = "OK"
+    summary["mismatches"] = 0
+    if args.summary:
+        with open(args.summary, "a") as fh:
+            fh.write(json.dumps(summary) + "\n")
     return 0
 
 

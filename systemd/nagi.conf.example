@@ -38,5 +38,11 @@ bootstrap_at = 45, 180
 # Control socket (upstream executor).
 socket = /run/panafanpwr.sock
 
+# Liveness beacon for the thermal sentinel: touched every tick. A stale file
+# lets the sentinel detect a hung-but-alive governor (DESIGN.md §11.3(a)).
+# The shipped nagi.service passes this on the command line; set it here too if
+# you run the governor by hand and want sentinel coverage.
+# heartbeat = /run/nagi-sentinel/heartbeat
+
 # Shadow mode: decide but never write (also settable with --dry-run).
 dry_run = false

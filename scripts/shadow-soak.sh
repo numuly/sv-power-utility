@@ -47,7 +47,12 @@ python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
 "$ROOT/target/release/nagi" replay --samples "$OUT" \
   --decisions > "$OUTDIR/decisions.jsonl"
 
-# 3) Compare.
+# 3) Compare, and append a committed summary (counts/hashes/timestamp) so the
+#    Phase-2 evidence is auditable from the repository rather than ephemeral.
+SUMMARY="${SUMMARY:-$ROOT/tests/shadow-summary.jsonl}"
+mkdir -p "$(dirname "$SUMMARY")"
 python3 "$ROOT/scripts/shadow_compare.py" \
   --python "$OUTDIR/decisions_py.jsonl" \
-  --rust "$OUTDIR/decisions.jsonl"
+  --rust "$OUTDIR/decisions.jsonl" \
+  --summary "$SUMMARY" \
+  --note "${NOTE:-ticks=$TICKS interval=${INTERVAL}s}"

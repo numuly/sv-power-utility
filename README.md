@@ -110,15 +110,21 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 
 - 治理器 `#![forbid(unsafe_code)]`，无特权，沿用 `10-hardening.conf` 沙箱。
 - 基线 cool；`ExecStopPost` 拉回 cool；`RestartSteps` 防抖；`panic=abort`。
-- 独立热哨兵（`sentinel/` + timer）在 ≥90°C 持续、治理器进入 failed、或
-  （可选的）心跳文件超时时强制 cool 并停治理器。**存活判定用 `systemctl is-active`
-  而非日志新旧**——健康治理器稳态下可长时间无日志（见 `sentinel/drill.sh` 回归守卫）。
+- 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线并实测**：
+  1. 温度 ≥ `NAGI_SENTINEL_CEIL_C`（默认 90）持续 N 次；
+  2. `systemctl is-active <unit>` 进入 `failed`；
+  3. **心跳文件 mtime 超时**（`nagi --heartbeat PATH` 每 tick touch；默认路径
+     `/run/nagi-sentinel/heartbeat`，由 `nagi.service` 与 tmpfiles 共同保证存在）。
+  触发动作：`nagi fan-profile cool` + `systemctl stop nagi.service`。
+  **不用日志新旧判存活**——健康治理器稳态下可长时间无日志。
+  回归守卫见 `sentinel/drill.sh`（5 例：过热 / failed / hung-alive / healthy / 心跳新鲜）。
 
 ## 设计要点的运行时状态（避免高估）
 
 | 类型/机制 | 运行时状态 |
 |---|---|
-| `Observed` / `parse_observed` / `Verdict` / 心跳 | **已在生产生效** |
+| `Observed` / `parse_observed` / `Verdict` / 非对称心跳重写 | **已在生产生效** |
+| 哨兵心跳（`nagi --heartbeat` → `sentinel` 读 mtime） | **已在生产生效**（生产单元已传 `--heartbeat`；tmpfiles 保证目录） |
 | `Fact` / `Belief` / `WriteOnly` | 定义 + 单测；**设计预留**（§10.1 明确警告不要全铺），不接线 |
 | `Event` / `Push` | 类型已定义；**M4 强类型 IPC 才投递**。M1–M3 走 legacy JSON，执行层不推事件 |
 | `nagi-hw` | 骨架，未接线 |

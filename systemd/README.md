@@ -20,13 +20,21 @@
 |---|---|
 | `nagi-sentinel.service` | `/etc/systemd/system/nagi-sentinel.service` |
 | `nagi-sentinel.timer` | `/etc/systemd/system/nagi-sentinel.timer` |
+| `nagi-sentinel.tmpfiles.conf` | `/etc/tmpfiles.d/nagi-sentinel.conf`（建 `/run/nagi-sentinel/`） |
 | `../sentinel/nagi-sentinel.sh` | `/usr/local/lib/nagi/nagi-sentinel.sh` (755) |
 
 ```sh
 sudo install -D -m755 sentinel/nagi-sentinel.sh /usr/local/lib/nagi/nagi-sentinel.sh
 sudo install -m644 systemd/nagi-sentinel.{service,timer} /etc/systemd/system/
+sudo install -m644 systemd/nagi-sentinel.tmpfiles.conf /etc/tmpfiles.d/nagi-sentinel.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/nagi-sentinel.conf
 sudo systemctl daemon-reload && sudo systemctl enable --now nagi-sentinel.timer
 ```
+
+心跳：`nagi.service` 的 `ExecStart` 传 `--heartbeat /run/nagi-sentinel/heartbeat`，
+治理器每 tick touch 该文件；`nagi-sentinel.service` 以
+`NAGI_SENTINEL_HEARTBEAT=/run/nagi-sentinel/heartbeat` 读它的 **mtime**。
+tmpfiles 保证目录在开机时就存在（否则 `ProtectSystem=strict` 下治理器无法自建）。
 
 环境可调（`systemctl edit nagi-sentinel.service` 里 `Environment=`）：
 `NAGI_SENTINEL_CEIL_C`（默认 90）、`NAGI_SENTINEL_STREAK`（3）、

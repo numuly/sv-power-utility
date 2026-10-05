@@ -6,7 +6,10 @@ Wants=panafanpwrd-ppd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/nagi --config /etc/nagi.conf
+# `--heartbeat` touches /run/nagi-sentinel/heartbeat every tick; the thermal
+# sentinel treats a stale file as "hung but alive" (§11.3(a)). /run is writable
+# despite ProtectSystem=strict (it is exempt, like /proc).
+ExecStart=/usr/local/bin/nagi --config /etc/nagi.conf --heartbeat /run/nagi-sentinel/heartbeat
 # fail-safe: stopping/crashing pulls the firmware curve back to the cool
 # baseline. The leading '-' means a failure here does not block the stop; a
 # failure is expected when the executor is already down.

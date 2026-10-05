@@ -81,10 +81,11 @@ fi
 
 # Governor liveness. Log recency is NOT a liveness signal: a healthy governor
 # at steady state (constant temperature) logs nothing for many minutes, so an
-# "old last log line" must never trip the sentinel. We instead ask systemd
-# whether the unit is actually running, and only use a heartbeat file (written
-# by a --heartbeat run of the governor, or by the timeout wrapper) to detect a
-# hung-but-not-dead process. The default unit-state check is authoritative.
+# "old last log line" must never trip the sentinel. Two signals are used
+# instead:
+#   * systemctl is-active — authoritative for "is the unit up at all";
+#   * a heartbeat file (written by `nagi --heartbeat PATH` every tick) — refines
+#     "up but wedged". See the HEARTBEAT_FILE block below.
 if command -v systemctl >/dev/null 2>&1; then
   state=$(systemctl is-active "$GOVERNOR_UNIT" 2>/dev/null || true)
   case "$state" in
@@ -103,12 +104,13 @@ if command -v systemctl >/dev/null 2>&1; then
   esac
 fi
 
-# Optional heartbeat file: if the operator wires the governor to touch
-# $STATE_DIR/heartbeat periodically, a stale file means a hung process. This is
-# opt-in precisely because log recency is not a valid heartbeat.
+# Heartbeat file written by `nagi --heartbeat PATH` every tick. A stale *mtime*
+# (not contents — the governor writes an empty file) means the process is up but
+# wedged. Only meaningful while the unit is active; a stopped unit is covered by
+# the unit-state check above.
 HEARTBEAT_FILE="${NAGI_SENTINEL_HEARTBEAT:-$STATE_DIR/heartbeat}"
 if [ -f "$HEARTBEAT_FILE" ]; then
-  hb=$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
+  hb=$(stat -c %Y "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
   case "$hb" in ''|*[!0-9]*) hb=0;; esac
   if [ "$hb" -gt 0 ]; then
     now=$(date +%s)

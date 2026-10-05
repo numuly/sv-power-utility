@@ -24,6 +24,9 @@ pub struct GovernorConfig {
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
     pub max_ticks: Option<u64>,
+    /// If set, touch this file every tick so the external sentinel can detect a
+    /// hung-but-alive process (DESIGN.md §11.3(a)). `None` disables it.
+    pub heartbeat: Option<PathBuf>,
 }
 
 impl Default for GovernorConfig {
@@ -33,6 +36,7 @@ impl Default for GovernorConfig {
             socket: PathBuf::from(DEFAULT_SOCKET),
             dry_run: false,
             max_ticks: None,
+            heartbeat: None,
         }
     }
 }
@@ -143,6 +147,9 @@ impl GovernorConfig {
         if let Some(v) = ini.get("governor", "socket") {
             cfg.socket = PathBuf::from(v);
         }
+        if let Some(v) = ini.get("governor", "heartbeat") {
+            cfg.heartbeat = Some(PathBuf::from(v));
+        }
         if let Some(v) = ini.get("governor", "dry_run").and_then(parse_bool) {
             cfg.dry_run = v;
         }
@@ -150,12 +157,21 @@ impl GovernorConfig {
     }
 
     /// Runtime knobs from the command line override the file.
-    pub fn apply_cli(&mut self, dry_run: bool, socket: Option<PathBuf>, once: bool) {
+    pub fn apply_cli(
+        &mut self,
+        dry_run: bool,
+        socket: Option<PathBuf>,
+        heartbeat: Option<PathBuf>,
+        once: bool,
+    ) {
         if dry_run {
             self.dry_run = true;
         }
         if let Some(socket) = socket {
             self.socket = socket;
+        }
+        if let Some(heartbeat) = heartbeat {
+            self.heartbeat = Some(heartbeat);
         }
         if once {
             self.max_ticks = Some(1);

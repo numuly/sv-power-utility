@@ -133,6 +133,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
             self.last_tick = Some(now);
 
+            // Liveness beacon for the external sentinel (§11.3(a)): touch it
+            // every tick so a stale file means this process is hung, not merely
+            // quiet. Best-effort — never let it disturb the control loop.
+            self.touch_heartbeat();
+
             match self.temps.read() {
                 None => {
                     if !self.sensor_down {
@@ -308,6 +313,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.gov.ledger.record_write(curve, now, cause);
         }
         outcome
+    }
+
+    /// Touch the heartbeat file, if configured. Best-effort: an unwritable path
+    /// must not stop the control loop (the sentinel's unit-state check remains
+    /// the authoritative liveness signal).
+    fn touch_heartbeat(&self) {
+        let Some(path) = &self.config.heartbeat else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, b"");
     }
 
     fn preflight(&self, value: &Value) -> Result<(), DaemonError> {

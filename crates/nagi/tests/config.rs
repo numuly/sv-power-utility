@@ -19,9 +19,15 @@ fn example_config_parses_to_defaults() {
 #[test]
 fn cli_overrides_file() {
     let mut cfg = GovernorConfig::default();
-    cfg.apply_cli(true, Some(PathBuf::from("/tmp/x.sock")), true);
+    cfg.apply_cli(
+        true,
+        Some(PathBuf::from("/tmp/x.sock")),
+        Some(PathBuf::from("/tmp/hb")),
+        true,
+    );
     assert!(cfg.dry_run);
     assert_eq!(cfg.socket, PathBuf::from("/tmp/x.sock"));
+    assert_eq!(cfg.heartbeat, Some(PathBuf::from("/tmp/hb")));
     assert_eq!(cfg.max_ticks, Some(1));
 }
 

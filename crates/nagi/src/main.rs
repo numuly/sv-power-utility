@@ -25,6 +25,7 @@ USAGE:
 DAEMON OPTIONS:
     --config PATH    INI file to read (default: /etc/panafanpwrd.conf)
     --socket PATH    control socket (default: /run/panafanpwr.sock)
+    --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        shadow mode: decide but never write registers
     --shadow        alias of --dry-run
     --once          run a single tick then exit
@@ -55,6 +56,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     let mut config = GovernorConfig::default();
     let mut once = false;
     let mut socket_override: Option<PathBuf> = None;
+    let mut heartbeat: Option<PathBuf> = None;
     let mut idx = 0;
     let mut subcommand: Option<String> = None;
     while idx < args.len() {
@@ -73,6 +75,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
             "--socket" => {
                 idx += 1;
                 socket_override = Some(PathBuf::from(args.get(idx).context("--socket needs a path")?));
+                idx += 1;
+            }
+            "--heartbeat" => {
+                idx += 1;
+                heartbeat = Some(PathBuf::from(args.get(idx).context("--heartbeat needs a path")?));
                 idx += 1;
             }
             "--dry-run" | "--shadow" => {
@@ -119,7 +126,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     if config.params.interval == 0 {
         anyhow::bail!("interval must be > 0");
     }
-    config.apply_cli(false, socket_override, once);
+    config.apply_cli(false, socket_override, heartbeat, once);
     init_logging();
     let client = unix_client(&config.socket);
     match run(
