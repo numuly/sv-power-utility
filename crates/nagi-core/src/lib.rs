@@ -24,6 +24,5 @@ pub use governor::{
     Ledger, Params,
 };
 pub use model::{
-    Belief, BootTime, Curve, Event, Fact, LastWrite, Observed, Spp, Transition, Verdict,
-    WriteCause, WriteOnly,
+    Belief, BootTime, Curve, Event, Fact, Observed, Spp, Transition, Verdict, WriteCause, WriteOnly,
 };

@@ -97,9 +97,8 @@ def gen_profile_of(mod) -> list[dict]:
     """Fixed corpus for `profile_of`, including malformed inputs.
 
     The well-formed cases must agree with Rust `parse_observed` exactly. The
-    malformed override suffixes are recorded WITH Python's answer and an
-    `intentional_divergence` marker: Rust deliberately maps them to Unknown
-    (fail-safe) where Python says manual. See README "偏差 6".
+    malformed override suffixes are recorded with Python's answer; the Rust test
+    infers the intentional divergence from the value itself (see README "偏差 6").
     """
     fan_values = [
         "auto:quiet", "auto:cool", "auto:weird", "auto",

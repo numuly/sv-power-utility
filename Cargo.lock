@@ -297,14 +297,8 @@ dependencies = [
 name = "nagi-hw"
 version = "2.0.0"
 dependencies = [
- "anyhow",
- "nagi-core",
  "nagi-ipc",
- "serde",
- "serde_json",
- "thiserror",
  "tokio",
- "tracing",
  "zbus",
 ]
 

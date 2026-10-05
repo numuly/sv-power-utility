@@ -19,12 +19,12 @@ default = []
 ppd = ["dep:zbus", "dep:tokio"]
 
 [dependencies]
-nagi-core = { workspace = true }
+# This crate is a placeholder for the optional M4 executor. Its `main` does not
+# use anything yet, so the only dependency kept is the M4 IPC contract (enabled
+# so a plain `cargo build`/`cargo test` of the workspace still type-checks it),
+# plus the optional D-Bus backend for the documented `ppd` feature. The full M4
+# stack (nagi-core, serde, thiserror, tracing, …) will be added when M4 is
+# actually implemented.
 nagi-ipc = { workspace = true, features = ["m4"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros"], optional = true }

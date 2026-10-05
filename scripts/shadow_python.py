@@ -5,7 +5,7 @@ Counterpart of `nagi replay` (Rust) for the shadow comparison (DESIGN.md §6
 Phase 2, erratum B7). Both consume the SAME samples so edge noise cannot create
 false positives.
 
-Input : JSONL lines {"now": <boot_secs>, "temp_milli": <i>, "fan": "...", "spp": "..."}.
+Input : JSONL lines {"now": <boot_secs>, "temp_milli": <i>, "fan": "..."}.
 Output: JSONL lines {"now": ..., "temp": ..., "observed": ..., "desired": ...,
                      "external": <bool>, "decision": "..."}.
 
@@ -101,9 +101,8 @@ def main() -> int:
                 pending_resume = True
             last_tick = now
 
-            event = None
             if temp is not None:
-                desired, cold, event = mod.step(temp, desired, cold, now)
+                desired, cold, _ = mod.step(temp, desired, cold, now)
 
             cur = observed_of(s.get("fan", ""))
             boot = mod.due_bootstrap(now, samples[0]["now"], boot_done)

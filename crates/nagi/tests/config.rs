@@ -104,3 +104,22 @@ fn ini_parser_handles_inline_comments() {
     assert_eq!(ini.get("governor", "high"), Some("50"));
     assert_eq!(ini.get("governor", "low"), Some("40"));
 }
+
+#[test]
+fn uppercase_keys_are_accepted() {
+    // configparser lower-cases option names; a `HIGH = 60` typo must not be
+    // silently ignored.
+    let cfg = parse("[governor]\nHIGH = 60\nLOW = 45\nRESET_BAND = 5\n");
+    assert_eq!(cfg.params.high, 60);
+    assert_eq!(cfg.params.low, 45);
+    assert_eq!(cfg.params.reset_band, 5);
+    assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+}
+
+#[test]
+fn empty_bootstrap_at_disables_bootstrap() {
+    let cfg = parse("[governor]\nbootstrap_at =\n");
+    assert!(cfg.params.bootstrap_at.is_empty());
+    assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    assert!(cfg.validate().is_ok());
+}

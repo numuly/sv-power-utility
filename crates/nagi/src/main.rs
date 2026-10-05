@@ -170,7 +170,7 @@ fn cli(
         other => build_command(other, extra)?,
     };
     let response = client
-        .send(command.clone())
+        .send(command)
         .with_context(|| format!("no response from {socket:?} (is panafanpwrd running?)"))?;
     println!("{}", serde_json::to_string_pretty(&response)?);
     let ok = response

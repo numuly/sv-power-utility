@@ -19,7 +19,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SOCK="${SOCK:-/run/panafanpwr.sock}"
 TICKS="${TICKS:-120}"
 INTERVAL="${INTERVAL:-5}"
 OUTDIR="${OUTDIR:-$ROOT/tests/shadow}"
@@ -49,14 +48,14 @@ read_temp_milli() {
 }
 
 # 1) Record one sample per tick (status claim + temperature), reading only.
+#    Truncate first so re-running with the same OUTDIR is idempotent.
+: > "$OUT"
 for i in $(seq 1 "$TICKS"); do
   now="$(awk '{print int($1)}' /proc/uptime)"
   temp="$(read_temp_milli)"
   status="$("$ROOT/target/release/nagi" status 2>/dev/null || echo '{}')"
   fan="$(printf '%s' "$status" | sed -n 's/.*"fan": *"\([^"]*\)".*/\1/p')"
-  spp="$(printf '%s' "$status" | sed -n 's/.*"system_power_profile": *"\([^"]*\)".*/\1/p')"
-  printf '{"now":%s,"temp_milli":%s,"fan":"%s","spp":"%s"}\n' \
-    "$now" "$temp" "$fan" "$spp" >> "$OUT"
+  printf '{"now":%s,"temp_milli":%s,"fan":"%s"}\n' "$now" "$temp" "$fan" >> "$OUT"
   sleep "$INTERVAL"
 done
 
@@ -70,7 +69,11 @@ python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
 # 3) Compare, and append a committed summary (counts/hashes/timestamp) so the
 #    Phase-2 evidence is auditable from the repository rather than ephemeral.
 SUMMARY="${SUMMARY:-$ROOT/tests/shadow-summary.jsonl}"
-export NAGI_REVISION="${NAGI_REVISION:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+_rev="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+  _rev="${_rev}-dirty"
+fi
+export NAGI_REVISION="${NAGI_REVISION:-$_rev}"
 export NAGI_RUST_BIN="${NAGI_RUST_BIN:-$ROOT/target/release/nagi}"
 mkdir -p "$(dirname "$SUMMARY")"
 python3 "$ROOT/scripts/shadow_compare.py" \

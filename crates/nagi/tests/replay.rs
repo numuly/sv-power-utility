@@ -10,7 +10,6 @@ fn sample(now: u64, temp_c: i32, fan: &str) -> Sample {
         now,
         temp_milli: i64::from(temp_c) * 1000,
         fan: fan.to_owned(),
-        spp: None,
     }
 }
 

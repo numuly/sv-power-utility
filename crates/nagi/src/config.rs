@@ -71,10 +71,12 @@ impl Ini {
                 }
             }
             if let Some((key, value)) = line.split_once('=') {
+                // Lower-case option names, matching configparser's optionxform
+                // (so `HIGH = 60` is not silently ignored).
                 sections
                     .entry(current.clone())
                     .or_default()
-                    .insert(key.trim().to_owned(), value.trim().to_owned());
+                    .insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
             }
         }
         Self { sections }
@@ -134,13 +136,18 @@ impl GovernorConfig {
             set_u64(&ini, "reassert_cool", &mut p.reassert_cool, &mut warnings);
             set_u64(&ini, "reassert_quiet", &mut p.reassert_quiet, &mut warnings);
             if let Some(raw) = ini.get("governor", "bootstrap_at") {
-                match parse_list(raw) {
-                    Some(list) => p.bootstrap_at = list,
-                    None => warnings.push(format!(
-                        "[governor] bootstrap_at={raw:?} is not a list of integers; \
-                         keeping {:?}",
-                        p.bootstrap_at
-                    )),
+                if raw.trim().is_empty() {
+                    // Explicitly empty = disable cold-boot compensation.
+                    p.bootstrap_at = Vec::new();
+                } else {
+                    match parse_list(raw) {
+                        Some(list) => p.bootstrap_at = list,
+                        None => warnings.push(format!(
+                            "[governor] bootstrap_at={raw:?} is not a list of integers; \
+                             keeping {:?}",
+                            p.bootstrap_at
+                        )),
+                    }
                 }
             }
         }

@@ -212,7 +212,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
         let external = self.pending_resume || periodic;
         let (verdict, disposition) = plan_action(cur, self.gov.ledger.desired, boot, external);
-        let applied = self.execute(cur, t, now, verdict, disposition);
+        let applied = self.execute(cur, t, verdict, disposition);
         if applied {
             self.pending_resume = false;
             self.last_reassert = now;
@@ -224,7 +224,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         &mut self,
         cur: Observed,
         t: i32,
-        now: nagi_core::BootTime,
         verdict: Verdict,
         disposition: BootstrapDisposition,
     ) -> bool {
@@ -247,7 +246,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     self.journal.event(&format!(
                         "temp={t}C bootstrap@{at}s: forcing desired={desired}"
                     ));
-                    let outcome = self.apply(desired, WriteCause::Bootstrap, now);
+                    let outcome = self.apply(desired, WriteCause::Bootstrap);
                     if outcome.ok {
                         self.gov.ledger.bootstrap.mark_done(at);
                         true
@@ -262,7 +261,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     self.journal.event(&format!(
                         "temp={t}C reconcile: cur={cur} -> desired={desired}"
                     ));
-                    let outcome = self.apply(desired, WriteCause::Reconcile, now);
+                    let outcome = self.apply(desired, WriteCause::Reconcile);
                     if !outcome.ok {
                         self.journal
                             .event("apply_profile failed (daemon not ready?)");
@@ -284,7 +283,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 };
                 self.journal
                     .event(&format!("temp={t}C {why}: forcing desired={desired}"));
-                let outcome = self.apply(desired, cause, now);
+                let outcome = self.apply(desired, cause);
                 if !outcome.ok {
                     self.journal
                         .event(&format!("{why}: apply failed; will retry next loop"));
@@ -294,11 +293,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         }
     }
 
-    fn apply(&mut self, curve: Curve, cause: WriteCause, now: nagi_core::BootTime) -> ApplyOutcome {
+    fn apply(&mut self, curve: Curve, cause: WriteCause) -> ApplyOutcome {
         if self.config.dry_run {
             self.journal
                 .event(&format!("would apply {curve} (cause={cause})"));
-            self.gov.ledger.record_write(curve, now, cause);
             return ApplyOutcome {
                 ok: true,
                 warnings: Vec::new(),
@@ -307,9 +305,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let outcome = self.hw.apply_profile(curve);
         for warning in &outcome.warnings {
             self.journal.warn(warning);
-        }
-        if outcome.ok {
-            self.gov.ledger.record_write(curve, now, cause);
         }
         outcome
     }
@@ -373,14 +368,15 @@ pub fn run(
 }
 
 /// One recorded sample in a shadow-soak stream (DESIGN.md §6 Phase 2).
+///
+/// Extra keys in the JSONL (e.g. `spp`) are ignored — the replay only needs the
+/// clock, the temperature and the executor's claim.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Sample {
     pub now: u64,
     pub temp_milli: i64,
     /// The executor's `fan` claim as reported at sample time.
     pub fan: String,
-    #[serde(default)]
-    pub spp: Option<String>,
 }
 
 /// One decision produced by replaying a [`Sample`].

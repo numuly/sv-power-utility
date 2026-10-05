@@ -5,7 +5,7 @@
 //! state makes them replayable and directly testable against the Python oracle
 //! (DESIGN.md §6 Phase 1).
 
-use crate::model::{BootTime, Curve, LastWrite, Observed, Transition, Verdict, WriteCause};
+use crate::model::{BootTime, Curve, Observed, Transition, Verdict};
 use std::collections::BTreeSet;
 
 /// Governor tuning parameters (defaults match the deployed `nagi.py`).
@@ -31,12 +31,20 @@ pub struct Params {
     pub bootstrap_at: Vec<u64>,
 }
 
+/// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
+/// actually tracks them (previously the assert used literals and could drift).
+pub const DEFAULT_HIGH: i32 = 50;
+/// See [`DEFAULT_HIGH`].
+pub const DEFAULT_LOW: i32 = 40;
+/// See [`DEFAULT_HIGH`].
+pub const DEFAULT_RESET_BAND: i32 = 3;
+
 impl Default for Params {
     fn default() -> Self {
         Self {
-            high: 50,
-            low: 40,
-            reset_band: 3,
+            high: DEFAULT_HIGH,
+            low: DEFAULT_LOW,
+            reset_band: DEFAULT_RESET_BAND,
             quiet_hold: 180,
             interval: 5,
             gap_reset: 30,
@@ -93,7 +101,7 @@ impl Params {
         }
         if self.high <= self.low {
             errors.push(format!("high ({}) must be > low ({})", self.high, self.low));
-        } else if self.low + self.reset_band > self.high {
+        } else if self.low.saturating_add(self.reset_band) > self.high {
             errors.push(format!(
                 "low + reset_band ({} + {}) must be <= high ({}); otherwise the \
                  noise dead-zone overlaps the danger threshold",
@@ -118,7 +126,7 @@ impl Params {
 // Compile-time sanity: the dead-zone band must not overlap the danger threshold.
 // (`Params::validate` enforces the same invariant for operator-supplied config.)
 #[allow(clippy::assertions_on_constants)] // this is a deliberate compile-time check
-const _: () = assert!(40 + 3 <= 50); // LOW + RESET_BAND <= HIGH
+const _: () = assert!(DEFAULT_LOW + DEFAULT_RESET_BAND <= DEFAULT_HIGH);
 
 /// The cold-boot compensation schedule (issue #12, erratum B6).
 ///
@@ -146,11 +154,6 @@ impl Bootstrap {
         self.done.clear();
     }
 
-    #[must_use]
-    pub const fn origin(&self) -> BootTime {
-        self.origin
-    }
-
     /// The earliest not-yet-completed bootstrap point that is due, if any.
     #[must_use]
     pub fn due(&self, now: BootTime, points: &[u64]) -> Option<u64> {
@@ -160,11 +163,6 @@ impl Bootstrap {
     /// Mark a point complete so it never fires again.
     pub fn mark_done(&mut self, at: u64) {
         self.done.insert(at);
-    }
-
-    #[must_use]
-    pub fn is_done(&self, at: u64) -> bool {
-        self.done.contains(&at)
     }
 }
 
@@ -176,12 +174,8 @@ pub struct Ledger {
     pub desired: Curve,
     /// When the continuous "not hot" window began, if it is running.
     pub cold_since: Option<BootTime>,
-    /// Hint only — the last *successful call*, not EC confirmation (B4).
-    pub last_write_ok: Option<LastWrite>,
     /// Cold-boot compensation bookkeeping (B6).
     pub bootstrap: Bootstrap,
-    /// When this governor process started.
-    pub startup: BootTime,
 }
 
 impl Ledger {
@@ -191,15 +185,8 @@ impl Ledger {
         Self {
             desired,
             cold_since: None,
-            last_write_ok: None,
             bootstrap: Bootstrap::new(start),
-            startup: start,
         }
-    }
-
-    /// Record a successful write *call* (still just a hint; B4).
-    pub fn record_write(&mut self, curve: Curve, at: BootTime, cause: WriteCause) {
-        self.last_write_ok = Some(LastWrite { curve, at, cause });
     }
 }
 
@@ -273,7 +260,7 @@ pub fn step(l: &mut Ledger, t: Option<i32>, now: BootTime, p: &Params) -> Vec<Tr
             }
             _ => {}
         }
-    } else if t >= p.low + p.reset_band {
+    } else if t >= p.low.saturating_add(p.reset_band) {
         // Clearly warming: break the continuous cold window.
         l.cold_since = None;
     } else {
@@ -436,5 +423,25 @@ mod validate_tests {
             p.validate().is_ok(),
             "empty = bootstrap disabled, which is legal"
         );
+    }
+
+    #[test]
+    fn extreme_values_do_not_overflow() {
+        // `low + reset_band` overflows i32; saturating_add must keep validate
+        // honest (and step must not panic in debug).
+        let p = Params {
+            low: 2_000_000_000,
+            reset_band: 2_000_000_000,
+            high: 2_100_000_000,
+            ..Params::default()
+        };
+        let errs = p.validate().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("dead-zone")),
+            "saturating add must still report the dead-zone violation: {errs:?}"
+        );
+
+        let mut ledger = Ledger::new(BootTime(0), Curve::Cool);
+        let _ = step(&mut ledger, Some(60), BootTime(1), &p); // must not panic
     }
 }

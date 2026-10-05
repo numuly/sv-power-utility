@@ -130,9 +130,12 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 | 类型/机制 | 运行时状态 |
 |---|---|
 | `Observed` / `parse_observed` / `Verdict` / 非对称心跳重写 | **已在生产生效** |
-| 哨兵心跳（`nagi --heartbeat` → `sentinel` 读 mtime） | **已在生产生效**（生产单元已传 `--heartbeat`；tmpfiles 保证目录） |
-| `Fact` / `Belief` / `WriteOnly` | 定义 + 单测；**设计预留**（§10.1 明确警告不要全铺），不接线 |
+| 哨兵心跳（`nagi --heartbeat` → 哨兵读**内容** `CLOCK_BOOTTIME`） | **已在生产生效**（生产单元已传 `--heartbeat`；tmpfiles 保证目录） |
+| `Fact` / `WriteOnly` | 类型演示（§10.1）：`Fact` 的不可构造由 **compile_fail doctest** 机器验证，`WriteOnly` 由单测覆盖 |
+| `Belief` | 仅单测引用；运行时不使用 |
 | `Event` / `Push` | 类型已定义；**M4 强类型 IPC 才投递**。M1–M3 走 legacy JSON，执行层不推事件 |
+| `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
+| `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
 | `nagi-hw` | 骨架，未接线 |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
@@ -153,4 +156,9 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
    `override:0..=100`，因此该分叉当前不可达；但方向是 **fail-safe＝更凉**——
    Python 的宽容会让治理器把控制权让给一个并不存在的"手动速度"，Rust 则强制对账。
    此行为由 `oracle.rs` 的畸形用例锁定，防止未来被"对齐"回去。
+7. **删除了设计列出但无人消费的字段/类型**（见上表）：`Ledger.last_write_ok`
+   系、`HwStatus`/`LastWriteWire`。设计把它们列为 M4/审计预留，但当前运行时无人
+   读取；按"无冗余"原则删除，M4 需要时再加回。
+8. **复现构建用 `--remap-path-prefix`**（不是设计 §11.3(c) 写的 `-C
+   remap-path-prefix`——本机 rustc 拒绝后者，见 `repro-build.sh`）。
 

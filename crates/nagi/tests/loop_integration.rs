@@ -50,6 +50,8 @@ enum EventKind {
     ManualClear,
     Resume,
     EcoFailure,
+    SensorOff,
+    SensorOn,
 }
 
 #[derive(Debug)]
@@ -66,6 +68,8 @@ struct State {
     profile_config: Value,
     ec: Option<Curve>,
     applies: Vec<Curve>,
+    /// When true, the temperature sensor is absent (read returns None).
+    sensor_off: bool,
 }
 
 impl State {
@@ -86,6 +90,8 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::Resume => state.clock_t += 120,
         // REFM(eco) wrote quiet to the EC; the daemon's state stays stale.
         EventKind::EcoFailure => state.ec = Some(Curve::Quiet),
+        EventKind::SensorOff => state.sensor_off = true,
+        EventKind::SensorOn => state.sensor_off = false,
     }
 }
 
@@ -116,7 +122,12 @@ struct FakeTemps(Arc<Mutex<State>>);
 
 impl TempSource for FakeTemps {
     fn read(&self) -> Option<i32> {
-        Some(self.0.lock().unwrap().current_temp())
+        let state = self.0.lock().unwrap();
+        if state.sensor_off {
+            None
+        } else {
+            Some(state.current_temp())
+        }
     }
 }
 
@@ -179,6 +190,7 @@ fn setup(
         profile_config: all_covered(),
         ec: Some(Curve::Cool),
         applies: Vec::new(),
+        sensor_off: false,
     }));
     let mut params = Params {
         interval,
@@ -318,4 +330,25 @@ fn shadow_mode_never_writes() {
     let (state, log) = drive(setup);
     assert!(applies(&state).is_empty(), "dry-run must not write");
     assert!(log.contains("would apply"), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// S6: missing temperature sensor — skip decisions, then resume on recovery.
+// (DESIGN.md §6 acceptance explicitly lists "sensor missing".)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s6_missing_sensor_skips_then_recovers() {
+    let mut events = BTreeMap::new();
+    events.insert(5, EventKind::SensorOff);
+    events.insert(20, EventKind::SensorOn);
+    // Stop before the 180s point so only the recovered 45s point is in scope.
+    let (state, log) = drive(setup(vec![35], events, 30, None, None));
+
+    assert!(log.contains("no temperature sensor; skip"), "{log}");
+    assert!(log.contains("temperature sensor back"), "{log}");
+    // While the sensor was missing, the 45s bootstrap point could not fire; once
+    // it returns, the (still-pending) point fires exactly once.
+    assert_eq!(applies(&state), vec![Curve::Cool], "{log}");
+    assert!(!log.contains("FATAL"), "{log}");
 }

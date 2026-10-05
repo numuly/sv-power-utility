@@ -219,15 +219,6 @@ impl fmt::Display for WriteCause {
     }
 }
 
-/// A *hint* that a write call succeeded (erratum B4) — never proof the EC
-/// accepted it. Named `last_write_ok` in the ledger for exactly that reason.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct LastWrite {
-    pub curve: Curve,
-    pub at: BootTime,
-    pub cause: WriteCause,
-}
-
 /// The governor's own internal state transition (for logs/audit).
 /// Distinct from the executor→governor [`Event`] stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,7 +270,16 @@ pub enum Event {
 // ---------------------------------------------------------------------------
 
 /// **Uninhabited.** There is no value of this type, therefore no function can
-/// return one: EC confirmation is unrepresentable by construction.
+/// return one: EC confirmation is unrepresentable by construction (erratum B1,
+/// DESIGN.md §10.1).
+///
+/// The compile-fail doctest below is the machine-checked proof:
+///
+/// ```compile_fail
+/// use nagi_core::Fact;
+/// // The only variant needs an `Infallible` value, which cannot exist.
+/// let _: Fact<u8> = Fact::Unconstructible(core::convert::Infallible, core::marker::PhantomData);
+/// ```
 #[derive(Debug)]
 pub enum Fact<T> {
     #[doc(hidden)]
@@ -340,12 +340,19 @@ mod tests {
 
     #[test]
     fn claim_is_not_truth() {
-        // `Fact` has no constructible value: this function cannot exist.
-        // (Compile-fail is asserted in tests/compile_fail.rs of the crate.)
         assert_eq!(Observed::Quiet.curve(), Some(Curve::Quiet));
         assert_eq!(Observed::Cool.curve(), Some(Curve::Cool));
         assert_eq!(Observed::Manual(60.try_into().unwrap()).curve(), None);
         assert_eq!(Observed::Unknown.curve(), None);
+    }
+
+    #[test]
+    fn write_only_register_has_no_read() {
+        // `WriteOnly` can only be written; the type offers no `read`. (The
+        // stronger claim — that `Fact` is uninhabited — is a compile-fail
+        // doctest on `Fact` itself.)
+        let register: WriteOnly<Curve> = WriteOnly::new();
+        register.write(Curve::Cool);
     }
 
     #[test]
