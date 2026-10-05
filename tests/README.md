@@ -34,14 +34,22 @@ sudo NOTE="my-run" TICKS=60 INTERVAL=5 bash scripts/shadow-soak.sh
 sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
 ```
 
-## 场景覆盖（2026-10-05 实测）
+## 场景覆盖（2026-10-05 实测，见 `shadow-summary.jsonl`）
 
-| 场景 | 证据 |
-|---|---|
-| baseline-steady（cold/hot 单调） | 上表第 1 行，40 tick 100% |
-| manual-override | 上表第 2 行，10 tick 100%（`yield_manual`） |
-| suspend/resume | 上表第 3 行 + 治理器日志 `gap 31s > 30s` / `resume: forcing desired=cool`（resume 的动作发生在采样窗口之前，故该行 scenarios 显示 noop） |
-| hot→cool | 稳态运行时治理器日志 `temp=50C >= 50: quiet -> cool`（Python 基线观测） |
+| 场景 | note | ticks | 一致率 |
+|---|---|---|---|
+| baseline-steady | `baseline-steady` | 40 | 100% |
+| manual-override | `manual-override` | 10 | 100% |
+| suspend/resume | `suspend-resume` | 10 | 100% |
+| baseline-steady（5 min） | `baseline-steady 5min` | 60 | 100% |
+| baseline-steady（6 min） | `baseline-steady 6min` | 72 | 100% |
+
+合计 5 次运行、192 tick、全部 `OK`。其中 5 min 长跑还自然覆盖了
+`reconcile`（claim 与 desired 不一致）路径。
+
+suspend/resume 一行 scenarios 显示 `noop`，因为 resume 的动作发生在采样窗口
+**之前**；该场景的行动证据在治理器日志：`gap 31s > 30s` + `resume: forcing
+desired=cool`。
 
 > 影子采样只读：它调用 `nagi status` 与温度 sysfs，**从不写 EC**。生产写路径由正在
 > 运行的 `nagi.service` 持有。
