@@ -32,13 +32,20 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nagi-sentinel.timer
 ```
 
 心跳：`nagi.service` 的 `ExecStart` 传 `--heartbeat /run/nagi-sentinel/heartbeat`，
-治理器每 tick touch 该文件；`nagi-sentinel.service` 以
-`NAGI_SENTINEL_HEARTBEAT=/run/nagi-sentinel/heartbeat` 读它的 **mtime**。
-tmpfiles 保证目录在开机时就存在（否则 `ProtectSystem=strict` 下治理器无法自建）。
+治理器每 tick 写入**当前 `CLOCK_BOOTTIME` 秒**（同 `/proc/uptime`）；`nagi-sentinel.service`
+以 `NAGI_SENTINEL_HEARTBEAT=/run/nagi-sentinel/heartbeat` 读它并与自己的 BOOTTIME 比较
+（不受墙钟/NTP 影响）。tmpfiles 保证目录在开机时就存在（否则 `ProtectSystem=strict`
+下治理器无法自建）。
+
+**挂起安全**：BOOTTIME 包含挂起时间，故哨兵还记录自己上次运行的 BOOTTIME；若两次运行
+间隔 > `NAGI_SENTINEL_GRACE_SECS`（默认 90s，**须 < `NAGI_SENTINEL_STALE_SECS`**），
+判定为刚 resume/被饿死，本轮跳过心跳检查——避免长挂起唤醒后误杀治理器。
 
 环境可调（`systemctl edit nagi-sentinel.service` 里 `Environment=`）：
 `NAGI_SENTINEL_CEIL_C`（默认 90）、`NAGI_SENTINEL_STREAK`（3）、
-`NAGI_SENTINEL_STALE_SECS`（600）、canary 回滚
+`NAGI_SENTINEL_STALE_SECS`（默认 150，须 < 治理器 `RestartMaxDelaySec=300`）、
+`NAGI_SENTINEL_COOLDOWN_SECS`（默认 300）、`NAGI_SENTINEL_GRACE_SECS`（默认 90）、
+canary 回滚
 `NAGI_SENTINEL_ROLLBACK_MARGIN_C` / `NAGI_SENTINEL_BASELINE_C` /
 `NAGI_SENTINEL_FALLBACK`。
 

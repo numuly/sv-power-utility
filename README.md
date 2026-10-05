@@ -113,11 +113,17 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 - 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线并实测**：
   1. 温度 ≥ `NAGI_SENTINEL_CEIL_C`（默认 90）持续 N 次；
   2. `systemctl is-active <unit>` 进入 `failed`；
-  3. **心跳文件 mtime 超时**（`nagi --heartbeat PATH` 每 tick touch；默认路径
-     `/run/nagi-sentinel/heartbeat`，由 `nagi.service` 与 tmpfiles 共同保证存在）。
-  触发动作：`nagi fan-profile cool` + `systemctl stop nagi.service`。
+  3. **心跳超时**（`nagi --heartbeat PATH` 每 tick 写；默认
+     `/run/nagi-sentinel/heartbeat`，由 `nagi.service` 与 tmpfiles 保证存在）。
+     心跳**内容是 `CLOCK_BOOTTIME` 秒**（同 `/proc/uptime`），故不受墙钟/NTP 跳变影响。
+  触发动作：`nagi fan-profile cool` + `systemctl stop nagi.service`，且受**冷却**
+  （`COOLDOWN_SECS`，默认 300s）抑制重复写。
   **不用日志新旧判存活**——健康治理器稳态下可长时间无日志。
-  回归守卫见 `sentinel/drill.sh`（5 例：过热 / failed / hung-alive / healthy / 心跳新鲜）。
+  **挂起安全**：BOOTTIME 本身**包含**挂起时间，所以哨兵额外用「自己上次运行至今」
+  判断是否刚 resume/被饿死（`GRACE_SECS`，默认 90s，须 < `STALE_SECS`），
+  命中则本轮跳过心跳检查——否则长挂起唤醒后会误杀治理器。
+  回归守卫见 `sentinel/drill.sh`（**7 例**：过热 / failed / hung-alive / healthy /
+  心跳新鲜 / **resume 宽限** / **冷却抑制**）。
 
 ## 设计要点的运行时状态（避免高估）
 

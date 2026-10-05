@@ -82,10 +82,13 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 > 只对写心跳的 Rust 治理器有意义，否则回滚后约 `STALE_SECS` 会误杀恢复的 Python
 > 治理器。
 > 三条触发路径均实测：
-> - 隔离演练（`sentinel/drill.sh`，stub `nagi`/`systemctl`）**6 例**：过热 / failed /
->   hung-alive / healthy / 心跳新鲜 / **冷却抑制** —— 全过，**不碰生产服务**；
-> - 真实 hung-alive（一次）：`SIGSTOP` + 做旧心跳 →
->   `TRIP: governor heartbeat stale for 3600s -> forcing cool and stopping nagi.service`。
+> - 隔离演练（`sentinel/drill.sh`，stub `nagi`/`systemctl`）**7 例**：过热 / failed /
+>   hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** —— 全过，
+>   **不碰生产服务**；
+> - 真实 hung-alive：`SIGSTOP` + 做旧心跳 → `TRIP: ... stopping nagi.service`；
+> - **真实长挂起（203s > STALE_SECS=150）**：`rtcwake -m mem -s 200` → 哨兵日志
+>   `note: 224s since last run (> 90s): suspend/starve, skipping heartbeat check this round`
+>   → 未误杀，`nagi.service` 存活。**这正是修正「心跳-挂起」误报的端到端验证。**
 >
 > **重度生产破坏性演练（真实过热至 90°C）未做**——需人为加热真机，风险不划算；
 > 温度阈值路径与 hung-alive 路径共用同一 `trip()`，已由上述两类演练覆盖。

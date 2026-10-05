@@ -39,10 +39,18 @@ STALE_SECS="${NAGI_SENTINEL_STALE_SECS:-150}"
 # Minimum spacing between trips. Without this, a persistently stale heartbeat
 # would rewrite `fan-profile cool` every timer tick (F3).
 COOLDOWN_SECS="${NAGI_SENTINEL_COOLDOWN_SECS:-300}"
+# Suspend/starve grace. The heartbeat and this script both measure CLOCK_BOOTTIME
+# (which INCLUDES suspend), so a resume makes the heartbeat look stale even
+# though the governor is fine. If this script itself was not scheduled for more
+# than GRACE_SECS, the system was suspended or heavily starved, and the heartbeat
+# check is skipped for that round. GRACE_SECS MUST be < STALE_SECS: any suspend
+# long enough to look stale is then always caught by the grace gate.
+GRACE_SECS="${NAGI_SENTINEL_GRACE_SECS:-90}"
 
 mkdir -p "$STATE_DIR"
 STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
+RUN_STAMP="$STATE_DIR/last_run"
 
 log() { logger -t nagi-sentinel -- "$*" 2>/dev/null || echo "nagi-sentinel: $*"; }
 
@@ -144,20 +152,44 @@ if command -v systemctl >/dev/null 2>&1; then
   esac
 fi
 
-# Heartbeat file written by `nagi --heartbeat PATH` every tick. A stale *mtime*
-# (not contents — the governor writes an empty file) means the process is up but
-# wedged, OR (worse) a crash loop is spending more than STALE_SECS between
-# restarts. Only meaningful while the unit is up; a stopped unit is covered by
-# the unit-state check above, and rollback disables this timer entirely.
+# Heartbeat file written by `nagi --heartbeat PATH` every tick. Its CONTENT is
+# the governor's CLOCK_BOOTTIME (seconds); we compare against our own BOOTTIME
+# (/proc/uptime) so the check is immune to wall-clock/NTP steps. A stale value
+# means the process is up but wedged, OR a crash loop is spending more than
+# STALE_SECS between restarts.
+#
+# BOOTTIME includes suspend, so a resume would make the heartbeat look stale.
+# We therefore detect "this script itself was not scheduled for a long time"
+# (suspend or heavy starvation) and skip the heartbeat check for that round;
+# GRACE_SECS < STALE_SECS guarantees any suspend long enough to look stale is
+# always granted grace.
 HEARTBEAT_FILE="${NAGI_SENTINEL_HEARTBEAT:-$STATE_DIR/heartbeat}"
-if [ -f "$HEARTBEAT_FILE" ] && [ "$UNIT_STATE" != "failed" ] && [ "$UNIT_STATE" != "inactive" ]; then
-  hb=$(stat -c %Y "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
-  case "$hb" in ''|*[!0-9]*) hb=0;; esac
-  if [ "$hb" -gt 0 ]; then
-    now=$(date +%s)
-    if [ $((now - hb)) -gt "$STALE_SECS" ]; then
-      trip "governor heartbeat stale for $((now - hb))s"
-    fi
+now_boot=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo "")
+case "$now_boot" in ''|*[!0-9]*) now_boot=0;; esac
+resumed=0
+if [ "$now_boot" -gt 0 ]; then
+  prev_run=$(cat "$RUN_STAMP" 2>/dev/null || echo 0)
+  case "$prev_run" in ''|*[!0-9]*) prev_run=0;; esac
+  if [ "$prev_run" -gt 0 ] && [ $((now_boot - prev_run)) -gt "$GRACE_SECS" ]; then
+    resumed=1
+    log "note: $((now_boot - prev_run))s since last run (> ${GRACE_SECS}s): suspend/starve, skipping heartbeat check this round"
+  fi
+  echo "$now_boot" > "$RUN_STAMP"
+fi
+
+if [ -f "$HEARTBEAT_FILE" ] && [ "$UNIT_STATE" != "failed" ] && [ "$UNIT_STATE" != "inactive" ] && [ "$resumed" -eq 0 ]; then
+  hb_file=$(tr -dc '0-9' < "$HEARTBEAT_FILE" 2>/dev/null || echo "")
+  if [ -n "$hb_file" ] && [ "$now_boot" -gt 0 ]; then
+    age=$((now_boot - hb_file))
+  else
+    # Legacy/empty file: fall back to mtime (wall clock) — less robust, but only
+    # used if the governor has not yet written boottime content.
+    mt=$(stat -c %Y "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
+    case "$mt" in ''|*[!0-9]*) mt=0;; esac
+    age=$(( $(date +%s) - mt ))
+  fi
+  if [ "$age" -gt "$STALE_SECS" ]; then
+    trip "governor heartbeat stale for ${age}s"
   fi
 fi
 

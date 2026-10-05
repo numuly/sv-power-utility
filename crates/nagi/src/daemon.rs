@@ -138,7 +138,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             // Liveness beacon for the external sentinel (§11.3(a)): touch it
             // every tick so a stale file means this process is hung, not merely
             // quiet. Best-effort — never let it disturb the control loop.
-            self.touch_heartbeat();
+            self.touch_heartbeat(now);
 
             match self.temps.read() {
                 None => {
@@ -317,14 +317,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path
     /// must not stop the control loop (the sentinel's unit-state check remains
     /// the authoritative liveness signal).
-    fn touch_heartbeat(&self) {
+    ///
+    /// The content is the current `CLOCK_BOOTTIME` (seconds), i.e. the same
+    /// source as `/proc/uptime`. The sentinel reads this rather than the file
+    /// mtime so the check is immune to wall-clock (NTP) steps. Note that
+    /// BOOTTIME itself *includes* suspend time, so the sentinel must ALSO grant
+    /// a grace window after a resume — see `sentinel/nagi-sentinel.sh`.
+    fn touch_heartbeat(&self, now: nagi_core::BootTime) {
         let Some(path) = &self.config.heartbeat else {
             return;
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, b"");
+        let _ = std::fs::write(path, now.0.to_string());
     }
 
     fn preflight(&self, value: &Value) -> Result<(), DaemonError> {
