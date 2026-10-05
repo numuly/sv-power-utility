@@ -1,0 +1,29 @@
+//! nagi-core — the pure, I/O-free heart of nagi v2.
+//!
+//! Everything in this crate is a plain value type or a pure function so the
+//! whole governor can be replayed offline (DESIGN.md §4.2, §7). There is no
+//! filesystem, socket, clock or D-Bus access here, and no `unsafe` anywhere.
+//!
+//! The two load-bearing ideas from the design live in [`model`]:
+//!
+//! * **`Observed::{Quiet,Cool}` is a *claim*, not a fact.** The EC register
+//!   0x79 is write-only, so the executor can only ever *believe* the curve it
+//!   asked for is in effect. [`model::Belief`] makes that distinction explicit
+//!   and [`model::Fact`] is uninhabited: no code can fabricate EC confirmation.
+//! * **Unknown is a first-class state.** There is no `Option`-guessing; the
+//!   governor always has a concrete `Curve` it wants.
+#![forbid(unsafe_code)]
+#![deny(missing_debug_implementations)]
+
+pub mod governor;
+pub mod model;
+
+pub use governor::{
+    due_bootstrap, plan_action, reassert_period, step, Bootstrap, BootstrapDisposition, Governor,
+    Ledger, Params,
+};
+pub use core::num::NonZeroU16;
+pub use model::{
+    Belief, BootTime, Curve, Event, Fact, LastWrite, Observed, Spp, Transition, Verdict,
+    WriteCause, WriteOnly,
+};

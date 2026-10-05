@@ -1,0 +1,19 @@
+[Unit]
+Description=Nagi v2 — temperature-driven fan quiet/cool governor (CF-SV1)
+Documentation=file:/root/nagi-v2/DESIGN.md
+After=panafanpwrd-ppd.service
+Wants=panafanpwrd-ppd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nagi --config /etc/nagi.conf
+# fail-safe: stopping/crashing pulls the firmware curve back to the cool
+# baseline. The leading '-' means a failure here does not block the stop; a
+# failure is expected when the executor is already down.
+ExecStopPost=-/usr/local/bin/nagi fan-profile cool
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

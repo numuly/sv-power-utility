@@ -1,0 +1,42 @@
+# nagi governor tunables (DESIGN.md §4.6).
+#
+# Default is to keep reading /etc/panafanpwrd.conf, where an [governor] section
+# can live beside the executor's [platform.*] sections. Point the daemon at THIS
+# file with `nagi --config /etc/nagi.conf` if you prefer to decouple the
+# unprivileged governor's parameters from the root daemon's config; the shipped
+# nagi.service does exactly that.
+#
+# The /etc/panafanpwrd.conf safety baseline (all three profiles pinning
+# fan_profile = cool) lives in the executor's file and is NOT duplicated here.
+
+[governor]
+
+# Temperature thresholds (whole °C), ported from the deployed nagi.py.
+high = 50           # >= this goes to cool immediately
+low = 40            # <= this starts/continues the cold timer
+reset_band = 3      # only >= low+reset_band breaks the cold timer (noise guard)
+
+# Sustained-cold window before relaxing to quiet.
+quiet_hold = 180
+
+# Sampling period.
+interval = 5
+
+# A tick gap larger than this means suspend/resume: reset the cold timer and
+# force one re-assert.
+gap_reset = 30
+
+# Asymmetric heartbeat (erratum B2: the heartbeat is the main mechanism; events
+# only bring it forward). Tight when the danger direction is hot, loose otherwise.
+reassert_cool = 300
+reassert_quiet = 1800
+
+# Cold-boot compensation points (seconds after the EC lifecycle began; erratum
+# B6 binds them to the executor's lifecycle, not this process's).
+bootstrap_at = 45, 180
+
+# Control socket (upstream executor).
+socket = /run/panafanpwr.sock
+
+# Shadow mode: decide but never write (also settable with --dry-run).
+dry_run = false

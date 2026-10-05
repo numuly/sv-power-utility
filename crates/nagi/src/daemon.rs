@@ -1,0 +1,452 @@
+//! The governor main loop (DESIGN.md §4.2).
+//!
+//! This is a 1:1 port of the deployed Python `main()` loop, with the same
+//! decisions and the same audit strings, but typed and with an injectable
+//! clock/temperature/client/journal so the loop itself can be integration
+//! tested offline (DESIGN.md §6 Phase 1/2, §7).
+
+use crate::client::{ApplyOutcome, HwClient};
+use crate::clock::Clock;
+use crate::config::GovernorConfig;
+use crate::journal::Journal;
+use crate::sensors;
+use nagi_core::{
+    plan_action, BootstrapDisposition, Curve, Governor, Observed, Transition, Verdict, WriteCause,
+};
+use nagi_ipc::{check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint};
+use serde_json::Value;
+use std::time::Duration;
+
+/// Temperature source (read-only).
+pub trait TempSource: Send + Sync {
+    fn read(&self) -> Option<i32>;
+}
+
+/// Production temperature source: the sysfs sensors.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SysfsTemps;
+
+impl TempSource for SysfsTemps {
+    fn read(&self) -> Option<i32> {
+        sensors::read_temp_c()
+    }
+}
+
+/// Fatal governor errors (anything else keeps retrying, fail-safe).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DaemonError {
+    /// The daemon's status protocol no longer matches what we depend on.
+    #[error("protocol check failed: {0}")]
+    Protocol(String),
+}
+
+/// The governor.
+pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
+    clock: C,
+    temps: T,
+    hw: H,
+    journal: J,
+    config: GovernorConfig,
+    gov: Governor,
+    last_tick: Option<nagi_core::BootTime>,
+    last_reassert: nagi_core::BootTime,
+    pending_resume: bool,
+    daemon_down: bool,
+    sensor_down: bool,
+    checked: bool,
+    last_fp: Option<String>,
+}
+
+impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("config", &self.config)
+            .field("ledger", &self.gov.ledger)
+            .field("pending_resume", &self.pending_resume)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
+    /// Build a governor. Reads the initial status once to seed `desired`
+    /// (exactly like the Python `main()`), then is purely reactive.
+    pub fn new(clock: C, temps: T, hw: H, journal: J, config: GovernorConfig) -> Self {
+        let value = hw.status();
+        let desired = value
+            .as_ref()
+            .map(parse_observed)
+            .and_then(Observed::curve)
+            .unwrap_or(Curve::Cool);
+        let start = clock.boot_time();
+        Self {
+            clock,
+            temps,
+            hw,
+            journal,
+            gov: Governor::new(start, desired, config.params.clone()),
+            config,
+            last_tick: None,
+            last_reassert: start,
+            pending_resume: false,
+            daemon_down: false,
+            sensor_down: false,
+            checked: false,
+            last_fp: None,
+        }
+    }
+
+    /// Run until the clock asks us to stop (never, in production).
+    pub fn run(&mut self) -> Result<(), DaemonError> {
+        self.journal.event(&format!(
+            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?}",
+            self.gov.ledger.desired,
+            self.gov.params.high,
+            self.gov.params.low,
+            self.gov.params.reset_band,
+            self.gov.params.quiet_hold,
+            self.gov.params.interval,
+            self.gov.params.bootstrap_at,
+        ));
+        let mut ticks: u64 = 0;
+        loop {
+            if self.clock.should_stop() {
+                break;
+            }
+            if let Some(max) = self.config.max_ticks {
+                if ticks >= max {
+                    break;
+                }
+            }
+
+            let now = self.clock.boot_time();
+            if let Some(last) = self.last_tick {
+                let gap = now.saturating_since(last);
+                if gap > self.gov.params.gap_reset {
+                    self.journal.event(&format!(
+                        "gap {gap}s > {}s (suspend/resume?), resetting cold timer",
+                        self.gov.params.gap_reset
+                    ));
+                    self.gov.note_gap();
+                    // WAK->REFM may have overwritten 0x79 while we slept.
+                    self.pending_resume = true;
+                }
+            }
+            self.last_tick = Some(now);
+
+            match self.temps.read() {
+                None => {
+                    if !self.sensor_down {
+                        self.journal.event("no temperature sensor; skip");
+                        self.sensor_down = true;
+                    }
+                }
+                Some(t) => {
+                    if self.sensor_down {
+                        self.journal.event("temperature sensor back");
+                        self.sensor_down = false;
+                    }
+                    self.step_and_act(t, now)?;
+                }
+            }
+
+            self.clock
+                .sleep(Duration::from_secs(self.gov.params.interval));
+            ticks += 1;
+        }
+        Ok(())
+    }
+
+    fn step_and_act(&mut self, t: i32, now: nagi_core::BootTime) -> Result<(), DaemonError> {
+        let prev = self.gov.ledger.desired;
+        for transition in self.gov.step(Some(t), now) {
+            match transition {
+                Transition::ToCool => self.journal.event(&format!(
+                    "temp={t}C >= {}: {prev} -> cool",
+                    self.gov.params.high
+                )),
+                Transition::QuietStart => self.journal.event(&format!(
+                    "temp={t}C <= {}: cooling, quiet in {}s if stays cold",
+                    self.gov.params.low, self.gov.params.quiet_hold
+                )),
+                Transition::ToQuiet => self.journal.event(&format!(
+                    "temp={t}C sustained <= {}: {prev} -> quiet",
+                    self.gov.params.low
+                )),
+            }
+        }
+
+        let Some(value) = self.hw.status() else {
+            if !self.daemon_down {
+                self.journal.event("daemon unreachable; will keep retrying");
+                self.daemon_down = true;
+            }
+            return Ok(());
+        };
+
+        if self.daemon_down {
+            self.journal.event("daemon reachable again");
+            self.daemon_down = false;
+            self.checked = false; // re-run self-check after reconnect
+            // Erratum B6: a reconnect means the executor (and thus the EC
+            // lifecycle) restarted, so rebind the cold-boot schedule.
+            self.gov.ledger.bootstrap.reset(now);
+        }
+
+        let fp = status_fingerprint(&value);
+        if !self.checked || self.last_fp.as_deref() != Some(fp.as_str()) {
+            self.preflight(&value)?;
+            self.checked = true;
+            self.last_fp = Some(fp);
+        }
+
+        let cur = parse_observed(&value);
+        let boot = self.gov.due_bootstrap(now);
+        let periodic =
+            now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
+        let external = self.pending_resume || periodic;
+        let (verdict, disposition) = plan_action(cur, self.gov.ledger.desired, boot, external);
+        let applied = self.execute(cur, t, now, verdict, disposition);
+        if applied {
+            self.pending_resume = false;
+            self.last_reassert = now;
+        }
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        cur: Observed,
+        t: i32,
+        now: nagi_core::BootTime,
+        verdict: Verdict,
+        disposition: BootstrapDisposition,
+    ) -> bool {
+        let desired = match verdict {
+            Verdict::Apply(c) | Verdict::Reassert(c) => c,
+            Verdict::Yield => {
+                // A manual override consumes a pending bootstrap point without
+                // re-issuing it later (A6); otherwise clearing the override
+                // would trigger a surprise write at an arbitrary time.
+                if let BootstrapDisposition::Consumed(at) = disposition {
+                    self.journal.event(&format!(
+                        "temp={t}C bootstrap@{at}s: manual override active, skipping"
+                    ));
+                    self.gov.ledger.bootstrap.mark_done(at);
+                }
+                return false;
+            }
+            Verdict::Noop => return false,
+        };
+        match verdict {
+            Verdict::Yield | Verdict::Noop => unreachable!("handled above"),
+            Verdict::Apply(_) => match disposition {
+                BootstrapDisposition::Attempt(at) => {
+                    self.journal.event(&format!(
+                        "temp={t}C bootstrap@{at}s: forcing desired={desired}"
+                    ));
+                    let outcome = self.apply(desired, WriteCause::Bootstrap, now);
+                    if outcome.ok {
+                        self.gov.ledger.bootstrap.mark_done(at);
+                        true
+                    } else {
+                        self.journal
+                            .event(&format!("bootstrap@{at}s apply failed; will retry next loop"));
+                        false
+                    }
+                }
+                _ => {
+                    self.journal.event(&format!(
+                        "temp={t}C reconcile: cur={cur} -> desired={desired}"
+                    ));
+                    let outcome = self.apply(desired, WriteCause::Reconcile, now);
+                    if !outcome.ok {
+                        self.journal.event("apply_profile failed (daemon not ready?)");
+                    }
+                    outcome.ok
+                }
+            },
+            Verdict::Reassert(_) => {
+                let resume = self.pending_resume;
+                let why = if resume { "resume" } else { "periodic re-assert" };
+                let cause = if resume {
+                    WriteCause::Resume
+                } else {
+                    WriteCause::Reassert
+                };
+                self.journal
+                    .event(&format!("temp={t}C {why}: forcing desired={desired}"));
+                let outcome = self.apply(desired, cause, now);
+                if !outcome.ok {
+                    self.journal
+                        .event(&format!("{why}: apply failed; will retry next loop"));
+                }
+                outcome.ok
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        curve: Curve,
+        cause: WriteCause,
+        now: nagi_core::BootTime,
+    ) -> ApplyOutcome {
+        if self.config.dry_run {
+            self.journal
+                .event(&format!("would apply {curve} (cause={cause})"));
+            self.gov.ledger.record_write(curve, now, cause);
+            return ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            };
+        }
+        let outcome = self.hw.apply_profile(curve);
+        for warning in &outcome.warnings {
+            self.journal.warn(warning);
+        }
+        if outcome.ok {
+            self.gov.ledger.record_write(curve, now, cause);
+        }
+        outcome
+    }
+
+    fn preflight(&self, value: &Value) -> Result<(), DaemonError> {
+        if let Err(why) = check_protocol(value) {
+            self.journal
+                .fatal(&format!("protocol check failed: {why} — refusing to drive the fan"));
+            return Err(DaemonError::Protocol(why));
+        }
+        let (covered, missing) = check_fan_profile_covers_profiles(value);
+        if !covered {
+            if missing.is_empty() {
+                self.journal.warn(
+                    "daemon exposes no profile_config; cannot confirm every profile sets \
+                     fan_profile (0x79 is write-only, REFM can overwrite)",
+                );
+            } else {
+                self.journal.warn(&format!(
+                    "these power profiles have no fan_profile: {} — on a switch REFM overwrites \
+                     EC 0x79 with the firmware default. The governor still re-asserts on the next \
+                     profile change (state goes back to 'auto'), but set fan_profile on ALL \
+                     profiles in /etc/panafanpwrd.conf to keep the baseline pinned.",
+                    missing.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Assemble and run a production governor.
+pub fn run(
+    clock: impl Clock,
+    temps: impl TempSource,
+    hw: impl HwClient,
+    journal: impl Journal,
+    config: GovernorConfig,
+) -> Result<(), DaemonError> {
+    Daemon::new(clock, temps, hw, journal, config).run()
+}
+
+/// One recorded sample in a shadow-soak stream (DESIGN.md §6 Phase 2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Sample {
+    pub now: u64,
+    pub temp_milli: i64,
+    /// The executor's `fan` claim as reported at sample time.
+    pub fan: String,
+    #[serde(default)]
+    pub spp: Option<String>,
+}
+
+/// One decision produced by replaying a [`Sample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Decision {
+    pub now: u64,
+    pub temp: i32,
+    pub observed: Observed,
+    pub desired: Curve,
+    pub external: bool,
+    pub decision: ReplayDecision,
+}
+
+/// The replay verdict, mirroring the Python shadow script's strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum ReplayDecision {
+    #[serde(rename = "skip-boot")]
+    SkipBoot,
+    #[serde(rename = "force-boot")]
+    ForceBoot,
+    #[serde(rename = "force-external")]
+    ForceExternal,
+    #[serde(rename = "reconcile")]
+    Reconcile,
+    #[serde(rename = "yield")]
+    Yield,
+    #[serde(rename = "noop")]
+    Noop,
+}
+
+/// Replay a recorded sample stream through the pure state machine.
+///
+/// This is deliberately the same decision sequence the live loop runs, with one
+/// simplification permitted by the shared-samples protocol: a bootstrap point is
+/// never marked done here, so `due_bootstrap` reports the earliest pending point
+/// every tick. The Python counterpart does the same, so both agree.
+#[must_use]
+pub fn replay(samples: &[Sample], params: &nagi_core::Params) -> Vec<Decision> {
+    let mut out = Vec::with_capacity(samples.len());
+    if samples.is_empty() {
+        return out;
+    }
+    let start = nagi_core::BootTime(samples[0].now);
+    let mut gov = Governor::new(start, Curve::Cool, params.clone());
+    let mut last_tick: Option<nagi_core::BootTime> = None;
+    let mut last_reassert = start;
+    let mut pending_resume = false;
+
+    for sample in samples {
+        let now = nagi_core::BootTime(sample.now);
+        if let Some(last) = last_tick {
+            if now.saturating_since(last) > params.gap_reset {
+                gov.note_gap();
+                pending_resume = true;
+            }
+        }
+        last_tick = Some(now);
+
+        let t = (sample.temp_milli / 1000) as i32;
+        gov.step(Some(t), now);
+
+        let observed = parse_observed(&serde_json::json!({ "fan": sample.fan }));
+        let boot = gov.due_bootstrap(now);
+        let periodic = now.saturating_since(last_reassert) >= gov.reassert_period(Some(t));
+        let external = pending_resume || periodic;
+        let (verdict, disposition) = plan_action(observed, gov.ledger.desired, boot, external);
+        let decision = match (verdict, disposition) {
+            (Verdict::Yield, BootstrapDisposition::Consumed(_)) => ReplayDecision::SkipBoot,
+            (Verdict::Yield, _) => ReplayDecision::Yield,
+            (Verdict::Apply(_), BootstrapDisposition::Attempt(_)) => ReplayDecision::ForceBoot,
+            (Verdict::Apply(_), _) => ReplayDecision::Reconcile,
+            (Verdict::Reassert(_), _) => ReplayDecision::ForceExternal,
+            (Verdict::Noop, _) => ReplayDecision::Noop,
+        };
+        let applied = matches!(
+            decision,
+            ReplayDecision::ForceBoot | ReplayDecision::ForceExternal | ReplayDecision::Reconcile
+        );
+        if applied {
+            pending_resume = false;
+            last_reassert = now;
+        }
+        out.push(Decision {
+            now: sample.now,
+            temp: t,
+            observed,
+            desired: gov.ledger.desired,
+            external,
+            decision,
+        });
+    }
+    out
+}

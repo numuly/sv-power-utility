@@ -1,0 +1,25 @@
+[package]
+name = "nagi"
+description = "nagi v2 — temperature-driven fan quiet/cool governor (unprivileged)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "nagi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nagi"
+path = "src/main.rs"
+
+[dependencies]
+nagi-core = { workspace = true }
+nagi-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

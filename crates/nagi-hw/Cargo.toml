@@ -1,0 +1,30 @@
+[package]
+name = "nagi-hw"
+description = "nagi v2 — optional privileged EC executor (M4; recommended not deployed)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "nagi-hw"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable the D-Bus power-profiles-daemon backend. Off by default: the upstream
+# Python executor remains authoritative (DESIGN.md §11.5); also, zbus needs an
+# async runtime, which is exactly the M4-only trade-off the design isolates.
+ppd = ["dep:zbus", "dep:tokio"]
+
+[dependencies]
+nagi-core = { workspace = true }
+nagi-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"], optional = true }
+tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros"], optional = true }

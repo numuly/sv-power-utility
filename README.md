@@ -1,0 +1,124 @@
+# nagi v2
+
+温度驱动的风扇 quiet/cool 治理器（Panasonic CF-SV1）—— `DESIGN.md` 的落地实现。
+
+**落地范围：M1–M3（推荐落点，DESIGN.md §11.5）。** 只重写**非特权治理器**，
+保留上游 Python 执行层 `panafanpwrd` 不动，走现有的 `/run/panafanpwr.sock` JSON 协议。
+M4（`nagi-hw` 替换 root 执行层）是可选项，**推荐不做**，仓库中只保留骨架。
+
+## 状态
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M1 | `nagi-core` 纯状态机 + 测试移植 + oracle 对拍 | ✅ |
+| M2 | `nagi` 治理器 + 影子模式（`--dry-run` 说现有协议） | ✅ |
+| M3 | 接管写 + systemd 单元 + 回滚 + 热哨兵 | ✅ |
+| M4 | `nagi-hw` 执行层 + 强类型 IPC | ⏸ 骨架（未接线，推荐不做） |
+
+## 仓库结构
+
+```
+nagi-v2/
+├── crates/
+│   ├── nagi-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
+│   ├── nagi-ipc/    # 协议类型：legacy(JSON 适配) + typed(M4)
+│   ├── nagi/        # 治理器二进制 + CLI（M1–M3 主体）
+│   └── nagi-hw/     # M4 特权执行层（骨架）
+├── data/
+│   └── platforms.toml        # 平台数据表（脚本从上游再生成）
+├── scripts/
+│   ├── deploy.sh / rollback.sh        # 上线 / 秒级回滚
+│   ├── repro-build.sh                 # 复现构建 + 校验和
+│   ├── gen_platforms.py               # 平台表再生成 + --check 漂移告警
+│   ├── gen_oracle.py                  # 从 Python oracle 生成对拍 fixture
+│   ├── shadow-soak.sh / shadow_*.py   # 影子灰度对拍（共享温度样本，B7）
+│   └── run-all-tests.sh               # 全部验收门禁
+├── sentinel/nagi-sentinel.sh          # 独立热哨兵（§11.3(a)）
+├── systemd/                           # 单元 + drop-in + 哨兵 timer
+└── tests/                             # （Rust 测试在各 crate 内，见下）
+```
+
+## 构建
+
+离线、锁定依赖（`rust-toolchain.toml` 固定 1.93.1）：
+
+```sh
+cargo build --release --offline --locked -p nagi
+```
+
+产物：`target/release/nagi`（治理器 + CLI 二合一，约 590 KB，无解释器）。
+
+## 使用
+
+```sh
+# 影子模式：只决策、不写寄存器（与 Python 版并行观察）
+nagi --dry-run
+
+# 前台接管（真正写 EC 曲线；正常由 systemd 管理）
+nagi --config /etc/nagi.conf
+
+# 排障 CLI（说现有 JSON 协议）
+nagi status
+nagi fan-profile cool
+nagi fan-profiles
+```
+
+## 上线 / 回滚
+
+```sh
+sudo scripts/deploy.sh --build        # 安装二进制 + 单元，restart nagi.service
+sudo scripts/deploy.sh --build --dry-run   # 只安装，不 restart（保留旧单元在跑）
+sudo scripts/rollback.sh              # 秒级回到 Python 治理器
+```
+
+`deploy.sh` 把被覆盖的文件备份到 `/root/nagi-v2-backup`；
+`rollback.sh` 缺失时回退到 `/root/nagi-backup/deployed`。回滚演练见 `DEPLOYMENT.md`。
+
+## 测试
+
+```sh
+scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 套件 + 平台表漂移
+```
+
+覆盖（DESIGN.md §7）：
+
+- **状态机**：转移逐行测试 + `oracle.json` 与 Python `nagi.py` 随机对拍
+  （`scripts/gen_oracle.py` 生成，`crates/nagi-core/tests/oracle.rs` 回放）。
+- **协议**：claim 解析、握手、覆盖率前提、指纹，含恶意/漂移输入。
+- **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。
+- **集成**：`test_loop_integration.py` 的 S1–S5 端口 +
+  影子 `replay` 决策流（`crates/nagi/tests/loop_integration.rs`、`replay.rs`）。
+- **属性**：任意温度序列下 `desired ∈ {Quiet, Cool}`（`oracle.rs`）。
+
+> `proptest` / `Kani` 不在离线依赖内（§12 待办），已用确定性的长随机游走
+> 覆盖同类不变量；接入在线 registry 后可平替。
+
+## 设计要点的落点
+
+| 设计/勘误 | 实现 |
+|---|---|
+| B1 claim ≠ fact | `nagi-core::model::{Observed, Fact（空枚举）, Belief, WriteOnly}` |
+| B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳 + `Event` 仅提前触发 |
+| B3 `override:0` → Unknown | `nagi-ipc::legacy::parse_observed` |
+| B4 `last_write_ok` 只是提示 | `Ledger::record_write`，从不据此判定 EC 状态 |
+| B5 结构性串行化 | 执行层仍为上游单线程 actor；治理器只读 sysfs |
+| B6 冷启动绑定 EC 生命周期 | `Bootstrap::reset` 于 `EcInitialized`/重连时重绑 |
+| B7 共享温度样本 | `scripts/shadow-soak.sh` 单次采样喂两实现 |
+| T1 `CLOCK_BOOTTIME` | `clock.rs` 读 `/proc/uptime`（安全 Rust，不用 `Instant`/`libc`） |
+
+## 安全 / fail-safe
+
+- 治理器 `#![forbid(unsafe_code)]`，无特权，沿用 `10-hardening.conf` 沙箱。
+- 基线 cool；`ExecStopPost` 拉回 cool；`RestartSteps` 防抖；`panic=abort`。
+- 独立热哨兵（`sentinel/` + timer）在 ≥90°C 持续或治理器失联时强制 cool 并停治理器。
+
+## 与 DESIGN.md 的偏差（均记录在案）
+
+1. **`proptest`/`Kani` 用确定性随机游走替代**（离线依赖约束），见上。
+2. **无 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
+   `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。
+3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
+4. **M4 未实现**：`nagi-hw` 仅在 cargo 中保持可编译骨架，单元为草稿；
+   强类型 `Request/Push` 已就绪，接线属独立决策。
+5. 配置默认独立 `/etc/nagi.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
+   两者可共存，`--config` 可切回共享文件。

@@ -1,0 +1,10 @@
+# Thermal sentinel — run the watchdog script once (DESIGN.md §11.3(a)).
+[Unit]
+Description=Nagi thermal sentinel (independent watchdog)
+Documentation=file:/root/nagi-v2/DESIGN.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nagi/nagi-sentinel.sh
+# The sentinel only reads sysfs, calls `nagi fan-profile cool` and systemctl;
+# it does not need privileges beyond controlling nagi.service.

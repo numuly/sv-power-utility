@@ -1,0 +1,6 @@
+# Pinned toolchain for reproducible builds (DESIGN.md §11.3(c)).
+# The local registry is populated for this toolchain; build offline with `--locked`.
+[toolchain]
+channel = "1.93.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

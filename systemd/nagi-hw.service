@@ -1,0 +1,39 @@
+# M4 (OPTIONAL — recommended not deployed, DESIGN.md §11.5).
+#
+# Privileged EC executor replacing upstream panafanpwrd. This file is a draft:
+# `nagi-hw` is not wired up in the recommended landing point and the sandbox
+# knobs must still be converged with `systemd-analyze security` on real hardware
+# (DESIGN.md §4.9). Do NOT enable this until M4 is a deliberate decision.
+[Unit]
+Description=Panasonic EC executor (nagi-hw, privileged, minimal)
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+Type=notify
+ExecStartPre=/sbin/modprobe acpi_call
+ExecStart=/usr/local/bin/nagi-hw --socket /run/nagi.sock
+ExecStopPost=-/usr/local/bin/nagi fan-profile cool
+Restart=on-failure
+RestartSec=5
+WatchdogSec=30
+
+# Minimal sandbox (verify with `systemd-analyze security`).
+User=root
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
