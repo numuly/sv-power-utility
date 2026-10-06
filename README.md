@@ -2,9 +2,11 @@
 
 温度驱动的风扇 quiet/cool 治理器（Panasonic CF-SV1）—— `DESIGN.md` 的落地实现。
 
-**落地范围：M1–M3（推荐落点，DESIGN.md §11.5）。** 只重写**非特权治理器**，
+**当前落地范围：M1–M3、M5（DESIGN.md §11.5 + §13）。** 只重写**非特权治理器**，
 保留上游 Python 执行层 `panafanpwrd` 不动，走现有的 `/run/panafanpwr.sock` JSON 协议。
-M4（`nagi-hw` 替换 root 执行层）是可选项，**推荐不做**，仓库中只保留骨架。
+
+> **2026-10-06 决策更新**：M4（`nagi-hw` 替换 root 执行层 ＝ Rust 化 `panafanpwrd` 的 SV1 部分）
+> 已由"可选项、推荐不做"改为**既定目标**（DESIGN.md §13）。仓库中骨架保留，M1–M3 稳定后接线。
 
 ## 状态
 
@@ -13,7 +15,7 @@ M4（`nagi-hw` 替换 root 执行层）是可选项，**推荐不做**，仓库�
 | M1 | `nagi-core` 纯状态机 + 测试移植 + oracle 对拍 | ✅ |
 | M2 | `nagi` 治理器 + 影子模式（`--dry-run` 说现有协议） | ✅ |
 | M3 | 接管写 + systemd 单元 + 回滚 + 热哨兵 | ✅ |
-| M4 | `nagi-hw` 执行层 + 强类型 IPC | ⏸ 骨架（未接线，推荐不做） |
+| M4 | `nagi-hw` 执行层 + 强类型 IPC（**既定目标**，DESIGN.md §13） | ⏸ 骨架（未接线；M1–M3 稳定后启动） |
 
 ## 仓库结构
 
@@ -23,7 +25,7 @@ nagi-v2/
 │   ├── nagi-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
 │   ├── nagi-ipc/    # 协议类型：legacy(JSON 适配) + typed(M4)
 │   ├── nagi/        # 治理器二进制 + CLI（M1–M3 主体）
-│   └── nagi-hw/     # M4 特权执行层（骨架）
+│   └── nagi-hw/     # M4 特权执行层（骨架；Rust 化的 panafanpwr SV1，既定目标）
 ├── data/
 │   └── platforms.toml        # 平台数据表（脚本从上游再生成）
 ├── scripts/
@@ -147,7 +149,7 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 4. **M4 未实现**：`nagi-hw` 仅在 cargo 中保持可编译骨架，单元为草稿；
    强类型 `Request/Push`/`FanSpeed` 已就绪，但**用 `nagi-ipc` 的 `m4` feature 门控**
    （默认关闭，仅 `nagi-hw` 与 `--all-features` 打开），对应设计"§5：M1–M3 不强依赖"。
-   接线属独立决策。
+   接线**属既定目标**（DESIGN.md §13），前置条件满足后启动。
 5. 配置默认独立 `/etc/nagi.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
    两者可共存，`--config` 可切回共享文件。
 6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀
@@ -161,4 +163,12 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
    读取；按"无冗余"原则删除，M4 需要时再加回。
 8. **复现构建用 `--remap-path-prefix`**（不是设计 §11.3(c) 写的 `-C
    remap-path-prefix`——本机 rustc 拒绝后者，见 `repro-build.sh`）。
+
+---
+
+## 修订记录（AI）
+
+> 本文件由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 修订：
+> 把 M4 的定位由"可选、推荐不做"同步为"既定目标"（与 `DESIGN.md` §13 一致），
+> 涉及顶部"落地范围"、状态表、仓库结构注释、偏差 #4。其余未改。
 
