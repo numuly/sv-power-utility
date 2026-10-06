@@ -1,6 +1,6 @@
 [Unit]
 Description=Nagi v2 — temperature-driven fan quiet/cool governor (CF-SV1)
-Documentation=file:/root/nagi-v2/DESIGN.md
+Documentation=file:/root/sv1/nagi/DESIGN.md
 After=panafanpwrd-ppd.service
 Wants=panafanpwrd-ppd.service
 

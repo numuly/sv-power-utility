@@ -39,7 +39,7 @@ run_case() {
     NAGI_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     NAGI_BIN="$BIN/nagi" \
     PATH="$BIN:$PATH" \
-    bash /root/nagi-v2/sentinel/nagi-sentinel.sh
+    bash /root/sv1/nagi/sentinel/nagi-sentinel.sh
   local n
   n=$(wc -l < "$DRILL_LOG")
   echo "   actions recorded: $n"
@@ -83,7 +83,7 @@ env NAGI_SENTINEL_STATE="$SB/state" \
     NAGI_SENTINEL_CEIL_C=999 NAGI_SENTINEL_STALE_SECS=60 NAGI_SENTINEL_GRACE_SECS=90 \
     NAGI_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     NAGI_BIN="$BIN/nagi" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-    bash /root/nagi-v2/sentinel/nagi-sentinel.sh
+    bash /root/sv1/nagi/sentinel/nagi-sentinel.sh
 echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
 sed 's/^/     /' "$DRILL_LOG" || true
 
@@ -96,7 +96,7 @@ for i in 1 2; do
       NAGI_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       NAGI_SENTINEL_CEIL_C=0 NAGI_SENTINEL_STREAK=1 NAGI_SENTINEL_COOLDOWN_SECS=300 \
       NAGI_BIN="$BIN/nagi" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-      bash /root/nagi-v2/sentinel/nagi-sentinel.sh
+      bash /root/sv1/nagi/sentinel/nagi-sentinel.sh
 done
 n=$(wc -l < "$DRILL_LOG")
 echo "   actions recorded: $n (expected 2: one trip only)"
