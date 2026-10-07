@@ -61,9 +61,53 @@ nagi --config /etc/nagi.conf
 
 # 排障 CLI（说现有 JSON 协议）
 nagi status
+nagi sensors                 # 只读 EC 遥测（温度 + AML 状态）
+nagi pl 6                    # 自定义功耗上限（3-20W，同时设 PL1/PL2）
+nagi pl --reset              # 回退：重应用系统功率档，由固件重新推导限值
 nagi fan-profile cool
 nagi fan-profiles
 ```
+
+### 执行层补丁（`nagi sensors` / `nagi pl`）
+
+上游 `panafanpwrd` 既没有读路径也没有 PL 写路径。这两个能力**不能**另起一个特权助手进程
+（`DESIGN §1.2-7` 要求 EC 访问串行，`/proc/acpi/call` 是"写表达式再读回"的两步操作，两个
+进程会互相抢答），所以它们加在**同一个**执行层里，各由一个幂等补丁脚本安装：
+
+```sh
+sudo scripts/panafanpwrd-state-patch   # 只读遥测：EC50 温度 + AML 状态
+sudo scripts/panafanpwrd-pl-patch      # 守卫式功耗上限：set-power-limits
+# 两者都支持 --check / --revert，首次会存 .panafanpwrd.pre-*-patch
+```
+
+`deploy.sh` 会安装它们，并放入 `systemd/panafanpwrd-ppd.service.d/40-executor-patches.conf`，
+以 `ExecStartPre` 在每次 (re)start 重申——上游 `make install` 能静默覆盖它们，但下次启动会自愈。
+任一命令不存在时，对应的 nagi 子命令会明确报"不可用"并退出 1（**不会**假装成功）。
+
+**只读保证（state）**：只读温度 bank 寄存器（`0x66/0x60/0x61/0x70/0xA1`）；控制寄存器
+（`0x77/0x79/0xCA/0xCB`）永不入表——它们的唯一读法会先写 0。零 EC 写入、零 await。
+
+**守卫（pl）**：`pl1/pl2` 必须在 `[3, 20] W` 内，越界**拒绝而不是钳位**（且拒绝时零寄存器写入）；
+`0x00` 永不写入；非 SV1 平台直接拒绝。守卫在**特权侧**独立执行一遍——不信任客户端。
+
+**PL 为什么有独立心跳**：`0xCA/0xCB` 是直写（绕过 `SEPL`），会被 `REPL` 冲掉——而冲掉它的
+不止唤醒：`panafanpwrd-resume.service` 在**每次**唤醒都会重应用功率档（与睡眠长短无关），
+短 s2idle 周期又不会触发 30s 的 resume-gap 检测。所以除"跟着曲线写"之外，PL 还有自己的
+心跳（`pl_reassert`，默认 60s；只写 PL、不动曲线）。
+
+### 闭环功耗治理（Stage B）
+
+`pl_watts` 给的是**固定上限**；`pl_target_c` 给的是**目标温度**，治理器据此推导 PL：
+
+```ini
+[governor]
+pl_target_c = 45      # 目标封装温度（与 pl_watts 互斥）
+```
+
+控制律是**纯函数**（`nagi_core::pl_step`），可离线重放与单测：死区 ±1 °C、每步 ≤2 W、
+20 s 一次（被控对象 τ≈2–8 s）、85 °C 硬反射到地板、**恢复不超过基线**（所以空闲时不会把
+上限抬到最大）。被控对象实测（`t ≈ 34.2 + 1.29×PL`，满载可达 40–60 °C）、参数依据与
+可证伪预测见 `../docs/CLOSED-LOOP.md`。**默认关闭**。
 
 ## 上线 / 回滚
 

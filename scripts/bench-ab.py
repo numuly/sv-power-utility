@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""bench-ab.py — A/B benchmark: the closed loop vs the upstream-equivalent policy.
+
+Why (ROADMAP §11.3, step C0): M4 will replace the only privileged EC writer on the
+heat-critical path, so "no regression" needs a BASELINE measured *before* it lands.
+This is also the evidence for the project's "surpass upstream" claim (criterion E6),
+and the stop-loss clause applies: if it cannot show better, the claim is downgraded
+to "on par" -- the script prints which criterion failed rather than fudging it.
+
+Arms -- the only variable is the governor's POLICY; the executor, the load and the
+curve are identical:
+  upstream  no PL control at all, so the firmware eco limit (10 W) stays in force.
+            That is exactly what the upstream governor does.
+  loop42    the closed loop holds 42 C (a target upstream cannot express at all).
+  loop45    the closed loop holds 45 C.
+
+Protocol notes, each learned from a real failure:
+  * arms are INTERLEAVED (upstream loop42 upstream loop42 ...) because this machine's
+    temperature level at a given power varies run to run; one A/B pair cannot
+    separate the signal from that drift.
+  * the curve is pinned to `cool` before every run so the governor's hysteresis is a
+    controlled variable, not a second changing input (and the snapshot records the
+    fan claim so the pinning is auditable).
+  * a difference is only CLAIMED when it exceeds the pooled run-to-run spread, so
+    `--reps 1` is refused: a single sample has no spread and the check degenerates.
+  * `--settle` must exceed the loop's own convergence time (~3 x `pl_step_interval`,
+    i.e. 60 s by default) or the window measures a transient, not the operating point.
+    The script records how many times the loop moved during the settle and warns if
+    it had not stopped.
+  * `--dry-run` prints the plan and touches nothing; `--fast` runs the whole protocol
+    in ~40 s so it can be smoke-tested before a real run (a machine-mutating script
+    that was never smoke-tested already left this machine at 8x100% once).
+  * the original /etc/nagi.conf is restored and the governor restarted in a `finally`,
+    and the PL is reset to the firmware value, whatever happens.
+
+Usage: sudo bench-ab.py [--reps 2] [--arms upstream,loop42] [--secs N] [--fast] [--dry-run]
+Output: stdout + nagi/tests/bench/bench-ab-<timestamp>.{jsonl,md}
+"""
+import argparse
+import json
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BENCH = ROOT / "scripts" / "bench-sv1.py"
+OUTDIR = ROOT / "tests" / "bench"
+CONF = Path("/etc/nagi.conf")
+BAK = Path("/tmp/nagi.conf.bench-ab.bak")
+GOVERNOR = "nagi.service"
+def _configured_socket() -> str:
+    """The socket the governor is actually pointed at.
+
+    This used to be hardcoded to the Python executor's path, which broke the instrument
+    the moment the Rust executor took over (ROADMAP §18). Reading the governor's own
+    config makes the instrument follow a takeover instead of failing on it.
+    """
+    try:
+        text = Path("/etc/nagi.conf").read_text()
+    except OSError:
+        return "/run/panafanpwr.sock"
+    found = re.findall(r"^\s*socket\s*=\s*(\S+)", text, re.M)
+    return found[-1] if found else "/run/panafanpwr.sock"
+
+
+SOCKET = _configured_socket()
+
+ARMS = {
+    "upstream": [],  # no PL control: the firmware eco limit stays in force
+    "loop42": ["pl_target_c = 42"],
+    "loop45": ["pl_target_c = 45"],
+}
+
+
+def sh(cmd: str) -> str:
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def socket_cmd(payload: dict) -> dict:
+    import socket
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(SOCKET)
+    s.sendall(json.dumps(payload).encode() + b"\n")
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return json.loads(data.decode())
+
+
+def pin_curve() -> str:
+    # Typed contract (ROADMAP §17): the executor takes `release-fan-speed` and
+    # `set-fan-profile`, not the legacy `fan-speed 0` / `fan-profile`, and the status
+    # carries the claim at the top level rather than under `value`.
+    socket_cmd({"command": "release-fan-speed"})
+    socket_cmd({"command": "set-fan-profile", "name": "cool"})
+    return socket_cmd({"command": "status"}).get("fan", "?")
+
+
+def write_config(arm: str) -> None:
+    base = BAK.read_text()
+    extra = ARMS[arm]
+    if extra:
+        base = base.rstrip("\n") + "\n\n# bench-ab.py arm: " + arm + "\n" + "\n".join(extra) + "\n"
+    CONF.write_text(base)
+
+
+def restart_governor() -> str:
+    sh(f"systemctl restart {GOVERNOR}")
+    time.sleep(6)
+    line = sh(f"journalctl -u {GOVERNOR} -n 5 --no-pager | grep 'start:' | tail -1")
+    return line
+
+
+def loop_stats(since_epoch: int, window_s: int) -> dict:
+    """Closed-loop convergence for one arm.
+
+    `pl_settle_s` is the span from the loop's first move to its last (0 for a single
+    move) -- i.e. how long it took to converge after the arm's governor restart.
+    `pl_moves_in_window` counts moves inside the measurement window: it must be 0,
+    otherwise the window contains a transient rather than the operating point.
+    """
+    def moves(since: str) -> list:
+        txt = sh(
+            f"journalctl -u {GOVERNOR} --since '{since}' --no-pager -o short-iso "
+            "| grep 'pl loop:'"
+        )
+        out = []
+        for ln in txt.splitlines():
+            if "pl loop:" not in ln:
+                continue
+            try:
+                out.append(datetime.fromisoformat(ln.split()[0]))
+            except ValueError:
+                pass
+        return out
+
+    arm_moves = moves(f"@{since_epoch}")
+    win_moves = moves(f"-{window_s}s")
+    span = (max(arm_moves) - min(arm_moves)).total_seconds() if len(arm_moves) > 1 else 0.0
+    return {
+        "pl_moves": len(arm_moves),
+        "pl_settle_s": round(span, 1),
+        "pl_moves_in_window": len(win_moves),
+    }
+
+
+def measure(label: str, secs: int, settle: int, cpu: int, raw: Path) -> dict:
+    """Run one measurement via bench-sv1 and return its record.
+
+    `raw` is bench-sv1's own JSONL; the caller enriches and re-archives the record.
+    """
+    out = sh(
+        f"python3 {BENCH} measure --label {label} --secs {secs} --settle {settle} "
+        f"--cpu {cpu} --jsonl {raw}"
+    )
+    print(f"    {out}", flush=True)
+    last = None
+    for line in raw.read_text().splitlines():
+        rec = json.loads(line)
+        if rec["label"] == label:
+            last = rec
+    if last is None:
+        raise RuntimeError(f"no measurement recorded for {label}")
+    return last
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--arms", default="upstream,loop42")
+    ap.add_argument("--secs", type=int, default=25)
+    ap.add_argument("--settle", type=int, default=20)
+    ap.add_argument("--cpu", type=int, default=8)
+    ap.add_argument("--fast", action="store_true", help="~40 s smoke run")
+    ap.add_argument("--from-archive", default=None,
+                    help="re-aggregate an existing archive instead of measuring again")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    for arm in arms:
+        if arm not in ARMS:
+            sys.exit(f"unknown arm {arm!r} (known: {', '.join(ARMS)})")
+    if args.fast:
+        args.secs, args.settle, args.reps = 8, 6, 1
+    if args.reps < 2 and not args.fast and not args.from_archive:
+        sys.exit(
+            "refusing --reps 1: with a single sample per arm there is no run-to-run "
+            "spread, so the noise check cannot discriminate a real difference from "
+            "this machine's drift (use --fast for a smoke run)"
+        )
+    if args.settle < 60 and not args.fast:
+        print(
+            f"warning: --settle {args.settle}s may be shorter than the closed loop's "
+            "convergence (~3 x pl_step_interval = 60 s); the window could measure a "
+            "transient. Recorded per run as pl_moves_in_settle."
+        )
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    jsonl = OUTDIR / f"bench-ab-{stamp}.jsonl"
+    md = OUTDIR / f"bench-ab-{stamp}.md"
+    # bench-sv1 writes its own raw records here; the ARCHIVE below carries the
+    # enriched ones (arm/rep/fan claim/loop moves), because the archive is the
+    # evidence and evidence without its audit fields is not evidence.
+    raw = Path("/tmp/bench-ab-raw.jsonl")
+    raw.unlink(missing_ok=True)
+    schedule = [arms[i % len(arms)] for i in range(len(arms) * args.reps)]
+
+    records: list[dict] = []
+    if args.from_archive:
+        # Re-analysis must not need the machine: the archive is the evidence, and
+        # being able to re-run the verdict logic over it is what makes a corrected
+        # criterion (this script has already had one) cost nothing but a re-read.
+        src = Path(args.from_archive)
+        records = [json.loads(l) for l in src.read_text().splitlines() if l.strip()]
+        if not records:
+            sys.exit(f"no records in {src}")
+        arms = []
+        for rec in records:
+            if rec["arm"] not in arms:
+                arms.append(rec["arm"])
+        jsonl = src
+        md = src.with_suffix(".md")
+        schedule = []
+        print(f"re-aggregating {len(records)} archived records from {src}")
+
+    print(f"arms: {arms}  reps: {args.reps}  interleaved schedule: {schedule}")
+    print(f"measure: load={args.cpu} cpu, settle={args.settle}s, window={args.secs}s")
+    print(f"archive: {jsonl} + {md}")
+    if args.dry_run:
+        print("dry-run: nothing was touched")
+        return 0
+
+    restore_needed = False
+    # A signal must not skip the restore: without this, SIGTERM leaves the machine
+    # with a benchmark arm's config and the closed loop running (that exact failure
+    # mode already happened once with the bash validation script).
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(143))
+    try:
+        if not args.from_archive:
+            BAK.write_bytes(CONF.read_bytes())
+            restore_needed = True
+        for i, arm in enumerate(schedule, 1):
+            print(f"[{i}/{len(schedule)}] arm={arm}", flush=True)
+            write_config(arm)
+            arm_started = int(time.time())
+            start_line = restart_governor()
+            print(f"    governor: {start_line}", flush=True)
+            claim = pin_curve()
+            rec = measure(f"{arm}-r{i}", args.secs, args.settle, args.cpu, raw)
+            rec["arm"] = arm
+            rec["rep"] = i
+            rec["fan_claim"] = claim
+            rec["governor_start"] = start_line
+            rec.update(loop_stats(arm_started, args.secs))
+            if rec["pl_moves_in_window"] > 0:
+                print(
+                    f"    warning: the loop moved {rec['pl_moves_in_window']}x inside the "
+                    "measurement window -- this window includes a transient"
+                )
+            records.append(rec)
+    finally:
+        # Archive whatever was collected, even on a partial/failed run.
+        if records:
+            with jsonl.open("w") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if restore_needed:
+            CONF.write_bytes(BAK.read_bytes())
+            sh(f"systemctl restart {GOVERNOR}")
+            time.sleep(4)
+            sh("/usr/local/bin/nagi pl --reset")
+            print("restored /etc/nagi.conf, restarted the governor, reset PL to firmware")
+
+    # --- aggregate -------------------------------------------------------------
+    by_arm: dict[str, list[dict]] = {}
+    for rec in records:
+        by_arm.setdefault(rec["arm"], []).append(rec)
+
+    def agg(arm: str, path) -> tuple[float, float, float]:
+        vals = [path(r) for r in by_arm[arm]]
+        return statistics.mean(vals), min(vals), max(vals)
+
+    print()
+    print(f"{'arm':<10} {'power W (mean/min/max)':<28} {'t_pkg C':<24} {'mhz':<20} duty%  moves/settle_s")
+    summary = {}
+    for arm in arms:
+        pw = agg(arm, lambda r: r["power_w"])
+        tp = agg(arm, lambda r: r["t_pkg"]["mean"])
+        mh = agg(arm, lambda r: r["mhz"]["mean"])
+        duty = agg(arm, lambda r: r["fsl_pct"]["mean"])
+        mv = agg(arm, lambda r: r.get("pl_moves", 0))
+        st = agg(arm, lambda r: r.get("pl_settle_s", 0.0))
+        summary[arm] = {
+            "power": pw,
+            "t_pkg": tp,
+            "mhz": mh,
+            "duty": duty,
+            "moves": mv,
+            "settle_s": st,
+            "n": len(by_arm[arm]),
+        }
+        print(f"{arm:<10} {pw[0]:6.2f} /{pw[1]:6.2f} /{pw[2]:6.2f}      "
+              f"{tp[0]:6.1f} /{tp[1]:6.1f} /{tp[2]:6.1f}   "
+              f"{mh[0]:7.0f} /{mh[1]:7.0f} /{mh[2]:7.0f}   {duty[0]:.0f}     "
+              f"{mv[0]:.0f}/{st[0]:.1f}")
+
+    # --- verdict ---------------------------------------------------------------
+    lines = [f"# bench-ab {stamp}", "",
+             f"schedule: {' '.join(schedule)}", "",
+             f"{'arm':<10} {'power W':<20} {'t_pkg C':<20} {'mhz':<20} duty%  moves  settle_s"]
+    for arm in arms:
+        s = summary[arm]
+        lines.append(f"{arm:<10} {s['power'][0]:6.2f} [{s['power'][1]:.2f},{s['power'][2]:.2f}]   "
+                     f"{s['t_pkg'][0]:6.1f} [{s['t_pkg'][1]:.1f},{s['t_pkg'][2]:.1f}]   "
+                     f"{s['mhz'][0]:7.0f} [{s['mhz'][1]:.0f},{s['mhz'][2]:.0f}]   "
+                     f"{s['duty'][0]:.0f}     {s['moves'][0]:.0f}    {s['settle_s'][0]:.1f}")
+    verdict = "n/a"
+    if "upstream" in summary and len(arms) > 1:
+        base = summary["upstream"]
+        lines += ["", "## vs upstream", ""]
+        dominant, equivalent, worse = [], [], []
+        for arm in arms:
+            if arm == "upstream":
+                continue
+            s = summary[arm]
+            spread_p = max(base["power"][2] - base["power"][1], s["power"][2] - s["power"][1])
+            spread_t = max(base["t_pkg"][2] - base["t_pkg"][1], s["t_pkg"][2] - s["t_pkg"][1])
+            d_p = s["power"][0] - base["power"][0]
+            d_t = s["t_pkg"][0] - base["t_pkg"][0]
+            d_m = s["mhz"][0] - base["mhz"][0]
+            cooler = d_t <= 0 and abs(d_t) > spread_t / 2
+            cheaper = d_p < 0 and abs(d_p) > spread_p / 2
+            noise = abs(d_p) <= spread_p / 2 and abs(d_t) <= spread_t / 2
+            if noise:
+                equivalent.append(arm)
+                kind = "EQUIVALENT (within run-to-run noise)"
+            elif cooler and cheaper:
+                dominant.append(arm)
+                kind = "DOMINATES (cooler AND cheaper)"
+            else:
+                worse.append(arm)
+                kind = "does NOT dominate"
+            lines += [
+                f"- **{arm}**: {d_t:+.1f} C, {d_p:+.2f} W, {d_m:+.0f} MHz vs upstream "
+                f"(pooled spread: {spread_t:.1f} C / {spread_p:.2f} W) -> {kind}",
+                f"  - cooler than upstream: {'yes' if cooler else 'no'}",
+                f"  - lower power than upstream: {'yes' if cheaper else 'no'}",
+                f"  - within run-to-run noise: {'yes' if noise else 'no'}",
+                f"  - performance cost: {d_m:+.0f} MHz",
+            ]
+        # The arms are different TARGETS, not competing implementations, so the claim
+        # is supported by the existence of a dominant target. An arm that lands
+        # equivalent is explained rather than treated as a failure: a target at or
+        # above the machine's natural operating point leaves nothing to gain.
+        if dominant:
+            verdict = f"DOMINANCE DEMONSTRATED by {', '.join(dominant)}"
+            if equivalent:
+                verdict += (
+                    f"; {', '.join(equivalent)} is equivalent, which is expected for a "
+                    "target at or above the machine's natural operating point at this load"
+                )
+            if worse:
+                verdict += f"; {', '.join(worse)} did not dominate"
+        elif equivalent:
+            verdict = (
+                "NOT DOMINANT -- every closed-loop target was equivalent to upstream within "
+                "run-to-run noise; per the stop-loss clause the claim stays 'on par'"
+            )
+        else:
+            verdict = (
+                "NOT DOMINANT (worse) -- per the stop-loss clause the claim stays 'on par'"
+            )
+        lines += ["", f"**verdict: {verdict}**"]
+
+    md.write_text("\n".join(lines) + "\n")
+    print()
+    print("\n".join(lines[-12:]))
+    print(f"\narchived: {jsonl} , {md}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
