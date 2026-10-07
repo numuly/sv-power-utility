@@ -4,7 +4,51 @@
 //! (how to do it), so the decisions are testable without a machine and the ordered
 //! sequences can be asserted directly rather than inferred from logs.
 
-use std::path::PathBuf;
+use std::path::Path;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// The fd protocol: seek, write, seek, read -- against a regular file, which exercises
+    /// the mechanics (the mailbox's semantics need a proc file and are tested via
+    /// `interpret`).
+    #[test]
+    fn the_held_fd_round_trips_through_one_descriptor() {
+        let path = std::env::temp_dir().join(format!("nagi-acpi-fd-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        std::fs::write(&path, b"0x3c").unwrap();
+        let _cleanup = Cleanup(path.clone());
+
+        let mut acpi = ProcAcpi::open(&path).expect("open");
+        // Two calls in a row prove the offset is reset between them, not carried over.
+        assert_eq!(acpi.call("\\_SB.EC50 0x66").unwrap(), "\\_SB.EC50 0x66");
+        assert_eq!(acpi.call("\\_SB.EC50 0x67").unwrap(), "\\_SB.EC50 0x67");
+        // A missing mailbox fails at OPEN -- which is the whole point of holding the fd.
+        assert!(ProcAcpi::open(Path::new("/nonexistent/acpi/call")).is_err());
+    }
+
+    #[test]
+    fn an_aml_error_is_a_refusal_and_a_null_padded_answer_is_trimmed() {
+        match interpret("Error: AE_NOT_FOUND\n", "\\_SB.Nope") {
+            Err(AcpiError::Refused { response, .. }) => {
+                assert!(response.contains("AE_NOT_FOUND"), "{response}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            interpret("0xc04\0\0\n", "\\_SB.EC50 0x66").unwrap(),
+            "0xc04"
+        );
+        assert_eq!(interpret("  0x0  \n", "x").unwrap(), "0x0");
+    }
+}
 
 /// One AML invocation, kept structured rather than pre-rendered so the call sites,
 /// the argument encoding **and** their order are all assertable in tests.
@@ -58,49 +102,101 @@ pub trait Acpi: Send {
     fn call(&mut self, expr: &str) -> Result<String, AcpiError>;
 }
 
-/// Production transport: write the expression, then read the result back.
+/// Production transport: **one held file descriptor**, opened once, then privileges dropped.
 ///
-/// Synchronous on purpose. The EC must have exactly **one** serialized accessor
-/// (DESIGN.md §1.2-7), and a multi-call sequence (`_FSL 0` then the curve write)
-/// must run without anything interleaving between the calls — a two-step
-/// write-then-read on a shared file is exactly what a second process would race.
-#[derive(Clone, Debug)]
+/// Not the obvious open-per-call, for two reasons that both matter here:
+///
+/// * the EC must have exactly **one** serialized accessor (DESIGN.md §1.2-7), and a
+///   multi-call sequence must run without anything interleaving -- a two-step
+///   write-then-read on a shared file is what a second process would race;
+/// * `/proc/acpi/call` is procfs, recreated `0660 root:root` by the module, so its
+///   permissions cannot be loosened persistently. Permissions are checked at **open**,
+///   which is why holding the fd is the only way an unprivileged process can keep using
+///   it -- and that is what lets this executor run without root (ROADMAP §13.4).
+#[derive(Debug)]
 pub struct ProcAcpi {
-    path: PathBuf,
+    file: std::fs::File,
 }
 
 impl ProcAcpi {
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+    /// Open the mailbox. **Does not drop privileges** -- see [`drop_privileges`], and the
+    /// ordering note there: the socket has to be published while still privileged too.
+    ///
+    /// # Errors
+    /// Fails when the mailbox cannot be opened.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        Ok(Self { file })
     }
 }
 
-impl Default for ProcAcpi {
-    fn default() -> Self {
-        Self::new("/proc/acpi/call")
-    }
+/// Drop to `name`'s gid and uid, **gid first**: after `setuid` the process may no longer be
+/// allowed to `setgid`, so the reverse order would silently leave the old group in place.
+///
+/// Call this only after everything that needs privilege is done -- opening the EC mailbox
+/// **and publishing the control socket** (bind + chmod inside the runtime directory). It is
+/// an explicit step rather than part of the open so that ordering is visible at the call
+/// site: the privileged window is those few operations, and nothing else.
+///
+/// Uses `nix`'s safe wrappers, so the crate's `#![forbid(unsafe_code)]` stands.
+///
+/// # Errors
+/// Fails when the user is unknown or the kernel refuses the change.
+pub fn drop_privileges(name: &str) -> Result<(), String> {
+    use nix::unistd::{setgid, setuid, Gid, Uid, User};
+
+    let user = User::from_name(name)
+        .map_err(|e| format!("cannot look up user {name:?}: {e}"))?
+        .ok_or_else(|| format!("user {name:?} does not exist"))?;
+    setgid(Gid::from_raw(user.gid.as_raw())).map_err(|e| format!("setgid: {e}"))?;
+    setuid(Uid::from_raw(user.uid.as_raw())).map_err(|e| format!("setuid: {e}"))?;
+    Ok(())
 }
 
 impl Acpi for ProcAcpi {
     fn call(&mut self, expr: &str) -> Result<String, AcpiError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
         let io = |detail: std::io::Error| AcpiError::Io {
             expr: expr.to_owned(),
             detail: detail.to_string(),
         };
-        // Two opens, mirroring the deployed Python (`write_text` then `read_text`):
-        // the proc file is a mailbox, not a seekable buffer.
-        std::fs::write(&self.path, expr).map_err(io)?;
-        let raw = std::fs::read_to_string(&self.path).map_err(io)?;
-        let out = raw.trim_end_matches('\0').trim().to_owned();
-        if out.starts_with("Error:") {
-            return Err(AcpiError::Refused {
-                expr: expr.to_owned(),
-                response: out,
-            });
-        }
-        Ok(out)
+        // Both directions start at offset 0: the write lands at the offset and the read
+        // consumes from it, so a stale offset would return the previous answer (or nothing).
+        self.file.seek(SeekFrom::Start(0)).map_err(io)?;
+        self.file.write_all(expr.as_bytes()).map_err(io)?;
+        self.file.seek(SeekFrom::Start(0)).map_err(io)?;
+        let mut raw = String::new();
+        self.file.read_to_string(&mut raw).map_err(io)?;
+        interpret(&raw, expr)
     }
+}
+
+/// Interpret a raw mailbox answer.
+///
+/// Pure, and split out on purpose: a regular file cannot stand in for the mailbox in a
+/// test (writing to the file REPLACES the answer, while the mailbox executes the write and
+/// stores a result), so the refusal and trimming rules are tested here and the fd
+/// mechanics are tested separately.
+///
+/// # Errors
+/// Returns [`AcpiError::Refused`] when the AML itself reported an error.
+pub fn interpret(raw: &str, expr: &str) -> Result<String, AcpiError> {
+    // Trim whitespace, then NUL padding, then whitespace again: the mailbox can answer with
+    // either order (`0xc04` + padding, or padding + a newline), and the first version only
+    // handled the first -- a trailing newline after the padding defeated it.
+    let out = raw.trim().trim_end_matches('\0').trim().to_owned();
+    if out.starts_with("Error:") {
+        return Err(AcpiError::Refused {
+            expr: expr.to_owned(),
+            response: out,
+        });
+    }
+    Ok(out)
 }
 
 /// A recording transport for tests (and for a future `--dry-run` mode).

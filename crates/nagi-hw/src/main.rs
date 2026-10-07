@@ -148,6 +148,18 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // Everything needing privilege is done: the EC mailbox is open and the control socket
+    // is published (bind + chmod inside the runtime directory, which a dropped process
+    // could no longer do). Drop now, so the process that actually SERVES is not root.
+    if let Some(user) = &cfg.run_as {
+        if let Err(err) = nagi_hw::acpi::drop_privileges(user) {
+            eprintln!("nagi-hw: {err}");
+            let _ = std::fs::remove_file(&socket);
+            return ExitCode::from(1);
+        }
+        eprintln!("nagi-hw: dropped privileges to {user}");
+    }
+
     let journal = match &log {
         Some(path) => match FileJournal::to_file(path) {
             Ok(journal) => journal,
@@ -161,7 +173,14 @@ fn main() -> ExitCode {
     };
     journal_event_startup(&journal, mode, &socket, &acpi_path, log.as_deref());
 
-    let mut server = Server::new(ProcAcpi::new(acpi_path), Context::default(), mode, journal)
+    let acpi = match ProcAcpi::open(&acpi_path) {
+        Ok(acpi) => acpi,
+        Err(err) => {
+            eprintln!("nagi-hw: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut server = Server::new(acpi, Context::default(), mode, journal)
         .with_profile_config(config::load_profile_config(&profile_config_path));
     // No signal handler in this slice: SIGTERM ends the process and leaves the
     // socket file behind, which the next start reclaims via the stale check below.

@@ -21,7 +21,7 @@ pub const DEFAULT_PATH: &str = "/etc/nagi-hw.conf";
 /// The section the executor reads (same name the upstream daemon uses).
 const SECTION: &str = "daemon";
 /// Keys this slice implements. Anything else in `[daemon]` becomes a warning.
-const KNOWN: [&str; 7] = [
+const KNOWN: [&str; 8] = [
     "socket",
     "acpi",
     "log",
@@ -29,6 +29,7 @@ const KNOWN: [&str; 7] = [
     "ppd",
     "other_executor_socket",
     "socket_group",
+    "run_as",
 ];
 
 /// Everything `nagi-hw` can be told.
@@ -47,6 +48,10 @@ pub struct Config {
     /// The group the control socket is published to (mode 0660). The governor is not
     /// root: it runs in this group, which is how it reached the deployed executor.
     pub socket_group: String,
+    /// The user to drop to once the EC mailbox is open and the socket is published
+    /// (ROADMAP §13.4). `None` keeps root -- which is what the deployed Python executor
+    /// does, and the point of this knob is to stop doing that.
+    pub run_as: Option<String>,
     /// Options that were present but not implemented (or mistyped).
     pub warnings: Vec<String>,
 }
@@ -61,6 +66,7 @@ impl Default for Config {
             ppd: false,
             other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
             socket_group: "panafanpwr".to_owned(),
+            run_as: None,
             warnings: Vec::new(),
         }
     }
@@ -148,6 +154,11 @@ impl Config {
         if let Some(v) = ini.get(SECTION, "socket_group") {
             if !v.is_empty() {
                 cfg.socket_group = v.to_owned();
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "run_as") {
+            if !v.is_empty() {
+                cfg.run_as = Some(v.to_owned());
             }
         }
         for key in ini.keys(SECTION) {
