@@ -17,6 +17,8 @@
 #   /usr/local/lib/nagi/nagi-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/nagi-sentinel.{service,timer}
 #   /etc/tmpfiles.d/nagi-sentinel.conf        (heartbeat dir)
+#   /usr/local/bin/panafanpwrd-{state,pl}-patch  (executor telemetry + power-limit patches)
+#   /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
 #
 # The sentinel is installed AND enabled here (F2): without it a fresh deploy
 # would silently lack the §11.5 safety net. `rollback.sh` reverses it.
@@ -60,14 +62,23 @@ if [ "$UNINSTALL" -eq 1 ]; then
         /usr/local/lib/nagi/nagi-sentinel.sh
   rm -rf /run/nagi-sentinel
   "$ROOT/scripts/rollback.sh"
+  # The telemetry patch exists only for nagi's `sensors`; take it back out too,
+  # otherwise an uninstall would leave a patched executor behind with no owner.
+  /usr/local/bin/panafanpwrd-state-patch --revert 2>/dev/null || true
+  /usr/local/bin/panafanpwrd-pl-patch --revert 2>/dev/null || true
+  rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf \
+        /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
   rm -f /usr/local/bin/nagi
   systemctl daemon-reload || true
+  systemctl restart panafanpwrd-ppd.service 2>/dev/null || true
   echo "uninstalled nagi v2 (sentinel disabled, Python governor restored, binary removed)"
   exit 0
 fi
 
 if [ "$BUILD" -eq 1 ]; then
-  ( cd "$ROOT" && cargo build --release --offline --locked )
+  # nagi-hw's `ppd` feature is off by default (zbus + a runtime are an M4-only cost), so
+  # the executor is built with it explicitly — the unit starts it with --ppd.
+  ( cd "$ROOT" && cargo build --release --offline --locked --features nagi-hw/ppd )
 fi
 
 [ -x "$ROOT/target/release/nagi" ] || { echo "no binary; pass --build" >&2; exit 1; }
@@ -78,10 +89,12 @@ mkdir -p "$BACKUP"
 # 1) Binary.
 save /usr/local/bin/nagi
 install -m 0755 "$ROOT/target/release/nagi" /usr/local/bin/nagi
+install -m 0755 "$ROOT/target/release/nagi-hw" /usr/local/bin/nagi-hw
 
 # 2) Governor unit + drop-ins.
 save /etc/systemd/system/nagi.service
 install -m 0644 "$ROOT/systemd/nagi.service" /etc/systemd/system/nagi.service
+install -m 0644 "$ROOT/systemd/nagi-hw.service" /etc/systemd/system/nagi-hw.service
 for conf in "$ROOT"/systemd/nagi.service.d/*.conf; do
   save "/etc/systemd/system/nagi.service.d/$(basename "$conf")"
   install -D -m 0644 "$conf" "/etc/systemd/system/nagi.service.d/$(basename "$conf")"
@@ -100,6 +113,24 @@ install -m 0644 "$ROOT/systemd/nagi-sentinel.timer" /etc/systemd/system/nagi-sen
 install -m 0644 "$ROOT/systemd/nagi-sentinel.tmpfiles.conf" /etc/tmpfiles.d/nagi-sentinel.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/nagi-sentinel.conf 2>/dev/null || true
 
+# 5) Executor patches: read-only telemetry (A3) + guarded power limits (A4).
+#
+# `nagi sensors` needs the executor's `state` command and `nagi pl` needs the
+# guarded `set-power-limits` command. Install the (idempotent) patch scripts plus
+# a drop-in that re-asserts both on every (re)start, so an upstream `make install`
+# cannot silently take them away. Applying them here keeps the running daemon in
+# sync without waiting for the next boot.
+save /usr/local/bin/panafanpwrd-state-patch
+install -m 0755 "$ROOT/scripts/panafanpwrd-state-patch" /usr/local/bin/panafanpwrd-state-patch
+save /usr/local/bin/panafanpwrd-pl-patch
+install -m 0755 "$ROOT/scripts/panafanpwrd-pl-patch" /usr/local/bin/panafanpwrd-pl-patch
+rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf
+save /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
+install -D -m 0644 "$ROOT/systemd/panafanpwrd-ppd.service.d/40-executor-patches.conf" \
+  /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
+/usr/local/bin/panafanpwrd-state-patch
+/usr/local/bin/panafanpwrd-pl-patch
+
 systemctl daemon-reload
 
 if [ "$DRY" -eq 1 ]; then
@@ -109,6 +140,8 @@ if [ "$DRY" -eq 1 ]; then
 fi
 
 systemctl restart nagi.service
+# Reload the executor so it serves the patched `state` command right away.
+systemctl restart panafanpwrd-ppd.service || true
 systemctl enable --now nagi-sentinel.timer
 sleep 1
 systemctl --no-pager --lines=8 status nagi.service || true

@@ -30,7 +30,16 @@ BASELINE_C="${NAGI_SENTINEL_BASELINE_C:-}"
 STATE_DIR="${NAGI_SENTINEL_STATE:-/run/nagi-sentinel}"
 GOVERNOR_UNIT="${NAGI_SENTINEL_GOVERNOR_UNIT:-nagi.service}"
 FALLBACK_UNIT="${NAGI_SENTINEL_FALLBACK:-}"
+# The executor's control socket. The sentinel needs it to force cool, and after a
+# fallback start it must WAIT for it: `systemctl start` returns before the executor
+# has bound its socket, so a cool write issued immediately would silently miss.
+EXECUTOR_SOCKET="${NAGI_SENTINEL_SOCKET:-/run/panafanpwr.sock}"
+SOCKET_WAIT_SECS="${NAGI_SENTINEL_SOCKET_WAIT_SECS:-5}"
 NAGI_BIN="${NAGI_BIN:-/usr/local/bin/nagi}"
+# The CLI reads /etc/panafanpwrd.conf by default, but the governor's socket is configured
+# in /etc/nagi.conf -- so without this the fail-safe would force cool through a socket
+# path that no longer exists after a takeover (ROADMAP §15.6).
+GOV_CONF="${NAGI_SENTINEL_GOVERNOR_CONF:-/etc/nagi.conf}"
 # Heartbeat staleness. Must stay BELOW the governor's RestartMaxDelaySec (300s)
 # so that a crash-looping governor (which refreshes the heartbeat on every brief
 # restart) is still caught. A healthy governor ticks every 5s, so 150s is ~30
@@ -81,6 +90,18 @@ activate_fallback() {
   if [ -n "$FALLBACK_UNIT" ]; then
     log "starting fallback unit $FALLBACK_UNIT"
     systemctl start "$FALLBACK_UNIT" 2>/dev/null || true
+    # Bringing the unit up is NOT the same as being able to write: the executor binds
+    # its socket during startup, and `systemctl start` returns before that. Wait
+    # (bounded) for the socket so the cool write below can actually land, and say so
+    # loudly when it never appears -- a safety net that silently does nothing is
+    # worse than no net, because it reads as protection.
+    deadline=$(( $(date +%s) + SOCKET_WAIT_SECS ))
+    while [ ! -S "$EXECUTOR_SOCKET" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+      sleep 0.2
+    done
+    if [ ! -S "$EXECUTOR_SOCKET" ]; then
+      log "WARN: $FALLBACK_UNIT is active but $EXECUTOR_SOCKET never appeared within ${SOCKET_WAIT_SECS}s; the cool write below cannot land"
+    fi
   fi
 }
 
@@ -104,10 +125,20 @@ trip() {
     log "cooldown active; skipping trip ($reason)"
     return 0
   fi
-  log "TRIP: $reason -> forcing cool and stopping $GOVERNOR_UNIT"
-  "$NAGI_BIN" fan-profile cool >/dev/null 2>&1 || true
-  systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
+  # Order matters, and it is not the obvious one:
+  #   * with the executor DEAD the cool write cannot land until the fallback is up,
+  #     so the fallback goes FIRST -- it is what makes the write possible at all;
+  #   * the governor is stopped BEFORE the write so it cannot re-assert its own curve
+  #     afterwards;
+  #   * and a failed write is logged instead of being swallowed by `|| true`.
+  log "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
   activate_fallback
+  systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
+  if "$NAGI_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
+    log "forced cool via $NAGI_BIN"
+  else
+    log "WARN: forcing cool failed (executor unreachable?)"
+  fi
   date +%s > "$STAMP_FILE"
 }
 

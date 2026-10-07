@@ -38,6 +38,31 @@ bootstrap_at = 45, 180
 # Control socket (upstream executor).
 socket = /run/panafanpwr.sock
 
+# Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
+# governor never touches EC 0xCA/0xCB. A value sets BOTH PL1 and PL2 (the shape
+# the safe envelope was measured in) and must be 3-20 W; anything outside that is
+# a startup error, not a clamped surprise. The executor re-validates and refuses
+# independently, and the limits are re-sent on every curve write (they are
+# clobbered by a power-mode switch and by wake -- measured, ROADMAP §7).
+# Undo: `nagi pl --reset` (re-applies the system power profile).
+# pl_watts = 6
+
+# Closed-loop PL control (ROADMAP Stage B). Set a target temperature instead of a
+# fixed cap and the governor derives PL from the measured package temperature.
+# Mutually exclusive with pl_watts. The plant is ~1.3 C/W here and the reachable
+# range is ~40-60 C at full load, so a target outside that just sits at a limit.
+# See docs/CLOSED-LOOP.md for the measurements and the control law.
+# pl_target_c = 45
+# pl_deadband_c = 1        # hold while |t - target| <= this many C
+# pl_max_step_w = 1        # largest move per interval (1 W is ~2 C at the local gain)
+# pl_step_interval = 20    # seconds between loop moves (the plant's tau is 2-8 s)
+# pl_ceiling_c = 85        # hard reflex: drop to the floor at or above this
+# pl_baseline_w = 10       # the cap the loop recovers to, and never exceeds
+#
+# NOTE: max_step_w must stay small relative to deadband_c. One watt moves this
+# plant by ~2 C near the operating point, so a 2 W step (4 C) against a 1 C
+# dead-band limit-cycles (measured, docs/CLOSED-LOOP.md §3.1).
+
 # Liveness beacon for the thermal sentinel: touched every tick. A stale file
 # lets the sentinel detect a hung-but-alive governor (DESIGN.md §11.3(a)).
 # The shipped nagi.service passes this on the command line; set it here too if

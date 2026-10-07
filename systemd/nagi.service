@@ -1,8 +1,14 @@
 [Unit]
 Description=Nagi v2 — temperature-driven fan quiet/cool governor (CF-SV1)
 Documentation=file:/root/sv1/nagi/DESIGN.md
-After=panafanpwrd-ppd.service
-Wants=panafanpwrd-ppd.service
+# NO dependency on a specific executor. This used to be
+# `After=panafanpwrd-ppd.service` + `Wants=panafanpwrd-ppd.service`, which was harmless
+# while the Python executor was the only one — but after the takeover it meant every
+# `systemctl restart nagi.service` RESURRECTED the Python executor beside nagi-hw, i.e.
+# two writers on a write-then-read mailbox (DESIGN §1.2-7). The governor needs *an*
+# executor, not a particular one: it retries until one appears ("daemon unreachable;
+# will keep retrying"), and each executor unit is enabled on its own via
+# WantedBy=multi-user.target. See ROADMAP §15.5.
 
 [Service]
 Type=simple
