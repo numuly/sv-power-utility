@@ -50,10 +50,15 @@ trap on_error ERR
 point_the_governor_at() {   # the governor's config only -- see the note above
   local path=$1 f
   for f in "$CONF"; do
-    if ! grep -qE "^socket = $path\$" "$f" 2>/dev/null; then
-      # Appending works because the parser keeps the LAST value for a key, so this
-      # overrides any earlier [governor] socket without rewriting the file.
-      printf '\n# set by scripts/takeover.sh (ROADMAP §15): the socket the executor serves.\n# The governor AND the CLI read this key, and the sentinel calls the CLI -- so the\n# fail-safe write follows it too.\n[governor]\nsocket = %s\n' "$path" >> "$f"
+    # Rewrite EVERY socket line in place. Appending a second [governor] block used to
+    # look equivalent (the parser keeps the last value), but it left a DUPLICATE key:
+    # anything editing the first occurrence then silently leaves a stale override -- which
+    # is exactly how stack-ab.py's old arm ended up pointed at the wrong socket.
+    if grep -qE '^[[:space:]]*socket[[:space:]]*=' "$f" 2>/dev/null; then
+      sed -i -E "s|^[[:space:]]*socket[[:space:]]*=.*|socket = $path|" "$f"
+      sed -i "/^# set by scripts\/takeover.sh (ROADMAP §15): the socket the executor serves\./,+4d" "$f"
+    else
+      printf '\n[governor]\nsocket = %s\n' "$path" >> "$f"
     fi
     echo "   $f: socket = $path"
   done
