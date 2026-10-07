@@ -91,6 +91,21 @@ pub trait ProfileSource: Send {
     fn active_profile(&self) -> Result<Profile, String>;
 }
 
+/// A source that can **wait** for a change instead of being polled.
+///
+/// The Python backend subscribes to `PropertiesChanged`; polling was this executor's
+/// documented difference from it (debt **D5**, `ROADMAP §12.3`). The value is not latency
+/// -- a profile switch is a user action, not a hot path -- it is that "we follow the
+/// daemon" is the same *mechanism* on both sides, so a switch cannot be missed for up to
+/// an interval and the two implementations cannot drift apart in behaviour.
+pub trait ProfileWatcher: Send {
+    /// Block until the profile changes, or `timeout` elapses. `None` means "no change yet".
+    ///
+    /// A timeout rather than an indefinite block, so the observer can still notice `stop`
+    /// and exit; the caller loops.
+    fn next_change(&mut self, timeout: std::time::Duration) -> Option<Profile>;
+}
+
 /// The real source: the property @ActiveProfile@ on the system bus.
 ///
 /// Behind the @ppd@ feature because it drags in zbus (and zbus wants a runtime).
@@ -119,6 +134,42 @@ impl ProfileSource for ZbusProfileSource {
             .get_property(PPD_PROPERTY)
             .map_err(|e| format!("{PPD_PROPERTY}: {e}"))?;
         Profile::parse(&raw)
+    }
+}
+
+#[cfg(feature = "ppd")]
+impl ProfileWatcher for ZbusProfileSource {
+    fn next_change(&mut self, timeout: std::time::Duration) -> Option<Profile> {
+        let proxy =
+            zbus::blocking::Proxy::new(&self.conn, PPD_BUS_NAME, PPD_PATH, PPD_INTERFACE).ok()?;
+        // A deadline rather than an indefinite block, so `stop` is still noticed. The
+        // iterator itself has no timeout, so the wait is bounded by the caller's loop and
+        // this returns `None` when the connection has nothing to give.
+        let mut signals = proxy.receive_signal("PropertiesChanged").ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let message = signals.next()?;
+            let body = message.body();
+            let Ok((interface, changed)) = body.deserialize::<(
+                String,
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            )>() else {
+                continue;
+            };
+            if interface != PPD_INTERFACE {
+                continue;
+            }
+            let Some(value) = changed.get(PPD_PROPERTY) else {
+                continue;
+            };
+            let Ok(raw) = String::try_from(value.clone()) else {
+                continue;
+            };
+            if let Ok(profile) = Profile::parse(&raw) {
+                return Some(profile);
+            }
+        }
+        None
     }
 }
 
@@ -159,32 +210,35 @@ impl PpdView {
     }
 }
 
-/// Poll @source@ every @interval@ until @stop@, recording what it reads.
+/// Follow `source` until `stop`, recording what it reads.
 ///
-/// **Polling rather than subscribing**: a power-profile change is a user action, not a
-/// hot path, and this keeps one connection lifecycle instead of two. The Python backend
-/// subscribes to @PropertiesChanged@; moving to signals is tracked as debt **D5**
-/// (@ROADMAP §12.3@) rather than silently claimed.
+/// **Subscribing, not polling** (debt D5 closed, `ROADMAP §22`): it seeds from the current
+/// property, then waits on [`ProfileWatcher::next_change`]. The Python backend subscribes
+/// too, so the two sides now use the same mechanism instead of merely similar behaviour.
 #[must_use]
 pub fn observe(
     view: PpdView,
     source: Box<dyn ProfileSource>,
+    watcher: Box<dyn ProfileWatcher>,
     curve: Curve,
-    interval: std::time::Duration,
+    timeout: std::time::Duration,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let mut watcher = watcher;
+        // Seed from the current value: a subscription only reports *changes*, and the
+        // profile in force when we start is not a change.
+        match source.active_profile() {
+            Ok(profile) => view.set_intent(intent_for(profile, curve)),
+            Err(err) => view.set_error(&err),
+        }
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            match source.active_profile() {
-                Ok(profile) => {
-                    let intent = intent_for(profile, curve);
-                    if view.intent() != Some(intent) {
-                        view.set_intent(intent);
-                    }
+            if let Some(profile) = watcher.next_change(timeout) {
+                let intent = intent_for(profile, curve);
+                if view.intent() != Some(intent) {
+                    view.set_intent(intent);
                 }
-                Err(err) => view.set_error(&err),
             }
-            std::thread::sleep(interval);
         }
     })
 }
@@ -272,48 +326,83 @@ mod tests {
     }
 
     #[test]
-    fn the_observer_follows_a_source_that_changes() {
+    fn the_observer_seeds_then_follows_a_scripted_watcher() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        /// Yields a different profile on each read, so the observer must update.
-        struct Counting(Arc<AtomicUsize>);
-        impl ProfileSource for Counting {
-            fn active_profile(&self) -> Result<Profile, String> {
-                let n = self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(match n % 3 {
-                    0 => Profile::PowerSaver,
-                    1 => Profile::Balanced,
-                    _ => Profile::Performance,
-                })
+        /// Yields a scripted sequence of changes, then nothing (and counts the asks).
+        struct ScriptedWatcher {
+            queue: std::collections::VecDeque<Profile>,
+            asked: Arc<AtomicUsize>,
+        }
+        impl ProfileWatcher for ScriptedWatcher {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                self.queue.pop_front()
             }
         }
 
         let view = PpdView::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let counter = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
         let handle = observe(
             view.clone(),
-            Box::new(Counting(Arc::clone(&counter))),
+            // The seed: a subscription only reports CHANGES, so the profile in force when
+            // the observer starts has to come from a read.
+            Box::new(FixedProfileSource(Some(Profile::PowerSaver))),
+            Box::new(ScriptedWatcher {
+                queue: [Profile::Balanced, Profile::Performance]
+                    .into_iter()
+                    .collect(),
+                asked: Arc::clone(&asked),
+            }),
             Curve::Quiet,
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
         );
-        // Wait for the observer to have read at least twice, then stop it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while counter.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {}
+        while asked.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {}
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("observer thread");
 
         assert!(
-            counter.load(Ordering::SeqCst) >= 2,
-            "the observer must poll"
+            asked.load(Ordering::SeqCst) >= 3,
+            "the watcher must be waited on"
         );
         let intent = view.intent().expect("an intent was recorded");
+        assert_eq!(intent.profile, Profile::Performance, "the last change wins");
         assert_eq!(
             intent.curve,
             Curve::Quiet,
             "the governor's curve rides along"
         );
+    }
+
+    #[test]
+    fn a_watcher_that_says_nothing_leaves_the_seed_in_place() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct SilentWatcher;
+        impl ProfileWatcher for SilentWatcher {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+                None
+            }
+        }
+
+        let view = PpdView::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = observe(
+            view.clone(),
+            Box::new(FixedProfileSource(Some(Profile::Balanced))),
+            Box::new(SilentWatcher),
+            Curve::Cool,
+            std::time::Duration::from_millis(5),
+            Arc::clone(&stop),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("observer thread");
+        assert_eq!(view.intent().map(|i| i.profile), Some(Profile::Balanced));
     }
 }

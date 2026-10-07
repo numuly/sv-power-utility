@@ -237,9 +237,10 @@ fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<nagi_hw::ppd::PpdView, S
         // the server loop also watches, so there is nothing to join at this level.
         let _ = nagi_hw::ppd::observe(
             view.clone(),
+            Box::new(nagi_hw::ppd::ZbusProfileSource::connect()?),
             Box::new(source),
             DEFAULT_CURVE,
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             Arc::clone(stop),
         );
         Ok(view)
