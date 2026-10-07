@@ -6,8 +6,10 @@
 //! `rust-ini`; configparser's surface we need is small (sections, `key = value`,
 //! `#`/`;` comments including inline, integer/list/bool values).
 
-use nagi_core::Params;
-use std::collections::BTreeMap;
+use nagi_core::{Params, PlControl, PowerLimits};
+
+// Re-exported so callers (and the ported tests) keep naming `nagi::config::Ini`.
+pub use nagi_core::Ini;
 use std::path::{Path, PathBuf};
 
 /// Default config path (shared with the upstream executor).
@@ -27,6 +29,22 @@ pub struct GovernorConfig {
     /// If set, touch this file every tick so the external sentinel can detect a
     /// hung-but-alive process (DESIGN.md §11.3(a)). `None` disables it.
     pub heartbeat: Option<PathBuf>,
+    /// Optional custom power limit in whole watts (ROADMAP Stage A4).
+    ///
+    /// `None` (the default) leaves PL1/PL2 entirely alone — the governor never
+    /// writes `0xCA`/`0xCB` unless an operator opts in. A value sets **both**
+    /// limits, which is the shape the safe envelope was measured in; the
+    /// per-limit matrix (G1) was cut from the roadmap. The envelope itself is
+    /// enforced by [`PowerLimits`], so an out-of-range value is a startup error,
+    /// not a clamped surprise.
+    pub pl_watts: Option<u8>,
+    /// Closed-loop PL control (ROADMAP Stage B). `None` = no loop.
+    ///
+    /// Set by `pl_target_c` plus optional overrides; the loop then *derives* PL from
+    /// the measured temperature instead of holding a fixed cap. Mutually exclusive
+    /// with [`Self::pl_watts`] (a fixed cap and a loop would fight over the same
+    /// register), which [`Self::validate`] enforces.
+    pub pl_control: Option<PlControl>,
     /// Non-fatal parse problems collected during [`GovernorConfig::load`]
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
@@ -40,79 +58,28 @@ impl Default for GovernorConfig {
             dry_run: false,
             max_ticks: None,
             heartbeat: None,
+            pl_watts: None,
+            pl_control: None,
             warnings: Vec::new(),
         }
     }
 }
 
-/// A minimal INI document.
-#[derive(Clone, Debug, Default)]
-pub struct Ini {
-    sections: BTreeMap<String, BTreeMap<String, String>>,
-}
+// The INI parser lives in `nagi_core::ini` (shared with `nagi-hw`, so the config
+// surfaces cannot drift into three dialects). Only the file read stays here, because
+// `nagi-core`'s contract forbids filesystem access.
 
-impl Ini {
-    /// Parse INI text with configparser-compatible comment handling.
-    #[must_use]
-    pub fn parse(text: &str) -> Self {
-        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        let mut current = String::new();
-        sections.entry(current.clone()).or_default();
-        for raw in text.lines() {
-            let line = strip_inline_comment(raw).trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix('[') {
-                if let Some(name) = rest.strip_suffix(']') {
-                    current = name.trim().to_owned();
-                    sections.entry(current.clone()).or_default();
-                    continue;
-                }
-            }
-            if let Some((key, value)) = line.split_once('=') {
-                // Lower-case option names, matching configparser's optionxform
-                // (so `HIGH = 60` is not silently ignored).
-                sections
-                    .entry(current.clone())
-                    .or_default()
-                    .insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
-            }
-        }
-        Self { sections }
-    }
-
-    /// Load and parse a file; empty document if unreadable.
-    #[must_use]
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Self::default(),
-        }
-    }
-
-    #[must_use]
-    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.sections
-            .get(section)
-            .and_then(|s| s.get(key))
-            .map(String::as_str)
+/// Read an INI file into the shared parser.
+#[must_use]
+pub fn load_ini(path: &Path) -> Ini {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ini::parse(&text),
+        Err(_) => Ini::default(),
     }
 }
 
-/// Remove `#`/`;` comments, including inline ones preceded by whitespace
-/// (matches `configparser(inline_comment_prefixes=("#",))` closely enough).
-fn strip_inline_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut prev_ws = true; // start-of-line counts as "preceded by whitespace"
-    for (i, &b) in bytes.iter().enumerate() {
-        if (b == b'#' || b == b';') && prev_ws {
-            return &line[..i];
-        }
-        prev_ws = b == b' ' || b == b'\t';
-    }
-    line
-}
+// Remove `#`/`;` comments, including inline ones preceded by whitespace, moved with the
+// parser into `nagi_core::ini` (which is why this is a plain comment, not a doc one).
 
 impl GovernorConfig {
     /// Load governor tunables from an INI file, falling back to defaults.
@@ -122,7 +89,7 @@ impl GovernorConfig {
     /// caught by [`GovernorConfig::validate`].
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let ini = Ini::load(path);
+        let ini = load_ini(path);
         let mut cfg = Self::default();
         let mut warnings = Vec::new();
         {
@@ -135,6 +102,7 @@ impl GovernorConfig {
             set_u64(&ini, "gap_reset", &mut p.gap_reset, &mut warnings);
             set_u64(&ini, "reassert_cool", &mut p.reassert_cool, &mut warnings);
             set_u64(&ini, "reassert_quiet", &mut p.reassert_quiet, &mut warnings);
+            set_u64(&ini, "pl_reassert", &mut p.pl_reassert, &mut warnings);
             if let Some(raw) = ini.get("governor", "bootstrap_at") {
                 if raw.trim().is_empty() {
                     // Explicitly empty = disable cold-boot compensation.
@@ -157,6 +125,43 @@ impl GovernorConfig {
         if let Some(v) = ini.get("governor", "heartbeat") {
             cfg.heartbeat = Some(PathBuf::from(v));
         }
+        if let Some(raw) = ini.get("governor", "pl_watts") {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                // Explicitly empty = PL control off (the default).
+                cfg.pl_watts = None;
+            } else {
+                match raw.parse::<u8>() {
+                    Ok(v) => cfg.pl_watts = Some(v),
+                    Err(_) => warnings.push(format!(
+                        "[governor] pl_watts={raw:?} is not an integer 0-255; \
+                         keeping PL control off"
+                    )),
+                }
+            }
+        }
+        if let Some(raw) = ini.get("governor", "pl_target_c") {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                cfg.pl_control = None; // explicitly empty = loop off
+            } else {
+                match raw.parse::<i32>() {
+                    Ok(target_c) => {
+                        cfg.pl_control = Some(PlControl {
+                            target_c,
+                            deadband_c: get_i32(&ini, "pl_deadband_c", 1, &mut warnings),
+                            max_step_w: get_u8(&ini, "pl_max_step_w", 1, &mut warnings),
+                            ceiling_c: get_i32(&ini, "pl_ceiling_c", 85, &mut warnings),
+                            baseline_w: get_u8(&ini, "pl_baseline_w", 10, &mut warnings),
+                        });
+                    }
+                    Err(_) => warnings.push(format!(
+                        "[governor] pl_target_c={raw:?} is not an integer; \
+                         keeping closed-loop PL off"
+                    )),
+                }
+            }
+        }
         if let Some(v) = ini.get("governor", "dry_run") {
             match parse_bool(v) {
                 Some(b) => cfg.dry_run = b,
@@ -178,6 +183,36 @@ impl GovernorConfig {
         }
         if matches!(&self.heartbeat, Some(p) if p.as_os_str().is_empty()) {
             errors.push("heartbeat path must not be empty when set".to_owned());
+        }
+        if let Some(watts) = self.pl_watts {
+            // Refuse at startup rather than clamp at write time: a limit outside
+            // the measured envelope is an operator mistake, and the governor
+            // must not "helpfully" do something else with the machine's power.
+            if let Err(e) = PowerLimits::new(watts, watts) {
+                errors.push(format!("[governor] pl_watts={watts} is invalid: {e}"));
+            }
+        }
+        if self.pl_watts.is_some() && self.pl_control.is_some() {
+            errors.push(
+                "[governor] pl_watts (a fixed cap) and pl_target_c (a closed loop) are \
+                 mutually exclusive: they would both drive 0xCA/0xCB"
+                    .to_owned(),
+            );
+        }
+        if let Some(control) = self.pl_control {
+            if let Err(more) = control.validate() {
+                errors.extend(more);
+            }
+            // A target the envelope cannot reach would saturate silently, so say so at
+            // startup. Reachability is load-dependent (measured 40-60 C at full load,
+            // ROADMAP §10), so this only rejects the clearly hopeless.
+            if control.target_c < 35 {
+                errors.push(format!(
+                    "[governor] pl_target_c={} is below the measured reachable range \
+                     (full load floors around 40 C); the loop would sit at the floor",
+                    control.target_c
+                ));
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -228,6 +263,38 @@ fn set_u64(ini: &Ini, key: &str, field: &mut u64, warnings: &mut Vec<String>) {
                 "[governor] {key}={raw:?} is not a non-negative integer; keeping {field}"
             )),
         }
+    }
+}
+
+/// Read an optional integer, keeping `default` and warning on a typo.
+fn get_i32(ini: &Ini, key: &str, default: i32, warnings: &mut Vec<String>) -> i32 {
+    match ini.get("governor", key) {
+        None => default,
+        Some(raw) => match raw.trim().parse::<i32>() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!(
+                    "[governor] {key}={raw:?} is not an integer; keeping {default}"
+                ));
+                default
+            }
+        },
+    }
+}
+
+/// Read an optional byte-sized integer, keeping `default` and warning on a typo.
+fn get_u8(ini: &Ini, key: &str, default: u8, warnings: &mut Vec<String>) -> u8 {
+    match ini.get("governor", key) {
+        None => default,
+        Some(raw) => match raw.trim().parse::<u8>() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!(
+                    "[governor] {key}={raw:?} is not an integer 0-255; keeping {default}"
+                ));
+                default
+            }
+        },
     }
 }
 

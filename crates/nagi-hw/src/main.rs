@@ -1,3 +1,276 @@
-fn main() {
-    eprintln!("nagi-hw: optional M4 executor — not yet wired up");
+//! `nagi-hw` — the SV1 privileged EC executor (M4).
+//!
+//! **Defaults to SHADOW**: it decides, reads for real, and writes nothing. That
+//! default is a safety property rather than a preference — the one failure this
+//! phase must not have is an executor that silently writes before the migration
+//! steps of DESIGN §13.5 are done.
+
+use nagi_core::Curve;
+use nagi_hw::acpi::ProcAcpi;
+use nagi_hw::config::{self, Config, Overrides};
+use nagi_hw::executor::Mode;
+use nagi_hw::planner::Context;
+use nagi_hw::server::{FileJournal, Server};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+const USAGE: &str = "\
+nagi-hw — the SV1 privileged EC executor (M4)
+
+USAGE:
+    nagi-hw [--socket PATH] [--log PATH] [--acpi PATH] [--shadow]
+
+OPTIONS:
+    --socket PATH   unix socket to serve (default /run/nagi.sock)
+    --config PATH   read [daemon] from here (default /etc/nagi-hw.conf)
+    --profile-config PATH  read the profile -> fan_profile map from here (default /etc/panafanpwrd.conf)
+    --log PATH      append the decision journal here (default: stderr)
+    --acpi PATH     acpi_call interface (default /proc/acpi/call)
+    --shadow        decide and read, never write
+    --live          perform the planned writes (refuses while another EC writer is live)
+    --other-socket  the other executor's socket to check in live mode (default /run/panafanpwr.sock)
+    --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
+    -h, --help      this text
+
+Shadow mode is the only mode that exists today: it plans every request, executes the
+reads, and reports exactly what it would have written. /usr/local/bin/panafanpwrd
+remains the authoritative EC writer.
+";
+
+fn main() -> ExitCode {
+    // CLI values are collected as *overrides* rather than as final values, so a flag wins
+    // over the config file regardless of the order they appear in.
+    let mut overrides = Overrides::default();
+    let mut config_path = PathBuf::from(config::DEFAULT_PATH);
+    // The profile -> fan-profile map lives where the operator already keeps it; it is read
+    // read-only (never written: see ROADMAP §15.5 defect 7).
+    let mut profile_config_path = PathBuf::from("/etc/panafanpwrd.conf");
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => match args.next() {
+                Some(v) => config_path = PathBuf::from(v),
+                None => return usage_error("--config needs a path"),
+            },
+            "--profile-config" => match args.next() {
+                Some(v) => profile_config_path = PathBuf::from(v),
+                None => return usage_error("--profile-config needs a path"),
+            },
+            "--socket" => match args.next() {
+                Some(v) => overrides.socket = Some(PathBuf::from(v)),
+                None => return usage_error("--socket needs a path"),
+            },
+            "--log" => match args.next() {
+                Some(v) => overrides.log = Some(PathBuf::from(v)),
+                None => return usage_error("--log needs a path"),
+            },
+            "--acpi" => match args.next() {
+                Some(v) => overrides.acpi = Some(PathBuf::from(v)),
+                None => return usage_error("--acpi needs a path"),
+            },
+            "--shadow" => overrides.mode = Some(Mode::Shadow),
+            "--live" => overrides.mode = Some(Mode::Live),
+            "--other-socket" => match args.next() {
+                Some(v) => overrides.other_socket = Some(PathBuf::from(v)),
+                None => return usage_error("--other-socket needs a path"),
+            },
+            "--ppd" => overrides.ppd = Some(true),
+            "--no-ppd" => overrides.ppd = Some(false),
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => return usage_error(&format!("unknown argument {other:?}")),
+        }
+    }
+
+    let cfg = Config::resolve(&config_path, &overrides);
+    if let Err(errors) = cfg.validate() {
+        for err in &errors {
+            eprintln!("nagi-hw: {err}");
+        }
+        return ExitCode::from(2);
+    }
+    // Warnings are printed, never swallowed: an operator who set an option this slice
+    // does not implement must be able to see that it is not in effect.
+    for warning in &cfg.warnings {
+        eprintln!("nagi-hw: warning: {warning}");
+    }
+    let (socket, acpi_path, log, mode, ppd, other_socket) = (
+        cfg.socket,
+        cfg.acpi,
+        cfg.log,
+        cfg.mode,
+        cfg.ppd,
+        cfg.other_executor_socket,
+    );
+
+    // The single-accessor invariant, ENFORCED at startup rather than documented
+    // (DESIGN §1.2-7): live mode writes, so it must be the only writer.
+    if mode == Mode::Live {
+        if let Err(err) = nagi_hw::server::ensure_single_writer(&other_socket) {
+            eprintln!("nagi-hw: {err}");
+            return ExitCode::from(3);
+        }
+    }
+
+    if !acpi_path.exists() {
+        eprintln!(
+            "nagi-hw: {} not found — is the acpi_call module loaded?",
+            acpi_path.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    if let Err(err) = prepare_socket(&socket) {
+        eprintln!("nagi-hw: {err}");
+        return ExitCode::from(1);
+    }
+
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("nagi-hw: cannot bind {}: {err}", socket.display());
+            return ExitCode::from(1);
+        }
+    };
+    // Owner-only would be enough for a root client, but the governor is NOT root: it runs
+    // in the socket group (that is how it reached the deployed Python executor). Getting
+    // this wrong looks like "daemon unreachable", not like a permission problem, so it
+    // is done here rather than left to the operator.
+    if let Err(err) = nagi_hw::server::publish_socket(&socket, &cfg.socket_group) {
+        eprintln!("nagi-hw: {err}");
+        let _ = std::fs::remove_file(&socket);
+        return ExitCode::from(1);
+    }
+
+    let journal = match &log {
+        Some(path) => match FileJournal::to_file(path) {
+            Ok(journal) => journal,
+            Err(err) => {
+                eprintln!("nagi-hw: cannot open {}: {err}", path.display());
+                let _ = std::fs::remove_file(&socket);
+                return ExitCode::from(1);
+            }
+        },
+        None => FileJournal::to_stderr(),
+    };
+    journal_event_startup(&journal, mode, &socket, &acpi_path, log.as_deref());
+
+    let mut server = Server::new(ProcAcpi::new(acpi_path), Context::default(), mode, journal)
+        .with_profile_config(config::load_profile_config(&profile_config_path));
+    // No signal handler in this slice: SIGTERM ends the process and leaves the
+    // socket file behind, which the next start reclaims via the stale check below.
+    let stop = Arc::new(AtomicBool::new(false));
+    if ppd {
+        match start_ppd_observer(&stop) {
+            Ok(view) => {
+                let profile = view
+                    .intent()
+                    .map_or("<pending>".to_owned(), |i| i.profile.as_str().to_owned());
+                server = server.with_ppd(view);
+                eprintln!("nagi-hw: PPD observer enabled (poll 2 s), active profile={profile}");
+            }
+            Err(err) => {
+                // Refused rather than silently degraded: --ppd means "follow PPD", and
+                // starting without it would change the machine's behaviour quietly.
+                eprintln!("nagi-hw: --ppd requested but unusable: {err}");
+                let _ = std::fs::remove_file(&socket);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Err(err) = server.serve(&listener, &stop) {
+        eprintln!("nagi-hw: serve failed: {err}");
+        let _ = std::fs::remove_file(&socket);
+        return ExitCode::from(1);
+    }
+    let _ = std::fs::remove_file(&socket);
+    ExitCode::SUCCESS
+}
+
+fn usage_error(msg: &str) -> ExitCode {
+    eprintln!("nagi-hw: {msg}\n\n{USAGE}");
+    ExitCode::from(2)
+}
+
+/// The curve to pin when a profile change re-derives `0x79` (sv1-spec §10 constraint 3).
+///
+/// PPD does not choose the curve; in the fused system the governor does. Until that
+/// wiring exists, the executor pins the same default the deployed Python uses.
+const DEFAULT_CURVE: Curve = Curve::Cool;
+
+/// Start the PPD observer thread and return the view the server reports in `status`.
+///
+/// # Errors
+/// Fails when the system bus is unreachable, or when this build has no `ppd` feature.
+fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<nagi_hw::ppd::PpdView, String> {
+    #[cfg(feature = "ppd")]
+    {
+        use std::time::Duration;
+        let source = nagi_hw::ppd::ZbusProfileSource::connect()?;
+        let view = nagi_hw::ppd::PpdView::default();
+        // The thread is detached on purpose: its lifetime is controlled by `stop`, which
+        // the server loop also watches, so there is nothing to join at this level.
+        let _ = nagi_hw::ppd::observe(
+            view.clone(),
+            Box::new(source),
+            DEFAULT_CURVE,
+            Duration::from_secs(2),
+            Arc::clone(stop),
+        );
+        Ok(view)
+    }
+    #[cfg(not(feature = "ppd"))]
+    {
+        let _ = stop;
+        Err("this build has no `ppd` feature; rebuild with --features ppd".to_owned())
+    }
+}
+
+fn journal_event_startup(
+    journal: &FileJournal,
+    mode: Mode,
+    socket: &Path,
+    acpi_path: &Path,
+    log: Option<&Path>,
+) {
+    use nagi_hw::server::Journal;
+    // This line used to be HARDCODED to `mode=shadow authoritative=false`, which was true
+    // only while shadow was the sole mode. A log that lies about whether the executor is
+    // writing is worse than no log at all -- it sent a real diagnosis of this system down
+    // the wrong path for twenty minutes (ROADMAP §15.6).
+    journal.event(&format!(
+        "start: mode={} authoritative={} socket={} acpi={} log={}",
+        mode.as_str(),
+        mode == Mode::Live,
+        socket.display(),
+        acpi_path.display(),
+        log.map_or("<stderr>".to_owned(), |p| p.display().to_string())
+    ));
+}
+
+/// Reclaim a **stale** socket left by a previous run, and refuse to touch anything
+/// else.
+///
+/// The check is "does anyone answer on it": a live listener means the path belongs
+/// to a running process — possibly the *deployed* executor's socket, which must
+/// never be unlinked by a shadow experiment. A refused connection means it is a
+/// leftover inode.
+fn prepare_socket(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if UnixStream::connect(path).is_ok() {
+        return Err(format!(
+            "{} is a live socket (something is listening) — refusing to replace it",
+            path.display()
+        ));
+    }
+    std::fs::remove_file(path)
+        .map_err(|err| format!("cannot reclaim stale socket {}: {err}", path.display()))
 }

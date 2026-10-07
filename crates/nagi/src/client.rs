@@ -1,11 +1,17 @@
-//! Client for the existing `/run/panafanpwr.sock` JSON protocol (M1–M3).
+//! Client for the executor's control socket — over the **typed** contract.
 //!
-//! Ported from the Python `send` / `status_value` / `apply_profile`. The
-//! transport is a trait so the whole thing is testable without a socket.
+//! This used to speak the legacy JSON protocol (ported from the Python `send` /
+//! `status_value` / `apply_profile`), because the deployed executor was the Python one.
+//! After the E1 migration the governor speaks `nagi-ipc::typed` end to end — and that
+//! buys real protocol checking: the typed decoder rejects an unknown command or field,
+//! so drift fails loudly instead of being ignored (DESIGN.md §4.7).
+//!
+//! The transport stays a trait so the whole thing is testable without a socket.
 
-use nagi_core::Curve;
-use nagi_ipc::{ClientCommand, LegacyResponse};
-use serde_json::Value;
+use nagi_core::{Curve, PowerLimits};
+use nagi_ipc::observe::StatusView;
+use nagi_ipc::typed::{Reply, Request};
+use nagi_ipc::EcState;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,24 +28,26 @@ pub struct ApplyOutcome {
 /// What the governor needs from the hardware side. Implemented by the real
 /// socket client and mocked in tests.
 pub trait HwClient: Send + Sync {
-    /// `status.value` (object) or `None` if unreachable / malformed.
-    fn status(&self) -> Option<Value>;
+    /// The executor's status, already reduced to what the governor consumes
+    /// (`nagi_ipc::observe::StatusView`) — so a missing field is a compile error rather
+    /// than a runtime `Unknown`.
+    fn status(&self) -> Option<StatusView>;
 
     /// Release `_FSL` then select `curve`, then sanity-check the post-state.
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome;
+
+    /// Write guarded custom power limits (ROADMAP Stage A4).
+    ///
+    /// Required rather than defaulted: a mock that silently "succeeds" without
+    /// writing would let a PL test pass while asserting nothing.
+    fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome;
 }
 
 /// Raw request/response transport.
 pub trait Transport: Send + Sync {
-    /// Send one command, return the parsed JSON response if any.
-    fn request(&self, cmd: &ClientCommand) -> Option<Value>;
-}
-
-/// Decode a response envelope. Returns `None` unless the top level is a JSON
-/// object (A4: a drifted response must be treated as failure, never panic).
-#[must_use]
-pub fn decode_response(value: Value) -> Option<LegacyResponse> {
-    serde_json::from_value(value).ok()
+    /// Send one request; `None` when the executor is unreachable or answered with
+    /// something the typed decoder refuses.
+    fn request(&self, request: &Request) -> Option<Reply>;
 }
 
 /// Real transport over a UNIX stream socket.
@@ -60,8 +68,8 @@ impl UnixTransport {
 }
 
 impl Transport for UnixTransport {
-    fn request(&self, cmd: &ClientCommand) -> Option<Value> {
-        let payload = serde_json::to_string(cmd).ok()?;
+    fn request(&self, request: &Request) -> Option<Reply> {
+        let payload = serde_json::to_string(request).ok()?;
         let stream = UnixStream::connect(&self.path).ok()?;
         stream.set_read_timeout(Some(self.timeout)).ok()?;
         stream.set_write_timeout(Some(self.timeout)).ok()?;
@@ -77,6 +85,7 @@ impl Transport for UnixTransport {
         if reader.read_line(&mut line).ok()? == 0 {
             return None;
         }
+        // A malformed or unknown reply is `None`, never a guess.
         serde_json::from_str(&line).ok()
     }
 }
@@ -93,31 +102,73 @@ impl<T: Transport> Client<T> {
         Self { transport }
     }
 
-    /// Send a command; only object responses are considered valid (A4).
-    #[must_use]
-    pub fn send(&self, cmd: ClientCommand) -> Option<Value> {
-        let value = self.transport.request(&cmd)?;
-        value.is_object().then_some(value)
+    pub fn send(&self, request: Request) -> Option<Reply> {
+        self.transport.request(&request)
     }
 
-    fn request_ok(&self, cmd: ClientCommand) -> bool {
-        self.send(cmd)
-            .and_then(decode_response)
-            .map(|r| r.ok)
-            .unwrap_or(false)
+    fn request_acked(&self, request: Request) -> bool {
+        matches!(self.send(request), Some(Reply::Ack))
     }
 
-    /// `status.value` if the daemon is reachable and answers coherently.
+    /// The executor's status, reduced to what the governor reads.
+    ///
+    /// `None` means unreachable, refused, or a reply that is not a status — all of which
+    /// the governor treats identically ("keep retrying"), which is why they collapse here.
     #[must_use]
-    pub fn status_value(&self) -> Option<Value> {
-        let resp = decode_response(self.send(ClientCommand::Status)?)?;
-        if !resp.ok {
-            return None;
+    pub fn status(&self) -> Option<StatusView> {
+        match self.send(Request::Status)? {
+            Reply::Status {
+                fan,
+                profile_config,
+                ..
+            } => Some(StatusView::new(fan, profile_config)),
+            _ => None,
         }
-        resp.value.filter(|v| v.is_object())
     }
 
-    /// Release `_FSL` (fan-speed 0) then write the firmware curve.
+    /// Read-only EC telemetry (Stage A3).
+    ///
+    /// `None` means **telemetry unavailable**, never "no sensors", so callers must not
+    /// treat it as an empty reading.
+    #[must_use]
+    pub fn state(&self) -> Option<EcState> {
+        match self.send(Request::State)? {
+            Reply::State { state } => Some(state),
+            _ => None,
+        }
+    }
+
+    /// Write guarded custom power limits (ROADMAP Stage A4).
+    ///
+    /// `0xCA`/`0xCB` are write-only, so success means "the executor accepted the
+    /// request", never "the EC is honoring it" — which is why the EC-fault class
+    /// here is *no read-back*, to be confirmed by effect (RAPL). The executor
+    /// re-validates the envelope independently and refuses rather than clamps;
+    /// a refusal carries the reason, which we surface verbatim so both sides read
+    /// the same sentence.
+    #[must_use]
+    pub fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome {
+        let mut warnings = Vec::new();
+        let ok = match self.send(Request::SetPowerLimits {
+            pl1: limits.pl1(),
+            pl2: limits.pl2(),
+        }) {
+            Some(Reply::Ack) => true,
+            Some(Reply::Refused { note }) if !note.is_empty() => {
+                warnings.push(note);
+                false
+            }
+            _ => {
+                warnings.push(format!(
+                    "set-power-limits {limits} refused or executor unreachable"
+                ));
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
+    }
+
+    /// Release `_FSL` then write the firmware curve.
     ///
     /// 0x79 is write-only; the post-apply status read only detects a *third
     /// party* changing daemon state between calls — it is explicitly not a
@@ -125,19 +176,18 @@ impl<T: Transport> Client<T> {
     #[must_use]
     pub fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         let mut warnings = Vec::new();
-        if !self.request_ok(ClientCommand::FanSpeed { value: 0 }) {
-            warnings.push("fan-speed 0 (release _FSL) failed".to_owned());
+        if !self.request_acked(Request::ReleaseFanSpeed) {
+            warnings.push("release-fan-speed (release _FSL) failed".to_owned());
         }
-        let ok = self.request_ok(ClientCommand::FanProfile { name: curve });
+        let ok = self.request_acked(Request::SetFanProfile { name: curve });
         if ok {
-            if let Some(value) = self.status_value() {
-                if let Some(got) = value.get("fan").and_then(Value::as_str) {
-                    let expected = format!("auto:{}", curve.name());
-                    if got != expected {
-                        warnings.push(format!(
-                            "post-apply state is {got:?}, expected {expected} (another client?)"
-                        ));
-                    }
+            if let Some(status) = self.status() {
+                let expected = format!("auto:{}", curve.name());
+                if status.fan != expected {
+                    warnings.push(format!(
+                        "post-apply state is {:?}, expected {expected} (another client?)",
+                        status.fan
+                    ));
                 }
             }
         }
@@ -146,12 +196,16 @@ impl<T: Transport> Client<T> {
 }
 
 impl<T: Transport> HwClient for Client<T> {
-    fn status(&self) -> Option<Value> {
-        self.status_value()
+    fn status(&self) -> Option<StatusView> {
+        Client::status(self)
     }
 
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         Client::apply_profile(self, curve)
+    }
+
+    fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome {
+        Client::set_power_limits(self, limits)
     }
 }
 

@@ -1,0 +1,664 @@
+//! The socket server: one JSON request per line in, one JSON reply per line out.
+//!
+//! Framing is deliberately identical to the deployed legacy socket, so the CLI and
+//! the migration bridge stay trivial: a request object per line, a reply per line.
+//!
+//! In shadow mode the server **cannot** write, because the only write path is
+//! [`crate::executor::run`] and the mode is consulted there.
+
+use crate::acpi::Acpi;
+use crate::executor::{run, state_from_readings, Execution, Mode};
+use crate::planner::{plan, Context, ReadKind, ReplyPlan};
+use nagi_ipc::{Reply, Request};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Longest request line accepted. Beyond it the framing is unrecoverable, so the
+/// server refuses and closes that connection rather than guessing.
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// Where the server records what it decided (and, in shadow, what it skipped).
+///
+/// This is the shadow phase's audit trail: without it there is nothing to compare
+/// against the live executor's behaviour (DESIGN §13.5 step 1).
+pub trait Journal: Send {
+    fn event(&self, msg: &str);
+}
+
+/// A journal writing timestamped lines to a file, or to stderr when no path is set.
+#[derive(Debug)]
+pub struct FileJournal {
+    sink: Option<std::fs::File>,
+}
+
+impl FileJournal {
+    /// # Errors
+    /// Fails when the path cannot be opened for appending.
+    pub fn to_file(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self { sink: Some(file) })
+    }
+
+    #[must_use]
+    pub fn to_stderr() -> Self {
+        Self { sink: None }
+    }
+}
+
+impl Journal for FileJournal {
+    fn event(&self, msg: &str) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let line = format!("[t={secs}] {msg}\n");
+        match &self.sink {
+            // `&File` implements `Write`, so a shared borrow is enough here.
+            Some(file) => {
+                let mut sink = file;
+                let _ = sink.write_all(line.as_bytes());
+            }
+            None => {
+                eprint!("{line}");
+            }
+        }
+    }
+}
+
+/// A journal that keeps everything in memory (tests, and a future `--dry-run`).
+#[derive(Debug, Default)]
+pub struct VecJournal(std::sync::Mutex<Vec<String>>);
+
+impl VecJournal {
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+impl Journal for VecJournal {
+    fn event(&self, msg: &str) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(msg.to_owned());
+        }
+    }
+}
+
+/// The server: ACPI transport + context + mode + journal.
+#[derive(Debug)]
+pub struct Server<A: Acpi, J: Journal> {
+    acpi: A,
+    ctx: Context,
+    mode: Mode,
+    journal: J,
+    ppd: Option<crate::ppd::PpdView>,
+    /// The executor's claim about the EC fan state, in the governor's vocabulary
+    /// (`auto:<curve>` / `override:<n>` / bare `auto`). Starts at bare `auto`: before
+    /// anything is written this process does not know what the EC holds, and `Unknown` is
+    /// the honest answer that makes the governor reconcile.
+    claim: String,
+    /// Every configured profile and the fan profile it pins -- carried because it is a
+    /// safety precondition (a profile with no `fan_profile` lets firmware REFM overwrite
+    /// `0x79` on a switch), not merely a fingerprint.
+    profile_config: std::collections::BTreeMap<String, nagi_ipc::typed::ProfileFanConfig>,
+}
+
+impl<A: Acpi, J: Journal> Server<A, J> {
+    /// Attach the configured profile -> fan-profile map reported in `status`.
+    #[must_use]
+    pub fn with_profile_config(
+        mut self,
+        map: std::collections::BTreeMap<String, nagi_ipc::typed::ProfileFanConfig>,
+    ) -> Self {
+        self.profile_config = map;
+        self
+    }
+}
+
+impl<A: Acpi, J: Journal> Server<A, J> {
+    #[must_use]
+    pub fn new(acpi: A, ctx: Context, mode: Mode, journal: J) -> Self {
+        Self {
+            acpi,
+            ctx,
+            mode,
+            journal,
+            ppd: None,
+            claim: "auto".to_owned(),
+            profile_config: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Attach the PPD observer's view, so `status` can report what PPD implies.
+    #[must_use]
+    pub fn with_ppd(mut self, view: crate::ppd::PpdView) -> Self {
+        self.ppd = Some(view);
+        self
+    }
+
+    /// Handle one request line and return the reply line (without the newline).
+    ///
+    /// Never panics and never disconnects on bad input: a malformed request is a
+    /// refusal, which is a reply like any other.
+    pub fn handle_line(&mut self, line: &str) -> String {
+        if line.len() > MAX_LINE {
+            let note = format!("request line too long ({} > {MAX_LINE} bytes)", line.len());
+            self.journal.event(&note);
+            return encode(&Reply::Refused { note });
+        }
+        let request: Request = match serde_json::from_str(line) {
+            Ok(request) => request,
+            Err(err) => {
+                let note = format!("malformed request: {err}");
+                self.journal.event(&note);
+                return encode(&Reply::Refused { note });
+            }
+        };
+        let planned = plan(&request, &self.ctx);
+        let execution = run(&mut self.acpi, &planned, self.mode);
+        // The claim follows what was ACTUALLY written: shadow never reaches the EC, and a
+        // failed write did not happen either -- adopting a claim for it would report
+        // telemetry for something that never occurred.
+        if self.mode == Mode::Live && execution.failed.is_empty() {
+            if let Some(claim) = crate::planner::claim_for(&request, &self.ctx) {
+                self.claim = claim;
+            }
+        }
+        let reply = self.reply_for(&planned.reply, &execution);
+        encode(&reply)
+    }
+
+    fn reply_for(&self, planned: &ReplyPlan, execution: &Execution) -> Reply {
+        match planned {
+            ReplyPlan::Fixed(Reply::Ack) => {
+                // A write that failed must never come back as an ack: this answer is what
+                // the governor acts on (DESIGN §4.3/B1).
+                if let Some((expr, err)) = execution.failed.first() {
+                    let note = format!("EC write failed: {expr}: {err}");
+                    self.journal.event(&note);
+                    return Reply::Refused { note };
+                }
+                match self.mode {
+                    Mode::Shadow => {
+                        // The audit trail the shadow phase exists for: exactly what it
+                        // would have written, in order.
+                        self.journal.event(&format!(
+                            "shadow: planned {} write(s), none sent: {}",
+                            execution.skipped.len(),
+                            execution.skipped.join(" | ")
+                        ));
+                        Reply::Shadow {
+                            planned: execution.skipped.clone(),
+                        }
+                    }
+                    Mode::Live => {
+                        self.journal.event(&format!(
+                            "live: sent {} action(s): {}",
+                            execution.executed.len(),
+                            execution.executed.join(" | ")
+                        ));
+                        Reply::Ack
+                    }
+                }
+            }
+            ReplyPlan::Fixed(other) => {
+                self.journal.event(&format!("reply: {other:?}"));
+                other.clone()
+            }
+            ReplyPlan::Read(ReadKind::Status) => Reply::Status {
+                mode: match self.mode {
+                    Mode::Shadow => "shadow".to_owned(),
+                    Mode::Live => "live".to_owned(),
+                },
+                authoritative: self.mode == Mode::Live,
+                // `None` here means "PPD not enabled", a different statement from "PPD
+                // has no profile" -- hence the separate error field.
+                ppd: self
+                    .ppd
+                    .as_ref()
+                    .and_then(|view| view.intent().map(|i| i.profile.as_str().to_owned())),
+                ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
+                fan: self.claim.clone(),
+                profile_config: self.profile_config.clone(),
+            },
+            ReplyPlan::Read(ReadKind::State) => match state_from_readings(&execution.readings) {
+                Ok(state) => Reply::State { state },
+                Err(err) => {
+                    self.journal.event(&format!("read failed: {err}"));
+                    Reply::Refused {
+                        note: format!("EC read failed: {err}"),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Serve until `stop` is set. Returns Ok once stopped.
+    ///
+    /// # Errors
+    /// Propagates only listener-level failures; a bad connection is journalled and
+    /// the loop continues, because one malformed client must not take the executor
+    /// down.
+    pub fn serve(
+        &mut self,
+        listener: &UnixListener,
+        stop: &Arc<AtomicBool>,
+    ) -> std::io::Result<()> {
+        for stream in listener.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match stream {
+                Ok(stream) => {
+                    if let Err(err) = self.handle_connection(stream) {
+                        self.journal.event(&format!("connection error: {err}"));
+                    }
+                }
+                Err(err) => self.journal.event(&format!("accept error: {err}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_connection(&mut self, mut stream: UnixStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                return Ok(()); // client closed
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let reply = self.handle_line(line.trim_end());
+            stream.write_all(reply.as_bytes())?;
+            stream.write_all(b"\n")?;
+            stream.flush()?;
+            if reply.contains("too long") {
+                // Framing is unrecoverable on this connection: the rest of the
+                // oversized line is still unread.
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Refuse to write while another EC writer is reachable.
+///
+/// The invariant is "exactly one serialized accessor" (`DESIGN §1.2-7`). Until live mode
+/// existed it was guaranteed by *architecture* (one process, one writer). Live mode admits
+/// a second writer, so the guarantee has to become **enforced**: if anything answers on the
+/// other executor's socket, that process is a writer, and two writers on a write-then-read
+/// mailbox read each other's results. Refuse, and name the socket so the operator knows
+/// exactly what to stop.
+///
+/// A socket path that exists but does not answer is a leftover inode, not a writer.
+///
+/// # Errors
+/// Returns the reason when another writer is reachable.
+pub fn ensure_single_writer(other_socket: &std::path::Path) -> Result<(), String> {
+    if !other_socket.exists() {
+        return Ok(());
+    }
+    match UnixStream::connect(other_socket) {
+        Ok(_) => Err(format!(
+            "{} answers: another EC writer is live. Two writers on /proc/acpi/call read \
+             each other's results (DESIGN §1.2-7), so this process refuses to start in \
+             live mode. Stop that executor first.",
+            other_socket.display()
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Publish the control socket with the ownership a non-root client needs.
+///
+/// The governor does **not** run as root: it runs as an unprivileged user in the
+/// `panafanpwr` group, which is exactly how it could reach the deployed Python
+/// executor's socket (`root:panafanpwr 0660`). A socket created `0600 root:root` — the
+/// obvious default, and what this executor did at first — is unreachable to it, and the
+/// failure looks like "daemon unreachable" rather than a permission problem.
+///
+/// # Errors
+/// Returns a message when the group is unknown or the change fails.
+pub fn publish_socket(path: &std::path::Path, group: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let gid =
+        resolve_gid(group).ok_or_else(|| format!("socket group {group:?} is not in /etc/group"))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.gid() != gid {
+        // Only touch the owner when it is actually wrong. `chown` needs CAP_CHOWN, and this
+        // unit deliberately runs with an EMPTY CapabilityBoundingSet — so with `SetGid=` in
+        // the unit the socket is BORN in the right group and this branch never runs. It is
+        // kept for a manual run, and it is what failed first:
+        //   "chown /run/nagi-hw/nagi.sock to :panafanpwr: Operation not permitted".
+        std::os::unix::fs::chown(path, None, Some(gid))
+            .map_err(|e| format!("chown {} to :{group}: {e}", path.display()))?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| format!("chmod 0660 {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Resolve a group name to its gid by reading `/etc/group`.
+///
+/// Hand-rolled on purpose: one lookup does not justify a libc dependency, and the file
+/// format is simple enough to parse defensively (a malformed line is skipped, never
+/// guessed at).
+#[must_use]
+pub fn resolve_gid(group: &str) -> Option<u32> {
+    parse_gid(&std::fs::read_to_string("/etc/group").ok()?, group)
+}
+
+/// The pure part, so the parsing is testable without the machine's group file.
+#[must_use]
+pub fn parse_gid(etc_group: &str, group: &str) -> Option<u32> {
+    etc_group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let gid = fields.next()?;
+        if name == group {
+            gid.trim().parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+#[must_use]
+pub fn encode(reply: &Reply) -> String {
+    serde_json::to_string(reply).unwrap_or_else(|err| {
+        // Serialising our own type cannot fail; if it somehow does, say so rather
+        // than emitting an empty line the client would read as a hang.
+        format!(r#"{{"reply":"refused","note":"reply encoding failed: {err}"}}"#)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acpi::MockAcpi;
+
+    fn server(mode: Mode, responses: &[&str]) -> Server<MockAcpi, VecJournal> {
+        Server::new(
+            MockAcpi::with_responses(responses),
+            Context::default(),
+            mode,
+            VecJournal::default(),
+        )
+    }
+
+    #[test]
+    fn resolves_a_gid_from_the_group_file_format() {
+        let etc = "root:x:0:\ndaemon:x:1:\npanafanpwr:x:986:\nnagi:x:987:\n";
+        assert_eq!(parse_gid(etc, "panafanpwr"), Some(986));
+        assert_eq!(parse_gid(etc, "nagi"), Some(987));
+        assert_eq!(parse_gid(etc, "absent"), None);
+        // Defensive: a malformed or truncated line is skipped, never guessed at.
+        assert_eq!(parse_gid("broken-line\nx:x:\ny:y:notanumber:\n", "x"), None);
+        assert_eq!(parse_gid("", "root"), None);
+    }
+
+    #[test]
+    fn live_mode_refuses_while_another_writer_answers() {
+        use std::path::PathBuf;
+
+        /// Removes the temp dir on drop, so a failing assertion cannot leave it behind.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("nagi-hw-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("other.sock");
+        let _ = std::fs::remove_file(&path);
+
+        // Nothing there at all: allowed.
+        assert!(
+            ensure_single_writer(&path).is_ok(),
+            "an absent path is not a writer"
+        );
+
+        // A live listener IS a writer: refused, and the message names it.
+        let listener = UnixListener::bind(&path).expect("bind");
+        let err = ensure_single_writer(&path).expect_err("a live writer must be refused");
+        assert!(
+            err.contains("other.sock"),
+            "the message must name the socket: {err}"
+        );
+        assert!(err.contains("another EC writer"), "{err}");
+        drop(listener);
+
+        // A leftover inode with nothing listening is NOT a writer: allowed.
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            ensure_single_writer(&path).is_ok(),
+            "a stale inode is not a writer"
+        );
+    }
+
+    #[test]
+    fn shadow_write_reply_carries_the_exact_payloads_and_sends_nothing() {
+        let mut s = server(Mode::Shadow, &[]);
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
+        assert_eq!(
+            reply,
+            r#"{"reply":"shadow","planned":["\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCA 0x06 0x0A","\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCB 0x06 0x00"]}"#
+        );
+        assert!(
+            s.acpi.calls.is_empty(),
+            "shadow must not touch the transport for writes"
+        );
+        assert!(s.journal.lines()[0].contains("shadow: planned 2 write(s), none sent"));
+    }
+
+    #[test]
+    fn status_never_claims_ownership_in_shadow() {
+        let mut s = server(Mode::Shadow, &[]);
+        assert_eq!(
+            s.handle_line(r#"{"command":"status"}"#),
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{}}"#
+        );
+        let mut live = server(Mode::Live, &[]);
+        assert!(live
+            .handle_line(r#"{"command":"status"}"#)
+            .contains(r#""authoritative":true"#));
+    }
+
+    /// The claim must follow what was ACTUALLY written, in the governor's vocabulary.
+    #[test]
+    fn the_fan_claim_follows_each_write_in_live_mode() {
+        let mut s = server(Mode::Live, &[]);
+        let claim = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["fan"].as_str().unwrap().to_owned()
+        };
+
+        // Nothing written yet: bare `auto` = Unknown, the honest answer.
+        assert_eq!(claim(&mut s), "auto");
+
+        s.handle_line(r#"{"command":"set-fan-profile","name":"quiet"}"#);
+        assert_eq!(claim(&mut s), "auto:quiet");
+        s.handle_line(r#"{"command":"set-fan-profile","name":"cool"}"#);
+        assert_eq!(claim(&mut s), "auto:cool");
+
+        // A manual speed is an override, and the governor parses it as Manual(n).
+        s.handle_line(r#"{"command":"set-fan-speed","value":60}"#);
+        assert_eq!(claim(&mut s), "override:60");
+
+        // Released to the firmware: back to Unknown, NOT a leftover curve we no longer hold.
+        s.handle_line(r#"{"command":"release-fan-speed"}"#);
+        assert_eq!(claim(&mut s), "auto");
+
+        // A mode change re-asserts the desired curve, so the claim follows that curve.
+        s.handle_line(r#"{"command":"apply-system-power-profile","spp":"balanced"}"#);
+        assert_eq!(claim(&mut s), "auto:cool");
+
+        // Reads and refusals change nothing.
+        let before = claim(&mut s);
+        s.handle_line(r#"{"command":"power-modes"}"#);
+        s.handle_line(r#"{"command":"set-power-limits","pl1":99,"pl2":99}"#);
+        assert_eq!(claim(&mut s), before);
+    }
+
+    /// In shadow nothing reached the EC, so adopting a claim would report telemetry for a
+    /// write that never happened -- and the governor drives the fan on that telemetry.
+    #[test]
+    fn shadow_writes_never_move_the_fan_claim() {
+        let mut s = server(Mode::Shadow, &[]);
+        for request in [
+            r#"{"command":"set-fan-profile","name":"quiet"}"#,
+            r#"{"command":"set-fan-speed","value":60}"#,
+            r#"{"command":"apply-system-power-profile","spp":"performance"}"#,
+        ] {
+            s.handle_line(request);
+        }
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(
+            reply.contains(r#""fan":"auto""#),
+            "a shadow run must not claim a curve it never wrote: {reply}"
+        );
+    }
+
+    #[test]
+    fn status_reports_the_configured_profile_map() {
+        use nagi_ipc::typed::ProfileFanConfig;
+        let map = [
+            (
+                "performance",
+                ProfileFanConfig {
+                    fan_profile: Some("cool".into()),
+                },
+            ),
+            // The dangerous case the governor warns about, reported as-is rather than hidden.
+            ("power-saver", ProfileFanConfig { fan_profile: None }),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+
+        let mut s = server(Mode::Shadow, &[]).with_profile_config(map);
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(
+            reply.contains(r#""performance":{"fan_profile":"cool"}"#),
+            "{reply}"
+        );
+        assert!(
+            reply.contains(r#""power-saver":{"fan_profile":null}"#),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn status_reports_the_ppd_view_when_attached() {
+        use crate::ppd::{intent_for, PpdView, Profile};
+        use nagi_core::Curve;
+
+        // Attached but nothing read yet: enabled, pending.
+        let mut s = server(Mode::Shadow, &[]).with_ppd(PpdView::default());
+        let pending = s.handle_line(r#"{"command":"status"}"#);
+        assert!(pending.contains(r#""ppd":null"#), "{pending}");
+
+        let view = PpdView::default();
+        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(reply.contains(r#""ppd":"power-saver""#), "{reply}");
+
+        // A broken bus must be visible, not silently absent.
+        let view = PpdView::default();
+        view.set_error("system bus: not available");
+        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(reply.contains("not available"), "{reply}");
+    }
+
+    #[test]
+    fn malformed_and_unknown_requests_are_refused_not_fatal() {
+        let mut s = server(Mode::Shadow, &[]);
+        for bad in [
+            "not json at all",
+            r#"{"command":"nope"}"#,
+            r#"{"command":"set-fan-profile","name":"bogus"}"#,
+            r#"{"command":"set-power-limits","pl1":"x","pl2":6}"#,
+            r#"{"command":"set-power-limits","pl1":6}"#,
+            r#"{"command":"status","extra":1}"#,
+        ] {
+            let reply = s.handle_line(bad);
+            assert!(reply.contains(r#""reply":"refused""#), "{bad} -> {reply}");
+        }
+        assert!(
+            s.acpi.calls.is_empty(),
+            "a malformed request must not reach the EC"
+        );
+        // ... and the server is still usable.
+        let mut s2 = server(Mode::Shadow, &["0x1"]);
+        assert!(s2.handle_line("bad").contains("refused"));
+        assert!(s2.handle_line(r#"{"command":"status"}"#).contains("shadow"));
+    }
+
+    #[test]
+    fn an_oversized_line_is_refused_and_reported() {
+        let mut s = server(Mode::Shadow, &[]);
+        let huge = "x".repeat(MAX_LINE + 1);
+        let reply = s.handle_line(&huge);
+        assert!(reply.contains("too long"), "{reply}");
+        assert!(s.acpi.calls.is_empty());
+    }
+
+    #[test]
+    fn state_over_the_wire_is_the_typed_telemetry() {
+        let mut s = server(
+            Mode::Shadow,
+            &[
+                "0xc16", "0xbf5", "0xFFFF", "0x0aab", "0x1088", "0x1", "0x1", "0xa", "0x0", "0x1",
+                "0x0",
+            ],
+        );
+        let reply = s.handle_line(r#"{"command":"state"}"#);
+        let value: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
+        assert_eq!(value["reply"], "state");
+        assert_eq!(value["state"]["temperatures_c"]["memory"], 36.25);
+        assert_eq!(
+            value["state"]["temperatures_c"]["skin2"],
+            serde_json::Value::Null
+        );
+        assert_eq!(value["state"]["aml"]["PEN1"], "0xa");
+        assert_eq!(value["state"]["platform"]["PWRS"], "0x1");
+        assert_eq!(s.acpi.calls.len(), 11, "reads really ran");
+    }
+
+    #[test]
+    fn an_out_of_range_limit_is_refused_with_the_deployed_wording() {
+        let mut s = server(Mode::Shadow, &[]);
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":2,"pl2":2}"#);
+        let value: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
+        assert_eq!(value["reply"], "refused");
+        assert_eq!(
+            value["note"],
+            "pl1=2 W is outside the safe envelope [3, 20] W; refused"
+        );
+        assert!(s.acpi.calls.is_empty());
+        assert!(
+            !s.journal.lines().iter().any(|l| l.contains("planned")),
+            "a refusal has no actions to plan: {:?}",
+            s.journal.lines()
+        );
+    }
+}

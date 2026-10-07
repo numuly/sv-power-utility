@@ -1,23 +1,23 @@
 //! Ported client tests: `test_fan_gov.py` apply path + `test_robustness.py` A4/A5.
 //!
-//! The transport is scripted so the exact command order and the post-apply
+//! The transport is scripted so the exact request order and the post-apply
 //! sanity check can be observed without a daemon.
 
 use nagi::client::{Client, Transport};
-use nagi_core::Curve;
-use nagi_ipc::ClientCommand;
-use serde_json::{json, Value};
-use std::collections::VecDeque;
+use nagi_core::{Curve, PowerLimits};
+use nagi_ipc::typed::{ProfileFanConfig, Reply, Request};
+use nagi_ipc::EcState;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 struct Scripted {
-    responses: Mutex<VecDeque<Option<Value>>>,
-    sent: Arc<Mutex<Vec<ClientCommand>>>,
+    responses: Mutex<VecDeque<Option<Reply>>>,
+    sent: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Scripted {
-    fn new(responses: Vec<Option<Value>>) -> (Self, Arc<Mutex<Vec<ClientCommand>>>) {
+    fn new(responses: Vec<Option<Reply>>) -> (Self, Arc<Mutex<Vec<Request>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let transport = Self {
             responses: Mutex::new(responses.into()),
@@ -28,23 +28,45 @@ impl Scripted {
 }
 
 impl Transport for Scripted {
-    fn request(&self, cmd: &ClientCommand) -> Option<Value> {
-        self.sent.lock().unwrap().push(cmd.clone());
+    fn request(&self, request: &Request) -> Option<Reply> {
+        self.sent.lock().unwrap().push(request.clone());
         self.responses.lock().unwrap().pop_front().unwrap_or(None)
     }
 }
 
-fn ok() -> Option<Value> {
-    Some(json!({"ok": true}))
+fn ack() -> Option<Reply> {
+    Some(Reply::Ack)
+}
+
+fn status_with_fan(fan: &str) -> Option<Reply> {
+    Some(Reply::Status {
+        mode: "live".to_owned(),
+        authoritative: true,
+        ppd: None,
+        ppd_error: None,
+        fan: fan.to_owned(),
+        profile_config: BTreeMap::new(),
+    })
+}
+
+fn state_fixture() -> EcState {
+    let mut temperatures_c: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    temperatures_c.insert("memory".to_owned(), Some(40.05));
+    temperatures_c.insert("skin2".to_owned(), None);
+    let mut aml: BTreeMap<String, String> = BTreeMap::new();
+    aml.insert("CEFM".to_owned(), "0x1".to_owned());
+    let mut platform: BTreeMap<String, String> = BTreeMap::new();
+    platform.insert("PWRS".to_owned(), "0x1".to_owned());
+    EcState {
+        temperatures_c,
+        aml,
+        platform,
+    }
 }
 
 #[test]
 fn apply_releases_fsl_then_sets_curve_then_checks_status() {
-    let (transport, sent) = Scripted::new(vec![
-        ok(),
-        ok(),
-        Some(json!({"ok": true, "value": {"fan": "auto:quiet"}})),
-    ]);
+    let (transport, sent) = Scripted::new(vec![ack(), ack(), status_with_fan("auto:quiet")]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -52,17 +74,19 @@ fn apply_releases_fsl_then_sets_curve_then_checks_status() {
     assert_eq!(
         *sent.lock().unwrap(),
         vec![
-            ClientCommand::FanSpeed { value: 0 },
-            ClientCommand::FanProfile { name: Curve::Quiet },
-            ClientCommand::Status,
+            Request::ReleaseFanSpeed,
+            Request::SetFanProfile { name: Curve::Quiet },
+            Request::Status,
         ]
     );
 }
 
 #[test]
 fn apply_failure_is_reported_and_warns_on_release_failure() {
-    let (transport, _) =
-        Scripted::new(vec![Some(json!({"ok": false})), Some(json!({"ok": false}))]);
+    let refused = Some(Reply::Refused {
+        note: "nope".to_owned(),
+    });
+    let (transport, _) = Scripted::new(vec![refused.clone(), refused]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Cool);
     assert!(!outcome.ok);
@@ -71,8 +95,8 @@ fn apply_failure_is_reported_and_warns_on_release_failure() {
 
 #[test]
 fn transient_status_failure_does_not_warn() {
-    // fan-speed ok, fan-profile ok, status unreadable -> no post-apply warning (A5).
-    let (transport, _) = Scripted::new(vec![ok(), ok(), None]);
+    // release ok, profile ok, status unreadable -> no post-apply warning (A5).
+    let (transport, _) = Scripted::new(vec![ack(), ack(), None]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -85,11 +109,7 @@ fn transient_status_failure_does_not_warn() {
 
 #[test]
 fn concurrent_state_change_warns() {
-    let (transport, _) = Scripted::new(vec![
-        ok(),
-        ok(),
-        Some(json!({"ok": true, "value": {"fan": "auto:cool"}})),
-    ]);
+    let (transport, _) = Scripted::new(vec![ack(), ack(), status_with_fan("auto:cool")]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -100,15 +120,119 @@ fn concurrent_state_change_warns() {
 }
 
 #[test]
-fn non_object_response_is_treated_as_failure() {
-    // A4: a top-level array/string must never crash and must count as failure.
-    for bad in [json!(["ok"]), json!("nope"), json!(42), json!(null)] {
-        let (transport, _) = Scripted::new(vec![Some(bad)]);
-        let client = Client::new(transport);
-        assert_eq!(client.status_value(), None);
+fn a_reply_that_is_not_a_status_is_treated_as_failure() {
+    // A4: a drifted response must never crash and must count as failure. The typed
+    // decoder makes a non-object reply unreachable at the transport (it becomes `None`),
+    // so the drift this pins is "an answer that is not a status".
+    for bad in [
+        None,
+        Some(Reply::Ack),
+        Some(Reply::Refused {
+            note: "no".to_owned(),
+        }),
+        Some(Reply::Table {
+            entries: BTreeMap::new(),
+        }),
+    ] {
+        let (transport, _) = Scripted::new(vec![bad]);
+        assert_eq!(Client::new(transport).status(), None);
     }
-    // value that is not an object is also rejected.
-    let (transport, _) = Scripted::new(vec![Some(json!({"ok": true, "value": "nope"}))]);
+}
+
+/// Stage A4: `set_power_limits` sends the validated pair, and surfaces the
+/// executor's refusal reason verbatim rather than inventing its own wording.
+#[test]
+fn set_power_limits_sends_the_pair_and_surfaces_a_refusal() {
+    let (transport, sent) = Scripted::new(vec![ack()]);
     let client = Client::new(transport);
-    assert_eq!(client.status_value(), None);
+    let outcome = client.set_power_limits(PowerLimits::new(6, 8).unwrap());
+    assert!(outcome.ok);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![Request::SetPowerLimits { pl1: 6, pl2: 8 }]
+    );
+
+    // A refusal must carry the privileged side's own sentence.
+    let (transport, _) = Scripted::new(vec![Some(Reply::Refused {
+        note: "pl1=2 W is outside the safe envelope [3, 20] W; refused".to_owned(),
+    })]);
+    let outcome = Client::new(transport).set_power_limits(PowerLimits::new(6, 6).unwrap());
+    assert!(!outcome.ok);
+    assert!(
+        outcome.warnings[0].contains("outside the safe envelope"),
+        "{:?}",
+        outcome.warnings
+    );
+
+    // Unreachable, or a reply of the wrong type, is a refusal -- never a silent success.
+    // (A non-object reply cannot reach here any more: the typed transport turns it into
+    // `None`, which is the first case.)
+    for bad in [
+        None,
+        Some(Reply::State {
+            state: state_fixture(),
+        }),
+    ] {
+        let (transport, _) = Scripted::new(vec![bad]);
+        let outcome = Client::new(transport).set_power_limits(PowerLimits::new(3, 20).unwrap());
+        assert!(!outcome.ok);
+        assert!(!outcome.warnings.is_empty());
+    }
+}
+
+/// Stage A3: `state` returns telemetry, and degrades to `None` (never an error,
+/// never a guess) when the executor cannot answer.
+#[test]
+fn state_reads_telemetry_and_degrades_when_unavailable() {
+    let (transport, sent) = Scripted::new(vec![Some(Reply::State {
+        state: state_fixture(),
+    })]);
+    let client = Client::new(transport);
+    let state = client.state().expect("telemetry");
+    assert_eq!(state.temperatures_c.get("memory"), Some(&Some(40.05)));
+    assert_eq!(state.temperatures_c.get("skin2"), Some(&None));
+    assert_eq!(*sent.lock().unwrap(), vec![Request::State]);
+
+    // Unreachable / non-state responses must not panic or fabricate a reading.
+    for bad in [
+        None,
+        Some(Reply::Ack),
+        Some(Reply::Refused {
+            note: "expected {command: str}".to_owned(),
+        }),
+    ] {
+        let (transport, _) = Scripted::new(vec![bad]);
+        assert_eq!(Client::new(transport).state(), None);
+    }
+}
+
+/// The profile map reaches the governor through `status`, and the safety check it feeds
+/// (`check_fan_profile_covers_profiles`) sees a profile with no `fan_profile`.
+#[test]
+fn status_carries_the_profile_map_the_governor_checks() {
+    let mut profile_config = BTreeMap::new();
+    profile_config.insert(
+        "performance".to_owned(),
+        ProfileFanConfig {
+            fan_profile: Some("cool".to_owned()),
+        },
+    );
+    profile_config.insert(
+        "balanced".to_owned(),
+        ProfileFanConfig { fan_profile: None },
+    );
+    let (transport, _) = Scripted::new(vec![Some(Reply::Status {
+        mode: "live".to_owned(),
+        authoritative: true,
+        ppd: Some("power-saver".to_owned()),
+        ppd_error: None,
+        fan: "auto:cool".to_owned(),
+        profile_config,
+    })]);
+    let status = Client::new(transport).status().expect("status");
+    assert_eq!(status.fan, "auto:cool");
+    let (covered, missing) = nagi_ipc::observe::check_fan_profile_covers_profiles(&status);
+    assert!(!covered);
+    assert_eq!(missing, vec!["balanced"]);
 }

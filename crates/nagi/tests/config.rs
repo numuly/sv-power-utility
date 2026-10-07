@@ -83,6 +83,102 @@ fn unsorted_bootstrap_is_rejected() {
     assert!(errors.iter().any(|e| e.contains("ascending")), "{errors:?}");
 }
 
+/// Stage A4: `pl_watts` is off unless set, and an out-of-envelope value is a
+/// startup error rather than a clamped surprise.
+#[test]
+fn pl_watts_is_off_unless_configured() {
+    assert_eq!(parse("[governor]\ninterval = 5\n").pl_watts, None);
+    assert_eq!(parse("[governor]\npl_watts =\n").pl_watts, None);
+
+    let cfg = parse("[governor]\npl_watts = 6\n");
+    assert_eq!(cfg.pl_watts, Some(6));
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+}
+
+#[test]
+fn pl_watts_outside_the_envelope_is_rejected_at_startup() {
+    for bad in [0u8, 2, 21, 255] {
+        let cfg = parse(&format!("[governor]\npl_watts = {bad}\n"));
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("pl_watts") && e.contains("envelope")),
+            "pl_watts={bad}: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn non_numeric_pl_watts_warns_and_stays_off() {
+    let cfg = parse("[governor]\npl_watts = six\n");
+    assert_eq!(cfg.pl_watts, None, "a typo must not enable PL control");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("pl_watts")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+/// Stage A4: the PL heartbeat is tunable, and a value below the tick interval is
+/// a startup error (it would fire every tick).
+#[test]
+fn pl_reassert_is_tunable_and_guarded() {
+    let cfg = parse("[governor]\npl_reassert = 15\n");
+    assert_eq!(cfg.params.pl_reassert, 15);
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    let cfg = parse("[governor]\ninterval = 5\npl_reassert = 1\n");
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("pl_reassert")),
+        "below the interval must be rejected"
+    );
+}
+
+#[test]
+fn pl_target_c_enables_the_loop_with_defaults() {
+    let cfg = parse("[governor]\npl_target_c = 45\n");
+    let c = cfg.pl_control.expect("loop enabled");
+    assert_eq!(
+        (
+            c.target_c,
+            c.deadband_c,
+            c.max_step_w,
+            c.ceiling_c,
+            c.baseline_w
+        ),
+        (45, 1, 1, 85, 10)
+    );
+    assert_eq!(cfg.pl_watts, None);
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    // Absent or explicitly empty = no loop.
+    assert!(parse("[governor]\ninterval = 5\n").pl_control.is_none());
+    assert!(parse("[governor]\npl_target_c =\n").pl_control.is_none());
+}
+
+#[test]
+fn a_fixed_cap_and_a_loop_are_mutually_exclusive() {
+    let cfg = parse("[governor]\npl_watts = 6\npl_target_c = 45\n");
+    let errs = cfg.validate().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("mutually exclusive")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn an_unreachable_pl_target_is_rejected() {
+    let cfg = parse("[governor]\npl_target_c = 30\n");
+    let errs = cfg.validate().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("reachable range")),
+        "{errs:?}"
+    );
+}
+
 fn parse(text: &str) -> GovernorConfig {
     // Exercise the real load path via a temp file, so comments/formatting are
     // handled exactly as in production. Unique name: tests run in parallel.

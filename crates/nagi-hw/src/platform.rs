@@ -1,0 +1,182 @@
+//! The SV1 platform: constants and the **ordered** action sequences.
+//!
+//! This is where the frozen hardware contract (`sv1-spec.md` v1) is encoded, and
+//! where the three re-application constraints live — each next to its reason,
+//! because the reason is the part that is easy to lose:
+//!
+//! 1. the EC **ignores `0x79` while `_FSL` is non-zero** -> release the override
+//!    first (sv1-spec §6);
+//! 2. `SEFM`'s `REFM` pass re-derives `0x79` from `CEFM` -> a desired curve must be
+//!    re-written *after* a mode change (sv1-spec §10 constraint 3);
+//! 3. `SEPL`'s `REPL` pass re-derives `0xCA/0xCB` (and wake does too) -> custom PL
+//!    must be re-sent after either (sv1-spec §10 constraint 2, measured ROADMAP §7).
+
+use crate::acpi::AcpiAction;
+use nagi_core::{Curve, PowerLimits, Spp};
+
+/// The EC namespace (DSDT-defined).
+pub const EC_PATH: &str = r"\_SB.PC00.LPCB.EC0";
+/// The fan-speed override path; `0` releases the curve.
+pub const FSL_PATH: &str = r"\_SB.PC00.LPCB.EC0.TFN1._FSL";
+/// The DMI product name this platform is measured on.
+pub const PLATFORM_ID: &str = "CFSV1-2";
+
+/// The EC mailbox command byte for the data ("bank Y") space.
+pub const FAN_REG_CMD: u8 = 0xB5;
+/// The fan-curve register.
+pub const FAN_PROFILE_REG: u8 = 0x79;
+/// The sustained power limit.
+pub const PL1_REG: u8 = 0xCA;
+/// The short-term power limit.
+pub const PL2_REG: u8 = 0xCB;
+/// `EPLT` is `REPL`'s high byte for `0xCA`; eco uses `CTN2(1)` = 10, and the
+/// measured effect of {0, 10, 30, 60} is identical (sv1-spec §3).
+pub const PL_EPLT: u8 = 10;
+
+/// Temperature registers readable with `EC50`. **Temperature bank only**: the
+/// control registers have no non-destructive read, so they must never appear here.
+pub const TEMPERATURE_REGISTERS: [(&str, u8); 5] = [
+    ("memory", 0x66),
+    ("skin1", 0x60),
+    ("skin2", 0x61),
+    ("vr", 0x70),
+    ("charger1", 0xA1),
+];
+/// EC0-scope state variables (only trustworthy when written through the setters).
+pub const AML_STATE_VARIABLES: [&str; 4] = ["CEFM", "EPLE", "PEN1", "PEN2"];
+/// Root-scope flags; `REPL` reads them to pick its S0i1/S0i3 branch.
+pub const ROOT_FLAGS: [&str; 2] = ["PWRS", "S0IX"];
+
+/// A firmware power mode (`SEFM`/`SEPL` byte pair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerMode {
+    pub sefm: u8,
+    pub sepl: u8,
+}
+
+/// `perf`: limits unlocked, DPTF disabled.
+pub const MODE_PERF: PowerMode = PowerMode {
+    sefm: 0x00,
+    sepl: 0x00,
+};
+/// `eco`: DPTF power limits active.
+pub const MODE_ECO: PowerMode = PowerMode {
+    sefm: 0x01,
+    sepl: 0x01,
+};
+
+/// The system power profile -> firmware mode mapping (sv1-spec §6).
+#[must_use]
+pub fn mode_for(spp: Spp) -> PowerMode {
+    match spp {
+        Spp::Performance => MODE_PERF,
+        Spp::Balanced | Spp::PowerSaver => MODE_ECO,
+    }
+}
+
+/// Render an action to its exact `/proc/acpi/call` payload.
+///
+/// The shape is pinned to what the deployed Python executor emits
+/// (`" ".join([method, *args])`, two-digit hex), because the migration path is a
+/// drop-in replacement, not a new dialect.
+#[must_use]
+pub fn render(action: &AcpiAction) -> String {
+    match action {
+        AcpiAction::Ec88 { cmd, reg, lo, hi } => {
+            format!("{EC_PATH}.EC88 {cmd:#04X} {reg:#04X} {lo:#04X} {hi:#04X}")
+        }
+        AcpiAction::Sefm(mode) => format!("{EC_PATH}.SEFM {mode:#04X}"),
+        AcpiAction::Sepl(mode) => format!("{EC_PATH}.SEPL {mode:#04X}"),
+        AcpiAction::Fsl(step) => format!("{FSL_PATH} {step}"),
+        AcpiAction::Ec50(reg) => format!("{EC_PATH}.EC50 {reg:#04X}"),
+        AcpiAction::EcRead(name) => format!("{EC_PATH}.{name}"),
+        AcpiAction::RootRead(name) => format!("\\{name}"),
+    }
+}
+
+/// Select a fan curve (constraint 1: release `_FSL` first).
+#[must_use]
+pub fn fan_profile_actions(curve: Curve) -> Vec<AcpiAction> {
+    vec![
+        AcpiAction::Fsl(0),
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: FAN_PROFILE_REG,
+            lo: curve.byte(),
+            hi: 0,
+        },
+    ]
+}
+
+/// Change the firmware power mode, then re-assert the desired curve
+/// (constraint 2), then re-send custom limits if any are in force (constraint 3).
+///
+/// One sequence, in this order, because the mode change clobbers both the curve
+/// and the limits: doing it as separate calls would leave a window where the
+/// machine runs on firmware defaults.
+#[must_use]
+pub fn power_mode_actions(
+    mode: PowerMode,
+    desired_curve: Curve,
+    desired_limits: Option<PowerLimits>,
+) -> Vec<AcpiAction> {
+    let mut actions = vec![
+        AcpiAction::Fsl(0),
+        AcpiAction::Sefm(mode.sefm),
+        AcpiAction::Sepl(mode.sepl),
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: FAN_PROFILE_REG,
+            lo: desired_curve.byte(),
+            hi: 0,
+        },
+    ];
+    if let Some(limits) = desired_limits {
+        actions.extend(power_limit_actions(limits));
+    }
+    actions
+}
+
+/// Write guarded custom power limits: PL1 with `EPLT`, PL2 with `0` (sv1-spec §3).
+#[must_use]
+pub fn power_limit_actions(limits: PowerLimits) -> Vec<AcpiAction> {
+    vec![
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: PL1_REG,
+            lo: limits.pl1(),
+            hi: PL_EPLT,
+        },
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: PL2_REG,
+            lo: limits.pl2(),
+            hi: 0,
+        },
+    ]
+}
+
+/// Release the fan-speed override (`_FSL = 0`), handing the curve back to the EC.
+#[must_use]
+pub fn release_fan_speed_actions() -> Vec<AcpiAction> {
+    vec![AcpiAction::Fsl(0)]
+}
+
+/// Set a fan-speed override. Note this intentionally leaves `0x79` alone: a
+/// non-zero `_FSL` is what makes the EC ignore the curve, which is the point.
+#[must_use]
+pub fn fan_speed_actions(step: u8) -> Vec<AcpiAction> {
+    vec![AcpiAction::Fsl(step)]
+}
+
+/// Read-only telemetry: temperatures, then the EC0 AML state, then root flags.
+#[must_use]
+pub fn state_actions() -> Vec<AcpiAction> {
+    let mut actions: Vec<AcpiAction> = TEMPERATURE_REGISTERS
+        .iter()
+        .map(|(_, reg)| AcpiAction::Ec50(*reg))
+        .collect();
+    actions.extend(AML_STATE_VARIABLES.iter().map(|n| AcpiAction::EcRead(n)));
+    actions.extend(ROOT_FLAGS.iter().map(|n| AcpiAction::RootRead(n)));
+    actions
+}

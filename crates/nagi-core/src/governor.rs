@@ -5,7 +5,7 @@
 //! state makes them replayable and directly testable against the Python oracle
 //! (DESIGN.md §6 Phase 1).
 
-use crate::model::{BootTime, Curve, Observed, Transition, Verdict};
+use crate::model::{BootTime, Curve, Observed, PowerLimits, Transition, Verdict};
 use std::collections::BTreeSet;
 
 /// Governor tuning parameters (defaults match the deployed `nagi.py`).
@@ -29,6 +29,21 @@ pub struct Params {
     pub reassert_quiet: u64,
     /// Cold-boot compensation points, seconds after the EC lifecycle began.
     pub bootstrap_at: Vec<u64>,
+    /// How often to re-send custom power limits, in seconds (Stage A4).
+    ///
+    /// Custom PL needs its own heartbeat because its clobber sources are not all
+    /// visible to the curve logic: a power-mode switch (`REPL`) and a wake both
+    /// reset `0xCA`/`0xCB`, and after a *short* s2idle cycle neither the
+    /// resume-gap detector nor a claim comparison notices (measured: ROADMAP §7).
+    /// Re-sending is idempotent and costs two ACPI writes, so this can be much
+    /// tighter than the curve heartbeat. Only used when `pl_watts` is set.
+    pub pl_reassert: u64,
+    /// How often the closed loop may move the power limit, in seconds (Stage B).
+    ///
+    /// The plant's time constant is 2-8 s (measured, `ROADMAP §10`), so 20 s is
+    /// 3-10 tau: slow enough never to fight the plant, fast enough to track a load.
+    /// Only used when `pl_target_c` is set.
+    pub pl_step_interval: u64,
 }
 
 /// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
@@ -51,6 +66,8 @@ impl Default for Params {
             reassert_cool: 300,
             reassert_quiet: 1800,
             bootstrap_at: vec![45, 180],
+            pl_reassert: 60,
+            pl_step_interval: 20,
         }
     }
 }
@@ -98,6 +115,29 @@ impl Params {
                  fires every tick)"
                     .to_owned(),
             );
+        }
+        if self.pl_reassert == 0 {
+            errors.push(
+                "pl_reassert must be > 0 (else the power-limit heartbeat fires every tick)"
+                    .to_owned(),
+            );
+        } else if self.pl_reassert < self.interval {
+            errors.push(format!(
+                "pl_reassert ({}) must be >= interval ({}) (else the power-limit \
+                 heartbeat fires every tick)",
+                self.pl_reassert, self.interval
+            ));
+        }
+        if self.pl_step_interval == 0 {
+            errors.push(
+                "pl_step_interval must be > 0 (else the closed loop moves every tick)".to_owned(),
+            );
+        } else if self.pl_step_interval < self.interval {
+            errors.push(format!(
+                "pl_step_interval ({}) must be >= interval ({}) (else the closed loop \
+                 moves every tick)",
+                self.pl_step_interval, self.interval
+            ));
         }
         if self.high <= self.low {
             errors.push(format!("high ({}) must be > low ({})", self.high, self.low));
@@ -338,6 +378,104 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
     }
 }
 
+/// Closed-loop power-limit control parameters (ROADMAP Stage B).
+///
+/// The loop holds the package temperature at [`Self::target_c`] by moving the custom
+/// power limits, which makes the **target temperature the performance/quiet knob**: a
+/// cool target buys quiet and battery, a hot target buys performance. That is exactly
+/// the axis upstream cannot address (it has one fixed firmware limit and no read path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlControl {
+    /// Package temperature the loop holds, in whole °C.
+    pub target_c: i32,
+    /// No write while `|t - target| <= deadband_c` (anti-flap; the heartbeat re-sends).
+    pub deadband_c: i32,
+    /// Largest change per control interval, in whole watts (the "one register, one
+    /// step" discipline from `REVIEW §7` applied to a closed loop).
+    pub max_step_w: u8,
+    /// At or above this temperature, drop to the envelope floor immediately,
+    /// regardless of the dead-band. The system-level thermal sentinel owns the
+    /// curve; this is the power-cap reflex underneath it.
+    pub ceiling_c: i32,
+    /// The cap the loop **recovers to** when the machine is cool, and never exceeds.
+    ///
+    /// This is what keeps the loop a *restriction* rather than a performance seeker:
+    /// with a pure "hold the target" law, an idle machine (whose temperature never
+    /// reaches the target) would walk the cap up to the envelope maximum and sit
+    /// there, spending power and leaving a load spike unmitigated until the next tick.
+    pub baseline_w: u8,
+}
+
+impl PlControl {
+    /// Validate the control parameters, returning **all** problems (empty = OK).
+    ///
+    /// A closed loop whose target sits outside the reachable range would saturate
+    /// against a limit and silently do nothing useful, so that is a startup error
+    /// rather than a surprise.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.deadband_c < 0 {
+            errors.push("pl_deadband_c must be >= 0".to_owned());
+        }
+        if self.max_step_w == 0 {
+            errors.push("pl_max_step_w must be > 0 (else the loop can never move)".to_owned());
+        }
+        if self.max_step_w > PowerLimits::MAX_WATTS - PowerLimits::MIN_WATTS {
+            errors.push(format!(
+                "pl_max_step_w ({}) must be <= the envelope span ({} W)",
+                self.max_step_w,
+                PowerLimits::MAX_WATTS - PowerLimits::MIN_WATTS
+            ));
+        }
+        if self.ceiling_c <= self.target_c {
+            errors.push(format!(
+                "pl_ceiling_c ({}) must be > pl_target_c ({}) (else the reflex fires \
+                 on every tick)",
+                self.ceiling_c, self.target_c
+            ));
+        }
+        if !(PowerLimits::MIN_WATTS..=PowerLimits::MAX_WATTS).contains(&self.baseline_w) {
+            errors.push(format!(
+                "pl_baseline_w ({}) must be inside the envelope [{}, {}] W",
+                self.baseline_w,
+                PowerLimits::MIN_WATTS,
+                PowerLimits::MAX_WATTS
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// One step of the closed loop: what should the custom power limit become?
+///
+/// Pure, so the loop is replayable and testable offline like the rest of the policy
+/// (DESIGN.md §4.2). The plant is close to 1.3 degrees per watt in the useful range
+/// (measured, `ROADMAP §10`), so a gain of one watt per degree — capped per step and
+/// muted by a dead-band — is enough. There is deliberately **no integral term**: the
+/// actuator is absolute (we set PL, we do not accumulate onto it), so the current value
+/// already carries the accumulated history.
+#[must_use]
+pub fn pl_step(current: PowerLimits, t_pkg: i32, cfg: &PlControl) -> PowerLimits {
+    // Hard reflex first: above the ceiling the dead-band does not apply.
+    if t_pkg >= cfg.ceiling_c {
+        return PowerLimits::clamped(PowerLimits::MIN_WATTS);
+    }
+    let error = t_pkg - cfg.target_c; // > 0 means too hot
+    if error.abs() <= cfg.deadband_c {
+        return current; // hold; the PL heartbeat keeps re-sending it
+    }
+    let step = error.clamp(-i32::from(cfg.max_step_w), i32::from(cfg.max_step_w));
+    let next = i32::from(current.pl1()) - step;
+    // Recovery is capped at the baseline (see `PlControl::baseline_w`); this also
+    // snaps the cap back down if the operator lowers the baseline while running.
+    let next = next.min(i32::from(cfg.baseline_w));
+    PowerLimits::clamped(next.clamp(0, i32::from(u8::MAX)) as u8)
+}
+
 #[cfg(test)]
 mod validate_tests {
     use super::*;
@@ -443,5 +581,213 @@ mod validate_tests {
 
         let mut ledger = Ledger::new(BootTime(0), Curve::Cool);
         let _ = step(&mut ledger, Some(60), BootTime(1), &p); // must not panic
+    }
+}
+
+#[cfg(test)]
+mod pl_tests {
+    use super::*;
+
+    fn cfg() -> PlControl {
+        // deadband < max_step, so the proportional behaviour is actually reachable:
+        // with deadband >= max_step the controller degenerates to bang-bang (it can
+        // only ever move exactly max_step) and "one watt per degree" would be
+        // unobservable. Kept as a note because that degeneracy is easy to ship by
+        // accident.
+        PlControl {
+            target_c: 45,
+            deadband_c: 1,
+            max_step_w: 3,
+            ceiling_c: 85,
+            baseline_w: 10,
+        }
+    }
+
+    #[test]
+    fn holds_inside_the_deadband() {
+        for t in [44, 45, 46] {
+            let cur = PowerLimits::clamped(9);
+            assert_eq!(pl_step(cur, t, &cfg()), cur, "must hold at {t}C");
+        }
+    }
+
+    #[test]
+    fn lowers_proportionally_then_caps_at_max_step() {
+        let c = cfg();
+        assert_eq!(pl_step(PowerLimits::clamped(10), 47, &c).pl1(), 8); // err +2
+        assert_eq!(pl_step(PowerLimits::clamped(10), 48, &c).pl1(), 7); // err +3
+        assert_eq!(pl_step(PowerLimits::clamped(10), 60, &c).pl1(), 7); // err +15, capped
+    }
+
+    /// The loop is a *restriction*: it recovers toward the operator's baseline and
+    /// never above it. Without this, an idle machine (whose temperature never reaches
+    /// the target) would walk the cap to the envelope maximum and sit there.
+    #[test]
+    fn recovery_never_exceeds_the_baseline() {
+        let c = cfg();
+        // Cold and below the baseline: recover by the error, up to the baseline.
+        assert_eq!(pl_step(PowerLimits::clamped(5), 43, &c).pl1(), 7);
+        assert_eq!(pl_step(PowerLimits::clamped(5), 30, &c).pl1(), 8);
+        assert_eq!(pl_step(PowerLimits::clamped(9), 30, &c).pl1(), 10);
+        // Idle and already at the baseline: nothing to do (this is the failure mode
+        // a pure "hold the target" law would have).
+        assert_eq!(pl_step(PowerLimits::clamped(10), 20, &c).pl1(), 10);
+        // Above the baseline while cool: snap back down to it.
+        assert_eq!(pl_step(PowerLimits::clamped(20), 20, &c).pl1(), 10);
+    }
+
+    #[test]
+    fn never_leaves_the_envelope() {
+        let c = cfg();
+        // Warm and already at the floor: cannot go lower.
+        assert_eq!(pl_step(PowerLimits::clamped(3), 60, &c).pl1(), 3);
+        // Cold and at the top: it snaps to the baseline, never above it.
+        assert_eq!(pl_step(PowerLimits::clamped(20), 0, &c).pl1(), c.baseline_w);
+    }
+
+    #[test]
+    fn ceiling_reflex_ignores_the_deadband() {
+        let c = cfg();
+        // 85 C is inside the deadband relative to nothing -- the reflex must fire
+        // even though the error would otherwise be "hold".
+        let held = pl_step(PowerLimits::clamped(12), 45, &c);
+        assert_eq!(held.pl1(), 12, "sanity: this temperature holds");
+        assert_eq!(pl_step(PowerLimits::clamped(12), c.ceiling_c, &c).pl1(), 3);
+        assert_eq!(pl_step(PowerLimits::clamped(12), 99, &c).pl1(), 3);
+    }
+
+    #[test]
+    fn rejects_unusable_control_parameters() {
+        assert!(cfg().validate().is_ok());
+        for bad in [
+            PlControl {
+                max_step_w: 0,
+                ..cfg()
+            },
+            PlControl {
+                max_step_w: 200,
+                ..cfg()
+            },
+            PlControl {
+                deadband_c: -1,
+                ..cfg()
+            },
+            PlControl {
+                ceiling_c: 45,
+                ..cfg()
+            },
+            PlControl {
+                ceiling_c: 40,
+                ..cfg()
+            },
+            PlControl {
+                baseline_w: 0,
+                ..cfg()
+            },
+            PlControl {
+                baseline_w: 255,
+                ..cfg()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    /// The offline stand-in for a machine soak, and a **falsifiable prediction**:
+    /// the plant is the fit measured in `ROADMAP §10` (`t_ss = 34.2 + 1.29 * PL`,
+    /// full 8-thread load, curve pinned to cool), driven by the real `pl_step`.
+    ///
+    /// The guarantee of a dead-band controller is a **temperature band**, not a unique
+    /// wattage: every PL whose steady temperature lands inside `45 +/- 1` is a fixed
+    /// point, so which one you stop at depends on the approach direction. The fit puts
+    /// that band at PL 8..9 W (44.5 .. 45.8 C).
+    #[test]
+    fn closed_loop_holds_the_target_band_from_either_direction() {
+        let c = cfg();
+        let plant = |pl: u8| 34.2 + 1.29 * f64::from(pl);
+        for (start_w, tau_s) in [
+            (10_u8, 15.0_f64),
+            (10, 60.0),
+            (3, 15.0),
+            (3, 60.0),
+            (20, 30.0),
+        ] {
+            let interval_s = 20.0_f64;
+            let mut pl = PowerLimits::clamped(start_w);
+            let mut t = plant(start_w);
+            let mut history = Vec::new();
+            for _ in 0..60 {
+                t += (plant(pl.pl1()) - t) * (interval_s / tau_s).min(1.0);
+                pl = pl_step(pl, t.round() as i32, &c);
+                history.push((pl.pl1(), t));
+            }
+            let tail = &history[history.len() - 10..];
+            let temps: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
+            let max = temps.iter().cloned().fold(f64::MIN, f64::max);
+            let min = temps.iter().cloned().fold(f64::MAX, f64::min);
+            assert!(
+                (min - 45.0).abs() <= 2.0 && (max - 45.0).abs() <= 2.0,
+                "start={start_w} tau={tau_s}: settled at {min:.1}..{max:.1} C, wanted 45 +/- 2"
+            );
+            assert!(
+                (8..=9).contains(&pl.pl1()),
+                "start={start_w} tau={tau_s}: settled at {} W, predicted 8..9 W",
+                pl.pl1()
+            );
+            assert!(
+                max - min <= 2.5,
+                "start={start_w} tau={tau_s}: hunting, tail spread {:.1} C",
+                max - min
+            );
+        }
+    }
+
+    /// Regression guard for the limit cycle found on the machine (2026-10-06): the
+    /// **average** gain (1.29 C/W over 3..20 W) is not the **local** gain, which reaches
+    /// ~2.0 C/W around the operating point. A step of `max_step_w` therefore moves the
+    /// plant by up to `max_step_w * local_gain`; if that overshoots past the far edge of
+    /// the dead-band, the loop marches: 10 W -> 47 C -> 8 W -> 43 C -> 10 W -> ...
+    ///
+    /// `max_step_w = 1` with `deadband_c = 1` does not cycle, because a move happens only
+    /// when `|error| > deadband` (i.e. `>= 2 C` here) and one watt then moves the plant by
+    /// ~2 C, landing the error back inside the band. A dead-band wide enough to cover the
+    /// whole step (2 C) would also be legal, but it lets the loop sit at the *edge* of the
+    /// band -- at this plant that means parking at the upstream equivalent (10 W / 47 C)
+    /// instead of at the target.
+    #[test]
+    fn shipped_defaults_do_not_limit_cycle_at_the_local_gain() {
+        let c = PlControl {
+            target_c: 45,
+            deadband_c: 1,
+            max_step_w: 1,
+            ceiling_c: 85,
+            baseline_w: 10,
+        };
+        // The steeper, local gain: 2.0 C/W.
+        let plant = |pl: u8| 33.0 + 2.0 * f64::from(pl);
+        let interval_s = 20.0_f64;
+        let tau_s = 5.0_f64;
+        let mut pl = PowerLimits::clamped(10);
+        let mut t = plant(10);
+        let mut moves = Vec::new();
+        for i in 0..60 {
+            t += (plant(pl.pl1()) - t) * (interval_s / tau_s).min(1.0);
+            let next = pl_step(pl, t.round() as i32, &c);
+            if next != pl {
+                moves.push((i, pl.pl1(), next.pl1(), t.round() as i32));
+            }
+            pl = next;
+        }
+        let late: Vec<_> = moves.iter().filter(|(i, ..)| *i >= 30).collect();
+        assert!(
+            late.is_empty(),
+            "limit cycle: moves after convergence: {late:?}"
+        );
+        assert!(
+            (43..=47).contains(&(t.round() as i32)),
+            "ended at {t:.1} C, outside 45 +/- 2"
+        );
+        // And it must not have parked at the baseline while still above the target.
+        assert!(pl.pl1() < 10, "parked at the baseline at {t:.1} C");
     }
 }

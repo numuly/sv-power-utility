@@ -10,7 +10,7 @@
 //! [`nagi_core::Observed`] values and never panic on protocol drift.
 
 use nagi_core::{Curve, NonZeroU16, Observed};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A command the governor/CLI can send on the legacy socket.
@@ -21,8 +21,27 @@ use serde_json::Value;
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum ClientCommand {
     Status,
-    FanSpeed { value: u8 },
-    FanProfile { name: Curve },
+    /// Read-only EC telemetry (ROADMAP Stage A3).
+    ///
+    /// Requires the local `panafanpwrd-state-patch`; an unpatched executor
+    /// answers `ok:false` ("expected {command: str}"), which callers must read
+    /// as "telemetry unavailable" rather than as a failure.
+    State,
+    /// Guarded custom power limits (ROADMAP Stage A4).
+    ///
+    /// Constructed from a validated [`nagi_core::PowerLimits`]; the executor
+    /// re-validates independently against its own envelope and **refuses**
+    /// rather than clamps. Requires `panafanpwrd-pl-patch`.
+    SetPowerLimits {
+        pl1: u8,
+        pl2: u8,
+    },
+    FanSpeed {
+        value: u8,
+    },
+    FanProfile {
+        name: Curve,
+    },
     PowerModes,
     FanProfiles,
     Reset,
@@ -133,4 +152,36 @@ pub fn check_fan_profile_covers_profiles(value: &Value) -> (bool, Vec<String>) {
 pub fn status_fingerprint(value: &Value) -> String {
     let pc = value.get("profile_config").cloned().unwrap_or(Value::Null);
     serde_json::to_string(&pc).unwrap_or_else(|_| "null".into())
+}
+
+/// Decoded `state` response: read-only EC telemetry.
+///
+/// `temperatures_c` comes from the EC temperature bank (`EC50`); `aml` is the
+/// executor's own view of the `CEFM/EPLE/PEN1/PEN2` namespace variables, and
+/// `platform` holds the root-scope `PWRS`/`S0IX` flags.
+///
+/// Note on trust: these AML values only reflect what went through the AML
+/// setters (`SEFM`/`SEPL`/`SEFD`). A curve written straight to `0x79` via
+/// `EC88` is invisible here (DESIGN.md §4.3/B1). A `null` temperature means the
+/// register reported invalid (`0xFFFF`/out of range) — never a guess.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EcState {
+    #[serde(default)]
+    pub temperatures_c: std::collections::BTreeMap<String, Option<f64>>,
+    #[serde(default)]
+    pub aml: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub platform: std::collections::BTreeMap<String, String>,
+}
+
+/// Parse a `state` response's `value` object.
+///
+/// Returns `None` for a non-object or a type-drifted payload, so a protocol
+/// change surfaces as "telemetry unavailable" and never as a panic.
+#[must_use]
+pub fn parse_state(value: &Value) -> Option<EcState> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
 }

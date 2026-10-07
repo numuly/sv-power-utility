@@ -14,11 +14,13 @@
 
 pub mod legacy;
 #[cfg(feature = "m4")]
+pub mod observe;
+#[cfg(feature = "m4")]
 pub mod typed;
 
 pub use legacy::{
-    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
-    ClientCommand, LegacyResponse,
+    check_fan_profile_covers_profiles, check_protocol, parse_observed, parse_state,
+    status_fingerprint, ClientCommand, EcState, LegacyResponse,
 };
 #[cfg(feature = "m4")]
-pub use typed::{FanSpeed, Push, Request};
+pub use typed::{FanSpeed, Push, Reply, Request};

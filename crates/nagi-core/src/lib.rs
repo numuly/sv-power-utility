@@ -16,13 +16,16 @@
 #![deny(missing_debug_implementations)]
 
 pub mod governor;
+pub mod ini;
 pub mod model;
 
 pub use core::num::NonZeroU16;
 pub use governor::{
-    due_bootstrap, plan_action, reassert_period, step, Bootstrap, BootstrapDisposition, Governor,
-    Ledger, Params,
+    due_bootstrap, pl_step, plan_action, reassert_period, step, Bootstrap, BootstrapDisposition,
+    Governor, Ledger, Params, PlControl,
 };
+pub use ini::Ini;
 pub use model::{
-    Belief, BootTime, Curve, Event, Fact, Observed, Spp, Transition, Verdict, WriteCause, WriteOnly,
+    Belief, BootTime, Curve, Event, Fact, Observed, PowerLimitError, PowerLimitField, PowerLimits,
+    Spp, Transition, Verdict, WriteCause, WriteOnly,
 };

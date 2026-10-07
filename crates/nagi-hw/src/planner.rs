@@ -1,0 +1,165 @@
+//! `Request -> Plan`, pure: no I/O, so the whole decision layer is testable
+//! offline (the same discipline as `nagi-core`, DESIGN.md §4.2).
+
+use crate::acpi::AcpiAction;
+use crate::platform;
+use nagi_core::{Curve, PowerLimits, Spp};
+use nagi_ipc::{Reply, Request};
+
+/// What the executor should answer once the actions have run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplyPlan {
+    /// The planner already knows the answer (acks, refusals, tables).
+    Fixed(Reply),
+    /// The answer is assembled from the read actions' results.
+    Read(ReadKind),
+}
+
+/// Which read the planned actions represent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadKind {
+    /// `EC50` temperatures + AML state + root flags.
+    State,
+    /// The executor's own status (mode, fan claim) — no EC access needed.
+    Status,
+}
+
+/// A decided plan: the ordered actions, plus how to answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub actions: Vec<AcpiAction>,
+    pub reply: ReplyPlan,
+}
+
+/// What the planner needs to know to decide.
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    /// The curve to keep pinned. A mode change re-derives `0x79`, so the desired
+    /// curve is re-asserted inside the same sequence.
+    pub desired_curve: Curve,
+    /// The system power profile currently in force, used by `Reset`/`Resume`.
+    pub spp: Spp,
+    /// Custom limits to keep in force, if any. `None` leaves `0xCA/0xCB` to the
+    /// firmware (which is what upstream does).
+    pub desired_limits: Option<PowerLimits>,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            desired_curve: Curve::Cool,
+            spp: Spp::Balanced,
+            desired_limits: None,
+        }
+    }
+}
+
+fn ack(actions: Vec<AcpiAction>) -> Plan {
+    Plan {
+        actions,
+        reply: ReplyPlan::Fixed(Reply::Ack),
+    }
+}
+
+/// The curve's name in the wire vocabulary (`legacy::parse_observed` parses `auto:quiet`
+/// and `auto:cool`).
+#[must_use]
+pub fn curve_name(curve: Curve) -> &'static str {
+    match curve {
+        Curve::Quiet => "quiet",
+        Curve::Cool => "cool",
+    }
+}
+
+/// The claim a curve write produces: `auto:<curve>`.
+///
+/// Erratum B1/B3: only `auto:<curve>` is a curve claim; bare `auto` is `Unknown`.
+#[must_use]
+fn curve_claim(curve: Curve) -> String {
+    format!("auto:{}", curve_name(curve))
+}
+
+/// The executor's **claim** about the EC fan state once `request` has run, in the exact
+/// vocabulary the governor parses (`legacy::parse_observed`): `auto:<curve>`,
+/// `override:<n>`, or bare `auto`. `None` means the request does not change the claim.
+///
+/// A pure function beside `plan` rather than a field on `Plan`, so the existing plan
+/// literals stay untouched -- but decided from the same inputs for the same reason: a
+/// claim that disagreed with the actions would be **telemetry that lies**, and the
+/// governor drives the fan on it (`ROADMAP §16`).
+#[must_use]
+pub fn claim_for(request: &Request, ctx: &Context) -> Option<String> {
+    match request {
+        Request::SetFanProfile { name } => Some(curve_claim(*name)),
+        // Released to the firmware: bare `auto` is the honest claim (`Unknown` to the
+        // governor, which then reconciles), not a leftover curve we no longer hold.
+        Request::ReleaseFanSpeed => Some("auto".to_owned()),
+        Request::SetFanSpeed { value } => Some(format!("override:{}", value.get())),
+        // A mode change re-derives `0x79`, and the sequence re-asserts the desired curve
+        // in the same breath -- so the claim follows the curve that was actually written.
+        Request::ApplySystemPowerProfile { .. } | Request::Reset | Request::Resume => {
+            Some(curve_claim(ctx.desired_curve))
+        }
+        _ => None,
+    }
+}
+
+fn table(entries: &[(&str, &str)]) -> Plan {
+    Plan {
+        actions: Vec::new(),
+        reply: ReplyPlan::Fixed(Reply::Table {
+            entries: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }),
+    }
+}
+
+/// Decide what a request means. Pure.
+#[must_use]
+pub fn plan(request: &Request, ctx: &Context) -> Plan {
+    match request {
+        Request::Status => Plan {
+            actions: Vec::new(),
+            reply: ReplyPlan::Read(ReadKind::Status),
+        },
+        Request::State => Plan {
+            actions: platform::state_actions(),
+            reply: ReplyPlan::Read(ReadKind::State),
+        },
+        Request::SetFanProfile { name } => ack(platform::fan_profile_actions(*name)),
+        Request::ReleaseFanSpeed => ack(platform::release_fan_speed_actions()),
+        Request::SetFanSpeed { value } => ack(platform::fan_speed_actions(value.get())),
+        Request::SetPowerLimits { pl1, pl2 } => match PowerLimits::new(*pl1, *pl2) {
+            Ok(limits) => ack(platform::power_limit_actions(limits)),
+            // Refuse with a reason, and with NO actions: the privileged side must
+            // not "helpfully" clamp (sv1-spec §3; the deployed Python says the same
+            // sentence, and `PowerLimits`' Display is deliberately worded to match).
+            Err(err) => Plan {
+                actions: Vec::new(),
+                reply: ReplyPlan::Fixed(Reply::Refused {
+                    note: format!("{err}; refused"),
+                }),
+            },
+        },
+        Request::PowerModes => table(&[
+            ("perf", "power limits unlocked, DPTF disabled"),
+            ("eco", "DPTF power limits active"),
+        ]),
+        Request::FanProfiles => table(&[
+            ("quiet", "firmware eco-path curve"),
+            ("cool", "firmware perf-path curve"),
+        ]),
+        Request::ApplySystemPowerProfile { spp } => ack(platform::power_mode_actions(
+            platform::mode_for(*spp),
+            ctx.desired_curve,
+            ctx.desired_limits,
+        )),
+        Request::Reset | Request::Resume => ack(platform::power_mode_actions(
+            platform::mode_for(ctx.spp),
+            ctx.desired_curve,
+            ctx.desired_limits,
+        )),
+    }
+}

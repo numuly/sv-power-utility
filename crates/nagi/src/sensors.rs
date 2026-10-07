@@ -59,9 +59,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// A fake sysfs tree that removes itself on drop.
+    ///
+    /// This helper used to return a bare `PathBuf` and never clean up, so every test
+    /// run left three directories behind in `/tmp` (about sixty had accumulated by
+    /// 2026-10-06). A guard is the smallest fix that cannot be forgotten at a call site.
+    struct TempTree(std::path::PathBuf);
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempTree {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
     /// Build a fake `<root>/class/{hwmon,thermal}` tree. `None` writes a
     /// non-matching sensor so it is ignored.
-    fn fake_sys(coretemp_milli: Option<i64>, tcpu_milli: Option<i64>) -> std::path::PathBuf {
+    fn fake_sys(coretemp_milli: Option<i64>, tcpu_milli: Option<i64>) -> TempTree {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("nagi-sys-{}-{n}", std::process::id()));
@@ -86,7 +106,7 @@ mod tests {
             }
             None => std::fs::write(tz.join("type"), "acpitz").unwrap(),
         }
-        root
+        TempTree(root)
     }
 
     #[test]

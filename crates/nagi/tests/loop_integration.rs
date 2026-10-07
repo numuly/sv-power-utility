@@ -8,8 +8,9 @@ use nagi::clock::Clock;
 use nagi::config::GovernorConfig;
 use nagi::daemon::{run, TempSource};
 use nagi::journal::Journal;
-use nagi_core::{BootTime, Curve, Params};
-use serde_json::{json, Value};
+use nagi_core::{BootTime, Curve, Params, PlControl, PowerLimits};
+use nagi_ipc::observe::StatusView;
+use nagi_ipc::typed::ProfileFanConfig;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,15 +66,33 @@ struct State {
     // fake executor
     fan: String,
     spp: String,
-    profile_config: Value,
+    profile_config: BTreeMap<String, ProfileFanConfig>,
     ec: Option<Curve>,
     applies: Vec<Curve>,
+    /// PL pairs the fake executor was asked to write (Stage A4).
+    pl_writes: Vec<(u8, u8)>,
+    /// Boot time of each PL attempt, for staleness assertions.
+    pl_at: Vec<u64>,
+    /// Set when the Resume event fires, so a test can assert the wake was followed
+    /// by a PL re-send.
+    resumed_at: Option<u64>,
+    /// When false, `set_power_limits` refuses (models an unpatched executor).
+    pl_ok: bool,
     /// When true, the temperature sensor is absent (read returns None).
     sensor_off: bool,
+    /// Optional fake plant: `(ambient_c, gain_c_per_w)`. When set, the reported
+    /// temperature is `ambient + gain * pl_last` instead of the scripted `temps`,
+    /// so a closed-loop test can react to its own actuator.
+    plant: Option<(f64, f64)>,
+    /// The last PL the fake executor was asked to write (the plant's input).
+    pl_last: u8,
 }
 
 impl State {
     fn current_temp(&self) -> i32 {
+        if let Some((ambient, gain)) = self.plant {
+            return (ambient + gain * f64::from(self.pl_last)) as i32;
+        }
         let idx = (self.tick as usize).min(self.temps.len().saturating_sub(1));
         self.temps[idx]
     }
@@ -87,7 +106,10 @@ fn apply_event(state: &mut State, kind: EventKind) {
         }
         EventKind::Manual => state.fan = "override:60".to_owned(),
         EventKind::ManualClear => state.fan = "auto:quiet".to_owned(),
-        EventKind::Resume => state.clock_t += 120,
+        EventKind::Resume => {
+            state.clock_t += 120;
+            state.resumed_at = Some(state.clock_t);
+        }
         // REFM(eco) wrote quiet to the EC; the daemon's state stays stale.
         EventKind::EcoFailure => state.ec = Some(Curve::Quiet),
         EventKind::SensorOff => state.sensor_off = true,
@@ -135,13 +157,12 @@ impl TempSource for FakeTemps {
 struct FakeHw(Arc<Mutex<State>>);
 
 impl HwClient for FakeHw {
-    fn status(&self) -> Option<Value> {
+    fn status(&self) -> Option<StatusView> {
         let state = self.0.lock().unwrap();
-        Some(json!({
-            "fan": state.fan,
-            "system_power_profile": state.spp,
-            "profile_config": state.profile_config,
-        }))
+        Some(StatusView::new(
+            state.fan.clone(),
+            state.profile_config.clone(),
+        ))
     }
 
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
@@ -154,14 +175,39 @@ impl HwClient for FakeHw {
             warnings: Vec::new(),
         }
     }
+
+    fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome {
+        let mut state = self.0.lock().unwrap();
+        let at = state.clock_t;
+        state.pl_writes.push((limits.pl1(), limits.pl2()));
+        state.pl_at.push(at);
+        state.pl_last = limits.pl1();
+        if state.pl_ok {
+            ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            ApplyOutcome {
+                ok: false,
+                warnings: vec![format!("set-power-limits {limits} refused (fake)")],
+            }
+        }
+    }
 }
 
-fn all_covered() -> Value {
-    json!({
-        "performance": {"fan_profile": "cool"},
-        "balanced": {"fan_profile": "cool"},
-        "power-saver": {"fan_profile": "cool"},
-    })
+fn all_covered() -> BTreeMap<String, ProfileFanConfig> {
+    ["performance", "balanced", "power-saver"]
+        .into_iter()
+        .map(|spp| {
+            (
+                spp.to_owned(),
+                ProfileFanConfig {
+                    fan_profile: Some("cool".to_owned()),
+                },
+            )
+        })
+        .collect()
 }
 
 struct Setup {
@@ -190,7 +236,13 @@ fn setup(
         profile_config: all_covered(),
         ec: Some(Curve::Cool),
         applies: Vec::new(),
+        pl_writes: Vec::new(),
+        pl_at: Vec::new(),
+        resumed_at: None,
+        pl_ok: true,
         sensor_off: false,
+        plant: None,
+        pl_last: 0,
     }));
     let mut params = Params {
         interval,
@@ -230,6 +282,131 @@ fn drive(setup: Setup) -> (Arc<Mutex<State>>, String) {
 
 fn applies(state: &Arc<Mutex<State>>) -> Vec<Curve> {
     state.lock().unwrap().applies.clone()
+}
+
+fn pl_writes(state: &Arc<Mutex<State>>) -> Vec<(u8, u8)> {
+    state.lock().unwrap().pl_writes.clone()
+}
+
+/// Gaps between consecutive PL attempts, in seconds.
+fn pl_gaps(state: &Arc<Mutex<State>>) -> Vec<u64> {
+    let s = state.lock().unwrap();
+    s.pl_at.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+fn pl_at(state: &Arc<Mutex<State>>) -> Vec<u64> {
+    state.lock().unwrap().pl_at.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Stage A4: custom power limits ride the curve's write events
+// ---------------------------------------------------------------------------
+
+/// Off by default: the governor must not touch `0xCA`/`0xCB` unless asked.
+#[test]
+fn pl_is_off_unless_configured() {
+    let (state, _log) = drive(setup(vec![35], BTreeMap::new(), 40, None, None));
+    assert!(
+        pl_writes(&state).is_empty(),
+        "PL must be untouched by default"
+    );
+    assert!(!applies(&state).is_empty(), "the curve is still written");
+}
+
+/// ROADMAP §7 measured that the firmware clobbers a custom PL on wake, so it has
+/// to be re-sent. The governor pairs every curve write with a PL write, and adds
+/// a PL heartbeat for the clobbers the curve logic cannot see.
+#[test]
+fn pl_is_resent_with_every_curve_write_including_resume() {
+    let mut events = BTreeMap::new();
+    events.insert(80, EventKind::Resume);
+    let mut setup = setup(vec![35], events, 90, None, None);
+    setup.config.pl_watts = Some(6);
+    let (state, log) = drive(setup);
+
+    assert!(log.contains("resume: forcing"), "{log}");
+    let applied = applies(&state);
+    let written = pl_writes(&state);
+    assert!(!applied.is_empty());
+    // At least one PL write per curve write (the heartbeat may add more), and
+    // never the other way round.
+    assert!(written.len() >= applied.len(), "{written:?} vs {applied:?}");
+    assert!(written.iter().all(|w| *w == (6, 6)), "{written:?}");
+    // The point of A4: the wake must be followed by a PL re-send. Bounded
+    // staleness is NOT asserted here -- a suspend necessarily creates a large
+    // BOOTTIME gap (that is the clock the heartbeat is measured on); the
+    // no-suspend test asserts the bound instead.
+    let resumed = state
+        .lock()
+        .unwrap()
+        .resumed_at
+        .expect("resume event fired");
+    let times = pl_at(&state);
+    assert!(
+        times.iter().any(|t| *t >= resumed),
+        "PL must be re-sent after the wake: {times:?} vs resumed_at={resumed}"
+    );
+}
+
+/// The PL heartbeat is what closes the short-sleep hole: a brief s2idle cycle
+/// clobbers PL without tripping the 30 s resume-gap detector, and a profile
+/// switch that leaves the claim equal to `desired` produces no curve write either.
+#[test]
+fn pl_heartbeat_bounds_staleness_without_any_curve_write() {
+    // Warm, so `desired` stays Cool; a huge curve heartbeat keeps the curve quiet.
+    let mut setup = setup(vec![52], BTreeMap::new(), 90, Some(100_000), None);
+    setup.config.pl_watts = Some(6);
+    setup.config.params.pl_reassert = 60;
+    let (state, log) = drive(setup);
+
+    let applied = applies(&state);
+    let written = pl_writes(&state);
+    assert!(
+        written.len() > applied.len(),
+        "the heartbeat must do the work: {written:?} vs {applied:?}"
+    );
+    let gaps = pl_gaps(&state);
+    assert!(!gaps.is_empty(), "{written:?}");
+    assert!(
+        gaps.iter().all(|g| *g <= 60),
+        "PL staleness must stay within pl_reassert: {gaps:?}"
+    );
+    assert!(log.contains("(heartbeat)"), "{log}");
+}
+
+/// A refused PL write must be reported without failing the round: the curve is
+/// the safety-relevant write, and PL's worst case is the firmware's own limit.
+#[test]
+fn pl_refusal_warns_but_does_not_break_the_curve_write() {
+    let mut setup = setup(vec![35], BTreeMap::new(), 40, None, None);
+    setup.config.pl_watts = Some(6);
+    setup.state.lock().unwrap().pl_ok = false;
+    let (state, log) = drive(setup);
+
+    assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");
+    // The curve write is what matters; the refused PL is retried at the PL
+    // heartbeat, never in a tight loop.
+    assert!(
+        pl_writes(&state).len() >= applies(&state).len(),
+        "every curve write still attempts PL: {log}"
+    );
+    assert!(log.contains("warn:") && log.contains("refused"), "{log}");
+    assert!(!log.contains("FATAL"), "{log}");
+}
+
+/// Shadow mode must announce the PL it *would* set and touch nothing.
+#[test]
+fn shadow_mode_does_not_write_pl() {
+    let mut setup = setup(vec![35], BTreeMap::new(), 40, None, None);
+    setup.config.dry_run = true;
+    setup.config.pl_watts = Some(6);
+    let (state, log) = drive(setup);
+
+    assert!(pl_writes(&state).is_empty(), "dry-run must not write PL");
+    assert!(
+        log.contains("pl=6/6W") && log.contains("[dry-run]"),
+        "{log}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -351,4 +528,72 @@ fn s6_missing_sensor_skips_then_recovers() {
     // it returns, the (still-pending) point fires exactly once.
     assert_eq!(applies(&state), vec![Curve::Cool], "{log}");
     assert!(!log.contains("FATAL"), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// Stage B: the closed loop, against a fake plant
+// ---------------------------------------------------------------------------
+
+fn loop_cfg(target_c: i32) -> PlControl {
+    PlControl {
+        target_c,
+        deadband_c: 1,
+        max_step_w: 2,
+        ceiling_c: 85,
+        baseline_w: 10,
+    }
+}
+
+/// The loop must walk the cap down from the baseline and stop inside the target
+/// band. The fake plant is the fit measured in `ROADMAP §10`.
+#[test]
+fn closed_loop_moves_pl_toward_the_target_and_holds() {
+    let mut setup = setup(vec![0], BTreeMap::new(), 120, Some(100_000), None);
+    setup.state.lock().unwrap().plant = Some((34.2, 1.29));
+    setup.config.pl_control = Some(loop_cfg(45));
+    setup.config.params.pl_step_interval = 20;
+    let (state, log) = drive(setup);
+
+    assert!(log.contains("pl loop:"), "{log}");
+    let writes = pl_writes(&state);
+    let last = writes.last().expect("at least one PL write").0;
+    assert!(
+        (8..=9).contains(&last),
+        "settled at {last} W, the fit predicts 8..9 W for 45 +/- 1 C: {writes:?}"
+    );
+    // It must not have wandered below the band either.
+    assert!(
+        writes.iter().all(|w| w.0 >= 8),
+        "the loop overshot the band: {writes:?}"
+    );
+}
+
+/// The failure mode a naive "hold the target" law would have: an idle machine whose
+/// temperature never reaches the target would walk the cap to the envelope maximum.
+#[test]
+fn closed_loop_never_raises_the_cap_above_the_baseline() {
+    let mut setup = setup(vec![30], BTreeMap::new(), 120, Some(100_000), None);
+    setup.config.pl_control = Some(loop_cfg(45));
+    setup.config.params.pl_step_interval = 20;
+    let (state, log) = drive(setup);
+
+    let writes = pl_writes(&state);
+    assert!(!writes.is_empty(), "the baseline must still be sent");
+    assert!(
+        writes.iter().all(|w| w.0 <= 10),
+        "never above the baseline: {writes:?}"
+    );
+    assert!(!log.contains("pl loop:"), "nothing to do when idle: {log}");
+}
+
+/// The ceiling reflex must fire regardless of the dead-band.
+#[test]
+fn closed_loop_ceiling_reflex_drops_to_the_floor() {
+    let mut setup = setup(vec![90], BTreeMap::new(), 40, Some(100_000), None);
+    setup.config.pl_control = Some(loop_cfg(45));
+    setup.config.params.pl_step_interval = 20;
+    let (state, log) = drive(setup);
+
+    assert!(log.contains("pl loop:"), "{log}");
+    assert_eq!(pl_writes(&state).last().unwrap().0, 3, "{log}");
 }

@@ -1,0 +1,372 @@
+//! `nagi-hw`'s configuration surface.
+//!
+//! Deliberately small — exactly the knobs the executor has today — and parsed with
+//! `nagi_core::Ini`, the same dialect the governor and the upstream daemon read, so the
+//! three config surfaces cannot drift into three dialects.
+//!
+//! **Unknown keys are reported, not ignored.** `nagi-hw` is meant to be able to read the
+//! deployed `/etc/panafanpwrd.conf` as a drop-in, and that file carries options this
+//! slice does not implement yet (`platform_id_override`, `experimental`, `report_*`, the
+//! `[platform.*]` sections …). Refusing them would make drop-in impossible; silently
+//! dropping them would let an operator believe they are in effect. Naming them in
+//! `warnings` is the honest middle, and the caller decides whether to care.
+
+use crate::executor::Mode;
+use nagi_core::Ini;
+use nagi_ipc::typed::ProfileFanConfig;
+use std::path::{Path, PathBuf};
+
+/// Where the executor looks for its configuration by default.
+pub const DEFAULT_PATH: &str = "/etc/nagi-hw.conf";
+/// The section the executor reads (same name the upstream daemon uses).
+const SECTION: &str = "daemon";
+/// Keys this slice implements. Anything else in `[daemon]` becomes a warning.
+const KNOWN: [&str; 7] = [
+    "socket",
+    "acpi",
+    "log",
+    "mode",
+    "ppd",
+    "other_executor_socket",
+    "socket_group",
+];
+
+/// Everything `nagi-hw` can be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub socket: PathBuf,
+    pub acpi: PathBuf,
+    /// `None` means stderr.
+    pub log: Option<PathBuf>,
+    pub mode: Mode,
+    pub ppd: bool,
+    /// The OTHER executor's socket. In live mode this is checked at startup: if it
+    /// answers, another writer is live and this process must not start (the
+    /// single-accessor invariant, enforced rather than documented).
+    pub other_executor_socket: PathBuf,
+    /// The group the control socket is published to (mode 0660). The governor is not
+    /// root: it runs in this group, which is how it reached the deployed executor.
+    pub socket_group: String,
+    /// Options that were present but not implemented (or mistyped).
+    pub warnings: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            socket: PathBuf::from("/run/nagi.sock"),
+            acpi: PathBuf::from("/proc/acpi/call"),
+            log: None,
+            mode: Mode::Shadow,
+            ppd: false,
+            other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
+            socket_group: "panafanpwr".to_owned(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// Values given on the command line. Each is `None` unless the operator said it, so a
+/// flag always wins over the file regardless of argument order.
+#[derive(Clone, Debug, Default)]
+pub struct Overrides {
+    pub socket: Option<PathBuf>,
+    pub acpi: Option<PathBuf>,
+    pub log: Option<PathBuf>,
+    pub mode: Option<Mode>,
+    pub ppd: Option<bool>,
+    pub other_socket: Option<PathBuf>,
+}
+
+impl Config {
+    /// Read a file (missing or unreadable = defaults, which is what the upstream daemon
+    /// does too) and apply the command-line overrides on top.
+    #[must_use]
+    pub fn resolve(path: &Path, overrides: &Overrides) -> Self {
+        let mut cfg = Self::from_ini(&load_ini(path));
+        if let Some(socket) = &overrides.socket {
+            cfg.socket = socket.clone();
+        }
+        if let Some(acpi) = &overrides.acpi {
+            cfg.acpi = acpi.clone();
+        }
+        if overrides.log.is_some() {
+            cfg.log = overrides.log.clone();
+        }
+        if let Some(mode) = overrides.mode {
+            cfg.mode = mode;
+        }
+        if let Some(ppd) = overrides.ppd {
+            cfg.ppd = ppd;
+        }
+        if let Some(other) = &overrides.other_socket {
+            cfg.other_executor_socket = other.clone();
+        }
+        cfg
+    }
+
+    #[must_use]
+    pub fn from_ini(ini: &Ini) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = ini.get(SECTION, "socket") {
+            if !v.is_empty() {
+                cfg.socket = PathBuf::from(v);
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "acpi") {
+            if !v.is_empty() {
+                cfg.acpi = PathBuf::from(v);
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "log") {
+            // An explicitly empty value means "stderr", same as absent.
+            cfg.log = if v.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
+        }
+        if let Some(v) = ini.get(SECTION, "mode") {
+            match Mode::parse(v) {
+                Ok(mode) => cfg.mode = mode,
+                Err(err) => cfg.warnings.push(format!("[daemon] {err}")),
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "ppd") {
+            match parse_bool(v) {
+                Some(ppd) => cfg.ppd = ppd,
+                None => cfg.warnings.push(format!(
+                    "[daemon] ppd={v:?} is not a boolean; keeping false"
+                )),
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "other_executor_socket") {
+            if !v.is_empty() {
+                cfg.other_executor_socket = PathBuf::from(v);
+            }
+        }
+        if let Some(v) = ini.get(SECTION, "socket_group") {
+            if !v.is_empty() {
+                cfg.socket_group = v.to_owned();
+            }
+        }
+        for key in ini.keys(SECTION) {
+            if !KNOWN.contains(&key) {
+                cfg.warnings.push(format!(
+                    "[daemon] {key} is not implemented by nagi-hw (ignored); this slice reads {}",
+                    KNOWN.join(", ")
+                ));
+            }
+        }
+        cfg
+    }
+
+    /// Refuse to start on a configuration that cannot mean anything.
+    ///
+    /// # Errors
+    /// Returns every problem, not just the first.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.socket.as_os_str().is_empty() {
+            errors.push("[daemon] socket must not be empty".to_owned());
+        }
+        if self.acpi.as_os_str().is_empty() {
+            errors.push("[daemon] acpi must not be empty".to_owned());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Read an INI file into the shared parser (the read stays out of `nagi-core`).
+fn load_ini(path: &Path) -> Ini {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ini::parse(&text),
+        Err(_) => Ini::default(),
+    }
+}
+
+/// Read the profile -> fan-profile map the executor reports in `status`.
+///
+/// It comes from the file the operator already edits (`[platform.<id>.profile.<spp>]
+/// fan_profile = ...`), read **read-only**: writing into another program's config is what
+/// broke this machine once already (`ROADMAP §15.5` defect 7), and the settings
+/// legitimately live there.
+///
+/// This map is a **safety input**, not decoration: a profile with no `fan_profile` lets
+/// firmware REFM overwrite `0x79` on a profile switch, and the governor warns loudly
+/// about it.
+#[must_use]
+pub fn load_profile_config(path: &Path) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+    profile_config_from(&load_ini(path))
+}
+
+/// The pure part, so the mapping is testable without a file.
+#[must_use]
+pub fn profile_config_from(ini: &Ini) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+    let mut map = std::collections::BTreeMap::new();
+    for section in ini.sections() {
+        let Some(rest) = section.strip_prefix("platform.") else {
+            continue;
+        };
+        let Some((_id, spp)) = rest.split_once(".profile.") else {
+            continue;
+        };
+        // An absent or empty value is reported as `None` -- the dangerous case must be
+        // visible, never smoothed over into a default.
+        let fan_profile = ini
+            .get(section, "fan_profile")
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty());
+        map.insert(spp.to_owned(), ProfileFanConfig { fan_profile });
+    }
+    map
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn reads_every_profile_the_operator_configured() {
+        let ini = Ini::parse(
+            "[daemon]\nsocket = /run/x\n\n\
+             [platform.CFSV1-2.profile.performance]\nfan_profile = cool\n\n\
+             [platform.CFSV1-2.profile.balanced]\nfan_profile = cool\n\n\
+             [platform.CFSV1-2.profile.power-saver]\nfan_profile = cool\n",
+        );
+        let map = profile_config_from(&ini);
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert_eq!(map["performance"].fan_profile.as_deref(), Some("cool"));
+        assert_eq!(map["power-saver"].fan_profile.as_deref(), Some("cool"));
+    }
+
+    #[test]
+    fn a_profile_with_no_fan_profile_is_reported_as_none_not_defaulted() {
+        // The dangerous case: on a switch the firmware's REFM pass overwrites 0x79. It
+        // must reach the governor as `None` so its check fires.
+        let ini = Ini::parse(
+            "[platform.CFSV1-2.profile.performance]\npower_mode = perf\n\n\
+             [platform.CFSV1-2.profile.balanced]\nfan_profile = \n",
+        );
+        let map = profile_config_from(&ini);
+        assert_eq!(map["performance"].fan_profile, None, "absent");
+        assert_eq!(map["balanced"].fan_profile, None, "empty string");
+    }
+
+    #[test]
+    fn ignores_sections_that_are_not_a_platform_profile() {
+        let ini = Ini::parse("[daemon]\nfan_profile = cool\n[platform.x]\nfan_profile = cool\n");
+        assert!(profile_config_from(&ini).is_empty());
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::from_ini(&Ini::parse(text))
+    }
+
+    #[test]
+    fn empty_or_missing_config_is_the_documented_default() {
+        let c = cfg("");
+        assert_eq!(c, Config::default());
+        assert_eq!(c.mode, Mode::Shadow, "shadow is the safe default");
+        assert!(!c.ppd, "PPD is opt-in");
+        assert_eq!(c.socket, PathBuf::from("/run/nagi.sock"));
+        assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn reads_every_implemented_key() {
+        let c = cfg("[daemon]\nsocket = /run/x.sock\nacpi = /tmp/acpi\nlog = /tmp/x.log\nmode = live\nppd = true\n");
+        assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
+        assert_eq!(c.acpi, PathBuf::from("/tmp/acpi"));
+        assert_eq!(c.log, Some(PathBuf::from("/tmp/x.log")));
+        assert_eq!(c.mode, Mode::Live);
+        assert!(c.ppd);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn an_unimplemented_key_is_named_not_silently_dropped() {
+        // The deployed upstream config carries these; a drop-in must still start, but
+        // the operator must be able to see they are not in effect.
+        let c = cfg("[daemon]\nsocket = /run/x.sock\nplatform_id_override = CFSV1-2\nexperimental = false\n");
+        assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("platform_id_override")));
+        assert!(c.warnings.iter().any(|w| w.contains("experimental")));
+        assert!(
+            c.validate().is_ok(),
+            "an unknown key must not block startup"
+        );
+    }
+
+    #[test]
+    fn a_bad_value_is_reported_and_the_default_is_kept() {
+        let c = cfg("[daemon]\nmode = turbo\nppd = maybe\n");
+        assert_eq!(
+            c.mode,
+            Mode::Shadow,
+            "an unparsable mode must not become live"
+        );
+        assert!(!c.ppd);
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert!(c.warnings.iter().any(|w| w.contains("turbo")));
+        assert!(c.warnings.iter().any(|w| w.contains("maybe")));
+    }
+
+    #[test]
+    fn an_empty_socket_is_a_startup_error() {
+        // An empty socket path cannot mean anything; refuse rather than guess a path.
+        let c = Config {
+            socket: PathBuf::new(),
+            ..Config::default()
+        };
+        let errs = c.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("socket")), "{errs:?}");
+    }
+
+    #[test]
+    fn command_line_overrides_win_regardless_of_order() {
+        let dir = std::env::temp_dir().join(format!("nagi-hw-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nagi-hw.conf");
+        std::fs::write(
+            &path,
+            "[daemon]\nsocket = /run/from-file.sock\nmode = shadow\nppd = false\n",
+        )
+        .unwrap();
+
+        let overrides = Overrides {
+            socket: Some(PathBuf::from("/run/from-cli.sock")),
+            mode: Some(Mode::Shadow),
+            ppd: Some(true),
+            ..Overrides::default()
+        };
+        let c = Config::resolve(&path, &overrides);
+        assert_eq!(c.socket, PathBuf::from("/run/from-cli.sock"));
+        assert!(c.ppd, "the CLI can enable PPD over a file that disables it");
+        // ... and a file value survives when the CLI says nothing.
+        assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

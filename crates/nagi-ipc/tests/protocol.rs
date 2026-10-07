@@ -3,7 +3,8 @@
 
 use nagi_core::Observed;
 use nagi_ipc::{
-    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
+    check_fan_profile_covers_profiles, check_protocol, parse_observed, parse_state,
+    status_fingerprint, ClientCommand, EcState,
 };
 #[cfg(feature = "m4")]
 use nagi_ipc::{FanSpeed, Push, Request};
@@ -97,6 +98,51 @@ fn protocol_handshake_port() {
     assert!(check_protocol(&json!({})).is_err());
     assert!(check_protocol(&json!("not a dict")).is_err());
     assert!(check_protocol(&json!({"fan": "auto:cool", "profile_config": "nope"})).is_err());
+}
+
+/// Stage A4: the guarded power-limit command's wire shape.
+#[test]
+fn set_power_limits_command_wire() {
+    assert_eq!(
+        serde_json::to_string(&ClientCommand::SetPowerLimits { pl1: 6, pl2: 8 }).unwrap(),
+        r#"{"command":"set-power-limits","pl1":6,"pl2":8}"#
+    );
+}
+
+/// Stage A3: the read-only `state` command — wire shape and tolerant parse.
+#[test]
+fn state_command_wire_and_parse() {
+    assert_eq!(
+        serde_json::to_string(&ClientCommand::State).unwrap(),
+        r#"{"command":"state"}"#
+    );
+
+    let value = json!({
+        "temperatures_c": {"memory": 40.05, "skin2": null},
+        "aml": {"CEFM": "0x1", "PEN1": "0x0"},
+        "platform": {"PWRS": "0x1", "S0IX": "0x0"}
+    });
+    let state = parse_state(&value).expect("well-formed telemetry parses");
+    assert_eq!(state.temperatures_c.get("memory"), Some(&Some(40.05)));
+    // A null temperature is "register reported invalid", not a missing key.
+    assert_eq!(state.temperatures_c.get("skin2"), Some(&None));
+    assert_eq!(state.aml.get("PEN1").map(String::as_str), Some("0x0"));
+    assert_eq!(state.platform.get("PWRS").map(String::as_str), Some("0x1"));
+
+    // Round-trips: `nagi sensors` prints exactly this struct.
+    let text = serde_json::to_string(&state).unwrap();
+    assert_eq!(serde_json::from_str::<EcState>(&text).unwrap(), state);
+
+    // Drift tolerance: never panic, and never invent a reading.
+    assert_eq!(
+        parse_state(&json!({"unexpected": 1})),
+        Some(EcState::default())
+    );
+    for bad in [json!([]), json!("nope"), json!(null), json!(7)] {
+        assert_eq!(parse_state(&bad), None, "for {bad}");
+    }
+    // A wrong field type is drift, not a partial guess.
+    assert_eq!(parse_state(&json!({"aml": {"CEFM": 1}})), None);
 }
 
 #[test]

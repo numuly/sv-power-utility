@@ -9,8 +9,8 @@ use nagi::client::unix_client;
 use nagi::config::GovernorConfig;
 use nagi::daemon::DaemonError;
 use nagi::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
-use nagi_core::Curve;
-use nagi_ipc::ClientCommand;
+use nagi_core::{Curve, PowerLimits};
+use nagi_ipc::typed::{FanSpeed, Reply, Request};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,6 +33,9 @@ DAEMON OPTIONS:
 
 COMMANDS:
     status                       show executor status
+    sensors                      read-only EC telemetry (EC50 temps + AML state)
+    pl <3-20>                    set custom power limits (both PL1 and PL2), watts
+    pl --reset                   re-apply the system power profile (firmware limits)
     fan-profile <quiet|cool>     select a firmware fan curve
     fan-speed <0-100>            override fan speed (0 releases to auto)
     power-modes                  list available power modes
@@ -162,6 +165,9 @@ fn cli(
 ) -> Result<ExitCode> {
     let socket = socket_override.unwrap_or(config_socket);
     let client = unix_client(&socket);
+    if cmd == "sensors" {
+        return sensors_cmd(&client);
+    }
     let command = match cmd {
         "ctl" => {
             let (name, rest) = extra.split_first().context("ctl needs a command")?;
@@ -171,45 +177,86 @@ fn cli(
     };
     let response = client
         .send(command)
-        .with_context(|| format!("no response from {socket:?} (is panafanpwrd running?)"))?;
+        .with_context(|| format!("no response from {socket:?} (is the executor running?)"))?;
     println!("{}", serde_json::to_string_pretty(&response)?);
-    let ok = response
-        .get("ok")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    Ok(if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    Ok(match response {
+        // A refusal is the only "not ok": everything else is an answer, including the
+        // shadow reply (which means "decided but deliberately not written").
+        Reply::Refused { .. } => ExitCode::from(1),
+        _ => ExitCode::SUCCESS,
     })
 }
 
-fn build_command(name: &str, rest: &[String]) -> Result<ClientCommand> {
+fn build_command(name: &str, rest: &[String]) -> Result<Request> {
     Ok(match name {
-        "status" => ClientCommand::Status,
+        "status" => Request::Status,
+        "pl" => {
+            let raw = rest
+                .first()
+                .context("pl needs a wattage (3-20) or --reset")?;
+            if raw == "--reset" {
+                // Reset is not a PL-specific command: re-applying the system power
+                // profile makes the firmware re-derive PL1/PL2 from its own table
+                // (REPL), which is exactly the undo we want.
+                Request::Reset
+            } else {
+                let watts: u8 = raw.parse().context("pl wattage must be an integer 3-20")?;
+                // Refuse here as well as at the executor, so an out-of-range
+                // request never even reaches the privileged side.
+                let limits = PowerLimits::new(watts, watts)?;
+                Request::SetPowerLimits {
+                    pl1: limits.pl1(),
+                    pl2: limits.pl2(),
+                }
+            }
+        }
         "fan-profile" => {
             let value = rest.first().context("fan-profile needs quiet|cool")?;
-            ClientCommand::FanProfile {
+            Request::SetFanProfile {
                 name: parse_curve(value)?,
             }
         }
         "fan-speed" => {
-            let value: u8 = rest
+            let raw: u8 = rest
                 .first()
                 .context("fan-speed needs 0-100")?
                 .parse()
                 .context("fan-speed must be 0-100")?;
-            if value > 100 {
-                anyhow::bail!("fan-speed must be 0-100");
+            // `FanSpeed` is the contract's own validated type: an out-of-range value cannot
+            // be represented, so the bound is structural rather than a check here.
+            Request::SetFanSpeed {
+                value: FanSpeed::try_from(raw).context("fan-speed must be 0-100")?,
             }
-            ClientCommand::FanSpeed { value }
         }
-        "power-modes" => ClientCommand::PowerModes,
-        "fan-profiles" => ClientCommand::FanProfiles,
-        "reset" => ClientCommand::Reset,
-        "resume" => ClientCommand::Resume,
+        "power-modes" => Request::PowerModes,
+        "fan-profiles" => Request::FanProfiles,
+        "reset" => Request::Reset,
+        "resume" => Request::Resume,
         other => anyhow::bail!("unknown command {other:?}\n\n{USAGE}"),
     })
+}
+
+/// `nagi sensors` — read-only EC telemetry (ROADMAP Stage A3).
+///
+/// Needs the executor's `state` command (`scripts/panafanpwrd-state-patch`).
+/// Temperatures are `EC50` readings; `null` means the register reported
+/// invalid, never a guess. The `aml` block is the executor's view of its own
+/// state variables — a claim, not EC confirmation (DESIGN.md §4.3/B1).
+fn sensors_cmd(client: &nagi::Client<nagi::UnixTransport>) -> Result<ExitCode> {
+    match client.state() {
+        Some(state) => {
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!(
+                "nagi: EC telemetry unavailable — the executor did not answer the `state` \
+                 command.\n      Apply scripts/panafanpwrd-state-patch and restart \
+                 panafanpwrd-ppd.service."
+            );
+            Ok(ExitCode::from(1))
+        }
+    }
 }
 
 fn parse_curve(value: &str) -> Result<Curve> {

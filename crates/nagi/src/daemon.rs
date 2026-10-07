@@ -11,12 +11,13 @@ use crate::config::GovernorConfig;
 use crate::journal::Journal;
 use crate::sensors;
 use nagi_core::{
-    plan_action, BootstrapDisposition, Curve, Governor, Observed, Transition, Verdict, WriteCause,
+    pl_step, plan_action, BootstrapDisposition, Curve, Governor, Observed, PlControl, PowerLimits,
+    Transition, Verdict, WriteCause,
 };
-use nagi_ipc::{
+use nagi_ipc::observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
+    StatusView,
 };
-use serde_json::Value;
 use std::time::Duration;
 
 /// Temperature source (read-only).
@@ -52,6 +53,14 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     gov: Governor,
     last_tick: Option<nagi_core::BootTime>,
     last_reassert: nagi_core::BootTime,
+    /// When custom PL was last **attempted** (Stage A4); `None` = not yet.
+    last_pl_send: Option<nagi_core::BootTime>,
+    /// Closed-loop PL control, if configured (Stage B).
+    pl_control: Option<PlControl>,
+    /// The PL the governor currently wants; `None` = never touch `0xCA`/`0xCB`.
+    pl_current: Option<PowerLimits>,
+    /// When the loop last evaluated; `None` = not yet.
+    last_pl_step: Option<nagi_core::BootTime>,
     pending_resume: bool,
     daemon_down: bool,
     sensor_down: bool,
@@ -80,6 +89,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             .and_then(Observed::curve)
             .unwrap_or(Curve::Cool);
         let start = clock.boot_time();
+        let pl_control = config.pl_control;
+        // A fixed cap wins if both are somehow set; `GovernorConfig::validate` rejects
+        // that combination, and this keeps a test-only config from misbehaving.
+        let pl_current = match (config.pl_watts, pl_control) {
+            (Some(watts), _) => PowerLimits::new(watts, watts).ok(),
+            (None, Some(control)) => Some(PowerLimits::clamped(control.baseline_w)),
+            (None, None) => None,
+        };
         Self {
             clock,
             temps,
@@ -89,6 +106,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             config,
             last_tick: None,
             last_reassert: start,
+            last_pl_send: None,
+            pl_control,
+            pl_current,
+            last_pl_step: None,
             pending_resume: false,
             daemon_down: false,
             sensor_down: false,
@@ -100,7 +121,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         self.journal.event(&format!(
-            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?}",
+            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?} pl={} pl_loop={}",
             self.gov.ledger.desired,
             self.gov.params.high,
             self.gov.params.low,
@@ -108,6 +129,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.gov.params.quiet_hold,
             self.gov.params.interval,
             self.gov.params.bootstrap_at,
+            self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
+            self.pl_control.map_or("off".to_owned(), |c| format!(
+                "{}C/deadband{}C/step{}W/baseline{}W/interval{}s",
+                c.target_c, c.deadband_c, c.max_step_w, c.baseline_w, self.gov.params.pl_step_interval
+            )),
         ));
         let mut ticks: u64 = 0;
         loop {
@@ -217,6 +243,62 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.pending_resume = false;
             self.last_reassert = now;
         }
+
+        // Closed loop (Stage B): derive the cap from the measured temperature. It runs
+        // on its own slower interval because the plant's time constant is 2-8 s
+        // (measured, ROADMAP §10) and the loop must not fight it.
+        let mut pl_moved = false;
+        if let Some(control) = self.pl_control {
+            let step_due = self
+                .last_pl_step
+                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
+            if step_due {
+                let current = self
+                    .pl_current
+                    .unwrap_or_else(|| PowerLimits::clamped(control.baseline_w));
+                let next = pl_step(current, t, &control);
+                if next != current {
+                    self.journal.event(&format!(
+                        "temp={t}C pl loop: {current} -> {next} (target={}C baseline={}W)",
+                        control.target_c, control.baseline_w
+                    ));
+                    pl_moved = true;
+                }
+                self.pl_current = Some(next);
+                self.last_pl_step = Some(now);
+            }
+        }
+
+        // Custom PL rides the curve's write events (they share their clobber
+        // sources) *and* keeps a heartbeat of its own, because some clobbers are
+        // invisible to the curve logic: `panafanpwrd-resume.service` re-applies
+        // the profile on every wake regardless of how short the sleep was, and a
+        // short s2idle cycle trips neither the resume-gap detector nor a claim
+        // comparison. See `Params::pl_reassert`.
+        if let Some(limits) = self.pl_limits() {
+            let due = applied
+                || pl_moved
+                || self
+                    .last_pl_send
+                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_reassert);
+            if due {
+                // Journal the decision (with its cause) before performing it: for a
+                // write-only register, "why we wrote" is the only audit trail there is.
+                let why = if applied {
+                    "with curve write"
+                } else {
+                    "heartbeat"
+                };
+                let dry = if self.config.dry_run {
+                    " [dry-run]"
+                } else {
+                    ""
+                };
+                self.journal
+                    .event(&format!("temp={t}C pl={limits} ({why}){dry}"));
+                self.reassert_pl(limits, now);
+            }
+        }
         Ok(())
     }
 
@@ -309,6 +391,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         outcome
     }
 
+    /// The PL the governor currently wants, if PL control is enabled at all.
+    ///
+    /// `None` (the default) means the governor never touches `0xCA`/`0xCB`. With
+    /// `pl_watts` it is that fixed cap; with `pl_target_c` it is the closed loop's
+    /// running value, which `step_and_act` moves.
+    fn pl_limits(&self) -> Option<PowerLimits> {
+        self.pl_current
+    }
+
+    /// Send custom PL, honouring dry-run, and remember the attempt.
+    ///
+    /// The **attempt** is what is recorded, not the success: the heartbeat bounds
+    /// the request rate, so a permanently-refusing executor (unpatched, or a
+    /// config the operator got wrong) cannot become a 5 s retry storm. A refusal
+    /// is journalled but never fatal — the worst case is the firmware's own
+    /// limit, which is where we started from.
+    fn reassert_pl(&mut self, limits: PowerLimits, now: nagi_core::BootTime) -> bool {
+        self.last_pl_send = Some(now);
+        if self.config.dry_run {
+            return true;
+        }
+        let outcome = self.hw.set_power_limits(limits);
+        for warning in &outcome.warnings {
+            self.journal.warn(warning);
+        }
+        outcome.ok
+    }
+
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path
     /// must not stop the control loop (the sentinel's unit-state check remains
     /// the authoritative liveness signal).
@@ -328,7 +438,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let _ = std::fs::write(path, now.0.to_string());
     }
 
-    fn preflight(&self, value: &Value) -> Result<(), DaemonError> {
+    fn preflight(&self, value: &StatusView) -> Result<(), DaemonError> {
         if let Err(why) = check_protocol(value) {
             self.journal.fatal(&format!(
                 "protocol check failed: {why} — refusing to drive the fan"
@@ -440,7 +550,10 @@ pub fn replay(samples: &[Sample], params: &nagi_core::Params) -> Vec<Decision> {
         let t = (sample.temp_milli / 1000) as i32;
         gov.step(Some(t), now);
 
-        let observed = parse_observed(&serde_json::json!({ "fan": sample.fan }));
+        let observed = parse_observed(&StatusView::new(
+            sample.fan.clone(),
+            std::collections::BTreeMap::new(),
+        ));
         let boot = gov.due_bootstrap(now);
         let periodic = now.saturating_since(last_reassert) >= gov.reassert_period(Some(t));
         let external = pending_resume || periodic;
