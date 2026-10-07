@@ -40,8 +40,8 @@ else
   echo "== rustfmt: NOT INSTALLED, SKIPPED (apt install rustfmt; then it is a hard gate)"
 fi
 
-echo "== platform table drift"
-python3 "$ROOT/scripts/gen_platforms.py" --check
+echo "== platform table (self-contained: no upstream copy needed)"
+python3 "$ROOT/scripts/check-platforms.py"
 
 if [ -f "$PY_ORACLE" ]; then
   echo "== ported Python suites (oracle sanity)"

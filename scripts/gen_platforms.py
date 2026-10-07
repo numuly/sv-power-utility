@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Regenerate the platform data table from upstream `panafanpwrd` (DESIGN.md §11.3(b)).
+"""OPTIONAL AUDIT: compare our platform table against an upstream panafanpwrd copy.
 
-Parses the Python platform classes and emits `data/platforms.toml`. Because the
-upstream values are the only volatile part of the platform abstraction, this
-turns "maintaining a fork" into "syncing data": run the script, `git diff` the
-table, and treat any change as an upstream-drift alarm.
+This is NOT the source of truth and NOT part of the gate (ROADMAP §21, debt D1). The table
+in data/platforms.toml is ours, and the gate validates it offline with check-platforms.py
+-- a gate that needs an upstream file to exist is an upstream dependency, which this
+project explicitly does not want.
+
+What this tool is for: when you have an upstream copy at hand, run it, `git diff` the
+table, and treat any change as a QUESTION about upstream (a new SKU, a moved register)
+rather than an instruction to overwrite what we know about this machine.
 
 Usage:
-    scripts/gen_platforms.py                 # write data/platforms.toml
-    scripts/gen_platforms.py --check         # exit 1 if the on-disk file differs
+    scripts/gen_platforms.py                 # write data/platforms.toml from upstream
+    scripts/gen_platforms.py --check         # audit: exit 1 if the table differs
     scripts/gen_platforms.py --source PATH   # parse another panafanpwrd copy
 """
 from __future__ import annotations
