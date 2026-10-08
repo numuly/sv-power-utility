@@ -1,0 +1,13 @@
+[package]
+name = "sv1-tray"
+version.workspace = true
+edition.workspace = true
+description = "SV1 Power Utility — tray icon (thin client over the executor's socket)"
+
+[dependencies]
+# StatusNotifierItem on the session bus: the tray protocol Plasma 6 (and most modern
+# desktops) actually host. Default features are kept because they carry zbus's runtime
+# (async-io); disabling them left zbus unable to compile. "blocking" then gives the
+# non-async API this program wants.
+ksni = { version = "0.3", features = ["blocking"] }
+serde_json = { workspace = true }

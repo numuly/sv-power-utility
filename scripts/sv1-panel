@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""sv1-panel — the SV1 Power Utility control panel (thin client).
+
+Reads and writes ONLY through the executor's socket (UI-DESIGN §0, hard constraint 1).
+It never touches /proc/acpi/call: the EC has exactly one serialized accessor (DESIGN §1.2-7)
+and a GUI poking the mailbox would be a second one.
+
+Modes:
+    sv1-panel              the panel window
+    sv1-panel --dump       print what the panel shows, then exit (headless; agent-friendly)
+    sv1-panel --socket P   use another socket (default: the governor's own config)
+
+The window is a thin skin over the same data path --dump exercises, so the interesting part
+is testable without a display.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+CONF = Path("/etc/nagi.conf")
+REFRESH_MS = 2500
+IDLE_REFRESH_MS = 10000
+TREND_POINTS = 60
+
+
+def socket_of() -> str:
+    try:
+        found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
+    except OSError:
+        return "/run/nagi-hw/nagi.sock"
+    return found[-1] if found else "/run/nagi-hw/nagi.sock"
+
+
+def ask(path: str, payload: str, timeout: float = 8.0) -> dict:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        s.sendall(payload.encode() + b"\n")
+        s.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        s.close()
+    return json.loads(data.decode())
+
+
+def package_temp_c() -> float | None:
+    """The CPU package temperature, from sysfs -- the same source the governor reads.
+
+    sysfs, not the EC: this is the CPU's own sensor, so reading it does not make the panel a
+    second EC accessor. The governor uses coretemp for exactly this reason (DESIGN §4.3/F4).
+    """
+    best = None
+    for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (hwmon / "name").read_text().strip() != "coretemp":
+                continue
+            milli = int((hwmon / "temp1_input").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        best = max(best or 0.0, milli / 1000.0)
+    return best
+
+
+def read_state(sock: str) -> dict:
+    """Everything the panel displays, in one place -- so --dump and the window cannot drift."""
+    out: dict = {"socket": sock, "reachable": False}
+    try:
+        status = ask(sock, '{"command":"status"}')
+        out["claim"] = status.get("fan")
+        out["mode"] = status.get("mode")
+        out["authoritative"] = status.get("authoritative")
+        out["spp"] = status.get("ppd")
+        out["ppd_error"] = status.get("ppd_error")
+        state = ask(sock, '{"command":"state"}')
+        temps = (state.get("state") or {}).get("temperatures_c", {})
+        out["temps"] = temps
+        out["aml"] = (state.get("state") or {}).get("aml", {})
+        out["reachable"] = True
+    except Exception as err:  # noqa: BLE001 -- a panel must show a failure, not die
+        out["error"] = f"{type(err).__name__}: {err}"
+    out["package_c"] = package_temp_c()
+    out["sentinel"] = subprocess.run(
+        ["systemctl", "is-active", "nagi-sentinel.timer"], capture_output=True, text=True
+    ).stdout.strip()
+    out["executor_unit"] = subprocess.run(
+        ["systemctl", "is-active", "nagi-hw.service"], capture_output=True, text=True
+    ).stdout.strip()
+    return out
+
+
+def control_of(claim: str | None) -> str:
+    if not claim:
+        return "unknown"
+    if claim.startswith("auto:"):
+        return f"governor ({claim})"
+    if claim.startswith("override"):
+        return f"manual ({claim})"
+    return claim
+
+
+def render(state: dict, trend: list[float]) -> str:
+    if not state.get("reachable"):
+        return f"executor unreachable on {state['socket']}\n  {state.get('error', '')}"
+    lines = [
+        f"control   {control_of(state.get('claim'))}   mode {state.get('mode')}   "
+        f"power {state.get('spp')}",
+        f"temps     " + "  ".join(
+            f"{k}={v:.1f}" if v is not None else f"{k}=--"
+            for k, v in sorted(state.get("temps", {}).items())
+        ),
+        f"package   " + (f"{state['package_c']:.1f} C" if state.get("package_c") else "--"),
+        f"health    executor={state.get('executor_unit')} sentinel={state.get('sentinel')} "
+        f"authoritative={state.get('authoritative')}",
+    ]
+    if trend:
+        lo, hi = min(trend), max(trend)
+        lines.append(f"trend     {lo:.1f}..{hi:.1f} C over {len(trend)} samples")
+    if state.get("ppd_error"):
+        lines.append(f"ppd error {state['ppd_error']}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--socket", default=None)
+    ap.add_argument("--dump", action="store_true", help="print the panel's state and exit")
+    args = ap.parse_args()
+    sock = args.socket or socket_of()
+
+    if args.dump:
+        state = read_state(sock)
+        print(render(state, []))
+        return 0 if state.get("reachable") else 1
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+
+    trend: list[float] = []
+    state = read_state(sock)
+
+    window = Gtk.Window(title="SV1 Power Utility")
+    window.set_default_size(460, 460)
+    window.set_border_width(12)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    window.add(box)
+
+    head = Gtk.Label(xalign=0)
+    head.set_markup("<b>SV1 Power Utility</b>")
+    box.pack_start(head, False, False, 0)
+
+    summary = Gtk.Label(xalign=0)
+    summary.set_line_wrap(True)
+    box.pack_start(summary, False, False, 0)
+
+    temps_label = Gtk.Label(xalign=0)
+    temps_label.set_line_wrap(True)
+    box.pack_start(temps_label, False, False, 0)
+
+    health = Gtk.Label(xalign=0)
+    health.set_line_wrap(True)
+    box.pack_start(health, False, False, 0)
+
+    curve_row = Gtk.Box(spacing=6)
+    box.pack_start(curve_row, False, False, 0)
+    curve_row.pack_start(Gtk.Label(label="Curve"), False, False, 0)
+    for name in ("quiet", "cool"):
+        button = Gtk.Button(label=name)
+
+        def on_curve(_w, curve=name):
+            send_and_refresh({"command": "set-fan-profile", "name": curve})
+
+        button.connect("clicked", on_curve)
+        curve_row.pack_start(button, False, False, 0)
+    release = Gtk.Button(label="release")
+    release.connect("clicked", lambda _w: send_and_refresh({"command": "release-fan-speed"}))
+    curve_row.pack_start(release, False, False, 0)
+
+    speed_row = Gtk.Box(spacing=6)
+    box.pack_start(speed_row, False, False, 0)
+    speed_row.pack_start(Gtk.Label(label="Fan %"), False, False, 0)
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+    scale.set_hexpand(True)
+    speed_row.pack_start(scale, True, True, 0)
+    apply_speed = Gtk.Button(label="apply")
+
+    def on_apply_speed(_w):
+        value = int(scale.get_value())
+        if value == 0:
+            send_and_refresh({"command": "release-fan-speed"})
+        else:
+            send_and_refresh({"command": "set-fan-speed", "value": value})
+
+    apply_speed.connect("clicked", on_apply_speed)
+    speed_row.pack_start(apply_speed, False, False, 0)
+
+    # "0 = release" matters: 0 is not a fan speed here, it hands the curve back to the
+    # governor. Without the label the slider reads as "off", which is the opposite.
+    speed_hint = Gtk.Label(xalign=0)
+    speed_hint.set_markup("<small>0 = release to the governor; any other value is a manual override</small>")
+    box.pack_start(speed_hint, False, False, 0)
+
+    pl_row = Gtk.Box(spacing=6)
+    box.pack_start(pl_row, False, False, 0)
+    pl_row.pack_start(Gtk.Label(label="PL W"), False, False, 0)
+    pl_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 20, 1)
+    pl_scale.set_hexpand(True)
+    # Start at the firmware's eco limit, NOT at the minimum: a slider that starts at 3 W and
+    # has an "apply" button next to it invites capping the machine at 3 W by accident.
+    pl_scale.set_value(10)
+    pl_row.pack_start(pl_scale, True, True, 0)
+    apply_pl = Gtk.Button(label="apply")
+    reset_pl = Gtk.Button(label="reset")
+    pl_row.pack_start(apply_pl, False, False, 0)
+    pl_row.pack_start(reset_pl, False, False, 0)
+
+    # Honest about what the panel cannot know yet: the typed status carries the fan claim
+    # but not the power limits in force, so the current cap is genuinely unknown here.
+    pl_hint = Gtk.Label(xalign=0)
+    pl_hint.set_markup(
+        "<small>envelope 3-20 W; min(PL1,PL2) governs. The current cap is not reported by "
+        "the contract yet, so the slider starts at the firmware eco value (10 W).</small>"
+    )
+    pl_hint.set_line_wrap(True)
+    box.pack_start(pl_hint, False, False, 0)
+
+    def on_apply_pl(_w):
+        """Power limits change how hot the machine gets, so this one asks first."""
+        watts = int(pl_scale.get_value())
+        dialog = Gtk.MessageDialog(
+            transient_for=window, flags=0, message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=f"Cap the package at {watts} W?",
+        )
+        dialog.format_secondary_text(
+            "This lowers sustained performance to run cooler. 'reset' undoes it."
+        )
+        if dialog.run() == Gtk.ResponseType.OK:
+            send_and_refresh({"command": "set-power-limits", "pl1": watts, "pl2": watts})
+        dialog.destroy()
+
+    apply_pl.connect("clicked", on_apply_pl)
+    reset_pl.connect("clicked", lambda _w: send_and_refresh({"command": "reset"}))
+
+    notice = Gtk.Label(xalign=0)
+    notice.set_line_wrap(True)
+    box.pack_start(notice, False, False, 0)
+
+    def send_and_refresh(payload: dict) -> None:
+        try:
+            reply = ask(sock, json.dumps(payload))
+            if reply.get("reply") == "refused":
+                notice.set_text(f"refused: {reply.get('note')}")
+            else:
+                notice.set_text("")
+        except Exception as err:  # noqa: BLE001
+            notice.set_text(f"failed: {err}")
+        refresh()
+
+    def refresh() -> bool:
+        nonlocal state
+        state = read_state(sock)
+        if state.get("reachable"):
+            claim = state.get("claim") or ""
+            # The slider reflects the CURRENT claim, so it never silently disagrees with the
+            # machine: a manual override shows its value, a governor curve shows 0 (= release).
+            if claim.startswith("override"):
+                try:
+                    scale.set_value(float(claim.split(":")[1]))
+                except (IndexError, ValueError):
+                    scale.set_value(0)
+            else:
+                scale.set_value(0)
+            summary.set_text(
+                f"control: {control_of(state.get('claim'))}\n"
+                f"mode: {state.get('mode')}    power profile: {state.get('spp')}"
+            )
+            temps_label.set_text(
+                "temps: "
+                + "  ".join(
+                    f"{k} {v:.1f}C" if v is not None else f"{k} --"
+                    for k, v in sorted(state.get("temps", {}).items())
+                )
+                + (f"\npackage {state['package_c']:.1f}C" if state.get("package_c") else "")
+            )
+            health.set_text(
+                f"executor: {state.get('executor_unit')}    "
+                f"sentinel: {state.get('sentinel')}    "
+                f"authoritative: {state.get('authoritative')}"
+            )
+            if state.get("package_c"):
+                trend.append(state["package_c"])
+                del trend[:-TREND_POINTS]
+        else:
+            summary.set_text("executor unreachable")
+            temps_label.set_text(state.get("error", ""))
+            health.set_text("")
+        return True
+
+    def on_visibility(_w, event):
+        interval = REFRESH_MS if event.new_window_state & 0 == 0 else IDLE_REFRESH_MS
+        GLib.timeout_add(interval, refresh)
+        return False
+
+    window.connect("delete-event", Gtk.main_quit)
+    window.connect("window-state-event", on_visibility)
+    refresh()
+    window.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

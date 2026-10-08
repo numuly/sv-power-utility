@@ -12,7 +12,7 @@
 # unless the operator explicitly opts into M4.
 [workspace]
 resolver = "2"
-members = ["crates/nagi-core", "crates/nagi-ipc", "crates/nagi", "crates/nagi-hw"]
+members = ["crates/nagi-core", "crates/nagi-ipc", "crates/nagi", "crates/nagi-hw", "crates/sv1-tray"]
 
 [workspace.package]
 version = "2.0.0"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SV1 Power Utility
+GenericName=Fan and power control
+Comment=Fan curve, manual speed and power limits for the Panasonic CF-SV1
+Exec=/usr/local/bin/sv1-panel
+Icon=temperature-normal
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=fan;thermal;power;panasonic;sv1;letsnote;
