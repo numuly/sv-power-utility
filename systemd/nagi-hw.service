@@ -54,8 +54,12 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX
-CapabilityBoundingSet=
-AmbientCapabilities=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# Ambient is what puts them in the EFFECTIVE set; the bounding set alone is only a ceiling.
+# Leaving this empty (as the draft unit had it) gave CapBnd=0xc0 but CapEff=0x40 -- setgid
+# worked, setuid got EPERM. Both are cleared by the kernel when setuid lands on a non-root
+# uid, so the serving process still ends with no capabilities at all (verified via CapEff).
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM

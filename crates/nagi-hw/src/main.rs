@@ -126,6 +126,19 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // Open the EC mailbox FIRST, while still privileged: permissions on /proc/acpi/call
+    // are checked at open, and the held fd is what lets the process keep using it after the
+    // drop below. Opening it later (as this did at first) fails with EACCES -- an
+    // unprivileged process cannot open the mailbox at all, which is the whole reason the
+    // fd is held instead of reopened per call.
+    let acpi = match ProcAcpi::open(&acpi_path) {
+        Ok(acpi) => acpi,
+        Err(err) => {
+            eprintln!("nagi-hw: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
     if let Err(err) = prepare_socket(&socket) {
         eprintln!("nagi-hw: {err}");
         return ExitCode::from(1);
@@ -173,13 +186,6 @@ fn main() -> ExitCode {
     };
     journal_event_startup(&journal, mode, &socket, &acpi_path, log.as_deref());
 
-    let acpi = match ProcAcpi::open(&acpi_path) {
-        Ok(acpi) => acpi,
-        Err(err) => {
-            eprintln!("nagi-hw: {err}");
-            return ExitCode::from(1);
-        }
-    };
     let mut server = Server::new(acpi, Context::default(), mode, journal)
         .with_profile_config(config::load_profile_config(&profile_config_path));
     // No signal handler in this slice: SIGTERM ends the process and leaves the

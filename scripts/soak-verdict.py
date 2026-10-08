@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""soak-verdict.py — turn the soak's rows into a verdict, computed rather than eyeballed.
+
+ROADMAP §23. "It ran for a day" is not a result; this states what was measured and whether
+anything failed. The checks are the ones that would actually matter on this machine:
+
+  * the executor answered EVERY sample (a reachable=false row is a real failure);
+  * no journal errors accumulated;
+  * no unit flapped (a unit that restarted mid-soak is a different soak);
+  * the Python executor stayed inactive AND disabled -- the two-writer hole staying shut is
+    the single most important thing a long run can confirm;
+  * the executor stayed live and authoritative, and the governor kept working (its claim
+    must MOVE between curves; a single claim value for 24 h would mean it was stuck);
+  * the thermal band stayed sane.
+
+Coverage is reported, not hidden: the timer is Persistent=false, so a suspend skips samples
+(the machine is not running the load then either). A gap is cross-checked against the kernel's
+suspend log rather than assumed benign.
+
+Usage: soak-verdict.py [--jsonl PATH]   (exit 1 when any check fails)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+EVID = Path("/root/sv1/ec/evidence")
+UNITS = ("nagi-hw.service", "nagi.service", "nagi-sentinel.timer")
+MIN_HOURS = 24.0
+
+
+def suspends_since(since: str) -> int:
+    out = subprocess.run(
+        ["journalctl", "--since", since, "--no-pager"],
+        capture_output=True, text=True,
+    ).stdout
+    return out.count("PM: suspend entry")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jsonl", default=str(EVID / "soak.jsonl"))
+    args = ap.parse_args()
+    rows = [json.loads(l) for l in Path(args.jsonl).read_text().splitlines() if l.strip()]
+    if len(rows) < 2:
+        print("not enough samples", file=sys.stderr)
+        return 1
+
+    first, last = rows[0]["at"], rows[-1]["at"]
+    span_h = (datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() / 3600
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        checks.append((label, ok, detail))
+
+    check("soak length >= 24 h", span_h >= MIN_HOURS, f"{span_h:.2f} h")
+    check("every sample reached the executor",
+          all(r.get("reachable") for r in rows),
+          f"{sum(1 for r in rows if r.get('reachable'))}/{len(rows)}")
+    check("no journal errors",
+          all(str(r.get("journal_errors")) == "0" for r in rows))
+    for unit in UNITS:
+        check(f"{unit} active in every sample",
+              all(r["units"].get(unit) == "active" for r in rows))
+    check("python executor inactive in every sample",
+          all(r["units"].get("panafanpwrd-ppd.service") == "inactive" for r in rows))
+    check("python executor DISABLED in every sample",
+          all(r["enabled"].get("panafanpwrd-ppd.service") == "disabled" for r in rows))
+    check("live + authoritative in every sample",
+          all(r.get("mode") == "live" and r.get("authoritative") is True for r in rows))
+
+    claims = {r.get("claim") for r in rows}
+    check("the governor actually moved the curve (claim changed)", len(claims) > 1,
+          f"claims seen: {sorted(claims)}")
+    check("no claim outside the vocabulary",
+          all(str(c).startswith("auto:") for c in claims), f"{sorted(claims)}")
+
+    temps = [r["t_max_c"] for r in rows if r.get("t_max_c") is not None]
+    check("thermal band sane (max < 60 C)", bool(temps) and max(temps) < 60,
+          f"mean {statistics.mean(temps):.1f} max {max(temps):.1f}")
+
+    intervals = [
+        (datetime.fromisoformat(rows[i + 1]["at"]) - datetime.fromisoformat(rows[i]["at"])).total_seconds() / 60
+        for i in range(len(rows) - 1)
+    ]
+    big = [g for g in intervals if g > 6]
+    suspends = suspends_since(first.replace("T", " ")[:16])
+    check("every sampling gap is accounted for by a suspend",
+          len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
+
+    print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
+    print(f"coverage {len(rows) / (span_h * 12) * 100:.0f}% of a 5-min schedule "
+          f"(gaps = suspends; largest {max(intervals):.0f} min)")
+    print(f"claims: {sorted(claims)}   t_max: mean {statistics.mean(temps):.1f} / max {max(temps):.1f}")
+    print()
+    for label, ok, detail in checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {label}{'  -- ' + detail if detail else ''}")
+    failed = [c for c in checks if not c[1]]
+    print()
+    print(f"SOAK VERDICT: {'PASS' if not failed else 'FAIL'} ({len(checks) - len(failed)}/{len(checks)})")
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
