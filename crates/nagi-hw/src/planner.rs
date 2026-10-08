@@ -156,6 +156,14 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             ctx.desired_curve,
             ctx.desired_limits,
         )),
+        // Handing the registers back to the firmware is exactly what `reset` does for the
+        // power mode: a SEPL re-derive restores the firmware's own table. The only difference
+        // is that no custom cap is written afterwards -- which is the point of this request.
+        Request::ClearPowerLimits => ack(platform::power_mode_actions(
+            platform::mode_for(ctx.spp),
+            ctx.desired_curve,
+            None,
+        )),
         Request::Reset | Request::Resume => ack(platform::power_mode_actions(
             platform::mode_for(ctx.spp),
             ctx.desired_curve,

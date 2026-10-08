@@ -108,6 +108,18 @@ pub struct Server<A: Acpi, J: Journal> {
     /// them (it hands PL back to the firmware) while `ApplySystemPowerProfile`/`Resume`
     /// must keep re-asserting them (a mode change and a wake both re-derive 0xCA/0xCB).
     applied_limits: Option<nagi_core::PowerLimits>,
+    /// The power mode this executor last applied. Distinct from what PPD reports: a client
+    /// can apply a mode directly, and then the two disagree.
+    applied_mode: Option<nagi_core::Spp>,
+    /// Previous RAPL sample, so the status can report a power RATE.
+    rapl: Option<(u64, std::time::Instant)>,
+    last_watts: Option<f64>,
+    /// The RAPL counter, opened while still privileged and held open.
+    ///
+    /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
+    /// cannot open it later -- the same reason the EC mailbox is opened first and kept as an
+    /// fd. Permissions are checked at open, which is what makes holding it work.
+    rapl_file: Option<std::fs::File>,
     /// Every configured profile and the fan profile it pins -- carried because it is a
     /// safety precondition (a profile with no `fan_profile` lets firmware REFM overwrite
     /// `0x79` on a switch), not merely a fingerprint.
@@ -137,6 +149,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             ppd: None,
             claim: "auto".to_owned(),
             applied_limits: None,
+            applied_mode: None,
+            rapl: None,
+            last_watts: None,
+            rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
         }
     }
@@ -178,6 +194,21 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             if let Request::SetPowerLimits { pl1, pl2 } = request {
                 self.applied_limits = nagi_core::PowerLimits::new(pl1, pl2).ok();
             }
+            // Handing the registers back to the firmware is the inverse `set-power-limits`
+            // never had (see the contract's ClearPowerLimits).
+            if matches!(request, Request::ClearPowerLimits) {
+                self.applied_limits = None;
+            }
+            // Remember the mode so a resume re-applies what the operator chose, not the
+            // construction default.
+            match request {
+                Request::ApplySystemPowerProfile { spp } => self.applied_mode = Some(spp),
+                Request::Reset => self.applied_mode = Some(self.ctx.spp),
+                _ => {}
+            }
+            if let Some(mode) = self.applied_mode {
+                self.ctx.spp = mode;
+            }
             // Note: `reset` does NOT clear these. It re-applies the current profile, and the
             // planner deliberately re-asserts the cap with it (a SEPL re-derive must be
             // followed by a rewrite), so the cap really is still in force afterwards -- which
@@ -192,7 +223,47 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         encode(&reply)
     }
 
-    fn reply_for(&self, planned: &ReplyPlan, execution: &Execution) -> Reply {
+    /// Attach the RAPL counter, opened while the process was still privileged.
+    #[must_use]
+    pub fn with_rapl(mut self, file: std::fs::File) -> Self {
+        self.rapl_file = Some(file);
+        self
+    }
+
+    /// Package power from RAPL, as a rate between status reads.
+    ///
+    /// Sampled here rather than in the client: `energy_uj` is `0400 root:root`, so an
+    /// unprivileged UI cannot read it, and a rate needs two samples plus a time delta -- which
+    /// a long-lived process has and a one-shot client does not.
+    fn sample_watts(&mut self) -> Option<f64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = self.rapl_file.as_mut()?;
+        // One read into a fixed buffer, not read_to_string: sysfs reports a 4096-byte size,
+        // and read_to_string pre-allocates and keeps reading from that hint, which is a known
+        // way to get EINVAL or an empty result on these attributes.
+        let mut buf = [0u8; 32];
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let n = file.read(&mut buf).ok()?;
+        let energy: u64 = std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()?;
+        let now = std::time::Instant::now();
+        if let Some((previous, then)) = self.rapl {
+            let seconds = now.duration_since(then).as_secs_f64();
+            if seconds > 0.1 {
+                // A counter that went backwards means it wrapped; treat the reading as the
+                // delta rather than reporting a negative rate.
+                let delta = if energy >= previous {
+                    energy - previous
+                } else {
+                    energy
+                };
+                self.last_watts = Some(delta as f64 / 1e6 / seconds);
+            }
+        }
+        self.rapl = Some((energy, now));
+        self.last_watts
+    }
+
+    fn reply_for(&mut self, planned: &ReplyPlan, execution: &Execution) -> Reply {
         match planned {
             ReplyPlan::Fixed(Reply::Ack) => {
                 // A write that failed must never come back as an ack: this answer is what
@@ -252,6 +323,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                         pl1: limits.pl1(),
                         pl2: limits.pl2(),
                     }),
+                // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
+                // what the daemon reports and may disagree once a client applies a mode
+                // directly, so a UI needs this one to say what is in force.
+                power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
+                power_watts: self.sample_watts(),
             },
             ReplyPlan::Read(ReadKind::State) => match state_from_readings(&execution.readings) {
                 Ok(state) => Reply::State { state },
@@ -498,12 +574,52 @@ mod tests {
         let mut s = server(Mode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null}"#
         );
         let mut live = server(Mode::Live, &[]);
         assert!(live
             .handle_line(r#"{"command":"status"}"#)
             .contains(r#""authoritative":true"#));
+    }
+
+    /// A client can apply a mode directly, and then PPD's own value no longer describes what
+    /// is in force -- so the status has to report what the EXECUTOR applied.
+    #[test]
+    fn status_reports_the_mode_the_executor_applied() {
+        let mut s = server(Mode::Live, &[]);
+        let mode_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["power_mode"].clone()
+        };
+
+        assert!(mode_of(&mut s).is_null(), "nothing applied yet");
+        s.handle_line(r#"{"command":"apply-system-power-profile","spp":"performance"}"#);
+        assert_eq!(mode_of(&mut s), "performance");
+        s.handle_line(r#"{"command":"apply-system-power-profile","spp":"power-saver"}"#);
+        assert_eq!(mode_of(&mut s), "power-saver");
+    }
+
+    /// The inverse `set-power-limits` never had: handing the registers back to the firmware.
+    #[test]
+    fn clear_power_limits_drops_the_cap_reset_would_re_assert() {
+        let mut s = server(Mode::Live, &[]);
+        let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["limits"].clone()
+        };
+
+        s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
+        assert_eq!(limits_of(&mut s)["pl1"], 6);
+
+        // `reset` re-asserts it (faithful to the deployed Python, and pinned by the contract
+        // test) -- which is exactly why an explicit clear had to be added.
+        s.handle_line(r#"{"command":"reset"}"#);
+        assert_eq!(limits_of(&mut s)["pl1"], 6, "reset keeps the cap");
+
+        s.handle_line(r#"{"command":"clear-power-limits"}"#);
+        assert!(limits_of(&mut s).is_null(), "clear drops it");
     }
 
     /// The status must report the limits ACTUALLY in force -- a client that cannot tell will

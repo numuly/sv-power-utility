@@ -80,6 +80,13 @@ pub enum Request {
         pl1: u8,
         pl2: u8,
     },
+    /// Hand `0xCA/0xCB` back to the firmware's own table.
+    ///
+    /// Added because `set-power-limits` has no inverse in the deployed Python's semantics:
+    /// `reset` and a mode change both RE-ASSERT the cap (a SEPL re-derive must be followed by
+    /// a rewrite), so without this a client can set a cap and never drop it. Additive on
+    /// purpose -- every Python-era command keeps its exact behaviour.
+    ClearPowerLimits,
 }
 
 /// One system power profile's fan configuration, as `Reply::Status` reports it.
@@ -188,6 +195,7 @@ impl<'de> Deserialize<'de> for Request {
                     pl2: field(obj, "pl2")?,
                 }
             }
+            "clear-power-limits" => Request::ClearPowerLimits,
             other => return Err(de::Error::custom(format!("unknown command {other:?}"))),
         };
         Ok(request)
@@ -258,6 +266,18 @@ pub enum Reply {
         /// exposed the gap: a panel with a "PL W" control and no way to say what is actually
         /// in force invites the operator to guess, or to set it again from memory.
         limits: Option<LimitsInForce>,
+        /// The power mode **this executor last applied**: `perf` or `eco`.
+        ///
+        /// Distinct from `ppd`, which is what power-profiles-daemon reports -- the executor
+        /// follows PPD at startup but a client can apply a mode directly, and then the two
+        /// disagree. Reporting the applied one is what lets a UI show what is in force.
+        power_mode: Option<String>,
+        /// Package power in watts, measured by the executor from RAPL.
+        ///
+        /// Measured there rather than in the client because `energy_uj` is `0400 root:root`:
+        /// an unprivileged UI cannot read it at all. A rate needs two samples and a time
+        /// delta, which a long-lived process has and a one-shot client does not.
+        power_watts: Option<f64>,
     },
     /// A name -> description table (power modes, fan profiles).
     Table {

@@ -47,6 +47,8 @@ fn status_with_fan(fan: &str) -> Option<Reply> {
         fan: fan.to_owned(),
         profile_config: BTreeMap::new(),
         limits: None,
+        power_mode: None,
+        power_watts: None,
     })
 }
 
@@ -231,6 +233,8 @@ fn status_carries_the_profile_map_the_governor_checks() {
         fan: "auto:cool".to_owned(),
         profile_config,
         limits: None,
+        power_mode: None,
+        power_watts: None,
     })]);
     let status = Client::new(transport).status().expect("status");
     assert_eq!(status.fan, "auto:cool");

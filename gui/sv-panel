@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""sv-panel — SV Power Utility. Deliberately small.
+"""sv-panel — SV Power Utility. Three modes, one temperature, nothing else.
 
-Three buttons, one temperature, no curves, no trend, no manual fan speed, no power limit.
-The reason is not minimalism for its own sake:
+Why the modes go through OUR contract rather than power-profiles-daemon:
 
-  * those three buttons set the SYSTEM power profile through power-profiles-daemon -- the same
-    knob the desktop's own battery applet turns. This panel is a second face on a setting the
-    OS already owns, so a non-expert cannot reach a state the OS itself would not offer.
-  * the power limit is deliberately NOT here. It is a real, useful control, and it has no
-    one-click undo on this hardware (restoring the firmware's own table needs an executor
-    restart), so offering it to someone who is not going to remember that is a hazard rather
-    than a feature. It stays in the CLI (svctl pl ...), with the fan curve and manual speed.
-  * the trend line went too: this is an office laptop, and the point of the utility is to be
-    invisible until it matters.
+  * powerprofilesctl set is a polkit-gated D-Bus call that needs an authorized ACTIVE
+    session. Launch the panel from anywhere else (a session-less shell, a service) and the
+    buttons silently do nothing -- which is exactly what happened, and it made the buttons
+    look fake.
+  * the executor is our own privileged process and needs no polkit, so the same three buttons
+    work wherever the panel runs.
 
-Reads the EC only through the executor's socket, never /proc/acpi/call (one serialized
-accessor). Package temperature comes from sysfs/coretemp, as the governor reads it.
+The three modes genuinely differ, which is the point of having three:
+    Quiet        eco power mode + a 6 W sustained cap       (coolest, quietest)
+    Balanced     eco power mode + the firmware's own limits (the default)
+    Performance  perf power mode + the firmware's own limits (fastest)
+
+Reads the EC only through the executor's socket, never /proc/acpi/call. The power figure is
+RAPL from sysfs, the same source the project's benchmarks use -- not the EC.
 
     sv-panel            the window
-    sv-panel --dump     print the same information and exit (headless, agent-friendly)
+    sv-panel --dump     the same information as text (headless, agent-friendly)
 """
 from __future__ import annotations
 
@@ -29,55 +30,41 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 CONF = Path("/etc/nagi.conf")
-REFRESH_MS = 4000
+REFRESH_MS = 3000
 IDLE_REFRESH_MS = 15000
-PROFILES = ("power-saver", "balanced", "performance")
+QUIET_WATTS = 6
+RAPL = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
 
 TEXT = {
     "en": {
-        "profiles": {
-            "power-saver": "Quiet",
-            "balanced": "Cool",
-            "performance": "Performance",
+        "modes": {
+            "power-saver": ("Quiet", "coolest, quietest"),
+            "balanced": ("Balanced", "the default"),
+            "performance": ("Performance", "fastest"),
         },
-        "automatic": "automatic",
-        "manual": "manual, {value}%",
         "unreachable": "fan control unreachable",
-        "details": "Details",
-        "sensors": "Sensors",
-        "profile": "Power profile",
-        "limits": "Power limit",
-        "limits_none": "the firmware's own",
-        "health": "Executor {executor}, sentinel {sentinel}",
         "failed": "could not apply: {error}",
-        "hint": "These are the system power profiles, the same ones the desktop offers.",
+        "watt": "{watts:.1f} W",
     },
     "zh": {
-        "profiles": {
-            "power-saver": "安静",
-            "balanced": "凉快",
-            "performance": "性能",
+        "modes": {
+            "power-saver": ("安静", "更省更静"),
+            "balanced": ("平衡", "默认"),
+            "performance": ("性能", "更强"),
         },
-        "automatic": "自动",
-        "manual": "手动，{value}%",
         "unreachable": "风扇控制无法连接",
-        "details": "详情",
-        "sensors": "传感器",
-        "profile": "电源档位",
-        "limits": "功耗上限",
-        "limits_none": "由固件决定",
-        "health": "执行器 {executor}，哨兵 {sentinel}",
-        "failed": "应用失败：{error}",
-        "hint": "这三档就是系统电源档位，与桌面提供的是同一组。",
+        "failed": "设置失败：{error}",
+        "watt": "{watts:.1f} W",
     },
 }
+PROFILES = ("power-saver", "balanced", "performance")
 
 
 def language() -> str:
-    """Follow the system language; English is the fallback."""
     for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
         value = os.environ.get(var, "")
         if value:
@@ -93,12 +80,12 @@ def socket_of() -> str:
     return found[-1] if found else "/run/nagi-hw/nagi.sock"
 
 
-def ask(path: str, payload: str, timeout: float = 8.0) -> dict:
+def ask(path: str, payload: dict, timeout: float = 8.0) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(path)
-        s.sendall(payload.encode() + b"\n")
+        s.sendall(json.dumps(payload).encode() + b"\n")
         s.shutdown(socket.SHUT_WR)
         data = b""
         while True:
@@ -111,9 +98,34 @@ def ask(path: str, payload: str, timeout: float = 8.0) -> dict:
     return json.loads(data.decode())
 
 
-def set_profile(profile: str) -> None:
-    """The same call the desktop's applet makes: PPD owns this setting, not us."""
-    subprocess.run(["powerprofilesctl", "set", profile], check=True, capture_output=True)
+def apply_mode(sock: str, profile: str) -> None:
+    """One mode = the cap (or its absence) + the firmware power mode, through our executor."""
+    if profile == "power-saver":
+        ask(sock, {"command": "apply-system-power-profile", "spp": "power-saver"})
+        ask(sock, {"command": "set-power-limits", "pl1": QUIET_WATTS, "pl2": QUIET_WATTS})
+    else:
+        ask(sock, {"command": "apply-system-power-profile", "spp": profile})
+        ask(sock, {"command": "clear-power-limits"})
+
+
+power_state = {"energy": None, "at": None, "watts": None}
+
+
+def package_watts() -> float | None:
+    """Package power from RAPL, as a rate between calls. sysfs, not the EC."""
+    try:
+        energy = int(RAPL.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    now = time.monotonic()
+    previous, was = power_state["energy"], power_state["at"]
+    power_state["energy"], power_state["at"] = energy, now
+    if previous is None or was is None or now <= was:
+        return power_state["watts"]
+    micro_joules = energy - previous if energy >= previous else energy
+    watts = micro_joules / 1e6 / (now - was)
+    power_state["watts"] = watts
+    return watts
 
 
 def package_temp_c() -> float | None:
@@ -132,64 +144,54 @@ def package_temp_c() -> float | None:
 def read_state(sock: str) -> dict:
     out: dict = {"socket": sock, "reachable": False}
     try:
-        status = ask(sock, '{"command":"status"}')
-        out["claim"] = status.get("fan")
-        out["spp"] = status.get("ppd")
+        status = ask(sock, {"command": "status"})
         out["limits"] = status.get("limits")
-        state = ask(sock, '{"command":"state"}')
-        out["temps"] = (state.get("state") or {}).get("temperatures_c", {})
+        out["mode"] = status.get("power_mode")
+        out["ppd"] = status.get("ppd")
+        # The executor measures this: energy_uj is 0400 root:root, so an unprivileged panel
+        # cannot read RAPL itself, and a rate needs two samples anyway.
+        out["watts"] = status.get("power_watts")
         out["reachable"] = True
     except Exception as err:  # noqa: BLE001 -- show a failure, never die on one
         out["error"] = f"{type(err).__name__}: {err}"
     out["package_c"] = package_temp_c()
-    out["executor"] = subprocess.run(
-        ["systemctl", "is-active", "nagi-hw.service"], capture_output=True, text=True
-    ).stdout.strip()
-    out["sentinel"] = subprocess.run(
-        ["systemctl", "is-active", "nagi-sentinel.timer"], capture_output=True, text=True
-    ).stdout.strip()
     return out
 
 
-def words(state: dict, t: dict) -> str:
-    """Front-page phrasing: just automatic or manual.
+def active_profile(state: dict) -> str | None:
+    """Which of the three is in force, from the executor's record, falling back to PPD.
 
-    The FAN CURVE deliberately does not appear here. Naming it would use the same words as the
-    profile buttons (quiet/cool vs quiet/cool), and the two are different axes: a future
-    'Performance' profile with a quiet curve would print nonsense. The curve is shown under
-    Details, where it belongs.
+    The executor only knows what IT applied; after a restart it has applied nothing, and the
+    machine is still on whatever profile the system reports. Falling back to PPD there is the
+    honest answer -- without it the panel shows three unmarked buttons after a restart.
     """
-    claim = state.get("claim") or ""
-    if claim.startswith("auto:"):
-        return t["automatic"]
-    if claim.startswith("override"):
-        value = claim.split(":")[-1]
-        return t["automatic"] if value in ("", "0") else t["manual"].format(value=value)
-    return claim
+    mode = state.get("mode")
+    limits = state.get("limits")
+    if mode is None and not limits:
+        return state.get("ppd") if state.get("ppd") in PROFILES else None
+    if mode == "performance" and not limits:
+        return "performance"
+    if limits and limits.get("pl1") == QUIET_WATTS:
+        return "power-saver"
+    if mode in ("power-saver", "balanced") and not limits:
+        # The executor's own record wins over PPD here: a client may have applied a mode that
+        # PPD does not know about, and using PPD as a tie-breaker then highlights the WRONG
+        # button (it did: balanced applied, PPD still power-saver, Quiet lit up).
+        return mode
+    return None
 
 
 def render(state: dict, t: dict) -> str:
     if not state.get("reachable"):
         return f"{t['unreachable']}\n  {state.get('error', '')}"
-    lines = [
-        (f"{state['package_c']:.0f} C" if state.get("package_c") else "--"),
-        words(state, t),
-        "",
-        t["details"],
-        f"  {t['sensors']}  " + "  ".join(
-            f"{k} {v:.0f}" if v is not None else f"{k} --"
-            for k, v in sorted(state.get("temps", {}).items())
-        ),
-        f"  {t['profile']}  {state.get('spp')}",
-        "  " + t["limits"] + "  " + (
-            f"{state['limits']['pl1']}/{state['limits']['pl2']} W"
-            if state.get("limits")
-            else t["limits_none"]
-        ),
-        "  " + t["health"].format(
-            executor=state.get("executor"), sentinel=state.get("sentinel")
-        ),
-    ]
+    hot = f"{state['package_c']:.0f} C" if state.get("package_c") else "--"
+    watts = t["watt"].format(watts=state["watts"]) if state.get("watts") else ""
+    lines = [f"{hot}  {watts}".rstrip(), ""]
+    current = active_profile(state)
+    for profile in PROFILES:
+        label, purpose = t["modes"][profile]
+        mark = ">" if profile == current else " "
+        lines.append(f" {mark} {label}  ({purpose})")
     return "\n".join(lines)
 
 
@@ -197,59 +199,54 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", default=None)
     ap.add_argument("--dump", action="store_true")
-    ap.add_argument("--lang", default=None, help="force a language (en|zh) for testing")
+    ap.add_argument("--lang", default=None)
     args = ap.parse_args()
     t = TEXT.get(args.lang or language(), TEXT["en"])
     sock = args.socket or socket_of()
 
     if args.dump:
+        read_state(sock)  # RAPL needs two samples before it becomes a rate
+        time.sleep(0.5)
         state = read_state(sock)
         print(render(state, t))
         return 0 if state.get("reachable") else 1
 
     import gi
 
+    gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
 
-    state = read_state(sock)
-
+    # The window is built and shown BEFORE any data is gathered: a slow or failing socket must
+    # never be the reason the panel does not appear (the user reported exactly that).
     window = Gtk.Window(title="SV Power Utility")
-    window.set_default_size(320, 260)
+    window.set_default_size(340, 220)
     window.set_border_width(18)
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     window.add(box)
 
     hot = Gtk.Label(xalign=0.5)
     box.pack_start(hot, False, False, 0)
-    say = Gtk.Label(xalign=0.5)
-    box.pack_start(say, False, False, 0)
+    watts = Gtk.Label(xalign=0.5)
+    box.pack_start(watts, False, False, 0)
 
     buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
-    buttons.set_margin_top(6)
+    buttons.set_margin_top(8)
     box.pack_start(buttons, False, False, 0)
     picked: dict[str, Gtk.Button] = {}
     for profile in PROFILES:
-        button = Gtk.Button(label=t["profiles"][profile])
-        button.set_tooltip_text(t["hint"])
+        label = t["modes"][profile][0]
+        button = Gtk.Button.new_with_label(label)
+        button.set_tooltip_text(t["modes"][profile][1])
         picked[profile] = button
         buttons.pack_start(button, True, True, 0)
 
+    purposes = Gtk.Label(xalign=0.5)
+    purposes.set_line_wrap(True)
+    box.pack_start(purposes, False, False, 0)
     notice = Gtk.Label(xalign=0.5)
     notice.set_line_wrap(True)
     box.pack_start(notice, False, False, 0)
-
-    details = Gtk.Expander(label=t["details"])
-    box.pack_start(details, False, False, 0)
-    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-    inner.set_border_width(6)
-    details.add(inner)
-    sensors = Gtk.Label(xalign=0)
-    sensors.set_line_wrap(True)
-    inner.pack_start(sensors, False, False, 0)
-    facts = Gtk.Label(xalign=0)
-    facts.set_line_wrap(True)
-    inner.pack_start(facts, False, False, 0)
 
     busy = {"flag": False}
 
@@ -258,7 +255,7 @@ def main() -> int:
             return
         busy["flag"] = True
         try:
-            set_profile(profile)
+            apply_mode(sock, profile)
             notice.set_text("")
         except Exception as err:  # noqa: BLE001
             notice.set_text(t["failed"].format(error=err))
@@ -269,42 +266,33 @@ def main() -> int:
         button.connect("clicked", lambda _w, p=profile: choose(p))
 
     def refresh() -> bool:
-        nonlocal state
         state = read_state(sock)
         if state.get("reachable"):
             hot.set_markup(
-                f"<span size='xx-large' weight='bold'>{state['package_c']:.0f} C</span>"
+                f"<span size='xx-large' weight='bold'>"
+                f"{state['package_c']:.0f} C</span>" if state.get("package_c") else "--"
             )
-            say.set_text(words(state, t))
-            spp = state.get("spp") or ""
-            # Plain buttons, with the active profile merely styled as suggested: a segmented
-            # toggle needs Gtk.RadioButton (ToggleButton has no set_group in GTK3) and that
-            # draws a radio dot, which is uglier than saying the state in words.
+            watts.set_markup(
+                f"<span size='small' alpha='70%'>"
+                f"{t['watt'].format(watts=state['watts'])}</span>"
+                if state.get("watts")
+                else ""
+            )
+            current = active_profile(state)
             for profile, button in picked.items():
                 context = button.get_style_context()
-                if profile == spp:
+                if profile == current:
                     context.add_class("suggested-action")
                 else:
                     context.remove_class("suggested-action")
-            sensors.set_text(
-                t["sensors"] + "  "
-                + "  ".join(
-                    f"{k} {v:.0f}" if v is not None else f"{k} --"
-                    for k, v in sorted(state.get("temps", {}).items())
-                )
-            )
-            limits = state.get("limits")
-            facts.set_text(
-                f"{t['profile']} {spp}    {t['limits']} "
-                + (f"{limits['pl1']}/{limits['pl2']} W" if limits else t["limits_none"])
-                + "\n"
-                + t["health"].format(
-                    executor=state.get("executor"), sentinel=state.get("sentinel")
-                )
+            purposes.set_markup(
+                "<span size='small'>"
+                + "  ·  ".join(t["modes"][p][1] for p in PROFILES)
+                + "</span>"
             )
         else:
             hot.set_markup("<span size='x-large'>--</span>")
-            say.set_text(t["unreachable"])
+            watts.set_text(t["unreachable"])
         return True
 
     timer = {"id": None, "interval": REFRESH_MS}
@@ -326,13 +314,9 @@ def main() -> int:
 
     window.connect("delete-event", Gtk.main_quit)
     window.connect("window-state-event", on_visibility)
-    refresh()
-    schedule(REFRESH_MS)
-    # Collapse before showing, and again once the layout has settled: show_all() expands an
-    # Expander with everything else, and set_expanded(False) alone before it did not stick.
-    details.set_expanded(False)
     window.show_all()
-    GLib.idle_add(details.set_expanded, False)
+    GLib.idle_add(refresh)
+    schedule(REFRESH_MS)
     Gtk.main()
     return 0
 

@@ -139,6 +139,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // Open RAPL here too, while still privileged, for the same reason as the mailbox:
+    // energy_uj is 0400 root:root and the drop below is permanent, so a later open would
+    // fail with EACCES. (Placing this after the drop is exactly the mistake that broke the
+    // mailbox open the first time.)
+    const RAPL: &str = "/sys/class/powercap/intel-rapl:0/energy_uj";
+    let rapl = match std::fs::File::open(RAPL) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!("nagi-hw: no package power ({RAPL}: {err})");
+            None
+        }
+    };
+
     if let Err(err) = prepare_socket(&socket) {
         eprintln!("nagi-hw: {err}");
         return ExitCode::from(1);
@@ -188,6 +201,9 @@ fn main() -> ExitCode {
 
     let mut server = Server::new(acpi, Context::default(), mode, journal)
         .with_profile_config(config::load_profile_config(&profile_config_path));
+    if let Some(file) = rapl {
+        server = server.with_rapl(file);
+    }
     // No signal handler in this slice: SIGTERM ends the process and leaves the
     // socket file behind, which the next start reclaims via the stale check below.
     let stop = Arc::new(AtomicBool::new(false));
