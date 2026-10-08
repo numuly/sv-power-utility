@@ -17,7 +17,13 @@ Coverage is reported, not hidden: the timer is Persistent=false, so a suspend sk
 (the machine is not running the load then either). A gap is cross-checked against the kernel's
 suspend log rather than assumed benign.
 
-Usage: soak-verdict.py [--jsonl PATH]   (exit 1 when any check fails)
+Usage: soak-verdict.py [--jsonl PATH] [--since ISO] [--until ISO]   (exit 1 when a check fails)
+
+--since / --until declare the WINDOW the verdict covers, and the verdict prints it. That is
+not decoration: the raw evidence file keeps growing (a sampler appends every 5 minutes, and
+a configuration change adds transition rows), so "the verdict on this file" is not
+reproducible unless the window is part of the claim. Without this, a PASS measured at one
+moment and re-run later reads as FAIL -- which happened, and was reported as reproducible.
 """
 from __future__ import annotations
 
@@ -45,10 +51,17 @@ def suspends_since(since: str) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--jsonl", default=str(EVID / "soak.jsonl"))
+    ap.add_argument("--since", default=None, help="ISO timestamp: first sample to include")
+    ap.add_argument("--until", default=None, help="ISO timestamp: last sample to include")
     args = ap.parse_args()
-    rows = [json.loads(l) for l in Path(args.jsonl).read_text().splitlines() if l.strip()]
+    all_rows = [json.loads(l) for l in Path(args.jsonl).read_text().splitlines() if l.strip()]
+    rows = all_rows
+    if args.since:
+        rows = [r for r in rows if r["at"] >= args.since]
+    if args.until:
+        rows = [r for r in rows if r["at"] <= args.until]
     if len(rows) < 2:
-        print("not enough samples", file=sys.stderr)
+        print("not enough samples in the declared window", file=sys.stderr)
         return 1
 
     first, last = rows[0]["at"], rows[-1]["at"]
@@ -94,6 +107,8 @@ def main() -> int:
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
+    print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"
+          f"  (of {len(all_rows)} rows in the file)")
     print(f"coverage {len(rows) / (span_h * 12) * 100:.0f}% of a 5-min schedule "
           f"(gaps = suspends; largest {max(intervals):.0f} min)")
     print(f"claims: {sorted(claims)}   t_max: mean {statistics.mean(temps):.1f} / max {max(temps):.1f}")
