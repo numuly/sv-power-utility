@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SV Power Utility (tray)
+Comment=Tray icon for the Panasonic Let's Note fan and power utility
+Exec=/usr/local/bin/sv-tray
+Icon=temperature-normal
+Terminal=false
+X-GNOME-Autostart-enabled=true

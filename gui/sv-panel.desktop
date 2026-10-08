@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SV Power Utility
+GenericName=Fan and power control
+Comment=Fan curve and power limits for Panasonic Let's Note
+Exec=/usr/local/bin/sv-panel
+Icon=temperature-normal
+Terminal=false
+Categories=Settings;
+Keywords=fan;thermal;power;panasonic;letsnote;

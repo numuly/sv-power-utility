@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""sv-panel — the SV Power Utility panel (thin client).
+
+Simple on purpose: one temperature, one plain-language state, two buttons. Everything
+technical -- the five EC sensors, the executor's mode, the sentinel, the power limits --
+lives behind "details", because a fan tool's everyday question is "how hot is it and is it
+quiet", not "what is PL2".
+
+Reads and writes ONLY through the executor's socket, never /proc/acpi/cal (one serialized
+accessor). The package temperature comes from sysfs/coretemp, the same source the governor
+reads.
+
+    sv-panel             the window
+    sv-panel --dump      print what the window shows and exit (headless; agent-friendly)
+    sv-panel --socket P  use another socket (default: the governor's own config)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+CONF = Path("/etc/nagi.conf")
+REFRESH_MS = 2500
+IDLE_REFRESH_MS = 10000
+TREND_POINTS = 120
+
+
+def socket_of() -> str:
+    try:
+        found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
+    except OSError:
+        return "/run/nagi-hw/nagi.sock"
+    return found[-1] if found else "/run/nagi-hw/nagi.sock"
+
+
+def ask(path: str, payload: str, timeout: float = 8.0) -> dict:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        s.sendall(payload.encode() + b"\n")
+        s.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        s.close()
+    return json.loads(data.decode())
+
+
+def package_temp_c() -> float | None:
+    best = None
+    for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (hwmon / "name").read_text().strip() != "coretemp":
+                continue
+            milli = int((hwmon / "temp1_input").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        best = max(best or 0.0, milli / 1000.0)
+    return best
+
+
+CURVE_WORDS = {"quiet": "quiet", "cool": "cool"}
+
+
+def state_words(state: dict) -> str:
+    """One plain phrase for what the fan is doing -- no protocol vocabulary."""
+    claim = state.get("claim") or ""
+    if claim.startswith("auto:"):
+        return f"automatic, {CURVE_WORDS.get(claim[5:], claim[5:])}"
+    if claim.startswith("override"):
+        value = claim.split(":")[-1]
+        return "automatic" if value in ("", "0") else f"manual, {value}%"
+    return "unknown"
+
+
+def read_state(sock: str) -> dict:
+    out: dict = {"socket": sock, "reachable": False}
+    try:
+        status = ask(sock, '{"command":"status"}')
+        out["claim"] = status.get("fan")
+        out["mode"] = status.get("mode")
+        out["authoritative"] = status.get("authoritative")
+        out["spp"] = status.get("ppd")
+        out["ppd_error"] = status.get("ppd_error")
+        out["limits"] = status.get("limits")
+        state = ask(sock, '{"command":"state"}')
+        out["temps"] = (state.get("state") or {}).get("temperatures_c", {})
+        out["reachable"] = True
+    except Exception as err:  # noqa: BLE001 -- a panel shows a failure, it does not die
+        out["error"] = f"{type(err).__name__}: {err}"
+    out["package_c"] = package_temp_c()
+    out["executor"] = subprocess.run(
+        ["systemctl", "is-active", "nagi-hw.service"], capture_output=True, text=True
+    ).stdout.strip()
+    out["sentinel"] = subprocess.run(
+        ["systemctl", "is-active", "nagi-sentinel.timer"], capture_output=True, text=True
+    ).stdout.strip()
+    return out
+
+
+def render(state: dict) -> str:
+    if not state.get("reachable"):
+        return f"fan control unreachable\n  {state.get('error', '')}"
+    hot = state.get("package_c")
+    lines = [
+        f"{(f'{hot:.0f} C' if hot else '--')}   {state_words(state)}",
+        "",
+        "details",
+        "  sensors     " + "  ".join(
+            f"{k} {v:.0f}" if v is not None else f"{k} --"
+            for k, v in sorted(state.get("temps", {}).items())
+        ),
+        f"  power profile {state.get('spp')}",
+        f"  power limit   "
+        + (
+            f"{state['limits']['pl1']}/{state['limits']['pl2']} W"
+            if state.get("limits")
+            else "firmware default"
+        ),
+        f"  executor      {state.get('executor')}   sentinel {state.get('sentinel')}",
+    ]
+    if state.get("ppd_error"):
+        lines.append(f"  ppd error     {state['ppd_error']}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--socket", default=None)
+    ap.add_argument("--dump", action="store_true")
+    args = ap.parse_args()
+    sock = args.socket or socket_of()
+
+    if args.dump:
+        state = read_state(sock)
+        print(render(state))
+        return 0 if state.get("reachable") else 1
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    trend: list[float] = []
+    state = read_state(sock)
+
+    window = Gtk.Window(title="SV Power Utility")
+    window.set_default_size(360, 300)
+    window.set_border_width(18)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    window.add(box)
+
+    hot = Gtk.Label(xalign=0.5)
+    box.pack_start(hot, False, False, 0)
+
+    words = Gtk.Label(xalign=0.5)
+    box.pack_start(words, False, False, 0)
+
+    area = Gtk.DrawingArea()
+    area.set_size_request(-1, 52)
+    box.pack_start(area, False, False, 0)
+
+    def on_draw(widget, cr):
+        width = widget.get_allocated_width()
+        height = widget.get_allocated_height()
+        if len(trend) < 2:
+            return False
+        lo, hi = min(trend), max(trend)
+        span = max(hi - lo, 0.5)
+        step = width / (len(trend) - 1)
+        cr.set_source_rgb(0.35, 0.65, 1.0)
+        cr.set_line_width(2.0)
+        for i, value in enumerate(trend):
+            x = i * step
+            y = height - (value - lo) / span * (height - 2) - 1
+            cr.move_to(x, y) if i == 0 else cr.line_to(x, y)
+        cr.stroke()
+        return False
+
+    area.connect("draw", on_draw)
+
+    buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+    box.pack_start(buttons, False, False, 0)
+    quiet_button = Gtk.Button(label="Quiet")
+    cool_button = Gtk.Button(label="Cool")
+    buttons.pack_start(quiet_button, True, True, 0)
+    buttons.pack_start(cool_button, True, True, 0)
+
+    # Everything technical, folded away. Kept in the binary rather than deleted, because it
+    # is what you need when the simple view is not enough -- and because the EC's write-only
+    # registers are exactly the thing a curious user should be able to see reported.
+    details = Gtk.Expander(label="Details")
+    box.pack_start(details, False, False, 0)
+    detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    detail_box.set_border_width(6)
+    details.add(detail_box)
+    sensors = Gtk.Label(xalign=0)
+    sensors.set_line_wrap(True)
+    detail_box.pack_start(sensors, False, False, 0)
+    facts = Gtk.Label(xalign=0)
+    facts.set_line_wrap(True)
+    detail_box.pack_start(facts, False, False, 0)
+
+    fan_row = Gtk.Box(spacing=6)
+    detail_box.pack_start(fan_row, False, False, 0)
+    fan_row.pack_start(Gtk.Label(label="Fan %"), False, False, 0)
+    fan_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+    fan_scale.set_hexpand(True)
+    fan_scale.set_tooltip_text("0 = hand the curve back to the automatic governor")
+    fan_row.pack_start(fan_scale, True, True, 0)
+    fan_apply = Gtk.Button(label="apply")
+    fan_row.pack_start(fan_apply, False, False, 0)
+
+    pl_row = Gtk.Box(spacing=6)
+    detail_box.pack_start(pl_row, False, False, 0)
+    pl_row.pack_start(Gtk.Label(label="Power W"), False, False, 0)
+    pl_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 20, 1)
+    pl_scale.set_value(10)
+    pl_scale.set_hexpand(True)
+    pl_scale.set_tooltip_text("Sustained power cap, 3-20 W. Lower runs cooler and slower.")
+    pl_row.pack_start(pl_scale, True, True, 0)
+    pl_apply = Gtk.Button(label="apply")
+    pl_row.pack_start(pl_apply, False, False, 0)
+
+    notice = Gtk.Label(xalign=0)
+    notice.set_line_wrap(True)
+    box.pack_start(notice, False, False, 0)
+
+    def send(payload: dict) -> None:
+        try:
+            reply = ask(sock, json.dumps(payload))
+            notice.set_text(
+                f"refused: {reply.get('note')}" if reply.get("reply") == "refused" else ""
+            )
+        except Exception as err:  # noqa: BLE001
+            notice.set_text(f"failed: {err}")
+        refresh()
+
+    quiet_button.connect("clicked", lambda _w: send({"command": "set-fan-profile", "name": "quiet"}))
+    cool_button.connect("clicked", lambda _w: send({"command": "set-fan-profile", "name": "cool"}))
+
+    def on_fan_apply(_w):
+        value = int(fan_scale.get_value())
+        send(
+            {"command": "release-fan-speed"}
+            if value == 0
+            else {"command": "set-fan-speed", "value": value}
+        )
+
+    fan_apply.connect("clicked", on_fan_apply)
+
+    def on_pl_apply(_w):
+        watts = int(pl_scale.get_value())
+        dialog = Gtk.MessageDialog(
+            transient_for=window, flags=0, message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL, text=f"Cap sustained power at {watts} W?",
+        )
+        dialog.format_secondary_text(
+            "The machine will run cooler and slower under load. This is not a one-click undo."
+        )
+        if dialog.run() == Gtk.ResponseType.OK:
+            send({"command": "set-power-limits", "pl1": watts, "pl2": watts})
+        dialog.destroy()
+
+    pl_apply.connect("clicked", on_pl_apply)
+
+    def refresh() -> bool:
+        nonlocal state
+        state = read_state(sock)
+        if state.get("reachable"):
+            hot.set_markup(
+                f"<span size='xx-large' weight='bold'>"
+                f"{state['package_c']:.0f} C</span>" if state.get("package_c") else "--"
+            )
+            words.set_text(state_words(state))
+            sensors.set_text(
+                "sensors  "
+                + "  ".join(
+                    f"{k} {v:.0f}" if v is not None else f"{k} --"
+                    for k, v in sorted(state.get("temps", {}).items())
+                )
+            )
+            limits = state.get("limits")
+            facts.set_text(
+                f"power profile {state.get('spp')}    power limit "
+                + (f"{limits['pl1']}/{limits['pl2']} W" if limits else "firmware default")
+                + f"\nexecutor {state.get('executor')}    sentinel {state.get('sentinel')}"
+            )
+            claim = state.get("claim") or ""
+            if claim.startswith("override"):
+                try:
+                    fan_scale.set_value(float(claim.split(":")[1]))
+                except (IndexError, ValueError):
+                    fan_scale.set_value(0)
+            else:
+                fan_scale.set_value(0)
+            if limits:
+                pl_scale.set_value(float(limits["pl1"]))
+            if state.get("package_c"):
+                trend.append(state["package_c"])
+                del trend[:-TREND_POINTS]
+            area.queue_draw()
+        else:
+            hot.set_markup("<span size='x-large'>unreachable</span>")
+            words.set_text(state.get("error", ""))
+            sensors.set_text("")
+            facts.set_text("")
+        return True
+
+    timer = {"id": None, "interval": REFRESH_MS}
+
+    def schedule(interval: int) -> None:
+        if timer["id"] is not None and interval == timer["interval"]:
+            return
+        if timer["id"] is not None:
+            GLib.source_remove(timer["id"])
+        timer["interval"] = interval
+        timer["id"] = GLib.timeout_add(interval, refresh)
+
+    def on_visibility(_w, event):
+        hidden = bool(
+            event.new_window_state & (Gdk.WindowState.ICONIFIED | Gdk.WindowState.WITHDRAWN)
+        )
+        schedule(IDLE_REFRESH_MS if hidden else REFRESH_MS)
+        return False
+
+    window.connect("delete-event", Gtk.main_quit)
+    window.connect("window-state-event", on_visibility)
+    refresh()
+    schedule(REFRESH_MS)
+    window.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
