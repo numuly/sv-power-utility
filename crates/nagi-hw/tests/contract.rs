@@ -29,6 +29,13 @@ fn index_of(actions: &[AcpiAction], needle: AcpiAction) -> usize {
 
 // --- constraint 1: the EC ignores 0x79 while _FSL is non-zero ----------------
 
+// A test that `reset` drops the custom limits was drafted here and REMOVED: the existing
+// `reset_and_resume_reapply_the_current_profile` caught it. `reset` re-applies the current
+// profile and the planner deliberately re-asserts the cap with it (a SEPL re-derive must be
+// followed by a rewrite), which is faithful to the deployed Python. The drafted behaviour
+// would have been a divergence, not a fix -- see ROADMAP for the real consequence (the CLI
+// documents `pl --reset` as the undo, and under these semantics it is not one).
+
 #[test]
 fn fan_profile_releases_fsl_before_writing_the_curve() {
     let ctx = Context::default();

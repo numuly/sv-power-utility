@@ -83,6 +83,7 @@ def read_state(sock: str) -> dict:
         out["authoritative"] = status.get("authoritative")
         out["spp"] = status.get("ppd")
         out["ppd_error"] = status.get("ppd_error")
+        out["limits"] = status.get("limits")
         state = ask(sock, '{"command":"state"}')
         temps = (state.get("state") or {}).get("temperatures_c", {})
         out["temps"] = temps
@@ -129,6 +130,11 @@ def render(state: dict, trend: list[float]) -> str:
         lines.append(f"trend     {lo:.1f}..{hi:.1f} C over {len(trend)} samples")
     if state.get("ppd_error"):
         lines.append(f"ppd error {state['ppd_error']}")
+    limits = state.get("limits")
+    if limits:
+        lines.append(f"PL cap    {limits['pl1']}/{limits['pl2']} W")
+    else:
+        lines.append("PL cap    firmware default (no custom cap in force)")
     return "\n".join(lines)
 
 
@@ -227,13 +233,9 @@ def main() -> int:
     pl_row.pack_start(apply_pl, False, False, 0)
     pl_row.pack_start(reset_pl, False, False, 0)
 
-    # Honest about what the panel cannot know yet: the typed status carries the fan claim
-    # but not the power limits in force, so the current cap is genuinely unknown here.
+    # Honest about what the panel knows: the status reports the cap in force, so the slider
+    # follows it (and the hint says which it is) instead of guessing.
     pl_hint = Gtk.Label(xalign=0)
-    pl_hint.set_markup(
-        "<small>envelope 3-20 W; min(PL1,PL2) governs. The current cap is not reported by "
-        "the contract yet, so the slider starts at the firmware eco value (10 W).</small>"
-    )
     pl_hint.set_line_wrap(True)
     box.pack_start(pl_hint, False, False, 0)
 
@@ -301,6 +303,21 @@ def main() -> int:
                 f"sentinel: {state.get('sentinel')}    "
                 f"authoritative: {state.get('authoritative')}"
             )
+            # The slider follows what is ACTUALLY in force, so it never silently disagrees
+            # with the machine. The contract used to carry no limits at all, which is why
+            # this had to guess the firmware's 10 W; now it can report the truth.
+            limits = state.get("limits")
+            if limits:
+                pl_scale.set_value(float(limits["pl1"]))
+                pl_hint.set_markup(
+                    f"<small>in force now: PL1 {limits['pl1']} W / PL2 {limits['pl2']} W "
+                    f"(min governs). envelope 3-20 W.</small>"
+                )
+            else:
+                pl_hint.set_markup(
+                    "<small>in force now: the firmware's own table (no custom cap). "
+                    "envelope 3-20 W; min(PL1,PL2) governs.</small>"
+                )
             if state.get("package_c"):
                 trend.append(state["package_c"])
                 del trend[:-TREND_POINTS]

@@ -103,6 +103,11 @@ pub struct Server<A: Acpi, J: Journal> {
     /// anything is written this process does not know what the EC holds, and `Unknown` is
     /// the honest answer that makes the governor reconcile.
     claim: String,
+    /// The custom power limits this executor last applied, or `None` when the firmware's
+    /// table governs. Kept because the context alone is not enough: `Reset` must forget
+    /// them (it hands PL back to the firmware) while `ApplySystemPowerProfile`/`Resume`
+    /// must keep re-asserting them (a mode change and a wake both re-derive 0xCA/0xCB).
+    applied_limits: Option<nagi_core::PowerLimits>,
     /// Every configured profile and the fan profile it pins -- carried because it is a
     /// safety precondition (a profile with no `fan_profile` lets firmware REFM overwrite
     /// `0x79` on a switch), not merely a fingerprint.
@@ -131,6 +136,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             journal,
             ppd: None,
             claim: "auto".to_owned(),
+            applied_limits: None,
             profile_config: std::collections::BTreeMap::new(),
         }
     }
@@ -169,6 +175,18 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             if let Some(claim) = crate::planner::claim_for(&request, &self.ctx) {
                 self.claim = claim;
             }
+            if let Request::SetPowerLimits { pl1, pl2 } = request {
+                self.applied_limits = nagi_core::PowerLimits::new(pl1, pl2).ok();
+            }
+            // Note: `reset` does NOT clear these. It re-applies the current profile, and the
+            // planner deliberately re-asserts the cap with it (a SEPL re-derive must be
+            // followed by a rewrite), so the cap really is still in force afterwards -- which
+            // the contract test `reset_and_resume_reapply_the_current_profile` pins. Clearing
+            // it here would make the status lie. ROADMAP records the consequence: the CLI
+            // documents `pl --reset` as the undo, and under these semantics it is not one.
+            // The planner reads the context, so it must carry the truth before the next
+            // request is planned -- otherwise a mode change would re-assert stale limits.
+            self.ctx.desired_limits = self.applied_limits;
         }
         let reply = self.reply_for(&planned.reply, &execution);
         encode(&reply)
@@ -226,6 +244,14 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
                 fan: self.claim.clone(),
                 profile_config: self.profile_config.clone(),
+                // Reported from the executor's own context: it is the only place that knows
+                // what was actually written to 0xCA/0xCB (both registers are write-only).
+                limits: self
+                    .applied_limits
+                    .map(|limits| nagi_ipc::typed::LimitsInForce {
+                        pl1: limits.pl1(),
+                        pl2: limits.pl2(),
+                    }),
             },
             ReplyPlan::Read(ReadKind::State) => match state_from_readings(&execution.readings) {
                 Ok(state) => Reply::State { state },
@@ -472,12 +498,51 @@ mod tests {
         let mut s = server(Mode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{}}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null}"#
         );
         let mut live = server(Mode::Live, &[]);
         assert!(live
             .handle_line(r#"{"command":"status"}"#)
             .contains(r#""authoritative":true"#));
+    }
+
+    /// The status must report the limits ACTUALLY in force -- a client that cannot tell will
+    /// set them again from memory.
+    #[test]
+    fn status_reports_the_limits_in_force() {
+        let mut s = server(Mode::Live, &[]);
+        let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["limits"].clone()
+        };
+
+        assert!(limits_of(&mut s).is_null(), "nothing written yet");
+
+        s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":8}"#);
+        let after = limits_of(&mut s);
+        assert_eq!(after["pl1"], 6, "{after}");
+        assert_eq!(after["pl2"], 8, "{after}");
+
+        // A reset re-applies the profile AND re-asserts the cap, so it stays in force: the
+        // status must keep saying so. (This is faithful to the deployed Python, and to the
+        // contract test that pins the re-application constraint.)
+        s.handle_line(r#"{"command":"reset"}"#);
+        assert_eq!(limits_of(&mut s)["pl1"], 6, "reset re-asserts the cap");
+
+        // A refused write must not be remembered as if it had happened.
+        let mut fresh = server(Mode::Live, &[]);
+        fresh.handle_line(r#"{"command":"set-power-limits","pl1":99,"pl2":99}"#);
+        assert!(limits_of(&mut fresh).is_null(), "a refusal is not a limit");
+    }
+
+    /// In shadow nothing reaches the EC, so nothing may be reported as in force.
+    #[test]
+    fn shadow_never_reports_limits_it_did_not_write() {
+        let mut s = server(Mode::Shadow, &[]);
+        s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(reply.contains(r#""limits":null"#), "{reply}");
     }
 
     /// The claim must follow what was ACTUALLY written, in the governor's vocabulary.

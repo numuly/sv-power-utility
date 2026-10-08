@@ -91,6 +91,16 @@ pub struct ProfileFanConfig {
     pub fan_profile: Option<String>,
 }
 
+/// The custom power limits in force, as `Reply::Status` reports them.
+///
+/// Both are the value written to `0xCA`/`0xCB`; `min(pl1, pl2)` is what governs the steady
+/// state (sv1-spec §3), so a client that shows only one of them can mislead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitsInForce {
+    pub pl1: u8,
+    pub pl2: u8,
+}
+
 fn ensure_keys<E: de::Error>(
     obj: &serde_json::Map<String, Value>,
     allowed: &[&str],
@@ -241,6 +251,13 @@ pub enum Reply {
         /// `fan_profile` lets firmware REFM overwrite `0x79` on a profile switch
         /// (`legacy::check_fan_profile_covers_profiles`).
         profile_config: std::collections::BTreeMap<String, ProfileFanConfig>,
+        /// The custom power limits **currently in force**, or `None` when the firmware's
+        /// own table governs `0xCA/0xCB`.
+        ///
+        /// Absent until now, which meant no client could show the cap it had set -- the GUI
+        /// exposed the gap: a panel with a "PL W" control and no way to say what is actually
+        /// in force invites the operator to guess, or to set it again from memory.
+        limits: Option<LimitsInForce>,
     },
     /// A name -> description table (power modes, fan profiles).
     Table {

@@ -28,6 +28,7 @@ struct View {
     mode: String,
     spp: String,
     t_max: Option<f64>,
+    limits: Option<(u8, u8)>,
     reachable: bool,
     error: String,
 }
@@ -85,6 +86,12 @@ fn read_view(socket: &Path) -> View {
             view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
             view.mode = status["mode"].as_str().unwrap_or("?").to_owned();
             view.spp = status["ppd"].as_str().unwrap_or("-").to_owned();
+            view.limits = status["limits"].as_object().and_then(|limits| {
+                Some((
+                    u8::try_from(limits["pl1"].as_u64()?).ok()?,
+                    u8::try_from(limits["pl2"].as_u64()?).ok()?,
+                ))
+            });
             view.reachable = true;
         }
         Err(err) => {
@@ -160,12 +167,16 @@ impl ksni::Tray for Tray {
             format!("executor unreachable: {}", view.error)
         } else {
             format!(
-                "control: {}\nmode: {}   power: {}\nmax temp: {}",
+                "control: {}\nmode: {}   power: {}\nmax temp: {}\nPL cap: {}",
                 view.control(),
                 view.mode,
                 view.spp,
                 view.t_max
-                    .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} C"))
+                    .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} C")),
+                view.limits.map_or_else(
+                    || "firmware default".to_owned(),
+                    |(a, b)| format!("{a}/{b} W")
+                )
             )
         };
         ksni::ToolTip {
@@ -189,6 +200,17 @@ impl ksni::Tray for Tray {
                 |_| {},
             ),
             MenuItem::Separator,
+            item(
+                format!(
+                    "PL cap: {}",
+                    view.limits.map_or_else(
+                        || "firmware default".to_owned(),
+                        |(a, b)| format!("{a}/{b} W")
+                    )
+                ),
+                false,
+                |_| {},
+            ),
             item("Curve: quiet", view.reachable, |tray| {
                 tray.send(r#"{"command":"set-fan-profile","name":"quiet"}"#)
             }),
@@ -216,9 +238,8 @@ impl ksni::Tray for Tray {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
     let mut window_only = false;
-    while let Some(arg) = args.next() {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--window" => window_only = true,
             "-h" | "--help" => {
