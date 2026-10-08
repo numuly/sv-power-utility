@@ -153,7 +153,7 @@ def main() -> int:
     import gi
 
     gi.require_version("Gtk", "3.0")
-    from gi.repository import GLib, Gtk
+    from gi.repository import Gdk, GLib, Gtk
 
     trend: list[float] = []
     state = read_state(sock)
@@ -179,6 +179,40 @@ def main() -> int:
     health = Gtk.Label(xalign=0)
     health.set_line_wrap(True)
     box.pack_start(health, False, False, 0)
+
+    # A mini trend (UI-DESIGN §6.4). The panel already polls, so the history is free; drawing
+    # it makes a number into a shape -- "is it climbing?" is the question an operator actually
+    # has, and a single reading cannot answer it.
+    area = Gtk.DrawingArea()
+    area.set_size_request(-1, 64)
+    box.pack_start(area, False, False, 0)
+    trend_label = Gtk.Label(xalign=0)
+    box.pack_start(trend_label, False, False, 0)
+
+    def on_draw(widget, cr):
+        width = widget.get_allocated_width()
+        height = widget.get_allocated_height()
+        cr.set_source_rgb(0.5, 0.5, 0.5)
+        cr.rectangle(0.5, 0.5, width - 1, height - 1)
+        cr.stroke()
+        if len(trend) < 2:
+            return False
+        lo, hi = min(trend), max(trend)
+        span = max(hi - lo, 1.0)
+        step = (width - 2) / (len(trend) - 1)
+        cr.set_source_rgb(0.35, 0.65, 1.0)
+        cr.set_line_width(1.5)
+        for i, value in enumerate(trend):
+            x = 1 + i * step
+            y = height - 1 - (value - lo) / span * (height - 2)
+            if i == 0:
+                cr.move_to(x, y)
+            else:
+                cr.line_to(x, y)
+        cr.stroke()
+        return False
+
+    area.connect("draw", on_draw)
 
     curve_row = Gtk.Box(spacing=6)
     box.pack_start(curve_row, False, False, 0)
@@ -321,20 +355,44 @@ def main() -> int:
             if state.get("package_c"):
                 trend.append(state["package_c"])
                 del trend[:-TREND_POINTS]
+            if trend:
+                trend_label.set_markup(
+                    f"<small>package trend: {min(trend):.1f}-{max(trend):.1f} C over "
+                    f"{len(trend)} samples</small>"
+                )
+            area.queue_draw()
         else:
             summary.set_text("executor unreachable")
             temps_label.set_text(state.get("error", ""))
             health.set_text("")
         return True
 
+    # ONE timer, re-armed only when the interval actually changes. The first version added a
+    # fresh repeating timer on every window-state event, so focus changes multiplied the
+    # refresh rate -- visible in the trend as 25 samples in 22 s where ~9 was expected.
+    timer = {"id": None, "interval": REFRESH_MS}
+
+    def schedule(interval: int) -> None:
+        if timer["id"] is not None and interval == timer["interval"]:
+            return
+        if timer["id"] is not None:
+            GLib.source_remove(timer["id"])
+        timer["interval"] = interval
+        timer["id"] = GLib.timeout_add(interval, refresh)
+
     def on_visibility(_w, event):
-        interval = REFRESH_MS if event.new_window_state & 0 == 0 else IDLE_REFRESH_MS
-        GLib.timeout_add(interval, refresh)
+        # A hidden/iconified window does not need the fast cadence (UI-DESIGN §6.4).
+        hidden = bool(
+            event.new_window_state
+            & (Gdk.WindowState.ICONIFIED | Gdk.WindowState.WITHDRAWN)
+        )
+        schedule(IDLE_REFRESH_MS if hidden else REFRESH_MS)
         return False
 
     window.connect("delete-event", Gtk.main_quit)
     window.connect("window-state-event", on_visibility)
     refresh()
+    schedule(REFRESH_MS)
     window.show_all()
     Gtk.main()
     return 0

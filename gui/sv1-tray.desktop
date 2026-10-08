@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SV1 Power Utility (tray)
+Comment=Tray icon for the Panasonic CF-SV1 fan and power utility
+Exec=/usr/local/bin/sv1-tray
+Icon=temperature-normal
+Terminal=false
+X-GNOME-Autostart-enabled=true
+# The tray is an entry point, not the application: if this desktop has no
+# StatusNotifierItem host, sv1-tray exits with a message telling you to run
+# `sv1-tray --window` (or just launch SV1 Power Utility from the menu).
