@@ -53,6 +53,12 @@ def main() -> int:
     ap.add_argument("--jsonl", default=str(EVID / "soak.jsonl"))
     ap.add_argument("--since", default=None, help="ISO timestamp: first sample to include")
     ap.add_argument("--until", default=None, help="ISO timestamp: last sample to include")
+    ap.add_argument(
+        "--min-hours",
+        type=float,
+        default=MIN_HOURS,
+        help="minimum window length in hours (default 24; lower it for an event-driven soak)",
+    )
     args = ap.parse_args()
     all_rows = [json.loads(l) for l in Path(args.jsonl).read_text().splitlines() if l.strip()]
     rows = all_rows
@@ -71,7 +77,7 @@ def main() -> int:
     def check(label: str, ok: bool, detail: str = "") -> None:
         checks.append((label, ok, detail))
 
-    check("soak length >= 24 h", span_h >= MIN_HOURS, f"{span_h:.2f} h")
+    check(f"soak length >= {args.min_hours:g} h", span_h >= args.min_hours, f"{span_h:.2f} h")
     check("every sample reached the executor",
           all(r.get("reachable") for r in rows),
           f"{sum(1 for r in rows if r.get('reachable'))}/{len(rows)}")
