@@ -12,8 +12,8 @@ use crate::journal::Journal;
 use crate::sensors;
 use std::time::Duration;
 use sv_core::{
-    battery_envelope, pl_step, plan_action, quiet_gate, tier_floor, BootstrapDisposition, Curve,
-    Governor, Observed, PlControl, PowerLimits, Spp, Transition, Verdict, WriteCause,
+    battery_envelope, pl_step, plan_action, tier_floor, BootstrapDisposition, Curve, Governor,
+    Observed, PlControl, PowerLimits, Spp, Transition, Verdict, WriteCause,
 };
 use sv_ipc::observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
@@ -201,39 +201,61 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     }
 
     fn step_and_act(&mut self, t: i32, now: sv_core::BootTime) -> Result<(), DaemonError> {
-        // Skin-first (TASKS T8): with it enabled and a skin reading available, the hysteresis
-        // runs on max(skin1,skin2) against the tier's target +- dead-band instead of the
-        // package temperature. Disabled (the default) keeps the ported v1 behaviour byte for
-        // byte -- the journal strings below are identical in that case.
-        let (temp, params) = if self.gov.params.skin_first {
-            match self.hw.skin_max_c() {
-                Some(skin) => {
-                    let target = sv_core::skin_target_c(self.intent);
-                    let mut p = self.gov.params.clone();
-                    p.high = target + sv_core::SKIN_DEADBAND_C;
-                    p.low = target - sv_core::SKIN_DEADBAND_C;
-                    (skin, p)
-                }
-                // No skin reading -> keep the package policy rather than decide on nothing.
-                None => (t, self.gov.params.clone()),
-            }
-        } else {
-            (t, self.gov.params.clone())
-        };
         let prev = self.gov.ledger.desired;
-        for transition in sv_core::step(&mut self.gov.ledger, Some(temp), now, &params) {
-            match transition {
-                Transition::ToCool => self
-                    .journal
-                    .event(&format!("temp={temp}C >= {}: {prev} -> cool", params.high)),
-                Transition::QuietStart => self.journal.event(&format!(
-                    "temp={temp}C <= {}: cooling, quiet in {}s if stays cold",
-                    params.low, params.quiet_hold
-                )),
-                Transition::ToQuiet => self.journal.event(&format!(
-                    "temp={temp}C sustained <= {}: {prev} -> quiet",
-                    params.low
-                )),
+        if self.gov.params.skin_first {
+            // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
+            // -- die reflex > window high (cool) > window low (quiet after the dwell) > hold.
+            // The band comes from the fan's measured swing, so the loop does not limit-cycle;
+            // a missing skin reading fails SAFE to cool, never to quiet.
+            let hard = self
+                .gov
+                .params
+                .skin_gate_c
+                .unwrap_or(sv_core::SKIN_HARD_LINE_C);
+            let window = sv_core::SkinWindow::for_tier(
+                sv_core::skin_target_c(self.intent),
+                self.gov.params.skin_band_c,
+                hard,
+            );
+            let skin = self.hw.skin_max_c();
+            let inputs = sv_core::SkinInputs {
+                skin_c: skin,
+                die_c: Some(t),
+                prev,
+                cold_since: self.gov.ledger.cold_since,
+                now,
+            };
+            let (want, cold) = sv_core::skin_desired(
+                window,
+                inputs,
+                self.gov.params.quiet_hold,
+                self.gov.params.die_reflex_c,
+            );
+            if want != prev {
+                self.journal.event(&format!(
+                    "skin-first: skin={skin:?}C die={t}C window={}-{}: {prev} -> {want}",
+                    window.low, window.high
+                ));
+            }
+            self.gov.ledger.desired = want;
+            self.gov.ledger.cold_since = cold;
+        } else {
+            // v1 (the ported package hysteresis, byte for byte) as the fallback.
+            for transition in sv_core::step(&mut self.gov.ledger, Some(t), now, &self.gov.params) {
+                match transition {
+                    Transition::ToCool => self.journal.event(&format!(
+                        "temp={t}C >= {}: {prev} -> cool",
+                        self.gov.params.high
+                    )),
+                    Transition::QuietStart => self.journal.event(&format!(
+                        "temp={t}C <= {}: cooling, quiet in {}s if stays cold",
+                        self.gov.params.low, self.gov.params.quiet_hold
+                    )),
+                    Transition::ToQuiet => self.journal.event(&format!(
+                        "temp={t}C sustained <= {}: {prev} -> quiet",
+                        self.gov.params.low
+                    )),
+                }
             }
         }
 
@@ -266,21 +288,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let periodic =
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
         let external = self.pending_resume || periodic;
-        // The tier is a floor on aggressiveness, applied to the governor's own decision --
-        // the governor still decides; the user only constrains how low the curve may go.
-        let mut desired = tier_floor(self.gov.ledger.desired, self.intent);
-        // The skin safety gate (TASKS T8): a hot skin must never rest on the eco curve,
-        // whatever the package policy wants. Skin is read only when the gate is configured,
-        // so the default configuration pays nothing for it.
-        if let Some(gate) = self.gov.params.skin_gate_c {
-            desired = quiet_gate(desired, self.hw.skin_max_c(), Some(gate));
-        }
-        // Junction/load reflex (SKIN-THERMAL §12.1-8): even skin-first must not cook the die or
-        // sit on `quiet` under sustained load, so a hot package forces cool too. This is what
-        // keeps the fan steady under load instead of cycling quiet/cool on the skin alone.
-        if self.gov.params.skin_first && t >= self.gov.params.high {
-            desired = Curve::Cool;
-        }
+        // The skin path already produced the final desire (one rule); only the v1 fallback
+        // still applies the user's tier as a curve floor.
+        let desired = if self.gov.params.skin_first {
+            self.gov.ledger.desired
+        } else {
+            tier_floor(self.gov.ledger.desired, self.intent)
+        };
         let (verdict, disposition) = plan_action(cur, desired, boot, external);
         let applied = self.execute(cur, t, verdict, disposition);
         if applied {

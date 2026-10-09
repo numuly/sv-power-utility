@@ -264,6 +264,10 @@ fn setup(
     let config = GovernorConfig {
         params,
         dry_run: false,
+        // Hermetic: the daemon reads the intent file every tick, so a test must NOT pick up the
+        // machine's /run/sv-sentinel/intent (it changes under a soak). A path that does not
+        // exist leaves the tier at its default `balanced`.
+        intent_file: std::path::PathBuf::from("/nonexistent/sv-test-intent"),
         ..GovernorConfig::default()
     };
     Setup {
@@ -658,19 +662,20 @@ fn performance_tier_keeps_the_governor_off_the_eco_curve() {
 // ---------------------------------------------------------------------------
 
 /// T8: with a hot skin the governor must never rest on the eco curve, even when the package
-/// temperature would. Control: the same cold run relaxes to quiet when the gate is off.
+/// temperature would. Control: the same cold run relaxes to quiet with skin-first off.
 #[test]
 fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
-    // Control: no gate -> a cold run relaxes to the eco curve (mirrors the T3 control).
+    // Control: skin-first off -> a cold run relaxes to the eco curve.
     let (control, _) = drive(setup(vec![35], BTreeMap::new(), 80, None, None));
     assert!(
         applies(&control).contains(&Curve::Quiet),
-        "control must reach the eco curve with no gate: {:?}",
+        "control must reach the eco curve with skin-first off: {:?}",
         applies(&control)
     );
 
-    // Gate on at 44 C, skin reporting 48 C: never quiet.
+    // Skin-first, hard cap 44 C, skin reporting 48 C: never quiet.
     let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
+    setup.config.params.skin_first = true;
     setup.config.params.skin_gate_c = Some(44);
     setup.state.lock().unwrap().skin_c = Some(48);
     let (state, _log) = drive(setup);
@@ -710,16 +715,16 @@ fn skin_first_decides_on_the_skin_not_the_package() {
     );
 }
 
-/// T8: the junction/load reflex — even skin-first must not sit on `quiet` under load.
+/// T8: the die reflex — skin-first must still never cook the die (SKIN-THERMAL §12.1-8).
 #[test]
-fn a_hot_package_forces_cool_even_when_skin_first() {
-    let mut s = setup(vec![55], BTreeMap::new(), 80, None, None);
+fn the_die_reflex_wins_over_a_cool_skin() {
+    let mut s = setup(vec![95], BTreeMap::new(), 80, None, None);
     s.config.params.skin_first = true;
-    s.state.lock().unwrap().skin_c = Some(35); // a cool skin would otherwise relax
+    s.state.lock().unwrap().skin_c = Some(30); // a cool skin would otherwise relax
     let (state, _) = drive(s);
     assert!(
         !applies(&state).contains(&Curve::Quiet),
-        "a hot package must force cool even skin-first: {:?}",
+        "a hot die must force cool even skin-first: {:?}",
         applies(&state)
     );
 }
