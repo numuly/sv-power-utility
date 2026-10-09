@@ -106,6 +106,13 @@ if [ ! -e /etc/sv.conf ]; then
   echo "installed /etc/sv.conf (defaults; edit [governor] to tune)"
 fi
 
+# 3b) Executor tunables. The executor reads /etc/sv-hw.conf for `run_as`; without it
+#     sv-hw STAYS ROOT (Uid 0), so this is a privilege-drop precondition, not decoration.
+if [ ! -e /etc/sv-hw.conf ]; then
+  install -m 0644 "$ROOT/systemd/sv-hw.conf.example" /etc/sv-hw.conf
+  echo "installed /etc/sv-hw.conf (run_as drops the executor's privileges)"
+fi
+
 # 4) Thermal sentinel (script + units + heartbeat dir), installed AND enabled.
 install -D -m 0755 "$ROOT/sentinel/sv-sentinel.sh" /usr/local/lib/sv/sv-sentinel.sh
 install -m 0644 "$ROOT/systemd/sv-sentinel.service" /etc/systemd/system/sv-sentinel.service

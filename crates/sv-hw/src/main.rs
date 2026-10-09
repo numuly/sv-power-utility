@@ -30,14 +30,14 @@ OPTIONS:
     --log PATH      append the decision journal here (default: stderr)
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
     --shadow        decide and read, never write
-    --live          perform the planned writes (refuses while another EC writer is live)
-    --other-socket  the other executor's socket to check in live mode (default /run/panafanpwr.sock)
+    --live          perform the planned writes
+    --other-socket  refuse to start in live mode while this socket still answers (default: unset)
     --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
     -h, --help      this text
 
-Shadow mode is the only mode that exists today: it plans every request, executes the
-reads, and reports exactly what it would have written. /usr/local/bin/panafanpwrd
-remains the authoritative EC writer.
+`--live` writes through the held EC mailbox and is what the unit runs; `--shadow` plans
+every request, executes the reads, and reports exactly what it would have written. This
+binary IS the authoritative EC writer.
 ";
 
 fn main() -> ExitCode {
@@ -109,9 +109,10 @@ fn main() -> ExitCode {
         cfg.other_executor_socket,
     );
 
-    // The single-accessor invariant, ENFORCED at startup rather than documented
-    // (DESIGN §1.2-7): live mode writes, so it must be the only writer.
-    if mode == Mode::Live {
+    // The single-accessor invariant, ENFORCED at startup (DESIGN §1.2-7): live mode writes,
+    // so it must be the only writer. The other-executor guard is opt-in now that the Python
+    // executor is retired -- with no `--other-socket` there is nothing else to check against.
+    if mode == Mode::Live && !other_socket.as_os_str().is_empty() {
         if let Err(err) = sv_hw::server::ensure_single_writer(&other_socket) {
             eprintln!("sv-hw: {err}");
             return ExitCode::from(3);

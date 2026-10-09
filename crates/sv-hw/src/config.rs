@@ -64,7 +64,10 @@ impl Default for Config {
             log: None,
             mode: Mode::Shadow,
             ppd: false,
-            other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
+            // The other-executor guard (Python migration) is retired: with only sv-hw left
+            // there is no second writer, so the default is unset. Set it (or --other-socket)
+            // only while migrating.
+            other_executor_socket: PathBuf::new(),
             socket_group: "panafanpwr".to_owned(),
             run_as: None,
             warnings: Vec::new(),

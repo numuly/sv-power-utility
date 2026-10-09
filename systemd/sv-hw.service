@@ -1,6 +1,5 @@
 # sv-hw — the SV1 privileged EC executor (M4). It IS the authoritative EC writer
-# once the takeover has run (scripts/takeover.sh). Until then panafanpwrd-ppd.service
-# holds that role and this unit stays disabled.
+# (the takeover has run; the Python executor is retired and removed).
 #
 # Type=simple, NOT notify: the binary does not speak sd_notify, and claiming a readiness
 # it cannot signal would make systemd's view of this service a fiction. There is also no
@@ -15,10 +14,10 @@ Requires=dbus.socket
 Type=simple
 ExecStartPre=-/sbin/modprobe acpi_call
 # --live          : it writes (this is the point of the unit)
-# --ppd           : follow power-profiles-daemon, as the Python executor does by default
-# --other-socket  : refuse to start while the Python executor still answers — two writers
-#                   on a write-then-read mailbox read each other's results (DESIGN §1.2-7)
-ExecStart=/usr/local/bin/sv-hw --live --ppd --socket /run/sv/control.sock --other-socket /run/panafanpwr.sock
+# --ppd           : follow power-profiles-daemon
+# --config        : the file carrying `run_as`; WITHOUT it sv-hw stays root (Uid 0),
+#                   which throws away the fd-first de-privileging (DESIGN §13.4)
+ExecStart=/usr/local/bin/sv-hw --live --ppd --config /etc/sv-hw.conf --socket /run/sv/control.sock
 # Hand the curve back on stop, through whatever executor is up. Best effort: during a
 # rollback the Python unit is not up yet, hence the '-' prefix.
 ExecStopPost=-/usr/local/bin/sv fan-profile cool
