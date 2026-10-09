@@ -1,14 +1,14 @@
 //! Ported protocol/claim tests (DESIGN.md §7): the original `test_fan_gov.py`
 //! `profile_of`, `test_preconditions.py`, and `test_robustness.py` A3/A11.
 
-use nagi_core::Observed;
-use nagi_ipc::{
+use serde_json::json;
+use sv_core::Observed;
+use sv_ipc::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, parse_state,
     status_fingerprint, ClientCommand, EcState,
 };
 #[cfg(feature = "m4")]
-use nagi_ipc::{FanSpeed, Push, Request};
-use serde_json::json;
+use sv_ipc::{FanSpeed, Push, Request};
 
 #[test]
 fn profile_of_port() {
@@ -129,7 +129,7 @@ fn state_command_wire_and_parse() {
     assert_eq!(state.aml.get("PEN1").map(String::as_str), Some("0x0"));
     assert_eq!(state.platform.get("PWRS").map(String::as_str), Some("0x1"));
 
-    // Round-trips: `nagi sensors` prints exactly this struct.
+    // Round-trips: `sv sensors` prints exactly this struct.
     let text = serde_json::to_string(&state).unwrap();
     assert_eq!(serde_json::from_str::<EcState>(&text).unwrap(), state);
 
@@ -194,7 +194,7 @@ fn typed_protocol_roundtrips() {
 /// "align with Python" change cannot silently regress it.
 #[test]
 fn parse_observed_matches_python_with_locked_divergence() {
-    let text = include_str!("../../nagi-core/tests/fixtures/oracle.json");
+    let text = include_str!("../../sv-core/tests/fixtures/oracle.json");
     let fx: serde_json::Value = serde_json::from_str(text).unwrap();
     for case in fx["profile_of"].as_array().unwrap() {
         let fan = &case["fan"]; // may be null or a number
@@ -233,7 +233,7 @@ fn parse_observed_matches_python_with_locked_divergence() {
 #[test]
 #[cfg(feature = "m4")]
 fn push_wraps_event_roundtrip() {
-    use nagi_core::{BootTime, Curve, Event, WriteCause};
+    use sv_core::{BootTime, Curve, Event, WriteCause};
     let push = Push::Event(Event::Wrote {
         curve: Curve::Cool,
         at: BootTime(5),

@@ -7,11 +7,11 @@
 //!
 //! The original governor parsed `status.value` with ad-hoc `isinstance` checks.
 //! Here every parse goes through these functions, which return typed
-//! [`nagi_core::Observed`] values and never panic on protocol drift.
+//! [`sv_core::Observed`] values and never panic on protocol drift.
 
-use nagi_core::{Curve, NonZeroU16, Observed};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sv_core::{Curve, NonZeroU16, Observed};
 
 /// A command the governor/CLI can send on the legacy socket.
 ///
@@ -29,7 +29,7 @@ pub enum ClientCommand {
     State,
     /// Guarded custom power limits (ROADMAP Stage A4).
     ///
-    /// Constructed from a validated [`nagi_core::PowerLimits`]; the executor
+    /// Constructed from a validated [`sv_core::PowerLimits`]; the executor
     /// re-validates independently against its own envelope and **refuses**
     /// rather than clamps. Requires `panafanpwrd-pl-patch`.
     SetPowerLimits {

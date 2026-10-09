@@ -1,12 +1,12 @@
-//! nagi-ipc — the wire contracts.
+//! sv-ipc — the wire contracts.
 //!
 //! Two contracts coexist by design (DESIGN.md §4.7):
 //!
 //! * [`legacy`] — the **existing** `/run/panafanpwr.sock` JSON protocol. The
 //!   recommended M1–M3 governor speaks this, so the upstream Python executor is
 //!   untouched. Typing only happens *inside* the governor.
-//! * [`typed`] — the optional M4 strong protocol (`/run/nagi.sock`), only used
-//!   if the executor is ever replaced by `nagi-hw`.
+//! * [`typed`] — the optional M4 strong protocol (`/run/sv/control.sock`), only used
+//!   if the executor is ever replaced by `sv-hw`.
 //!
 //! [`status`] holds the parsed/observability shapes shared by both.
 #![forbid(unsafe_code)]

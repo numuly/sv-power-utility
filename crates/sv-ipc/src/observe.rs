@@ -9,8 +9,8 @@
 //! The **vocabulary is unchanged on purpose** (`ROADMAP §16.5`): the governor's behaviour
 //! depends on these strings, so they are ported verbatim, not re-invented.
 
-use nagi_core::Observed;
 use std::collections::BTreeMap;
+use sv_core::Observed;
 
 use crate::typed::ProfileFanConfig;
 

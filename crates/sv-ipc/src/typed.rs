@@ -1,12 +1,12 @@
 //! Optional M4 strong-typed protocol (DESIGN.md §4.7).
 //!
 //! Only the recommended landing point (M1–M3) is deployed; these types exist so
-//! `nagi-hw`, should it ever be built, shares one contract with the CLI.
+//! `sv-hw`, should it ever be built, shares one contract with the CLI.
 
-use nagi_core::{Curve, Event, Spp};
 use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sv_core::{Curve, Event, Spp};
 
 /// A fan speed percentage. Construction validates the 0–100 range, so an
 /// out-of-range value cannot be represented (`make illegal states
@@ -75,7 +75,7 @@ pub enum Request {
     /// Guarded custom power limits (`ROADMAP §9`). Carried as raw watts on purpose:
     /// the privileged side re-validates the envelope and **refuses with a reason**
     /// rather than clamping, so an out-of-range pair must be representable in order
-    /// to be refused explicitly (DESIGN.md §4.7; sv1-spec v1 §10).
+    /// to be refused explicitly (DESIGN.md §4.7; sv-spec v1 §10).
     SetPowerLimits {
         pl1: u8,
         pl2: u8,
@@ -101,7 +101,7 @@ pub struct ProfileFanConfig {
 /// The custom power limits in force, as `Reply::Status` reports them.
 ///
 /// Both are the value written to `0xCA`/`0xCB`; `min(pl1, pl2)` is what governs the steady
-/// state (sv1-spec §3), so a client that shows only one of them can mislead.
+/// state (sv-spec §3), so a client that shows only one of them can mislead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitsInForce {
     pub pl1: u8,
