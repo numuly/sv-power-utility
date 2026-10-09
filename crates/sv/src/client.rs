@@ -49,6 +49,12 @@ pub trait HwClient: Send + Sync {
     fn skin_max_c(&self) -> Option<i32> {
         None
     }
+
+    /// The EC VR (`SEN4`) reading in °C, if the executor can report it (the PL envelope loop).
+    /// Defaulted to `None` so a mock/unknown executor holds rather than raises the cap.
+    fn vr_c(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Raw request/response transport.
@@ -213,6 +219,18 @@ impl<T: Transport> Client<T> {
             .map(|c| c.round() as i32)
             .max()
     }
+
+    /// The EC VR (`SEN4`) reading, from the EC telemetry. `None` when the executor cannot answer.
+    #[must_use]
+    pub fn vr_c(&self) -> Option<i32> {
+        let state = self.state()?;
+        state
+            .temperatures_c
+            .get("vr")
+            .copied()
+            .flatten()
+            .map(|c| c.round() as i32)
+    }
 }
 
 impl<T: Transport> HwClient for Client<T> {
@@ -230,6 +248,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn skin_max_c(&self) -> Option<i32> {
         Client::skin_max_c(self)
+    }
+
+    fn vr_c(&self) -> Option<i32> {
+        Client::vr_c(self)
     }
 }
 

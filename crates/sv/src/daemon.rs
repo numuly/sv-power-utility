@@ -59,6 +59,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     pl_control: Option<PlControl>,
     /// The PL the governor currently wants; `None` = never touch `0xCA`/`0xCB`.
     pl_current: Option<PowerLimits>,
+    /// The VR/die envelope loop's current cap in W (`pl_per_tier` mode); `None` = not yet.
+    pl_env_w: Option<u8>,
     /// When the loop last evaluated; `None` = not yet.
     last_pl_step: Option<sv_core::BootTime>,
     pending_resume: bool,
@@ -113,6 +115,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             last_pl_send: None,
             pl_control,
             pl_current,
+            pl_env_w: None,
             last_pl_step: None,
             pending_resume: false,
             daemon_down: false,
@@ -330,6 +333,31 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
 
+        // VR/die envelope loop (SKIN-THERMAL §12.1-4): the tier's envelope is the CEILING and
+        // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
+        // shares `pl_step_interval` -- VR follows power fast, unlike the skin's ~137 s mass.
+        if self.config.pl_per_tier {
+            let step_due = self
+                .last_pl_step
+                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
+            if step_due {
+                let ceiling = self.intent.pl_envelope_w();
+                let vr = self.vr_c();
+                let current = self.pl_env_w.unwrap_or(ceiling);
+                // 3 W is the executor's safe envelope floor.
+                let next = sv_core::pl_envelope_step(ceiling, current, vr, Some(t), 3);
+                if next != current {
+                    self.journal.event(&format!(
+                        "temp={t}C vr={vr:?}C pl envelope: {current}W -> {next}W \
+                         (ceiling={ceiling}W)"
+                    ));
+                    pl_moved = true;
+                }
+                self.pl_env_w = Some(next);
+                self.last_pl_step = Some(now);
+            }
+        }
+
         // Custom PL rides the curve's write events (they share their clobber
         // sources) *and* keeps a heartbeat of its own, because some clobbers are
         // invisible to the curve logic: `panafanpwrd-resume.service` re-applies
@@ -462,12 +490,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // the tiers differ in watts and the VR/die constraint gets an actuator (the fan barely
         // moves VR). Otherwise the configured cap / closed loop stands.
         let limits = if self.config.pl_per_tier {
-            let w = self.intent.pl_envelope_w();
+            let w = self.pl_env_w.unwrap_or_else(|| self.intent.pl_envelope_w());
             PowerLimits::new(w, w).ok()?
         } else {
             self.pl_current?
         };
         Some(battery_envelope(limits, self.on_battery()))
+    }
+
+    /// The EC VR (`SEN4`) reading, if the executor can report it. `None` leaves the envelope
+    /// loop holding (it never raises the cap on a missing reading).
+    fn vr_c(&self) -> Option<i32> {
+        self.hw.vr_c()
     }
 
     /// The ambient/chassis temperature, if configured (risk R6/R8). Best-effort: an unreadable
