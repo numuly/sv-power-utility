@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""sv1-panel — the SV1 Power Utility control panel (thin client).
+"""sv-panel — the SV1 Power Utility control panel (thin client).
 
 Reads and writes ONLY through the executor's socket (UI-DESIGN §0, hard constraint 1).
 It never touches /proc/acpi/call: the EC has exactly one serialized accessor (DESIGN §1.2-7)
 and a GUI poking the mailbox would be a second one.
 
 Modes:
-    sv1-panel              the panel window
-    sv1-panel --dump       print what the panel shows, then exit (headless; agent-friendly)
-    sv1-panel --socket P   use another socket (default: the governor's own config)
+    sv-panel              the panel window
+    sv-panel --dump       print what the panel shows, then exit (headless; agent-friendly)
+    sv-panel --socket P   use another socket (default: the governor's own config)
 
 The window is a thin skin over the same data path --dump exercises, so the interesting part
 is testable without a display.
@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CONF = Path("/etc/nagi.conf")
+CONF = Path("/etc/sv.conf")
 REFRESH_MS = 2500
 IDLE_REFRESH_MS = 10000
 TREND_POINTS = 60
@@ -33,8 +33,8 @@ def socket_of() -> str:
     try:
         found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
     except OSError:
-        return "/run/nagi-hw/nagi.sock"
-    return found[-1] if found else "/run/nagi-hw/nagi.sock"
+        return "/run/sv/control.sock"
+    return found[-1] if found else "/run/sv/control.sock"
 
 
 def ask(path: str, payload: str, timeout: float = 8.0) -> dict:
@@ -93,10 +93,10 @@ def read_state(sock: str) -> dict:
         out["error"] = f"{type(err).__name__}: {err}"
     out["package_c"] = package_temp_c()
     out["sentinel"] = subprocess.run(
-        ["systemctl", "is-active", "nagi-sentinel.timer"], capture_output=True, text=True
+        ["systemctl", "is-active", "sv-sentinel.timer"], capture_output=True, text=True
     ).stdout.strip()
     out["executor_unit"] = subprocess.run(
-        ["systemctl", "is-active", "nagi-hw.service"], capture_output=True, text=True
+        ["systemctl", "is-active", "sv-hw.service"], capture_output=True, text=True
     ).stdout.strip()
     return out
 

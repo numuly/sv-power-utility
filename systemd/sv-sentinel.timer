@@ -1,13 +1,13 @@
 # Run the sentinel every 20s while the system is up (DESIGN.md §11.3(a)).
 [Unit]
-Description=Nagi thermal sentinel timer
+Description=SV thermal sentinel timer
 
 [Timer]
 OnBootSec=120
 OnUnitActiveSec=20
 AccuracySec=5
 Persistent=false
-Unit=nagi-sentinel.service
+Unit=sv-sentinel.service
 
 [Install]
 WantedBy=timers.target

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nagi thermal sentinel (DESIGN.md §11.3(a), §4.10 layer 6).
+# sv thermal sentinel (DESIGN.md §11.3(a), §4.10 layer 6).
 #
 # An independent, minimal, always-on watchdog that does exactly two things when
 # the machine is too hot for too long, or the governor has gone silent:
@@ -9,59 +9,59 @@
 # It is deliberately NOT part of the governor or the executor, and contains no
 # policy — its attack surface is ~zero. Run it from a systemd timer:
 #
-#   nagi-sentinel.service + nagi-sentinel.timer (see systemd/).
+#   sv-sentinel.service + sv-sentinel.timer (see systemd/).
 #
 # IMPORTANT: the heartbeat check below only makes sense while the unit running
 # is the RUST governor (which writes the heartbeat). The Python governor does
 # not. `scripts/rollback.sh` therefore disables this timer; if you roll back by
-# hand, disable nagi-sentinel.timer too (or the sentinel will kill the restored
+# hand, disable sv-sentinel.timer too (or the sentinel will kill the restored
 # Python governor after STALE_SECS).
 #
 # In canary mode it additionally fails closed: if the governor keeps the machine
-# hotter than the Python baseline by more than NAGI_SENTINEL_ROLLBACK_MARGIN_C
+# hotter than the Python baseline by more than SV_SENTINEL_ROLLBACK_MARGIN_C
 # for ROLLBACK_STREAK consecutive checks, it stops the governor and (if
-# NAGI_SENTINEL_FALLBACK is set) starts the fallback Python unit.
+# SV_SENTINEL_FALLBACK is set) starts the fallback Python unit.
 set -uo pipefail
 
-CEIL_C="${NAGI_SENTINEL_CEIL_C:-90}"          # hard ceiling
-STREAK_REQUIRED="${NAGI_SENTINEL_STREAK:-3}"  # consecutive hot checks
-MARGIN_C="${NAGI_SENTINEL_ROLLBACK_MARGIN_C:-}"  # optional canary margin
-BASELINE_C="${NAGI_SENTINEL_BASELINE_C:-}"
-STATE_DIR="${NAGI_SENTINEL_STATE:-/run/nagi-sentinel}"
-GOVERNOR_UNIT="${NAGI_SENTINEL_GOVERNOR_UNIT:-nagi.service}"
-FALLBACK_UNIT="${NAGI_SENTINEL_FALLBACK:-}"
+CEIL_C="${SV_SENTINEL_CEIL_C:-90}"          # hard ceiling
+STREAK_REQUIRED="${SV_SENTINEL_STREAK:-3}"  # consecutive hot checks
+MARGIN_C="${SV_SENTINEL_ROLLBACK_MARGIN_C:-}"  # optional canary margin
+BASELINE_C="${SV_SENTINEL_BASELINE_C:-}"
+STATE_DIR="${SV_SENTINEL_STATE:-/run/sv-sentinel}"
+GOVERNOR_UNIT="${SV_SENTINEL_GOVERNOR_UNIT:-sv.service}"
+FALLBACK_UNIT="${SV_SENTINEL_FALLBACK:-}"
 # The executor's control socket. The sentinel needs it to force cool, and after a
 # fallback start it must WAIT for it: `systemctl start` returns before the executor
 # has bound its socket, so a cool write issued immediately would silently miss.
-EXECUTOR_SOCKET="${NAGI_SENTINEL_SOCKET:-/run/panafanpwr.sock}"
-SOCKET_WAIT_SECS="${NAGI_SENTINEL_SOCKET_WAIT_SECS:-5}"
-NAGI_BIN="${NAGI_BIN:-/usr/local/bin/nagi}"
+EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/panafanpwr.sock}"
+SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
+SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 # The CLI reads /etc/panafanpwrd.conf by default, but the governor's socket is configured
-# in /etc/nagi.conf -- so without this the fail-safe would force cool through a socket
+# in /etc/sv.conf -- so without this the fail-safe would force cool through a socket
 # path that no longer exists after a takeover (ROADMAP §15.6).
-GOV_CONF="${NAGI_SENTINEL_GOVERNOR_CONF:-/etc/nagi.conf}"
+GOV_CONF="${SV_SENTINEL_GOVERNOR_CONF:-/etc/sv.conf}"
 # Heartbeat staleness. Must stay BELOW the governor's RestartMaxDelaySec (300s)
 # so that a crash-looping governor (which refreshes the heartbeat on every brief
 # restart) is still caught. A healthy governor ticks every 5s, so 150s is ~30
 # missed ticks — no false positives.
-STALE_SECS="${NAGI_SENTINEL_STALE_SECS:-150}"
+STALE_SECS="${SV_SENTINEL_STALE_SECS:-150}"
 # Minimum spacing between trips. Without this, a persistently stale heartbeat
 # would rewrite `fan-profile cool` every timer tick (F3).
-COOLDOWN_SECS="${NAGI_SENTINEL_COOLDOWN_SECS:-300}"
+COOLDOWN_SECS="${SV_SENTINEL_COOLDOWN_SECS:-300}"
 # Suspend/starve grace. The heartbeat and this script both measure CLOCK_BOOTTIME
 # (which INCLUDES suspend), so a resume makes the heartbeat look stale even
 # though the governor is fine. If this script itself was not scheduled for more
 # than GRACE_SECS, the system was suspended or heavily starved, and the heartbeat
 # check is skipped for that round. GRACE_SECS MUST be < STALE_SECS: any suspend
 # long enough to look stale is then always caught by the grace gate.
-GRACE_SECS="${NAGI_SENTINEL_GRACE_SECS:-90}"
+GRACE_SECS="${SV_SENTINEL_GRACE_SECS:-90}"
 
 mkdir -p "$STATE_DIR"
 STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
 RUN_STAMP="$STATE_DIR/last_run"
 
-log() { logger -t nagi-sentinel -- "$*" 2>/dev/null || echo "nagi-sentinel: $*"; }
+log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 
 # The SAME temperature sources the governor uses (coretemp + TCPU), so the two
 # never disagree about "how hot is it" (F4). Falls back to nothing if absent.
@@ -134,8 +134,8 @@ trip() {
   log "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
   activate_fallback
   systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
-  if "$NAGI_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
-    log "forced cool via $NAGI_BIN"
+  if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
+    log "forced cool via $SV_BIN"
   else
     log "WARN: forcing cool failed (executor unreachable?)"
   fi
@@ -162,7 +162,7 @@ fi
 # "old last log line" must never trip the sentinel. Two signals are used
 # instead:
 #   * systemctl is-active — authoritative for "is the unit up at all";
-#   * a heartbeat file (written by `nagi --heartbeat PATH` every tick) — refines
+#   * a heartbeat file (written by `sv --heartbeat PATH` every tick) — refines
 #     "up but wedged". See the HEARTBEAT_FILE block below.
 UNIT_STATE=""
 if command -v systemctl >/dev/null 2>&1; then
@@ -183,7 +183,7 @@ if command -v systemctl >/dev/null 2>&1; then
   esac
 fi
 
-# Heartbeat file written by `nagi --heartbeat PATH` every tick. Its CONTENT is
+# Heartbeat file written by `sv --heartbeat PATH` every tick. Its CONTENT is
 # the governor's CLOCK_BOOTTIME (seconds); we compare against our own BOOTTIME
 # (/proc/uptime) so the check is immune to wall-clock/NTP steps. A stale value
 # means the process is up but wedged, OR a crash loop is spending more than
@@ -194,7 +194,7 @@ fi
 # (suspend or heavy starvation) and skip the heartbeat check for that round;
 # GRACE_SECS < STALE_SECS guarantees any suspend long enough to look stale is
 # always granted grace.
-HEARTBEAT_FILE="${NAGI_SENTINEL_HEARTBEAT:-$STATE_DIR/heartbeat}"
+HEARTBEAT_FILE="${SV_SENTINEL_HEARTBEAT:-$STATE_DIR/heartbeat}"
 now_boot=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo "")
 case "$now_boot" in ''|*[!0-9]*) now_boot=0;; esac
 resumed=0

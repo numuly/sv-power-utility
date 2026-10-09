@@ -3,10 +3,10 @@
 # A timer rather than a long-running loop: the sampler is stateless, so a crash between
 # samples costs one sample instead of the rest of the soak.
 [Unit]
-Description=Nagi soak sampler (one health row)
+Description=SV soak sampler (one health row)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/nagi-soak-sample
+ExecStart=/usr/local/bin/sv-soak-sample
 # It only reads -- through the executor's socket (never /proc/acpi/call directly, which
 # would be a second accessor), plus sysfs and /proc/cpuinfo.

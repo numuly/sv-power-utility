@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate tests/fixtures/oracle.json from the deployed Python governor.
 
-The Python `nagi.py` is the oracle for DESIGN.md §6 Phase 1: nagi-core must
+The Python `sv.py` is the oracle for DESIGN.md §6 Phase 1: sv-core must
 reproduce its `step` / `plan_action` / `due_bootstrap` / `reassert_period`
 decisions bit for bit. This script imports the governor by absolute path and
 emits a JSON fixture that the Rust test suite replays.
@@ -18,13 +18,13 @@ import random
 import sys
 from pathlib import Path
 
-DEFAULT_ORACLE = "/usr/local/bin/nagi.py"  # the deployed Python governor
+DEFAULT_ORACLE = "/usr/local/bin/sv.py"  # the deployed Python governor
 
 
 def load_module(path: str):
-    spec = importlib.util.spec_from_file_location("nagi_oracle", path)
+    spec = importlib.util.spec_from_file_location("sv_oracle", path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["nagi_oracle"] = mod
+    sys.modules["sv_oracle"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -120,7 +120,7 @@ def gen_profile_of(mod) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--oracle", default=DEFAULT_ORACLE)
-    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "crates/nagi-core/tests/fixtures/oracle.json"))
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "crates/sv-core/tests/fixtures/oracle.json"))
     ap.add_argument("--seed", type=int, default=20261005)
     ap.add_argument("--count", type=int, default=400)
     args = ap.parse_args()

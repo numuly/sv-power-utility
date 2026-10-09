@@ -1,4 +1,4 @@
-# nagi-hw — the SV1 privileged EC executor (M4). It IS the authoritative EC writer
+# sv-hw — the SV1 privileged EC executor (M4). It IS the authoritative EC writer
 # once the takeover has run (scripts/takeover.sh). Until then panafanpwrd-ppd.service
 # holds that role and this unit stays disabled.
 #
@@ -7,7 +7,7 @@
 # WatchdogSec for the same reason — liveness and heat are the *sentinel's* job
 # (independent of this process, DESIGN.md §11.3(a)), not a ping nobody sends.
 [Unit]
-Description=Panasonic EC executor (nagi-hw, privileged, minimal)
+Description=Panasonic EC executor (sv-hw, privileged, minimal)
 After=dbus.socket
 Requires=dbus.socket
 
@@ -18,10 +18,10 @@ ExecStartPre=-/sbin/modprobe acpi_call
 # --ppd           : follow power-profiles-daemon, as the Python executor does by default
 # --other-socket  : refuse to start while the Python executor still answers — two writers
 #                   on a write-then-read mailbox read each other's results (DESIGN §1.2-7)
-ExecStart=/usr/local/bin/nagi-hw --live --ppd --socket /run/nagi-hw/nagi.sock --other-socket /run/panafanpwr.sock
+ExecStart=/usr/local/bin/sv-hw --live --ppd --socket /run/sv/control.sock --other-socket /run/panafanpwr.sock
 # Hand the curve back on stop, through whatever executor is up. Best effort: during a
 # rollback the Python unit is not up yet, hence the '-' prefix.
-ExecStopPost=-/usr/local/bin/nagi fan-profile cool
+ExecStopPost=-/usr/local/bin/sv fan-profile cool
 Restart=on-failure
 RestartSec=5
 
@@ -29,13 +29,13 @@ RestartSec=5
 # on: under strict, /run is read-only, and RuntimeDirectory is the sanctioned way to get
 # a writable path. (The socket itself is created 0600 by the executor; the governor, the
 # CLI and the sentinel all run as root and can reach it.)
-RuntimeDirectory=nagi-hw
-RuntimeDirectoryMode=0755
+RuntimeDirectory=sv
+RuntimeDirectoryMode=0750
 
 # Minimal sandbox (verify with `systemd-analyze security`).
 User=root
 # Group= is what lets the control socket be born in the right group WITHOUT a capability:
-# the socket inherits this process's gid, and the governor (user nagi, group panafanpwr)
+# the socket inherits this process's gid, and the governor (user sv, group panafanpwr)
 # needs group access to reach it. Granting CAP_CHOWN instead would widen the TCB for a
 # one-time chown — and an empty CapabilityBoundingSet is worth keeping.
 Group=panafanpwr

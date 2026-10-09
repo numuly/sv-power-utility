@@ -8,7 +8,7 @@
 | 字段 | 含义 |
 |---|---|
 | `at` | UTC 时间戳 |
-| `revision` | 运行时的 git 短哈希（`NAGI_REVISION`），把证据绑到代码版本 |
+| `revision` | 运行时的 git 短哈希（`SV_REVISION`），把证据绑到代码版本 |
 | `note` | 场景标签（`baseline-steady 5min` / `manual-override` / `suspend-resume` / `hot-load`） |
 | `ticks` / `agree` / `agreement` | 采样数 / 一致数 / 一致率 |
 | `scenarios` | 该次运行实际出现的决策类别计数 |
@@ -19,7 +19,7 @@
 入库；摘要把"tick 数、场景、一致率、时间、哈希、revision"这些可审计要素固化下来。
 原始流仍可在本机复现（见下）。
 
-> **replay 语义**：`nagi replay` 与 `scripts/shadow_python.py` 都**在决策后把
+> **replay 语义**：`sv replay` 与 `scripts/shadow_python.py` 都**在决策后把
 > bootstrap 点标记为已完成**，与线上主循环一致。因此决策流会在 bootstrap@45/@180
 > 之后**收敛到 reconcile/noop/yield**，而不是无限重复 `force-boot`——这让证据真正
 > 覆盖稳态路径（见下表 `scenarios`）。
@@ -27,7 +27,7 @@
 ## 复现一次对拍
 
 ```sh
-# 只读采样（不写寄存器），同时喂给 Python oracle 与 nagi replay（B7：共享样本）
+# 只读采样（不写寄存器），同时喂给 Python oracle 与 sv replay（B7：共享样本）
 sudo NOTE="my-run" TICKS=60 INTERVAL=5 bash scripts/shadow-soak.sh
 # 摘要追加到 tests/shadow-summary.jsonl；原始流在 /tmp/opencode/<OUTDIR>/
 ```
@@ -53,8 +53,8 @@ sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
 （实际产出决策的二进制哈希，脏工作区下也无歧义）。
 
 温度采样与参数都与线上治理器**一致**：`shadow-soak.sh` 用 coretemp+TCPU（同
-`read_temp_c`），并把 `--config` 同时传给 `nagi replay` 与 `shadow_python.py`，
-所以调过 `/etc/nagi.conf` 也不会让对拍失真。
+`read_temp_c`），并把 `--config` 同时传给 `sv replay` 与 `shadow_python.py`，
+所以调过 `/etc/sv.conf` 也不会让对拍失真。
 
 `force-external`（resume 强制重写）与 hot→cool 在采样窗口内不易稳定复现：
 - resume：挂起发生在采样窗口**之前**；其动作证据在治理器日志
@@ -64,5 +64,5 @@ sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
   停在 `noop`；该转换由单元测试 `hot_goes_cool_and_reconciles` 与线上日志
   `temp=50C >= 50: quiet -> cool` 覆盖。
 
-> 影子采样只读：它调用 `nagi status` 与温度 sysfs，**从不写 EC**。生产写路径由正在
-> 运行的 `nagi.service` 持有。
+> 影子采样只读：它调用 `sv status` 与温度 sysfs，**从不写 EC**。生产写路径由正在
+> 运行的 `sv.service` 持有。

@@ -1,10 +1,10 @@
 [Unit]
-Description=Nagi v2 — temperature-driven fan quiet/cool governor (CF-SV1)
+Description=SV v2 — temperature-driven fan quiet/cool governor (CF-SV1)
 Documentation=file:/root/sv1/nagi/DESIGN.md
 # NO dependency on a specific executor. This used to be
 # `After=panafanpwrd-ppd.service` + `Wants=panafanpwrd-ppd.service`, which was harmless
 # while the Python executor was the only one — but after the takeover it meant every
-# `systemctl restart nagi.service` RESURRECTED the Python executor beside nagi-hw, i.e.
+# `systemctl restart sv.service` RESURRECTED the Python executor beside sv-hw, i.e.
 # two writers on a write-then-read mailbox (DESIGN §1.2-7). The governor needs *an*
 # executor, not a particular one: it retries until one appears ("daemon unreachable;
 # will keep retrying"), and each executor unit is enabled on its own via
@@ -12,14 +12,14 @@ Documentation=file:/root/sv1/nagi/DESIGN.md
 
 [Service]
 Type=simple
-# `--heartbeat` touches /run/nagi-sentinel/heartbeat every tick; the thermal
+# `--heartbeat` touches /run/sv-sentinel/heartbeat every tick; the thermal
 # sentinel treats a stale file as "hung but alive" (§11.3(a)). /run is writable
 # despite ProtectSystem=strict (it is exempt, like /proc).
-ExecStart=/usr/local/bin/nagi --config /etc/nagi.conf --heartbeat /run/nagi-sentinel/heartbeat
+ExecStart=/usr/local/bin/sv --config /etc/sv.conf --heartbeat /run/sv-sentinel/heartbeat
 # fail-safe: stopping/crashing pulls the firmware curve back to the cool
 # baseline. The leading '-' means a failure here does not block the stop; a
 # failure is expected when the executor is already down.
-ExecStopPost=-/usr/local/bin/nagi fan-profile cool
+ExecStopPost=-/usr/local/bin/sv fan-profile cool
 Restart=always
 RestartSec=5
 Nice=5

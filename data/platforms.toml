@@ -1,4 +1,4 @@
-# nagi v2 platform data table (DESIGN.md §11.3(b)).
+# sv v2 platform data table (DESIGN.md §11.3(b)).
 #
 # This table is OURS: the local data source of record for the volatile part of the platform
 # abstraction (ids, SKUs, ACPI paths, register bytes, default mapping); the logic stays in

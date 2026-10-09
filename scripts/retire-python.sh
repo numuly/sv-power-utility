@@ -16,11 +16,11 @@ set -uo pipefail
 
 PY_UNIT=panafanpwrd-ppd.service
 PY_RESUME=panafanpwrd-resume.service
-HW_UNIT=nagi-hw.service
-GOV_UNIT=nagi.service
-SENTINEL=nagi-sentinel.timer
-SOCK=/run/nagi-hw/nagi.sock
-ARCHIVE=/root/nagi-v2-backup/retired
+HW_UNIT=sv-hw.service
+GOV_UNIT=sv.service
+SENTINEL=sv-sentinel.timer
+SOCK=/run/sv/control.sock
+ARCHIVE=/root/sv-v2-backup/retired
 # `systemctl mask` writes a /dev/null symlink at this path, so a local OVERRIDE file
 # sitting there makes masking fail outright -- which is exactly what happened, and the
 # executor started when the script then tried to prove it could not. This machine has such
@@ -54,7 +54,7 @@ verify_retired() {
     echo "   FAIL: $SOCK is missing"
     return 1
   fi
-  /usr/local/bin/nagi --config /etc/nagi.conf status 2>/dev/null \
+  /usr/local/bin/sv --config /etc/sv.conf status 2>/dev/null \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print("   mode", d["mode"], "| authoritative", d["authoritative"], "| claim", d["fan"])'
   echo "-- one listener only --"
   ss -xlp 2>/dev/null | grep -c "panafanpwr.sock" | sed 's/^/   old-socket listeners: /'

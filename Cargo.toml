@@ -1,36 +1,36 @@
-# nagi v2 workspace — see DESIGN.md.
+# sv v2 workspace — see DESIGN.md.
 #
 # Members:
-#   nagi-core  pure domain model + governor state machine (no I/O, forbid(unsafe))
-#   nagi-ipc   serde types for the IPC contracts (M1–M3 JSON adapters + M4 typed)
-#   nagi       the unprivileged governor daemon + thin CLI (M1–M3)
-#   nagi-hw    optional privileged executor (M4; NOT part of the recommended landing)
+#   sv-core  pure domain model + governor state machine (no I/O, forbid(unsafe))
+#   sv-ipc   serde types for the IPC contracts (M1–M3 JSON adapters + M4 typed)
+#   sv       the unprivileged governor daemon + thin CLI (M1–M3)
+#   sv-hw    optional privileged executor (M4; NOT part of the recommended landing)
 #
-# The recommended deliverable (DESIGN.md §11.5) is M1–M3: `nagi` talking the
+# The recommended deliverable (DESIGN.md §11.5) is M1–M3: `sv` talking the
 # existing /run/panafanpwr.sock JSON protocol to the upstream Python executor.
-# `nagi-hw` is built by default so it stays compiling, but is never installed
+# `sv-hw` is built by default so it stays compiling, but is never installed
 # unless the operator explicitly opts into M4.
 [workspace]
 resolver = "2"
-members = ["crates/nagi-core", "crates/nagi-ipc", "crates/nagi", "crates/nagi-hw", "crates/sv1-tray"]
+members = ["crates/sv-core", "crates/sv-ipc", "crates/sv", "crates/sv-hw", "crates/sv-tray"]
 
 [workspace.package]
 version = "2.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-authors = ["nagi v2"]
+authors = ["sv v2"]
 
 [workspace.dependencies]
-nagi-core = { path = "crates/nagi-core" }
-nagi-ipc = { path = "crates/nagi-ipc" }
+sv-core = { path = "crates/sv-core" }
+sv-ipc = { path = "crates/sv-ipc" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.20"
 anyhow = "1.0.104"
 tracing = "0.1.44"
 
-# `nagi` (governor) release profile — small and panic=abort (DESIGN.md §4.10).
+# `sv` (governor) release profile — small and panic=abort (DESIGN.md §4.10).
 [profile.release]
 panic = "abort"
 codegen-units = 1

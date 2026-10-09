@@ -1,7 +1,7 @@
 #!/bin/sh
 # panafanpwrd-state-patch — add a read-only `state` command to /usr/local/bin/panafanpwrd.
 #
-# Why: nagi needs EC telemetry (EC50 temperatures + AML state variables) for the
+# Why: sv needs EC telemetry (EC50 temperatures + AML state variables) for the
 # closed-loop roadmap (docs/ROADMAP.md Stage A3/A4). Only the privileged executor
 # may touch /proc/acpi/call, and the EC must keep exactly ONE serialized accessor
 # (DESIGN.md §1.2-7) — so telemetry is added HERE rather than as a second helper
@@ -82,7 +82,7 @@ A_ACPI = (
     '        self.acpi.call(f"{self._ec_path}.{method_name}", *args)\n'
 )
 B_ACPI = A_ACPI + r"""
-    # --- Read-only telemetry (nagi Stage A3; PANAFANPWRD_STATE_CMD) ----------
+    # --- Read-only telemetry (sv Stage A3; PANAFANPWRD_STATE_CMD) ----------
     #
     # EC50(reg) writes 0 to `reg` before reading. That is safe ONLY for the
     # temperature bank, so this table must never gain a control register

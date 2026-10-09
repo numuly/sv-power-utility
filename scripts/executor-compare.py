@@ -17,7 +17,7 @@ WHAT IS COMPARED (and what deliberately is not) is printed by --mapping; the sho
   comparable      : state temperatures_c / aml / platform  (same EC reads, same meaning)
   not comparable  : the legacy {"ok","item","value"} envelope vs the typed {"reply",...}
                     envelope (criterion E1 IS that difference, not a defect), the
-                    executor's PPD/DPTF view, and nagi-hw's authoritative flag (it is
+                    executor's PPD/DPTF view, and sv-hw's authoritative flag (it is
                     shadow: it must say false)
   checked as pairs: the deployed fan CLAIM ("auto:*" / "override:N") vs the EC-side PEN1
 
@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHADOW_BIN = ROOT / "target" / "debug" / "nagi-hw"
+SHADOW_BIN = ROOT / "target" / "debug" / "sv-hw"
 DEPLOYED_SOCK = "/run/panafanpwr.sock"
 EVID = Path("/root/sv1/ec/evidence")
 TEMP_TOLERANCE_C = 0.5
@@ -102,9 +102,9 @@ class ShadowServer:
             if self.sock.exists():
                 return self
             if self.proc.poll() is not None:
-                raise RuntimeError(f"nagi-hw exited early with {self.proc.returncode}")
+                raise RuntimeError(f"sv-hw exited early with {self.proc.returncode}")
             time.sleep(0.1)
-        raise RuntimeError("nagi-hw did not create its socket within 10 s")
+        raise RuntimeError("sv-hw did not create its socket within 10 s")
 
     def __exit__(self, *exc) -> None:
         if self.proc and self.proc.poll() is None:
@@ -224,7 +224,7 @@ def print_mapping() -> None:
     print('    * envelope: deployed {"ok","item","value"} vs typed {"reply",...}')
     print("      -- that difference IS criterion E1 (one contract), not a defect.")
     print("    * deployed status mode/system_power_profile/profile_config: the Python")
-    print("      executor's PPD/DPTF view; nagi-hw has no PPD backend in this slice.")
+    print("      executor's PPD/DPTF view; sv-hw has no PPD backend in this slice.")
     print("    * shadow status.authoritative: must be false while the Python executor")
     print("      is still the writer; comparing it to anything would be meaningless.")
     print()
@@ -313,7 +313,7 @@ def main() -> int:
         return 0
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    jsonl = Path(args.jsonl) if args.jsonl else EVID / f"nagi-hw-shadow-compare-{stamp}.jsonl"
+    jsonl = Path(args.jsonl) if args.jsonl else EVID / f"sv-hw-shadow-compare-{stamp}.jsonl"
     # The shadow server's own log is evidence, not scratch: default it NEXT TO the
     # JSONL so it is archived with the run. Leaving it at a fixed /tmp path would
     # make every run litter the same file (and the first version of this script did).
@@ -331,7 +331,7 @@ def main() -> int:
         return 0 if v["pass"] else 1
 
     if not SHADOW_BIN.exists():
-        sys.exit(f"{SHADOW_BIN} not built (cargo build -p nagi-hw)")
+        sys.exit(f"{SHADOW_BIN} not built (cargo build -p sv-hw)")
 
     conc = Concurrency()
     samples = []

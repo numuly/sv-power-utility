@@ -30,11 +30,11 @@ Protocol notes, each learned from a real failure:
   * `--dry-run` prints the plan and touches nothing; `--fast` runs the whole protocol
     in ~40 s so it can be smoke-tested before a real run (a machine-mutating script
     that was never smoke-tested already left this machine at 8x100% once).
-  * the original /etc/nagi.conf is restored and the governor restarted in a `finally`,
+  * the original /etc/sv.conf is restored and the governor restarted in a `finally`,
     and the PL is reset to the firmware value, whatever happens.
 
 Usage: sudo bench-ab.py [--reps 2] [--arms upstream,loop42] [--secs N] [--fast] [--dry-run]
-Output: stdout + nagi/tests/bench/bench-ab-<timestamp>.{jsonl,md}
+Output: stdout + sv/tests/bench/bench-ab-<timestamp>.{jsonl,md}
 """
 import argparse
 import json
@@ -48,11 +48,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BENCH = ROOT / "scripts" / "bench-sv1.py"
+BENCH = ROOT / "scripts" / "bench-sv.py"
 OUTDIR = ROOT / "tests" / "bench"
-CONF = Path("/etc/nagi.conf")
-BAK = Path("/tmp/nagi.conf.bench-ab.bak")
-GOVERNOR = "nagi.service"
+CONF = Path("/etc/sv.conf")
+BAK = Path("/tmp/sv.conf.bench-ab.bak")
+GOVERNOR = "sv.service"
 def _configured_socket() -> str:
     """The socket the governor is actually pointed at.
 
@@ -61,7 +61,7 @@ def _configured_socket() -> str:
     config makes the instrument follow a takeover instead of failing on it.
     """
     try:
-        text = Path("/etc/nagi.conf").read_text()
+        text = Path("/etc/sv.conf").read_text()
     except OSError:
         return "/run/panafanpwr.sock"
     found = re.findall(r"^\s*socket\s*=\s*(\S+)", text, re.M)
@@ -157,9 +157,9 @@ def loop_stats(since_epoch: int, window_s: int) -> dict:
 
 
 def measure(label: str, secs: int, settle: int, cpu: int, raw: Path) -> dict:
-    """Run one measurement via bench-sv1 and return its record.
+    """Run one measurement via bench-sv and return its record.
 
-    `raw` is bench-sv1's own JSONL; the caller enriches and re-archives the record.
+    `raw` is bench-sv's own JSONL; the caller enriches and re-archives the record.
     """
     out = sh(
         f"python3 {BENCH} measure --label {label} --secs {secs} --settle {settle} "
@@ -212,7 +212,7 @@ def main() -> int:
     OUTDIR.mkdir(parents=True, exist_ok=True)
     jsonl = OUTDIR / f"bench-ab-{stamp}.jsonl"
     md = OUTDIR / f"bench-ab-{stamp}.md"
-    # bench-sv1 writes its own raw records here; the ARCHIVE below carries the
+    # bench-sv writes its own raw records here; the ARCHIVE below carries the
     # enriched ones (arm/rep/fan claim/loop moves), because the archive is the
     # evidence and evidence without its audit fields is not evidence.
     raw = Path("/tmp/bench-ab-raw.jsonl")
@@ -283,8 +283,8 @@ def main() -> int:
             CONF.write_bytes(BAK.read_bytes())
             sh(f"systemctl restart {GOVERNOR}")
             time.sleep(4)
-            sh("/usr/local/bin/nagi pl --reset")
-            print("restored /etc/nagi.conf, restarted the governor, reset PL to firmware")
+            sh("/usr/local/bin/sv pl --reset")
+            print("restored /etc/sv.conf, restarted the governor, reset PL to firmware")
 
     # --- aggregate -------------------------------------------------------------
     by_arm: dict[str, list[dict]] = {}

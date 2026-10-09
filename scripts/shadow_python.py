@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay recorded temperature/status samples through the Python oracle.
 
-Counterpart of `nagi replay` (Rust) for the shadow comparison (DESIGN.md §6
+Counterpart of `sv replay` (Rust) for the shadow comparison (DESIGN.md §6
 Phase 2, erratum B7). Both consume the SAME samples so edge noise cannot create
 false positives.
 
@@ -21,13 +21,13 @@ import json
 import sys
 from pathlib import Path
 
-DEFAULT_ORACLE = "/usr/local/bin/nagi.py"  # the deployed Python governor
+DEFAULT_ORACLE = "/usr/local/bin/sv.py"  # the deployed Python governor
 
 
 def load_module(path: str):
-    spec = importlib.util.spec_from_file_location("nagi_oracle", path)
+    spec = importlib.util.spec_from_file_location("sv_oracle", path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["nagi_oracle"] = mod
+    sys.modules["sv_oracle"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -43,8 +43,8 @@ def observed_of(fan: str) -> str:
 def apply_config(mod, path: str) -> None:
     """Override the oracle's hard-coded tunables from an INI [governor] section.
 
-    Keeps the Python oracle on the SAME parameters as `nagi replay --config`
-    (F6), so a tuned /etc/nagi.conf does not silently invalidate the comparison.
+    Keeps the Python oracle on the SAME parameters as `sv replay --config`
+    (F6), so a tuned /etc/sv.conf does not silently invalidate the comparison.
     """
     import configparser
 
@@ -77,7 +77,7 @@ def main() -> int:
     ap.add_argument("--oracle", default=DEFAULT_ORACLE)
     ap.add_argument("--samples", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--config", help="INI file with [governor] tunables to mirror nagi replay")
+    ap.add_argument("--config", help="INI file with [governor] tunables to mirror sv replay")
     args = ap.parse_args()
 
     mod = load_module(args.oracle)

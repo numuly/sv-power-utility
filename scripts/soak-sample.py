@@ -25,9 +25,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-CONF = Path("/etc/nagi.conf")
+CONF = Path("/etc/sv.conf")
 EVID = Path("/root/sv1/ec/evidence")
-UNITS = ["nagi-hw.service", "nagi.service", "nagi-sentinel.timer", "panafanpwrd-ppd.service"]
+UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer", "panafanpwrd-ppd.service"]
 
 
 def sh(cmd: str) -> str:
@@ -70,7 +70,7 @@ def main() -> int:
     row: dict = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     row["units"] = {u: sh(f"systemctl is-active {u}") for u in UNITS}
     row["enabled"] = {
-        u: sh(f"systemctl is-enabled {u}") for u in ("panafanpwrd-ppd.service", "nagi-hw.service")
+        u: sh(f"systemctl is-enabled {u}") for u in ("panafanpwrd-ppd.service", "sv-hw.service")
     }
     try:
         status = ask(sock, '{"command":"status"}')
@@ -89,7 +89,7 @@ def main() -> int:
         row["error"] = f"{type(err).__name__}: {err}"
     row["mhz"] = sh("awk '/cpu MHz/{s+=$4; n++} END{if(n) printf \"%.0f\", s/n}' /proc/cpuinfo")
     row["journal_errors"] = sh(
-        "journalctl -u nagi.service -u nagi-hw.service --since '-5min' --no-pager "
+        "journalctl -u sv.service -u sv-hw.service --since '-5min' --no-pager "
         "| grep -ciE 'error|panic|failed' || true"
     )
     with jsonl.open("a") as fh:

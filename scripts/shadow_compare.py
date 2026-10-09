@@ -103,10 +103,10 @@ def main() -> int:
             mismatches.append((i, diffs, a, b))
 
     agreement = 0.0 if not py else (len(py) - len(mismatches)) / len(py)
-    rust_bin = os.environ.get("NAGI_RUST_BIN", "")
+    rust_bin = os.environ.get("SV_RUST_BIN", "")
     summary = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "revision": os.environ.get("NAGI_REVISION", ""),
+        "revision": os.environ.get("SV_REVISION", ""),
         # The artifact that actually produced the Rust decisions — unambiguous
         # even when the working tree is dirty.
         "rust_bin_sha256": sha256_file(rust_bin) if rust_bin and os.path.exists(rust_bin) else "",

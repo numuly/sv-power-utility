@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 EVID = Path("/root/sv1/ec/evidence")
-UNITS = ("nagi-hw.service", "nagi.service", "nagi-sentinel.timer")
+UNITS = ("sv-hw.service", "sv.service", "sv-sentinel.timer")
 MIN_HOURS = 24.0
 
 

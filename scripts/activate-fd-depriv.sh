@@ -10,14 +10,14 @@
 # the whole process lifetime, and it is a net improvement over upstream, which stays root
 # throughout.
 #
-# The user is dedicated (not the governor's nagi), so a compromise of one identity is not a
+# The user is dedicated (not the governor's sv), so a compromise of one identity is not a
 # compromise of the other. Reversible in seconds: unset run_as and restart.
 set -uo pipefail
 
-USER_NAME=nagi-hw
-CONF=/etc/nagi-hw.conf
-UNIT=nagi-hw.service
-SOCK=/run/nagi-hw/nagi.sock
+USER_NAME=sv-hw
+CONF=/etc/sv-hw.conf
+UNIT=sv-hw.service
+SOCK=/run/sv/control.sock
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
@@ -52,7 +52,7 @@ temps = (r.get("state") or {}).get("temperatures_c", {})
 print("   state reply:", r.get("reply"), "| temps:", temps if temps else r.get("note"))
 PY
   echo "-- is the governor still connected? --"
-  journalctl -u nagi.service --since '-2min' --no-pager | grep -iE 'reachable|reconcile' | tail -2 | sed 's/^/   /'
+  journalctl -u sv.service --since '-2min' --no-pager | grep -iE 'reachable|reconcile' | tail -2 | sed 's/^/   /'
 }
 
 case "${1:-}" in

@@ -1,13 +1,13 @@
 # Sample the taken-over stack every 5 minutes (ROADMAP §20).
 [Unit]
-Description=Nagi soak sampler timer
+Description=SV soak sampler timer
 
 [Timer]
 OnBootSec=60
 OnUnitActiveSec=300
 AccuracySec=30
 Persistent=false
-Unit=nagi-soak.service
+Unit=sv-soak.service
 
 [Install]
 WantedBy=timers.target

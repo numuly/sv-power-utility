@@ -11,8 +11,8 @@
 # deciders only), so it is safe to run alongside the production service, which
 # keeps owning the actual EC writes.
 #
-#   * Rust side  : `nagi replay --samples FILE` (deterministic, offline replay).
-#   * Python side: `scripts/shadow_python.py` (imports nagi.py, injected clock).
+#   * Rust side  : `sv replay --samples FILE` (deterministic, offline replay).
+#   * Python side: `scripts/shadow_python.py` (imports sv.py, injected clock).
 #
 # Output: tests/shadow/decisions.jsonl (rust) + tests/shadow/decisions_py.jsonl
 # and a diff summary. Exit non-zero if any tick disagrees.
@@ -22,7 +22,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TICKS="${TICKS:-120}"
 INTERVAL="${INTERVAL:-5}"
 OUTDIR="${OUTDIR:-$ROOT/tests/shadow}"
-CONFIG="${NAGI_CONFIG:-/etc/nagi.conf}"
+CONFIG="${SV_CONFIG:-/etc/sv.conf}"
 OUT="$OUTDIR/samples.jsonl"
 mkdir -p "$OUTDIR"
 
@@ -53,17 +53,17 @@ read_temp_milli() {
 for i in $(seq 1 "$TICKS"); do
   now="$(awk '{print int($1)}' /proc/uptime)"
   temp="$(read_temp_milli)"
-  status="$("$ROOT/target/release/nagi" status 2>/dev/null || echo '{}')"
+  status="$("$ROOT/target/release/sv" status 2>/dev/null || echo '{}')"
   fan="$(printf '%s' "$status" | sed -n 's/.*"fan": *"\([^"]*\)".*/\1/p')"
   printf '{"now":%s,"temp_milli":%s,"fan":"%s"}\n' "$now" "$temp" "$fan" >> "$OUT"
   sleep "$INTERVAL"
 done
 
 # 2) Replay the identical samples through both deciders, with the SAME tunables
-#    (F6): a tuned /etc/nagi.conf must not silently invalidate the comparison.
+#    (F6): a tuned /etc/sv.conf must not silently invalidate the comparison.
 python3 "$ROOT/scripts/shadow_python.py" --samples "$OUT" \
   --config "$CONFIG" --out "$OUTDIR/decisions_py.jsonl"
-"$ROOT/target/release/nagi" replay --samples "$OUT" --config "$CONFIG" \
+"$ROOT/target/release/sv" replay --samples "$OUT" --config "$CONFIG" \
   > "$OUTDIR/decisions.jsonl"
 
 # 3) Compare, and append a committed summary (counts/hashes/timestamp) so the
@@ -77,8 +77,8 @@ _dirty="$(git -C "$ROOT" status --porcelain 2>/dev/null \
 if [ -n "$_dirty" ]; then
   _rev="${_rev}-dirty"
 fi
-export NAGI_REVISION="${NAGI_REVISION:-$_rev}"
-export NAGI_RUST_BIN="${NAGI_RUST_BIN:-$ROOT/target/release/nagi}"
+export SV_REVISION="${SV_REVISION:-$_rev}"
+export SV_RUST_BIN="${SV_RUST_BIN:-$ROOT/target/release/sv}"
 mkdir -p "$(dirname "$SUMMARY")"
 python3 "$ROOT/scripts/shadow_compare.py" \
   --python "$OUTDIR/decisions_py.jsonl" \

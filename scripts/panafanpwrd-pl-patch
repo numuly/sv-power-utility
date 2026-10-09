@@ -1,7 +1,7 @@
 #!/bin/sh
 # panafanpwrd-pl-patch — add a guarded `set-power-limits` command to /usr/local/bin/panafanpwrd.
 #
-# Why: nagi's Stage A4 needs to drive EC PL1/PL2 (docs/ROADMAP.md §3, differentiator
+# Why: sv's Stage A4 needs to drive EC PL1/PL2 (docs/ROADMAP.md §3, differentiator
 # D2). Only the privileged executor may touch /proc/acpi/call, and the EC must keep
 # exactly ONE serialized accessor (DESIGN.md §1.2-7), so the write path is added
 # HERE rather than as a second privileged process.
@@ -73,7 +73,7 @@ A_ACPI = (
     '        self.acpi.call(f"{self._ec_path}.{method_name}", *args)\n'
 )
 B_ACPI = A_ACPI + r"""
-    # --- Guarded power limits (nagi Stage A4; PANAFANPWRD_PL_CMD) -------------
+    # --- Guarded power limits (sv Stage A4; PANAFANPWRD_PL_CMD) -------------
     #
     # `None` means "not validated on this platform" and makes the command refuse.
     # Only CF-SV1 sets it (see CFSV1Platform); the envelope was measured there.

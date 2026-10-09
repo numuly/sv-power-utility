@@ -8,8 +8,8 @@ Why this replaces the generator's --check in the gate (ROADMAP §21, debt D1):
     ownership of the data, and it needed an upstream BACKUP file to exist at all;
   * the table is ours now: this checks the invariants WE depend on, offline.
 
-The spec values below are duplicated from the frozen sv1-spec on purpose: a check that
-derives its expectation from the thing it checks cannot fail. sv1-spec.md is frozen, so
+The spec values below are duplicated from the frozen sv-spec on purpose: a check that
+derives its expectation from the thing it checks cannot fail. sv-spec.md is frozen, so
 these are stable, and a change to either side should be a deliberate act.
 
 Usage: check-platforms.py [--table PATH]   (exit 1 on any violation)
@@ -37,7 +37,7 @@ REQUIRED_KEYS = (
 )
 HEX = "0123456789abcdefABCDEF"
 
-# The frozen contract's values for THIS machine (sv1-spec v1 §10). Checked exactly,
+# The frozen contract's values for THIS machine (sv-spec v1 §10). Checked exactly,
 # because getting any of them wrong writes the wrong register.
 CFSV1_2 = {
     "ec_path": r"\_SB.PC00.LPCB.EC0",

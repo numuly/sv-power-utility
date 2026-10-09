@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Take the EC write path over to the Rust executor, or hand it back (ROADMAP §15).
 #
-#   sudo scripts/takeover.sh              # take over: stop the Python executor, start nagi-hw
-#   sudo scripts/takeover.sh --rollback   # hand back: stop nagi-hw, start the Python executor
+#   sudo scripts/takeover.sh              # take over: stop the Python executor, start sv-hw
+#   sudo scripts/takeover.sh --rollback   # hand back: stop sv-hw, start the Python executor
 #
 # The two directions are symmetric on purpose: the design's acceptance is that the Python
 # executor can be brought back in SECONDS (DESIGN §13.5 step 3), so the rollback is a
@@ -10,31 +10,31 @@
 #
 # Both directions also retarget the SENTINEL's fallback, which is the subtle part:
 #   * while the Python executor is authoritative, a sentinel trip must bring IT back;
-#   * after the takeover it must bring back *the* executor, which is now nagi-hw.
+#   * after the takeover it must bring back *the* executor, which is now sv-hw.
 # Leaving the fallback on the Python unit after a takeover would make a trip start a
-# SECOND writer while nagi-hw is running -- the one thing this design forbids.
+# SECOND writer while sv-hw is running -- the one thing this design forbids.
 set -euo pipefail
 
 ROOT=/root/sv1/nagi
 PY_UNIT=panafanpwrd-ppd.service
-HW_UNIT=nagi-hw.service
-GOV_UNIT=nagi.service
-CONF=/etc/nagi.conf
+HW_UNIT=sv-hw.service
+GOV_UNIT=sv.service
+CONF=/etc/sv.conf
 # NOTE (2026-10-07): this script must NOT write to /etc/panafanpwrd.conf. It did, to make
 # the CLI (and therefore the sentinel's fail-safe) follow the new socket — and the UPSTREAM
 # DAEMON REFUSED TO START with that section present, leaving the machine with no executor
-# at all. The right fix is on the sentinel side: give its `nagi` call an explicit
-# `--config /etc/nagi.conf` (the CLI already accepts it). Never write into another
+# at all. The right fix is on the sentinel side: give its `sv` call an explicit
+# `--config /etc/sv.conf` (the CLI already accepts it). Never write into another
 # program's config file to make your own tooling find you.
-HW_SOCK=/run/nagi-hw/nagi.sock
+HW_SOCK=/run/sv/control.sock
 PY_SOCK=/run/panafanpwr.sock
-DROPIN=/etc/systemd/system/nagi-sentinel.service.d/40-fallback.conf
+DROPIN=/etc/systemd/system/sv-sentinel.service.d/40-fallback.conf
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
 # If anything fails while one executor is stopped, the OTHER one must come back: the
 # machine must never be left without an EC writer. (The first version of this script did
-# exactly that: nagi-hw.service failed to start and the script aborted under `set -e`,
+# exactly that: sv-hw.service failed to start and the script aborted under `set -e`,
 # leaving no executor at all.)
 restore_on_failure=""
 on_error() {
@@ -71,7 +71,7 @@ retarget_sentinel_fallback() {
 # whichever executor is authoritative; pointing it at the other one would start a
 # SECOND writer while the current one is running.
 [Service]
-Environment=NAGI_SENTINEL_FALLBACK=$1
+Environment=SV_SENTINEL_FALLBACK=$1
 EOF
   systemctl daemon-reload
   echo "   sentinel fallback -> $1"
@@ -79,17 +79,17 @@ EOF
 
 verify() {
   echo "-- units (python/hw/governor/sentinel) --"
-  systemctl is-active "$PY_UNIT" "$HW_UNIT" "$GOV_UNIT" nagi-sentinel.timer || true
+  systemctl is-active "$PY_UNIT" "$HW_UNIT" "$GOV_UNIT" sv-sentinel.timer || true
   local sock
   sock=$(awk -F'=' '/^[[:space:]]*socket[[:space:]]*=/{gsub(/ /,"",$2); print $2}' "$CONF" | tail -1)
   echo "-- socket in force: $sock --"
   ls -l "$sock" 2>/dev/null || echo "   (absent)"
-  echo "-- who answers: nagi status --"
-  /usr/local/bin/nagi status 2>&1 | head -3 || true
+  echo "-- who answers: sv status --"
+  /usr/local/bin/sv status 2>&1 | head -3 || true
   echo "-- a write lands: set-fan-speed 60 then read PEN1 --"
-  if /usr/local/bin/nagi fan-speed 60 >/dev/null 2>&1; then
-    /usr/local/bin/nagi sensors 2>/dev/null | python3 -c 'import json,sys; print("   PEN1 =", json.load(sys.stdin)["aml"]["PEN1"])' || true
-    /usr/local/bin/nagi fan-speed 0 >/dev/null 2>&1 || true
+  if /usr/local/bin/sv fan-speed 60 >/dev/null 2>&1; then
+    /usr/local/bin/sv sensors 2>/dev/null | python3 -c 'import json,sys; print("   PEN1 =", json.load(sys.stdin)["aml"]["PEN1"])' || true
+    /usr/local/bin/sv fan-speed 0 >/dev/null 2>&1 || true
   else
     echo "   write FAILED"
   fi

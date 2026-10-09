@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench-sv1.py — CF-SV1 基准测量工具（ROADMAP Stage A1）。
+"""bench-sv.py — CF-SV1 基准测量工具（ROADMAP Stage A1）。
 
 设计原则：**只测不写**。测量与施动分离——本工具从不在测量过程中改变 EC 状态；
 状态施加由调用方用 `apply` 子命令显式完成，以便每次施动都能被审计与回滚。
@@ -8,14 +8,14 @@
 代理指标表达 —— 同温度下更低的占空比设定（PEN1）+ 更低的稳态封装功率 + 更短的收敛时间。
 
 用法：
-  sudo bench-sv1.py apply eco|perf              # 固件功率档（SEFM/SEPL）
-  sudo bench-sv1.py apply pl <watt> [--eplt N]  # 自定义 PL（直写 0xCA/0xCB）
-  sudo bench-sv1.py apply curve <hex>           # 直写 0x79（先自动 _FSL 0）
-  sudo bench-sv1.py apply fsl <step>            # 转速覆盖 TFN1._FSL（step: 0..50, ×2=%）
-  sudo bench-sv1.py apply release               # 恢复 eco + 释放 FSL
+  sudo bench-sv.py apply eco|perf              # 固件功率档（SEFM/SEPL）
+  sudo bench-sv.py apply pl <watt> [--eplt N]  # 自定义 PL（直写 0xCA/0xCB）
+  sudo bench-sv.py apply curve <hex>           # 直写 0x79（先自动 _FSL 0）
+  sudo bench-sv.py apply fsl <step>            # 转速覆盖 TFN1._FSL（step: 0..50, ×2=%）
+  sudo bench-sv.py apply release               # 恢复 eco + 释放 FSL
 
-  sudo bench-sv1.py measure --label "eco+quiet" [--secs 60] [--cpu 8] [--jsonl FILE]
-  python3 bench-sv1.py snapshot                 # 只看当前状态（需 root 读 EC 温度）
+  sudo bench-sv.py measure --label "eco+quiet" [--secs 60] [--cpu 8] [--jsonl FILE]
+  python3 bench-sv.py snapshot                 # 只看当前状态（需 root 读 EC 温度）
 
 `measure` 会拉起 CPU 负载、等待稳态、按 1s 采样 RAPL/温度/频率/占空比，打印统计行。
 """
@@ -144,7 +144,7 @@ def cmd_apply(a):
         acpi(f"{EC}.SEFM 0"); acpi(f"{EC}.SEPL 0")
     elif a.what == "pl":
         if not 3 <= a.value <= 20:
-            sys.exit("refusing: PL outside [3,20] W (sv1-spec safety envelope)")
+            sys.exit("refusing: PL outside [3,20] W (sv-spec safety envelope)")
         acpi(f"{EC}.EC88 0xB5 0xCA {hex(a.value)} {hex(a.eplt)}")
         acpi(f"{EC}.EC88 0xB5 0xCB {hex(a.value)} 0")
     elif a.what == "curve":

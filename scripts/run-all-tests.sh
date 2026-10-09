@@ -3,12 +3,12 @@
 #   1. Rust tests (all features) with warnings denied
 #   2. Optional: clippy -D warnings and rustfmt --check, when installed
 #   3. offline --locked build
-#   4. Ported Python suites (unchanged, importing the deployed nagi.py)
+#   4. Ported Python suites (unchanged, importing the deployed sv.py)
 #   5. Platform-table drift check against upstream
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PY_ORACLE="${PY_ORACLE:-/usr/local/bin/nagi.py}"
+PY_ORACLE="${PY_ORACLE:-/usr/local/bin/sv.py}"
 
 # Deny rustc warnings for the whole gate. (The offline toolchain ships without
 # clippy/rustfmt; those are run below only if present.)
@@ -18,7 +18,7 @@ echo "== Rust tests (--all-features)"
 (cd "$ROOT" && cargo test --offline --locked --all-features)
 
 echo "== offline locked build"
-(cd "$ROOT" && cargo build --offline --locked --all-features -p nagi)
+(cd "$ROOT" && cargo build --offline --locked --all-features -p sv)
 
 # Lint/format are hard gates when the tools are present. When absent they are
 # skipped, but the final message says so explicitly (we do not claim a gate ran
@@ -46,7 +46,7 @@ python3 "$ROOT/scripts/check-platforms.py"
 if [ -f "$PY_ORACLE" ]; then
   echo "== ported Python suites (oracle sanity)"
   for t in test_fan_gov test_bootstrap test_preconditions test_robustness test_loop_integration; do
-    src="/root/nagi-backup/$t.py"
+    src="/root/sv-backup/$t.py"
     [ -f "$src" ] || { echo "skip $t (not found)"; continue; }
     echo "-- $t"
     python3 "$src"

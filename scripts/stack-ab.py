@@ -7,7 +7,7 @@ given power drifts run to run -- which is exactly why bench-ab.py interleaves it
 bench-ab.py interleaves *policies within one stack*; it has no stack dimension. This does:
 
   stack "old" = the pre-E1 governor (legacy protocol) + the deployed Python executor
-  stack "new" = the current governor (typed protocol)     + nagi-hw
+  stack "new" = the current governor (typed protocol)     + sv-hw
 
 Both run the SAME policy (no PL control: the firmware eco limit stays in force), so any
 difference is the stack swap.
@@ -39,17 +39,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BENCH = ROOT / "scripts" / "bench-sv1.py"
+BENCH = ROOT / "scripts" / "bench-sv.py"
 EVID = Path("/root/sv1/ec/evidence")
-CONF = Path("/etc/nagi.conf")
-BACKUP_BIN = Path("/root/nagi-v2-backup/usr/local/bin")
+CONF = Path("/etc/sv.conf")
+BACKUP_BIN = Path("/root/sv-v2-backup/usr/local/bin")
 
-HW_UNIT = "nagi-hw.service"
+HW_UNIT = "sv-hw.service"
 PY_UNIT = "panafanpwrd-ppd.service"
 PY_RESUME = "panafanpwrd-resume.service"
-GOV_UNIT = "nagi.service"
-SENTINEL = "nagi-sentinel.timer"
-HW_SOCK = "/run/nagi-hw/nagi.sock"
+GOV_UNIT = "sv.service"
+SENTINEL = "sv-sentinel.timer"
+HW_SOCK = "/run/sv/control.sock"
 PY_SOCK = "/run/panafanpwr.sock"
 
 
@@ -84,7 +84,7 @@ def claim_of(sock: str) -> str:
 
 
 def pre_e1_binary() -> Path:
-    found = sorted(BACKUP_BIN.glob("nagi.pre-e1-*"))
+    found = sorted(BACKUP_BIN.glob("sv.pre-e1-*"))
     if not found:
         sys.exit("no pre-E1 governor backup found (needed for the old stack)")
     return found[-1]
@@ -95,12 +95,12 @@ class Stacks:
 
     def __init__(self) -> None:
         # Copy the live binary ASIDE first. The old arm installs the pre-E1 binary over
-        # /usr/local/bin/nagi, so "restoring" from that path puts the OLD one back -- which
+        # /usr/local/bin/sv, so "restoring" from that path puts the OLD one back -- which
         # is exactly what the first run of this instrument did, leaving a legacy governor
-        # that could not talk to nagi-hw. Same class of mistake as deploy.sh's save(),
+        # that could not talk to sv-hw. Same class of mistake as deploy.sh's save(),
         # which skips an existing target and so never snapshots the binary it overwrites.
-        self.new_bin = Path("/tmp/stack-ab-new-nagi")
-        shutil.copy2("/usr/local/bin/nagi", self.new_bin)
+        self.new_bin = Path("/tmp/stack-ab-new-sv")
+        shutil.copy2("/usr/local/bin/sv", self.new_bin)
         self.old_bin = pre_e1_binary()
         self.installed = None
 
@@ -141,18 +141,18 @@ class Stacks:
             if not Path(PY_SOCK).exists():
                 raise RuntimeError("the Python executor did not come up")
             self.installed = self.old_bin
-            sh(f"install -m 0755 {self.old_bin} /usr/local/bin/nagi")
+            sh(f"install -m 0755 {self.old_bin} /usr/local/bin/sv")
             self._point_governor_at(PY_SOCK)
         else:
             self.installed = self.new_bin
-            sh(f"install -m 0755 {self.new_bin} /usr/local/bin/nagi")
+            sh(f"install -m 0755 {self.new_bin} /usr/local/bin/sv")
             self._point_governor_at(HW_SOCK)
             sh(f"systemctl start {HW_UNIT}")
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline and not Path(HW_SOCK).exists():
                 time.sleep(0.2)
             if not Path(HW_SOCK).exists():
-                raise RuntimeError("nagi-hw did not come up")
+                raise RuntimeError("sv-hw did not come up")
         # The curve is a CONTROLLED variable: write it before the governor starts, because
         # the governor seeds its target from the executor's claim.
         sock = PY_SOCK if stack == "old" else HW_SOCK
@@ -174,7 +174,7 @@ class Stacks:
         """Back to the taken-over stack, with the Python units disabled again."""
         sh(f"systemctl stop {PY_UNIT} {GOV_UNIT} {HW_UNIT}")
         sh(f"systemctl disable {PY_UNIT} {PY_RESUME}")
-        sh(f"install -m 0755 {self.new_bin} /usr/local/bin/nagi")
+        sh(f"install -m 0755 {self.new_bin} /usr/local/bin/sv")
         self._point_governor_at(HW_SOCK)
         sh(f"systemctl start {HW_UNIT} {GOV_UNIT} {SENTINEL}")
         time.sleep(2)

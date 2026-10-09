@@ -1,0 +1,14 @@
+# Thermal sentinel — run the watchdog script once (DESIGN.md §11.3(a)).
+[Unit]
+Description=SV thermal sentinel (independent watchdog)
+Documentation=file:/root/sv1/nagi/DESIGN.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/sv/sv-sentinel.sh
+# Heartbeat file written by sv.service (--heartbeat). A stale file means the
+# governor is hung but alive. Unit-state (systemctl is-active) remains the
+# authoritative liveness signal; the heartbeat refines "alive but stuck".
+Environment=SV_SENTINEL_HEARTBEAT=/run/sv-sentinel/heartbeat
+# The sentinel only reads sysfs, calls `sv fan-profile cool` and systemctl;
+# it does not need privileges beyond controlling sv.service.

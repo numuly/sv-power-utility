@@ -1,6 +1,6 @@
 # Reproducible builds（DESIGN.md §11.3(c)）
 
-让 `nagi` 二进制像源码一样可审：任何人用固定工具链离线重建，应得到逐位相同的
+让 `sv` 二进制像源码一样可审：任何人用固定工具链离线重建，应得到逐位相同的
 sha256。
 
 ## 固定项
@@ -10,7 +10,7 @@ sha256。
 | rustc 版本 | `rust-toolchain.toml`（1.93.1），CI/脚本用 `--locked` |
 | 依赖图 | `Cargo.lock`（已提交）；`--offline --locked` 保证不拉网络 |
 | 依赖源码 | `cargo vendor`（可选）；本机即离线 registry |
-| 路径无关 | `-C remap-path-prefix=$PWD=/nagi`（`repro-build.sh` 已设） |
+| 路径无关 | `-C remap-path-prefix=$PWD=/sv`（`repro-build.sh` 已设） |
 | 时间无关 | `SOURCE_DATE_EPOCH=0`（`repro-build.sh` 已设） |
 | strip | `[profile.release] strip = "symbols"` |
 | panic | `panic = "abort"`（崩溃即由 systemd 接手，§4.10） |
@@ -41,7 +41,7 @@ scripts/repro-build.sh          # 构建两次并比较，输出 REPRODUCIBLE: <
 scripts/repro-build.sh --once   # 只构建 + 打印校验和
 ```
 
-首次构建约 1–2 分钟；第二次（仅清 `nagi` crate）更快。
+首次构建约 1–2 分钟；第二次（仅清 `sv` crate）更快。
 
 ## 局限（诚实声明）
 

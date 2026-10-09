@@ -1,4 +1,4 @@
-# nagi v2 重构设计文档
+# sv v2 重构设计文档
 
 > 温度驱动的风扇曲线治理器（Panasonic CF-SV1）+ 其特权执行层的重构设计。
 > 状态：设计草案 · 2026-10-05（终审修订版）· **2026-10-06 决策更新：M4 由"推荐不做"改为既定目标，见 §13**
@@ -12,7 +12,7 @@
 
 ## 0. TL;DR
 
-- **不要**把 nagi 逐行翻译成别的语言。现有实现的真正缺陷不是 Python，而是
+- **不要**把 sv 逐行翻译成别的语言。现有实现的真正缺陷不是 Python，而是
   **一个只写寄存器（0x79）造成的"盲重写"启发式**，和 **特权/非特权边界没有被显式建模**。
 - **语言选型：Rust 单一语言。** 明确否决 Go（无 sum type）、C/C++（安全倒退 / 无收益）、
   **C+++Rust 混合（多一条 FFI 边界，零能力增益）**。
@@ -37,13 +37,13 @@
 
 | 组件 | 路径 | 语言/规模 | 特权 | 资源 |
 |---|---|---|---|---|
-| 治理器 nagi | `/usr/local/bin/nagi.py` | Python 398 行，仅 stdlib | **非特权**（`User=nagi`，`CapEff=0`，seccomp） | CPU ~0.03%，RSS 13.8MB |
+| 治理器 sv | `/usr/local/bin/sv.py` | Python 398 行，仅 stdlib | **非特权**（`User=sv`，`CapEff=0`，seccomp） | CPU ~0.03%，RSS 13.8MB |
 | 执行层 panafanpwrd | `/usr/local/bin/panafanpwrd` | Python 1406 行，`jeepney`+`asyncio` | **root** | RSS ~27MB |
 | 控制通道 | `/run/panafanpwr.sock` | JSON-over-UNIX，0660 `panafanpwr` 组 | — | — |
 | 系统档位来源 | `org.freedesktop.UPower.PowerProfiles` | D-Bus system bus | — | — |
 | EC 访问 | `/proc/acpi/call`（acpi_call 模块） | 写字符串 + 读结果 | root | — |
 
-调用链：`nagi → socket → panafanpwrd → {PPD(D-Bus), /proc/acpi/call}`。
+调用链：`sv → socket → panafanpwrd → {PPD(D-Bus), /proc/acpi/call}`。
 
 ### 1.2 不可动摇的硬约束（来自源码与实测标定，见 `panasonic-cf-sv1` skill）
 
@@ -132,16 +132,16 @@
 ### 3.2 组件划分（方案 A：双进程特权分离）
 
 ```
-┌─ nagi (非特权, User=nagi, seccomp, CapEff=0) ─────────────────────────────┐
+┌─ sv (非特权, User=sv, seccomp, CapEff=0) ─────────────────────────────┐
 │  sensors ──▶ governor(纯状态机) ──▶ ledger(内存)                          │
 │                    ▲      │                                               │
 │         events ────┘      └──▶ client ──▶ unix socket                     │
 └───────────────────────────────────────┬───────────────────────────────────┘
          │ M1–M3: /run/panafanpwr.sock（现有 JSON 协议，兼容 client）
-         │ M4   : /run/nagi.sock（强类型 Request/Event）
-┌─ panafanpwrd (root, 上游 Python；M4 既定替换为 nagi-hw，见 §13) ──▼───────┐
+         │ M4   : /run/sv/control.sock（强类型 Request/Event）
+┌─ panafanpwrd (root, 上游 Python；M4 既定替换为 sv-hw，见 §13) ──▼───────┐
 │  server ──▶ executor(串行化) ──▶ ec(acpi_call) ──▶ /proc/acpi/call        │
-│  ppd(jeepney/zbus) ──▶ emit ProfileChanged ──▶ 广播事件给 nagi            │
+│  ppd(jeepney/zbus) ──▶ emit ProfileChanged ──▶ 广播事件给 sv            │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -152,7 +152,7 @@
 
 **方案 A 只规定"双进程特权分离"，不规定执行层用什么语言。**
 - M1–M3：只重写治理器，执行层**保持上游 Python 不动**（复用现有 socket 协议）。
-- M4（**既定目标**，2026-10-06 更新）：把执行层换成本设计里的 `nagi-hw`——即 **Rust 化上游
+- M4（**既定目标**，2026-10-06 更新）：把执行层换成本设计里的 `sv-hw`——即 **Rust 化上游
   `panafanpwrd` 的 SV1 部分**。范围/融合形态/迁移见 §13，风险见 §11。
 
 ### 3.3 备选方案 B：单特权二进制（仅在你明确接受风险时）
@@ -167,7 +167,7 @@
 ### 4.1 领域模型（类型即文档）
 
 ```rust
-// nagi-core::model
+// sv-core::model
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Curve { Quiet, Cool }              // 我们要求 EC 采用的曲线（0x05 / 0x00）
 
@@ -321,7 +321,7 @@ pub struct HwStatus {
 
 - **兼容现状（推荐）**：继续读 `/etc/panafanpwrd.conf`（INI，上游语义 + 本机三档 `cool`）。
   执行层沿用 `[platform.CFSV1-2.profile.*]`；治理器参数新增 `[governor]` 段。
-  （把非特权组件的参数放进 root daemon 的配置文件是耦合；若在意，可改独立 `/etc/nagi.conf`，
+  （把非特权组件的参数放进 root daemon 的配置文件是耦合；若在意，可改独立 `/etc/sv.conf`，
   见 §12-D3。）
 - 解析：本机离线无 `rust-ini`；用 `configparser` 语义**手写极小解析器**（INI 解析面很小），
   或 vendored 引入。
@@ -334,10 +334,10 @@ pub struct HwStatus {
 `/run/panafanpwr.sock`（上游 daemon 不动）。此时"类型安全"收益只体现在**治理器内部**
 （把 JSON 解析进 §4.1 的枚举），wire 仍是 JSON——这是刻意的低风险选择。
 
-**M4（既定目标，重写执行层；见 §13）**：才引入强类型契约与新 socket `/run/nagi.sock`：
+**M4（既定目标，重写执行层；见 §13）**：才引入强类型契约与新 socket `/run/sv/control.sock`：
 
 ```rust
-// nagi-ipc
+// sv-ipc
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", deny_unknown_fields)]
 pub enum Request {
@@ -356,9 +356,9 @@ pub enum Request {
 pub enum Push { Event(crate::model::Event) }
 ```
 
-- 保留瘦 CLI（`nagi` 子命令）供排障。M1–M3 可用一个薄的"现有协议适配 client"；
+- 保留瘦 CLI（`sv` 子命令）供排障。M1–M3 可用一个薄的"现有协议适配 client"；
   M4 起与新 daemon 说强类型协议。**不并存两套 socket**。
-- socket 权限 `0660`，属主 `nagi:panafanpwr`。
+- socket 权限 `0660`，属主 `sv:panafanpwr`。
 
 ### 4.8 日志与可观测
 
@@ -378,7 +378,7 @@ ACPI 写路径与 D-Bus 所需调用；`ProtectSystem=strict`（它只把 `/usr`
 `NoNewPrivileges`、`SystemCallFilter`。注意 `ProtectKernelTunables=yes` 只影响
 `/proc/sys`，不影响 `/proc/acpi`。
 
-**治理器 `nagi.service`（非特权）**：沿用现有 `10-hardening.conf` 全部项，只把
+**治理器 `sv.service`（非特权）**：沿用现有 `10-hardening.conf` 全部项，只把
 `ExecStart` 指向新二进制；`RestrictAddressFamilies=AF_UNIX`；`MemoryDenyWriteExecute=yes`。
 
 > 沙箱细节需在实现阶段用 `systemd-analyze security` + 实跑逐项收敛，不在此处写死。
@@ -412,21 +412,21 @@ CF-SV1-2 为唯一实现；QV9/SR4/FV4 的 SKU 表按上游移植（未测硬件
 ## 5. 仓库 / crate 结构
 
 ```
-nagi/                         # workspace
+sv/                         # workspace
 ├── Cargo.toml
 ├── crates/
-│   ├── nagi-core/            # #![forbid(unsafe_code)]；无 I/O
+│   ├── sv-core/            # #![forbid(unsafe_code)]；无 I/O
 │   │   ├── model.rs          # Curve/Observed/Transition/Verdict/Event/Ledger
 │   │   └── governor.rs       # 纯状态机 step()/plan_action()（可离线重放）
-│   ├── nagi-ipc/             # M4 的 serde 请求/事件类型（M1–M3 不强依赖）
-│   ├── nagi-hw/              # 二进制：nagi-hw（root 执行层，M4；Rust 化的 panafanpwr SV1）
+│   ├── sv-ipc/             # M4 的 serde 请求/事件类型（M1–M3 不强依赖）
+│   ├── sv-hw/              # 二进制：sv-hw（root 执行层，M4；Rust 化的 panafanpwr SV1）
 │   │   ├── ec.rs             # acpi_call 封装（safe std::fs）
 │   │   ├── platform.rs
 │   │   ├── ppd.rs            # zbus::blocking
 │   │   ├── executor.rs       # 按值独占 Ec + 事件广播
 │   │   ├── server.rs         # unix socket
 │   │   └── config.rs
-│   └── nagi/                 # 二进制：治理器 + CLI（M1–M3 主体）
+│   └── sv/                 # 二进制：治理器 + CLI（M1–M3 主体）
 │       ├── sensors.rs
 │       ├── client.rs         # M1–M3：现有 JSON 协议适配；M4：强类型
 │       ├── daemon.rs
@@ -445,16 +445,16 @@ nagi/                         # workspace
 
 ## 6. 迁移与灰度（安全关键）
 
-绝不一次性切换。全程保留 `/root/nagi-backup` 与 `restore.sh` 回滚。
+绝不一次性切换。全程保留 `/root/sv-backup` 与 `restore.sh` 回滚。
 
-**Phase 0 — 冻结基线**：确认 `nagi.py` 哈希、把当前 `deployed/` 建 tag。
+**Phase 0 — 冻结基线**：确认 `sv.py` 哈希、把当前 `deployed/` 建 tag。
 
-**Phase 1 — 纯离线等价**：实现 `nagi-core`，把 `test_fan_gov / test_bootstrap /
+**Phase 1 — 纯离线等价**：实现 `sv-core`，把 `test_fan_gov / test_bootstrap /
 test_preconditions / test_robustness / test_loop_integration`（544 行）**1:1 移植**，
 另加 `proptest`：对随机温度序列断言"新实现与原 `step()` 输出一致"（把原 Python
 `step`/`plan_action` 作为 oracle）。
 
-**Phase 2 — 影子模式（不写寄存器）**：`nagi --dry-run` 与 Python nagi **并行运行**，
+**Phase 2 — 影子模式（不写寄存器）**：`sv --dry-run` 与 Python sv **并行运行**，
 只算决策、把 `would apply X (cause=Y)` 写日志。
 ⚠️ **勘误 B7：两实现必须吃同一温度样本**（录制回放，或单向转发样本给比对器），
 否则 40°C 附近的采样抖动会让决策在临界点分叉、比对全是假阳性。
@@ -463,7 +463,7 @@ test_preconditions / test_robustness / test_loop_integration`（544 行）**1:1 
 **Phase 3 — 接管写，保留 Python 为 watchdog**：Rust 治理器独占写；Python 版停用但
 保留可秒级拉起；一旦发现异常（温度越界/曲线不生效）立即回滚。
 
-**Phase 4 — 清理**：停用旧 `nagi.service`/旧 drop-in。执行层替换为 `nagi-hw`（M4，**既定目标**）
+**Phase 4 — 清理**：停用旧 `sv.service`/旧 drop-in。执行层替换为 `sv-hw`（M4，**既定目标**）
 走 §13.5 的专项迁移（影子双跑 → 双写对拍 → 接管 → 去 Python），验收同 §6。
 
 **验收判据（全部满足才进下一 Phase）**：
@@ -493,10 +493,10 @@ test_preconditions / test_robustness / test_loop_integration`（544 行）**1:1 
 
 | M | 内容 | 产出 |
 |---|---|---|
-| M1 | `nagi-core` + 全部测试移植 + proptest | 可离线重放的纯逻辑 |
-| M2 | `nagi` 治理器二进制 + 影子模式（说现有 JSON 协议） | 与 Python 对拍通过 |
+| M1 | `sv-core` + 全部测试移植 + proptest | 可离线重放的纯逻辑 |
+| M2 | `sv` 治理器二进制 + 影子模式（说现有 JSON 协议） | 与 Python 对拍通过 |
 | M3 | 接管写 + watchdog + systemd 单元 | 灰度上线 |
-| M4 | `nagi-hw` 执行层（Rust 化 panafanpwr SV1）+ 强类型 IPC（**既定目标**，见 §13） | 去 Python |
+| M4 | `sv-hw` 执行层（Rust 化 panafanpwr SV1）+ 强类型 IPC（**既定目标**，见 §13） | 去 Python |
 | M5 | 上游同步（共享平台表生成脚本）+ 复现构建 | 可持续 fork |
 | M6 | 文档/回滚/清理 + 深度融合收尾 | 稳定 |
 
@@ -624,7 +624,7 @@ Rust 能把上面那"唯一实质增益"做得比任何其他候选都彻底：
 
 **(b) 共享平台数据表（中和"丢失上游"的易变部分）**
 - 把**易变**的平台定义（`id/skus/EC 路径/fan_profile 字节/power_mode 字节/默认映射`）
-  抽到数据文件（如 `/usr/share/nagi/platforms.toml`）。
+  抽到数据文件（如 `/usr/share/sv/platforms.toml`）。
 - 一个生成脚本**解析上游 `panafanpwrd` 的 Python、再生成该 TOML 并 diff**，
   上游一改就报警 ⇒ "fork 逻辑"降级为"同步数据"。
 - 局限：只同步**数据**，不同步**逻辑**（新命令、PPD 语义、bug 修复仍要人看）。
@@ -701,8 +701,8 @@ Requires=dbus.socket
 [Service]
 Type=notify
 ExecStartPre=/sbin/modprobe acpi_call
-ExecStart=/usr/local/bin/nagi-hw --socket /run/nagi.sock
-ExecStopPost=-/usr/local/bin/nagi ctl fan-profile cool
+ExecStart=/usr/local/bin/sv-hw --socket /run/sv/control.sock
+ExecStopPost=-/usr/local/bin/sv ctl fan-profile cool
 Restart=on-failure
 RestartSec=5
 WatchdogSec=30
@@ -714,8 +714,8 @@ WatchdogSec=30
 1. **方案 A（双进程特权分离，推荐）** vs **方案 B（单 root 二进制，部署最简）**。
 2. 是否在 M4 真正替换上游 `panafanpwrd`（fork 上游、长期跟平台表）——**已决定：做**（2026-10-06，见 §13）。
    仍需拍板：fork 形态（完整 fork 上游 vs 仅保留 SV1 平台 + 共享数据表再生成）。
-3. 配置：兼容现有 `/etc/panafanpwrd.conf`（推荐）vs 独立 `/etc/nagi.conf` vs TOML。
-4. 命名：治理器二进制沿用 `nagi`；执行层（若做）用 `nagi-hw` 还是保留 `panafanpwrd`。
+3. 配置：兼容现有 `/etc/panafanpwrd.conf`（推荐）vs 独立 `/etc/sv.conf` vs TOML。
+4. 命名：治理器二进制沿用 `sv`；执行层（若做）用 `sv-hw` 还是保留 `panafanpwrd`。
 5. CLI 兼容：是否与现有 `panafanpwr` 子命令/输出格式保持兼容（影响回归成本）。
 
 ### E. 勘误表（正文引用的 B1–B7、T1）
@@ -733,21 +733,21 @@ WatchdogSec=30
 
 ---
 
-## 13. 执行层 Rust 化（M4）与深度融合 nagi —— 2026-10-06 决策更新
+## 13. 执行层 Rust 化（M4）与深度融合 sv —— 2026-10-06 决策更新
 
 > 本节是 M4 从"可选、推荐不做"升级为**既定目标**后的补充设计。§1–§12 的架构与硬约束不变；
 > 本节只补"为什么改、范围、融合形态、迁移与遗留"。
 
 ### 13.1 决策与前置条件
 
-- **决策**：把上游 `panafanpwrd` 的 **SV1 部分** Rust 化（`nagi-hw`），并与治理器 `nagi`
+- **决策**：把上游 `panafanpwrd` 的 **SV1 部分** Rust 化（`sv-hw`），并与治理器 `sv`
   **深度融合**（单一契约、单一部署事务、共享领域模型）。
 - **动机**：按 §10 的结论，重写的唯一正当理由是**所有权决策**（"我要用 Rust 拥有并重做它"），
   而非效率/安全。用户已明确选择此路径。
 - **前置条件（不满足不进 M4）**：
   1. M1–M3 完成且影子对拍 100% 一致、灰度稳定（§6 验收）；
   2. 热哨兵（§11.3(a)）已独立上线；
-  3. 秒级回滚路径演练通过（`/root/nagi-backup` + `restore.sh`）；
+  3. 秒级回滚路径演练通过（`/root/sv-backup` + `restore.sh`）；
   4. 平台数据表生成脚本（§11.3(b)）可用，能持续从上游再生成。
 - **不做的事**：不动内核/`acpi_call`（继续用 `/proc/acpi/call`）；不重开"PID 直调 0x77"路径（§1.2-5）。
 
@@ -757,7 +757,7 @@ WatchdogSec=30
 |---|---|---|
 | EC 写路径（SEFD/SEPL/SEFM/WAK 重应用、`fan-speed`） | ✅ | 核心；`acpi_call` + 串行 executor（§4.5） |
 | PPD（`PowerProfiles` D-Bus）监听与换档 | ✅ | `zbus::blocking`（§4.5） |
-| socket 服务 + 协议 | ✅ | 换强类型 `/run/nagi.sock`（§4.7） |
+| socket 服务 + 协议 | ✅ | 换强类型 `/run/sv/control.sock`（§4.7） |
 | 配置解析（`panafanpwrd.conf`） | ✅（兼容读） | 手写极小 INI 解析（§4.6） |
 | 多平台 SKU 表（QV9/SR4/FV4…） | ⚠️ 数据保留 | 抽到共享平台表（§11.3(b)），SV1 之外保持 experimental |
 | 上游新增命令/集成逻辑/bug 修复 | ❌ | 只能人工跟进 → 记入 §13.6 |
@@ -771,18 +771,18 @@ WatchdogSec=30
    "写完回读校验"仍不成立，claim/truth 模型（§4.1/§4.3）**继续有效，不要删 claim**。
 2. **风扇转速（RPM）仍不可读。** `_FST` 返回 `[Status, PEN1, 0xFFFFFFFF]`，索引 1 只是设定值。
    ⇒ M4 **不能**新增"实测转速"遥测；任何"按实测 RPM 闭环"的想法仍被排除。
-3. **可新增的只读遥测**：`nagi-hw` 可把 EC 温度/S0iX 状态作为**只读**能力项暴露（治理器当前已可
+3. **可新增的只读遥测**：`sv-hw` 可把 EC 温度/S0iX 状态作为**只读**能力项暴露（治理器当前已可
    从 sysfs `thermal_zone` 拿温度，故这只是把来源收敛到执行层，并非新增信息）。
 4. **MATBIOS 遥测（平台功率/占空比/`CFSP`）在 Linux 侧缺失**（SSDT5 仅 External 引用），
    M4 **不要**把它列为交付项；除非将来拿到 Windows 侧 ACPI 表。
 
-### 13.4 深度融合 nagi 的形态
+### 13.4 深度融合 sv 的形态
 
-- **单一契约**：M4 起治理器与执行层只说 `nagi-ipc` 的强类型 `Request`/`Push`（§4.7），
+- **单一契约**：M4 起治理器与执行层只说 `sv-ipc` 的强类型 `Request`/`Push`（§4.7），
   **不并存两套 socket**。
-- **共享领域模型**：`Curve`/`Observed`/`Event`/`WriteCause` 定义在 `nagi-core::model`，
-  执行层依赖 `nagi-core` 复用（不做二次定义）；`nagi-ipc` 仅做 wire 映射。
-- **单一部署事务**：`nagi.service`（非特权）与 `nagi-hw.service`（root）用同一 systemd
+- **共享领域模型**：`Curve`/`Observed`/`Event`/`WriteCause` 定义在 `sv-core::model`，
+  执行层依赖 `sv-core` 复用（不做二次定义）；`sv-ipc` 仅做 wire 映射。
+- **单一部署事务**：`sv.service`（非特权）与 `sv-hw.service`（root）用同一 systemd
   `PartOf`/`ExecStopPost` 编排，停止/回滚时统一回到 `fan-profile cool`（§4.10）。
 - **单一数据源**：平台表（§11.3(b)）两份二进制共读，避免字节定义漂移。
 - **可选的进一步合并**：是否把两个二进制合并为单 root 进程，按 §3.3 方案 B 的门槛评估；
@@ -790,9 +790,9 @@ WatchdogSec=30
 
 ### 13.5 M4 专项迁移（在 M1–M3 已稳定的前提下）
 
-1. **影子**：`nagi-hw` 只读、只回显状态，与 `panafanpwrd` 并行；比对 status 与决策输入。
-2. **双写对拍**：`nagi-hw` 承担写、`panafanpwrd` 停写但保留；逐命令对比 EC 效果（温度响应）。
-3. **接管**：`nagi` 与 `nagi-hw` 唯一 socket 对接；`panafanpwrd` 停用可秒级拉起。
+1. **影子**：`sv-hw` 只读、只回显状态，与 `panafanpwrd` 并行；比对 status 与决策输入。
+2. **双写对拍**：`sv-hw` 承担写、`panafanpwrd` 停写但保留；逐命令对比 EC 效果（温度响应）。
+3. **接管**：`sv` 与 `sv-hw` 唯一 socket 对接；`panafanpwrd` 停用可秒级拉起。
 4. **去 Python**：确认 ≥24h soak 无热回归后移除 `panafanpwrd` 单元。
 - **验收**：同 §6 + "换档成功率/温度包络不劣于 Python 基线" + socket 权限/沙箱不弱化。
 
@@ -800,15 +800,15 @@ WatchdogSec=30
 
 - **fork 形态**：完整 fork 上游 vs 仅保留 SV1 平台 + 共享数据表再生成（§12-D2）。
 - **上游逻辑同步**：新命令/PPD 语义/bug 修复无法自动同步 → 需人工 tracking（§11.2-2）。
-- **命名**：执行层二进制 `nagi-hw` vs 沿用 `panafanpwrd`（§12-D4）。
-- **`nagi-hw` 骨架落地**：当前仓库仅骨架（默认 feature 关闭），M4 启动时再接线。
+- **命名**：执行层二进制 `sv-hw` vs 沿用 `panafanpwrd`（§12-D4）。
+- **`sv-hw` 骨架落地**：当前仓库仅骨架（默认 feature 关闭），M4 启动时再接线。
 
 ---
 
 ## 修订记录（AI）
 
 > 本文件由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 修订。
-> 触发：用户决定把上游 `panafanpwr` 的 CF-SV1 部分 Rust 化并与 nagi 深度融合（= M4 由可选变目标）。
+> 触发：用户决定把上游 `panafanpwr` 的 CF-SV1 部分 Rust 化并与 sv 深度融合（= M4 由可选变目标）。
 > 修订点：
 > 1. §0/§3.2/§4.7/§5/§6/§8：M4 的定位由"可选、推荐不做"统一改为"既定目标"。
 > 2. §1.2-1：补注 EC 读路径新证据（温度可读、0x79 仍不可读、RPM 不可读），**勘误 B1 结论不变**。
