@@ -9,13 +9,13 @@
 use crate::acpi::Acpi;
 use crate::executor::{run, state_from_readings, Execution, Mode};
 use crate::planner::{plan, Context, ReadKind, ReplyPlan};
-use nagi_ipc::{Reply, Request};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use sv_ipc::{Reply, Request};
 
 /// Longest request line accepted. Beyond it the framing is unrecoverable, so the
 /// server refuses and closes that connection rather than guessing.
@@ -107,10 +107,10 @@ pub struct Server<A: Acpi, J: Journal> {
     /// table governs. Kept because the context alone is not enough: `Reset` must forget
     /// them (it hands PL back to the firmware) while `ApplySystemPowerProfile`/`Resume`
     /// must keep re-asserting them (a mode change and a wake both re-derive 0xCA/0xCB).
-    applied_limits: Option<nagi_core::PowerLimits>,
+    applied_limits: Option<sv_core::PowerLimits>,
     /// The power mode this executor last applied. Distinct from what PPD reports: a client
     /// can apply a mode directly, and then the two disagree.
-    applied_mode: Option<nagi_core::Spp>,
+    applied_mode: Option<sv_core::Spp>,
     /// Previous RAPL sample, so the status can report a power RATE.
     rapl: Option<(u64, std::time::Instant)>,
     last_watts: Option<f64>,
@@ -123,7 +123,7 @@ pub struct Server<A: Acpi, J: Journal> {
     /// Every configured profile and the fan profile it pins -- carried because it is a
     /// safety precondition (a profile with no `fan_profile` lets firmware REFM overwrite
     /// `0x79` on a switch), not merely a fingerprint.
-    profile_config: std::collections::BTreeMap<String, nagi_ipc::typed::ProfileFanConfig>,
+    profile_config: std::collections::BTreeMap<String, sv_ipc::typed::ProfileFanConfig>,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -131,7 +131,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     #[must_use]
     pub fn with_profile_config(
         mut self,
-        map: std::collections::BTreeMap<String, nagi_ipc::typed::ProfileFanConfig>,
+        map: std::collections::BTreeMap<String, sv_ipc::typed::ProfileFanConfig>,
     ) -> Self {
         self.profile_config = map;
         self
@@ -192,7 +192,15 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 self.claim = claim;
             }
             if let Request::SetPowerLimits { pl1, pl2 } = request {
-                self.applied_limits = nagi_core::PowerLimits::new(pl1, pl2).ok();
+                self.applied_limits = sv_core::PowerLimits::new(pl1, pl2).ok();
+            }
+            // The curve the executor keeps pinned must follow the one it last wrote. A
+            // later mode change / reset / resume re-asserts `ctx.desired_curve`, so if this
+            // is not updated here the executor silently puts the construction default
+            // (`cool`) back and overwrites the governor's `quiet` -- the root of the curve
+            // flapping in HISTORY §31.1. The claim above already moved; the context must too.
+            if let Request::SetFanProfile { name } = request {
+                self.ctx.desired_curve = name;
             }
             // Handing the registers back to the firmware is the inverse `set-power-limits`
             // never had (see the contract's ClearPowerLimits).
@@ -319,7 +327,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // what was actually written to 0xCA/0xCB (both registers are write-only).
                 limits: self
                     .applied_limits
-                    .map(|limits| nagi_ipc::typed::LimitsInForce {
+                    .map(|limits| sv_ipc::typed::LimitsInForce {
                         pl1: limits.pl1(),
                         pl2: limits.pl2(),
                     }),
@@ -442,7 +450,7 @@ pub fn publish_socket(path: &std::path::Path, group: &str) -> Result<(), String>
         // unit deliberately runs with an EMPTY CapabilityBoundingSet — so with `SetGid=` in
         // the unit the socket is BORN in the right group and this branch never runs. It is
         // kept for a manual run, and it is what failed first:
-        //   "chown /run/nagi-hw/nagi.sock to :panafanpwr: Operation not permitted".
+        //   "chown /run/sv/control.sock to :panafanpwr: Operation not permitted".
         std::os::unix::fs::chown(path, None, Some(gid))
             .map_err(|e| format!("chown {} to :{group}: {e}", path.display()))?;
     }
@@ -502,9 +510,9 @@ mod tests {
 
     #[test]
     fn resolves_a_gid_from_the_group_file_format() {
-        let etc = "root:x:0:\ndaemon:x:1:\npanafanpwr:x:986:\nnagi:x:987:\n";
+        let etc = "root:x:0:\ndaemon:x:1:\npanafanpwr:x:986:\nsv:x:987:\n";
         assert_eq!(parse_gid(etc, "panafanpwr"), Some(986));
-        assert_eq!(parse_gid(etc, "nagi"), Some(987));
+        assert_eq!(parse_gid(etc, "sv"), Some(987));
         assert_eq!(parse_gid(etc, "absent"), None);
         // Defensive: a malformed or truncated line is skipped, never guessed at.
         assert_eq!(parse_gid("broken-line\nx:x:\ny:y:notanumber:\n", "x"), None);
@@ -523,7 +531,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("nagi-hw-guard-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sv-hw-guard-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _cleanup = Cleanup(dir.clone());
         let path = dir.join("other.sock");
@@ -698,6 +706,45 @@ mod tests {
         assert_eq!(claim(&mut s), before);
     }
 
+    /// T1 / HISTORY §31.1: the executor must keep the curve the governor last pinned, so a
+    /// later mode change (or reset/resume) re-asserts THAT curve, not the construction
+    /// default. Before the fix `SetFanProfile` moved the claim but never the context, so the
+    /// next `SEFM`/`SEPL` re-derive silently wrote `cool` back over the governor's `quiet`.
+    #[test]
+    fn set_fan_profile_updates_the_context_so_a_mode_change_re_asserts_it() {
+        let mut s = server(Mode::Live, &[]);
+        // The last EC 0x79 write the transport saw: the curve that is actually in force.
+        let last_curve_write = |s: &Server<MockAcpi, VecJournal>| {
+            s.acpi
+                .calls
+                .iter()
+                .rev()
+                .find(|c| c.contains("EC88 0xB5 0x79"))
+                .cloned()
+        };
+
+        s.handle_line(r#"{"command":"set-fan-profile","name":"quiet"}"#);
+        assert!(
+            last_curve_write(&s)
+                .as_deref()
+                .is_some_and(|c| c.ends_with("0x05 0x00")),
+            "the quiet byte (0x05) must be written: {:?}",
+            s.acpi.calls
+        );
+
+        // A mode change re-derives 0x79; it must re-assert quiet, not fall back to cool.
+        s.handle_line(r#"{"command":"apply-system-power-profile","spp":"balanced"}"#);
+        let after = last_curve_write(&s).expect("a curve write ran");
+        assert!(
+            after.ends_with("0x05 0x00"),
+            "mode change must re-assert the pinned quiet curve, got {after}"
+        );
+
+        // And the claim the governor reads agrees with the curve actually written.
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(reply.contains(r#""fan":"auto:quiet""#), "{reply}");
+    }
+
     /// In shadow nothing reached the EC, so adopting a claim would report telemetry for a
     /// write that never happened -- and the governor drives the fan on that telemetry.
     #[test]
@@ -719,7 +766,7 @@ mod tests {
 
     #[test]
     fn status_reports_the_configured_profile_map() {
-        use nagi_ipc::typed::ProfileFanConfig;
+        use sv_ipc::typed::ProfileFanConfig;
         let map = [
             (
                 "performance",
@@ -749,7 +796,7 @@ mod tests {
     #[test]
     fn status_reports_the_ppd_view_when_attached() {
         use crate::ppd::{intent_for, PpdView, Profile};
-        use nagi_core::Curve;
+        use sv_core::Curve;
 
         // Attached but nothing read yet: enabled, pending.
         let mut s = server(Mode::Shadow, &[]).with_ppd(PpdView::default());
@@ -767,6 +814,33 @@ mod tests {
         view.set_error("system bus: not available");
         let mut s = server(Mode::Shadow, &[]).with_ppd(view);
         let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(reply.contains("not available"), "{reply}");
+    }
+
+    /// T2 / HISTORY §31.1: once the PPD observation fails, the status must say `unknown`
+    /// (`ppd: null`) alongside the error -- never keep printing the last profile it saw,
+    /// which is how `ppd` came to report `power-saver` while the system was `balanced`.
+    #[test]
+    fn status_reports_ppd_unknown_after_a_failed_observation() {
+        use crate::ppd::{intent_for, PpdView, Profile};
+        use sv_core::Curve;
+
+        let view = PpdView::default();
+        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        assert!(s
+            .handle_line(r#"{"command":"status"}"#)
+            .contains(r#""ppd":"power-saver""#));
+
+        // Now the bus drops: the same view errors, and the status must stop vouching for it.
+        if let Some(view) = s.ppd.as_ref() {
+            view.set_error("system bus: not available");
+        }
+        let reply = s.handle_line(r#"{"command":"status"}"#);
+        assert!(
+            reply.contains(r#""ppd":null"#),
+            "stale ppd survived: {reply}"
+        );
         assert!(reply.contains("not available"), "{reply}");
     }
 

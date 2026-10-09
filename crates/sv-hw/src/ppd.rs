@@ -1,11 +1,11 @@
-//! The power-profiles-daemon observer — the last functional gap between `nagi-hw` and
+//! The power-profiles-daemon observer — the last functional gap between `sv-hw` and
 //! the deployed Python executor (DESIGN §13.4).
 //!
 //! Split the same way as `acpi`: the decision is a **pure** function and the D-Bus side
 //! hides behind a trait, so the mapping is testable offline and the executor does not
 //! require a bus to be reasoned about.
 
-use nagi_core::{Curve, Spp};
+use sv_core::{Curve, Spp};
 
 /// The daemon's coordinates (same ones the Python backend uses).
 pub const PPD_BUS_NAME: &str = "org.freedesktop.UPower.PowerProfiles";
@@ -26,7 +26,7 @@ impl Profile {
     ///
     /// An unknown value is an **error, not a guess**: PPD can grow new profile names,
     /// and silently mapping an unknown one to `eco` would change the machine's behaviour
-    /// on the strength of a string we did not recognise (sv1-spec §6).
+    /// on the strength of a string we did not recognise (sv-spec §6).
     ///
     /// # Errors
     /// Returns the offending string when it is not one of the three known profiles.
@@ -63,7 +63,7 @@ impl From<Profile> for Spp {
 
 /// What the executor would apply for a given profile.
 ///
-/// The curve is carried along because a mode change re-derives `0x79` (sv1-spec §10
+/// The curve is carried along because a mode change re-derives `0x79` (sv-spec §10
 /// constraint 3), so the intent is never "just the mode".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
@@ -197,6 +197,14 @@ impl PpdView {
         if let Ok(mut slot) = self.error.lock() {
             *slot = Some(message.to_owned());
         }
+        // A failed observation must not leave the last good profile standing: the status
+        // would then report a stale profile even as it reports the error (HISTORY §31.1:
+        // `ppd` said power-saver while the system was balanced). Keeping the invariant
+        // "`intent()` is `Some` only while the latest observation succeeded" is what makes
+        // the reported value truth-or-unknown instead of a stale claim.
+        if let Ok(mut slot) = self.intent.lock() {
+            *slot = None;
+        }
     }
 
     #[must_use]
@@ -288,7 +296,7 @@ mod tests {
     #[test]
     fn intent_carries_the_desired_curve_not_a_profile_default() {
         // A mode change re-derives 0x79, so the curve must ride along; the curve is the
-        // GOVERNOR's choice, not PPD's (sv1-spec §10 constraint 3).
+        // GOVERNOR's choice, not PPD's (sv-spec §10 constraint 3).
         for profile in [Profile::PowerSaver, Profile::Balanced, Profile::Performance] {
             let intent = intent_for(profile, Curve::Quiet);
             assert_eq!(intent.curve, Curve::Quiet, "{profile:?}");
@@ -312,6 +320,24 @@ mod tests {
             FixedProfileSource(Some(Profile::Balanced)).active_profile(),
             Ok(Profile::Balanced)
         );
+    }
+
+    /// T2 / HISTORY §31.1: a stale profile must never survive a failed observation. The
+    /// status reports `ppd` from `intent()` and `ppd_error` from `error()`; if `set_error`
+    /// left the intent in place the status would print a profile it can no longer vouch for.
+    #[test]
+    fn an_error_clears_the_last_good_intent_so_it_cannot_be_reported() {
+        let view = PpdView::default();
+        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        assert_eq!(view.intent().map(|i| i.profile), Some(Profile::PowerSaver));
+
+        view.set_error("system bus: not available");
+        assert_eq!(
+            view.intent(),
+            None,
+            "a stale profile must not survive the error"
+        );
+        assert!(view.error().is_some());
     }
 
     #[test]

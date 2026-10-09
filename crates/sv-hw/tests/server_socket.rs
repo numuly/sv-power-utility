@@ -3,19 +3,19 @@
 //! The unit tests cover `handle_line`; this proves the framing and the accept loop,
 //! which is where a server actually breaks.
 
-use nagi_hw::acpi::MockAcpi;
-use nagi_hw::executor::Mode;
-use nagi_hw::planner::Context;
-use nagi_hw::server::{Server, VecJournal};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use sv_hw::acpi::MockAcpi;
+use sv_hw::executor::Mode;
+use sv_hw::planner::Context;
+use sv_hw::server::{Server, VecJournal};
 
 fn temp_socket(tag: &str) -> (Cleanup, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("nagi-hw-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sv-hw-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join("nagi-hw.sock");
+    let path = dir.join("sv-hw.sock");
     let _ = std::fs::remove_file(&path);
     (
         Cleanup {

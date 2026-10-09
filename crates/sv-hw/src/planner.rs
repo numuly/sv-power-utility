@@ -1,10 +1,10 @@
 //! `Request -> Plan`, pure: no I/O, so the whole decision layer is testable
-//! offline (the same discipline as `nagi-core`, DESIGN.md §4.2).
+//! offline (the same discipline as `sv-core`, DESIGN.md §4.2).
 
 use crate::acpi::AcpiAction;
 use crate::platform;
-use nagi_core::{Curve, PowerLimits, Spp};
-use nagi_ipc::{Reply, Request};
+use sv_core::{Curve, PowerLimits, Spp};
+use sv_ipc::{Reply, Request};
 
 /// What the executor should answer once the actions have run.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +134,7 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         Request::SetPowerLimits { pl1, pl2 } => match PowerLimits::new(*pl1, *pl2) {
             Ok(limits) => ack(platform::power_limit_actions(limits)),
             // Refuse with a reason, and with NO actions: the privileged side must
-            // not "helpfully" clamp (sv1-spec §3; the deployed Python says the same
+            // not "helpfully" clamp (sv-spec §3; the deployed Python says the same
             // sentence, and `PowerLimits`' Display is deliberately worded to match).
             Err(err) => Plan {
                 actions: Vec::new(),

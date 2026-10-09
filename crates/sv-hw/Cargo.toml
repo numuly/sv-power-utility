@@ -1,6 +1,6 @@
 [package]
-name = "nagi-hw"
-description = "nagi v2 — the SV1 privileged EC executor (M4 target; not yet implemented)"
+name = "sv-hw"
+description = "sv v2 — the SV1 privileged EC executor (M4 target; not yet implemented)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "nagi-hw"
+name = "sv-hw"
 path = "src/main.rs"
 
 [features]
@@ -26,8 +26,8 @@ ppd = ["dep:zbus", "dep:tokio"]
 # goal (DESIGN.md §13). The pure layers (acpi/platform/planner) are implemented and
 # tested; the socket server and the executor wiring land next (ROADMAP §11.3 C1),
 # which is why the binary still refuses to claim it is authoritative.
-nagi-core = { workspace = true }
-nagi-ipc = { workspace = true, features = ["m4"] }
+sv-core = { workspace = true }
+sv-ipc = { workspace = true, features = ["m4"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # `nix` for the privilege drop (setgid/setuid). A SAFE wrapper on purpose: this crate is

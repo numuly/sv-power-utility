@@ -1,31 +1,31 @@
-//! `nagi-hw` — the SV1 privileged EC executor (M4).
+//! `sv-hw` — the SV1 privileged EC executor (M4).
 //!
 //! **Defaults to SHADOW**: it decides, reads for real, and writes nothing. That
 //! default is a safety property rather than a preference — the one failure this
 //! phase must not have is an executor that silently writes before the migration
 //! steps of DESIGN §13.5 are done.
 
-use nagi_core::Curve;
-use nagi_hw::acpi::ProcAcpi;
-use nagi_hw::config::{self, Config, Overrides};
-use nagi_hw::executor::Mode;
-use nagi_hw::planner::Context;
-use nagi_hw::server::{FileJournal, Server};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use sv_core::Curve;
+use sv_hw::acpi::ProcAcpi;
+use sv_hw::config::{self, Config, Overrides};
+use sv_hw::executor::Mode;
+use sv_hw::planner::Context;
+use sv_hw::server::{FileJournal, Server};
 
 const USAGE: &str = "\
-nagi-hw — the SV1 privileged EC executor (M4)
+sv-hw — the SV1 privileged EC executor (M4)
 
 USAGE:
-    nagi-hw [--socket PATH] [--log PATH] [--acpi PATH] [--shadow]
+    sv-hw [--socket PATH] [--log PATH] [--acpi PATH] [--shadow]
 
 OPTIONS:
-    --socket PATH   unix socket to serve (default /run/nagi.sock)
-    --config PATH   read [daemon] from here (default /etc/nagi-hw.conf)
+    --socket PATH   unix socket to serve (default /run/sv/control.sock)
+    --config PATH   read [daemon] from here (default /etc/sv-hw.conf)
     --profile-config PATH  read the profile -> fan_profile map from here (default /etc/panafanpwrd.conf)
     --log PATH      append the decision journal here (default: stderr)
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
@@ -91,14 +91,14 @@ fn main() -> ExitCode {
     let cfg = Config::resolve(&config_path, &overrides);
     if let Err(errors) = cfg.validate() {
         for err in &errors {
-            eprintln!("nagi-hw: {err}");
+            eprintln!("sv-hw: {err}");
         }
         return ExitCode::from(2);
     }
     // Warnings are printed, never swallowed: an operator who set an option this slice
     // does not implement must be able to see that it is not in effect.
     for warning in &cfg.warnings {
-        eprintln!("nagi-hw: warning: {warning}");
+        eprintln!("sv-hw: warning: {warning}");
     }
     let (socket, acpi_path, log, mode, ppd, other_socket) = (
         cfg.socket,
@@ -112,15 +112,15 @@ fn main() -> ExitCode {
     // The single-accessor invariant, ENFORCED at startup rather than documented
     // (DESIGN §1.2-7): live mode writes, so it must be the only writer.
     if mode == Mode::Live {
-        if let Err(err) = nagi_hw::server::ensure_single_writer(&other_socket) {
-            eprintln!("nagi-hw: {err}");
+        if let Err(err) = sv_hw::server::ensure_single_writer(&other_socket) {
+            eprintln!("sv-hw: {err}");
             return ExitCode::from(3);
         }
     }
 
     if !acpi_path.exists() {
         eprintln!(
-            "nagi-hw: {} not found — is the acpi_call module loaded?",
+            "sv-hw: {} not found — is the acpi_call module loaded?",
             acpi_path.display()
         );
         return ExitCode::from(1);
@@ -134,7 +134,7 @@ fn main() -> ExitCode {
     let acpi = match ProcAcpi::open(&acpi_path) {
         Ok(acpi) => acpi,
         Err(err) => {
-            eprintln!("nagi-hw: {err}");
+            eprintln!("sv-hw: {err}");
             return ExitCode::from(1);
         }
     };
@@ -147,20 +147,20 @@ fn main() -> ExitCode {
     let rapl = match std::fs::File::open(RAPL) {
         Ok(file) => Some(file),
         Err(err) => {
-            eprintln!("nagi-hw: no package power ({RAPL}: {err})");
+            eprintln!("sv-hw: no package power ({RAPL}: {err})");
             None
         }
     };
 
     if let Err(err) = prepare_socket(&socket) {
-        eprintln!("nagi-hw: {err}");
+        eprintln!("sv-hw: {err}");
         return ExitCode::from(1);
     }
 
     let listener = match UnixListener::bind(&socket) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("nagi-hw: cannot bind {}: {err}", socket.display());
+            eprintln!("sv-hw: cannot bind {}: {err}", socket.display());
             return ExitCode::from(1);
         }
     };
@@ -168,8 +168,8 @@ fn main() -> ExitCode {
     // in the socket group (that is how it reached the deployed Python executor). Getting
     // this wrong looks like "daemon unreachable", not like a permission problem, so it
     // is done here rather than left to the operator.
-    if let Err(err) = nagi_hw::server::publish_socket(&socket, &cfg.socket_group) {
-        eprintln!("nagi-hw: {err}");
+    if let Err(err) = sv_hw::server::publish_socket(&socket, &cfg.socket_group) {
+        eprintln!("sv-hw: {err}");
         let _ = std::fs::remove_file(&socket);
         return ExitCode::from(1);
     }
@@ -178,19 +178,19 @@ fn main() -> ExitCode {
     // is published (bind + chmod inside the runtime directory, which a dropped process
     // could no longer do). Drop now, so the process that actually SERVES is not root.
     if let Some(user) = &cfg.run_as {
-        if let Err(err) = nagi_hw::acpi::drop_privileges(user) {
-            eprintln!("nagi-hw: {err}");
+        if let Err(err) = sv_hw::acpi::drop_privileges(user) {
+            eprintln!("sv-hw: {err}");
             let _ = std::fs::remove_file(&socket);
             return ExitCode::from(1);
         }
-        eprintln!("nagi-hw: dropped privileges to {user}");
+        eprintln!("sv-hw: dropped privileges to {user}");
     }
 
     let journal = match &log {
         Some(path) => match FileJournal::to_file(path) {
             Ok(journal) => journal,
             Err(err) => {
-                eprintln!("nagi-hw: cannot open {}: {err}", path.display());
+                eprintln!("sv-hw: cannot open {}: {err}", path.display());
                 let _ = std::fs::remove_file(&socket);
                 return ExitCode::from(1);
             }
@@ -214,19 +214,19 @@ fn main() -> ExitCode {
                     .intent()
                     .map_or("<pending>".to_owned(), |i| i.profile.as_str().to_owned());
                 server = server.with_ppd(view);
-                eprintln!("nagi-hw: PPD observer enabled (poll 2 s), active profile={profile}");
+                eprintln!("sv-hw: PPD observer enabled (poll 2 s), active profile={profile}");
             }
             Err(err) => {
                 // Refused rather than silently degraded: --ppd means "follow PPD", and
                 // starting without it would change the machine's behaviour quietly.
-                eprintln!("nagi-hw: --ppd requested but unusable: {err}");
+                eprintln!("sv-hw: --ppd requested but unusable: {err}");
                 let _ = std::fs::remove_file(&socket);
                 return ExitCode::from(1);
             }
         }
     }
     if let Err(err) = server.serve(&listener, &stop) {
-        eprintln!("nagi-hw: serve failed: {err}");
+        eprintln!("sv-hw: serve failed: {err}");
         let _ = std::fs::remove_file(&socket);
         return ExitCode::from(1);
     }
@@ -235,11 +235,11 @@ fn main() -> ExitCode {
 }
 
 fn usage_error(msg: &str) -> ExitCode {
-    eprintln!("nagi-hw: {msg}\n\n{USAGE}");
+    eprintln!("sv-hw: {msg}\n\n{USAGE}");
     ExitCode::from(2)
 }
 
-/// The curve to pin when a profile change re-derives `0x79` (sv1-spec §10 constraint 3).
+/// The curve to pin when a profile change re-derives `0x79` (sv-spec §10 constraint 3).
 ///
 /// PPD does not choose the curve; in the fused system the governor does. Until that
 /// wiring exists, the executor pins the same default the deployed Python uses.
@@ -249,17 +249,17 @@ const DEFAULT_CURVE: Curve = Curve::Cool;
 ///
 /// # Errors
 /// Fails when the system bus is unreachable, or when this build has no `ppd` feature.
-fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<nagi_hw::ppd::PpdView, String> {
+fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<sv_hw::ppd::PpdView, String> {
     #[cfg(feature = "ppd")]
     {
         use std::time::Duration;
-        let source = nagi_hw::ppd::ZbusProfileSource::connect()?;
-        let view = nagi_hw::ppd::PpdView::default();
+        let source = sv_hw::ppd::ZbusProfileSource::connect()?;
+        let view = sv_hw::ppd::PpdView::default();
         // The thread is detached on purpose: its lifetime is controlled by `stop`, which
         // the server loop also watches, so there is nothing to join at this level.
-        let _ = nagi_hw::ppd::observe(
+        let _ = sv_hw::ppd::observe(
             view.clone(),
-            Box::new(nagi_hw::ppd::ZbusProfileSource::connect()?),
+            Box::new(sv_hw::ppd::ZbusProfileSource::connect()?),
             Box::new(source),
             DEFAULT_CURVE,
             Duration::from_secs(30),
@@ -281,7 +281,7 @@ fn journal_event_startup(
     acpi_path: &Path,
     log: Option<&Path>,
 ) {
-    use nagi_hw::server::Journal;
+    use sv_hw::server::Journal;
     // This line used to be HARDCODED to `mode=shadow authoritative=false`, which was true
     // only while shadow was the sole mode. A log that lies about whether the executor is
     // writing is worse than no log at all -- it sent a real diagnosis of this system down

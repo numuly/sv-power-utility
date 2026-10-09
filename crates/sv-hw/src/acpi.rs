@@ -16,7 +16,7 @@ mod tests {
     /// `interpret`).
     #[test]
     fn the_held_fd_round_trips_through_one_descriptor() {
-        let path = std::env::temp_dir().join(format!("nagi-acpi-fd-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sv-acpi-fd-{}", std::process::id()));
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {

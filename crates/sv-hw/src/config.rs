@@ -1,10 +1,10 @@
-//! `nagi-hw`'s configuration surface.
+//! `sv-hw`'s configuration surface.
 //!
 //! Deliberately small — exactly the knobs the executor has today — and parsed with
-//! `nagi_core::Ini`, the same dialect the governor and the upstream daemon read, so the
+//! `sv_core::Ini`, the same dialect the governor and the upstream daemon read, so the
 //! three config surfaces cannot drift into three dialects.
 //!
-//! **Unknown keys are reported, not ignored.** `nagi-hw` is meant to be able to read the
+//! **Unknown keys are reported, not ignored.** `sv-hw` is meant to be able to read the
 //! deployed `/etc/panafanpwrd.conf` as a drop-in, and that file carries options this
 //! slice does not implement yet (`platform_id_override`, `experimental`, `report_*`, the
 //! `[platform.*]` sections …). Refusing them would make drop-in impossible; silently
@@ -12,12 +12,12 @@
 //! `warnings` is the honest middle, and the caller decides whether to care.
 
 use crate::executor::Mode;
-use nagi_core::Ini;
-use nagi_ipc::typed::ProfileFanConfig;
 use std::path::{Path, PathBuf};
+use sv_core::Ini;
+use sv_ipc::typed::ProfileFanConfig;
 
 /// Where the executor looks for its configuration by default.
-pub const DEFAULT_PATH: &str = "/etc/nagi-hw.conf";
+pub const DEFAULT_PATH: &str = "/etc/sv-hw.conf";
 /// The section the executor reads (same name the upstream daemon uses).
 const SECTION: &str = "daemon";
 /// Keys this slice implements. Anything else in `[daemon]` becomes a warning.
@@ -32,7 +32,7 @@ const KNOWN: [&str; 8] = [
     "run_as",
 ];
 
-/// Everything `nagi-hw` can be told.
+/// Everything `sv-hw` can be told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub socket: PathBuf,
@@ -59,7 +59,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            socket: PathBuf::from("/run/nagi.sock"),
+            socket: PathBuf::from("/run/sv/control.sock"),
             acpi: PathBuf::from("/proc/acpi/call"),
             log: None,
             mode: Mode::Shadow,
@@ -164,7 +164,7 @@ impl Config {
         for key in ini.keys(SECTION) {
             if !KNOWN.contains(&key) {
                 cfg.warnings.push(format!(
-                    "[daemon] {key} is not implemented by nagi-hw (ignored); this slice reads {}",
+                    "[daemon] {key} is not implemented by sv-hw (ignored); this slice reads {}",
                     KNOWN.join(", ")
                 ));
             }
@@ -192,7 +192,7 @@ impl Config {
     }
 }
 
-/// Read an INI file into the shared parser (the read stays out of `nagi-core`).
+/// Read an INI file into the shared parser (the read stays out of `sv-core`).
 fn load_ini(path: &Path) -> Ini {
     match std::fs::read_to_string(path) {
         Ok(text) => Ini::parse(&text),
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.mode, Mode::Shadow, "shadow is the safe default");
         assert!(!c.ppd, "PPD is opt-in");
-        assert_eq!(c.socket, PathBuf::from("/run/nagi.sock"));
+        assert_eq!(c.socket, PathBuf::from("/run/sv/control.sock"));
         assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
         assert!(c.validate().is_ok());
     }
@@ -358,9 +358,9 @@ mod tests {
 
     #[test]
     fn command_line_overrides_win_regardless_of_order() {
-        let dir = std::env::temp_dir().join(format!("nagi-hw-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sv-hw-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("nagi-hw.conf");
+        let path = dir.join("sv-hw.conf");
         std::fs::write(
             &path,
             "[daemon]\nsocket = /run/from-file.sock\nmode = shadow\nppd = false\n",

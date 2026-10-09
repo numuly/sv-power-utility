@@ -7,8 +7,8 @@
 use crate::acpi::{Acpi, AcpiAction, AcpiError};
 use crate::planner::Plan;
 use crate::platform;
-use nagi_ipc::EcState;
 use std::collections::BTreeMap;
+use sv_ipc::EcState;
 
 /// Whether the executor may write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +137,7 @@ pub fn parse_acpi_int(raw: &str) -> Option<i64> {
 /// Deci-Kelvin -> °C, with the validity window the `EC50` AML method itself applies.
 ///
 /// `0xFFFF` and anything at/above `0x1088` mean "no reading"; below `0x0AAC` the AML
-/// substitutes `0x0B10`. Faithful to `sv1-spec` v1 §4, and to the deployed Python.
+/// substitutes `0x0B10`. Faithful to `sv-spec` v1 §4, and to the deployed Python.
 #[must_use]
 pub fn deci_kelvin_to_c(raw: &str) -> Option<f64> {
     let value = parse_acpi_int(raw)? & 0xFFFF;
@@ -195,8 +195,8 @@ mod tests {
     use super::*;
     use crate::acpi::MockAcpi;
     use crate::planner::{plan, Context};
-    use nagi_core::{Curve, Spp};
-    use nagi_ipc::Request;
+    use sv_core::{Curve, Spp};
+    use sv_ipc::Request;
 
     #[test]
     fn shadow_executes_reads_and_skips_every_write() {

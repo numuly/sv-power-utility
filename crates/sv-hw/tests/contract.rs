@@ -1,16 +1,16 @@
 //! The M4 executor's contract tests.
 //!
 //! These are the load-bearing ones: they pin the three re-application constraints
-//! from the frozen `sv1-spec.md` v1 (release `_FSL` before the curve; re-write the
+//! from the frozen `sv-spec.md` v1 (release `_FSL` before the curve; re-write the
 //! curve after a mode change; re-send custom PL after `SEPL`), the refusal wording
 //! that the deployed Python uses, and the exact wire shape — because the migration
 //! path is a drop-in replacement, not a new dialect.
 
-use nagi_core::{Curve, PowerLimits, Spp};
-use nagi_hw::acpi::{Acpi, AcpiAction, MockAcpi};
-use nagi_hw::planner::{plan, Context, ReadKind, ReplyPlan};
-use nagi_hw::platform;
-use nagi_ipc::{Reply, Request};
+use sv_core::{Curve, PowerLimits, Spp};
+use sv_hw::acpi::{Acpi, AcpiAction, MockAcpi};
+use sv_hw::planner::{plan, Context, ReadKind, ReplyPlan};
+use sv_hw::platform;
+use sv_ipc::{Reply, Request};
 
 /// Execute a plan through a recording transport, exactly as the executor will.
 fn execute(actions: &[AcpiAction], acpi: &mut MockAcpi) -> Vec<String> {

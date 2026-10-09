@@ -1,18 +1,18 @@
 //! The SV1 platform: constants and the **ordered** action sequences.
 //!
-//! This is where the frozen hardware contract (`sv1-spec.md` v1) is encoded, and
+//! This is where the frozen hardware contract (`sv-spec.md` v1) is encoded, and
 //! where the three re-application constraints live — each next to its reason,
 //! because the reason is the part that is easy to lose:
 //!
 //! 1. the EC **ignores `0x79` while `_FSL` is non-zero** -> release the override
-//!    first (sv1-spec §6);
+//!    first (sv-spec §6);
 //! 2. `SEFM`'s `REFM` pass re-derives `0x79` from `CEFM` -> a desired curve must be
-//!    re-written *after* a mode change (sv1-spec §10 constraint 3);
+//!    re-written *after* a mode change (sv-spec §10 constraint 3);
 //! 3. `SEPL`'s `REPL` pass re-derives `0xCA/0xCB` (and wake does too) -> custom PL
-//!    must be re-sent after either (sv1-spec §10 constraint 2, measured ROADMAP §7).
+//!    must be re-sent after either (sv-spec §10 constraint 2, measured ROADMAP §7).
 
 use crate::acpi::AcpiAction;
-use nagi_core::{Curve, PowerLimits, Spp};
+use sv_core::{Curve, PowerLimits, Spp};
 
 /// The EC namespace (DSDT-defined).
 pub const EC_PATH: &str = r"\_SB.PC00.LPCB.EC0";
@@ -30,7 +30,7 @@ pub const PL1_REG: u8 = 0xCA;
 /// The short-term power limit.
 pub const PL2_REG: u8 = 0xCB;
 /// `EPLT` is `REPL`'s high byte for `0xCA`; eco uses `CTN2(1)` = 10, and the
-/// measured effect of {0, 10, 30, 60} is identical (sv1-spec §3).
+/// measured effect of {0, 10, 30, 60} is identical (sv-spec §3).
 pub const PL_EPLT: u8 = 10;
 
 /// Temperature registers readable with `EC50`. **Temperature bank only**: the
@@ -65,7 +65,7 @@ pub const MODE_ECO: PowerMode = PowerMode {
     sepl: 0x01,
 };
 
-/// The system power profile -> firmware mode mapping (sv1-spec §6).
+/// The system power profile -> firmware mode mapping (sv-spec §6).
 #[must_use]
 pub fn mode_for(spp: Spp) -> PowerMode {
     match spp {
@@ -137,7 +137,7 @@ pub fn power_mode_actions(
     actions
 }
 
-/// Write guarded custom power limits: PL1 with `EPLT`, PL2 with `0` (sv1-spec §3).
+/// Write guarded custom power limits: PL1 with `EPLT`, PL2 with `0` (sv-spec §3).
 #[must_use]
 pub fn power_limit_actions(limits: PowerLimits) -> Vec<AcpiAction> {
     vec![
