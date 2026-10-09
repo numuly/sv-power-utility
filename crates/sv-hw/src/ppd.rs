@@ -241,10 +241,29 @@ pub fn observe(
             Err(err) => view.set_error(&err),
         }
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(profile) = watcher.next_change(timeout) {
-                let intent = intent_for(profile, curve);
-                if view.intent() != Some(intent) {
-                    view.set_intent(intent);
+            match watcher.next_change(timeout) {
+                Some(profile) => {
+                    let intent = intent_for(profile, curve);
+                    if view.intent() != Some(intent) {
+                        view.set_intent(intent);
+                    }
+                }
+                None => {
+                    // On every timeout, RE-READ the property: `next_change` builds a fresh
+                    // signal stream per call, so a change landing in the gap between two
+                    // streams is never signalled -- and the code never re-read, so `status`
+                    // reported a stale profile forever (a battery switch during a gap; that is
+                    // HISTORY §31.1's claim-vs-truth, in the half T2 did not cover). The
+                    // subscription only lowers latency; the re-read is what makes it TRUTH.
+                    match source.active_profile() {
+                        Ok(profile) => {
+                            let intent = intent_for(profile, curve);
+                            if view.intent() != Some(intent) {
+                                view.set_intent(intent);
+                            }
+                        }
+                        Err(err) => view.set_error(&err),
+                    }
                 }
             }
         }
@@ -354,20 +373,39 @@ mod tests {
     #[test]
     fn the_observer_seeds_then_follows_a_scripted_watcher() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
-        /// Yields a scripted sequence of changes, then nothing (and counts the asks).
+        /// The property, shared by the source and the watcher so they AGREE (as the real PPD
+        /// property does): the re-read and the signal must not fight.
+        type Cell = Arc<Mutex<Option<Profile>>>;
+        struct SharedSource(Cell);
+        impl ProfileSource for SharedSource {
+            fn active_profile(&self) -> Result<Profile, String> {
+                self.0
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "none".to_owned())
+            }
+        }
+
+        /// Yields a scripted sequence of changes, publishing each to the shared property.
         struct ScriptedWatcher {
             queue: std::collections::VecDeque<Profile>,
             asked: Arc<AtomicUsize>,
+            cell: Cell,
         }
         impl ProfileWatcher for ScriptedWatcher {
             fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
                 self.asked.fetch_add(1, Ordering::SeqCst);
-                self.queue.pop_front()
+                let next = self.queue.pop_front();
+                if let Some(p) = next {
+                    *self.cell.lock().unwrap() = Some(p);
+                }
+                next
             }
         }
 
+        let cell: Cell = Arc::new(Mutex::new(Some(Profile::PowerSaver)));
         let view = PpdView::default();
         let stop = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -375,12 +413,13 @@ mod tests {
             view.clone(),
             // The seed: a subscription only reports CHANGES, so the profile in force when
             // the observer starts has to come from a read.
-            Box::new(FixedProfileSource(Some(Profile::PowerSaver))),
+            Box::new(SharedSource(Arc::clone(&cell))),
             Box::new(ScriptedWatcher {
                 queue: [Profile::Balanced, Profile::Performance]
                     .into_iter()
                     .collect(),
                 asked: Arc::clone(&asked),
+                cell: Arc::clone(&cell),
             }),
             Curve::Quiet,
             std::time::Duration::from_millis(5),
@@ -401,6 +440,56 @@ mod tests {
             intent.curve,
             Curve::Quiet,
             "the governor's curve rides along"
+        );
+    }
+
+    /// T2, the half it missed: a change that lands in the gap between two short-lived signal
+    /// streams is never signalled -- so the observer MUST re-read on timeout or `status` lies
+    /// forever (verified live: PPD said power-saver while the executor said balanced).
+    #[test]
+    fn a_missed_signal_is_corrected_by_the_re_read() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// First read (the seed) is Balanced; every later read is PowerSaver.
+        struct FlipSource(Arc<AtomicUsize>);
+        impl ProfileSource for FlipSource {
+            fn active_profile(&self) -> Result<Profile, String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Profile::Balanced)
+                } else {
+                    Ok(Profile::PowerSaver)
+                }
+            }
+        }
+        struct NoSignal;
+        impl ProfileWatcher for NoSignal {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+                None
+            }
+        }
+
+        let view = PpdView::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = observe(
+            view.clone(),
+            Box::new(FlipSource(Arc::new(AtomicUsize::new(0)))),
+            Box::new(NoSignal),
+            Curve::Cool,
+            std::time::Duration::from_millis(5),
+            Arc::clone(&stop),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while view.intent().map(|i| i.profile) != Some(Profile::PowerSaver)
+            && std::time::Instant::now() < deadline
+        {}
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("observer thread");
+
+        assert_eq!(
+            view.intent().map(|i| i.profile),
+            Some(Profile::PowerSaver),
+            "a missed signal must be corrected by the per-timeout re-read"
         );
     }
 
