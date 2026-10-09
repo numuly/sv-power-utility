@@ -58,6 +58,13 @@ socket = /run/sv/control.sock
 # whatever the skin says.
 # die_reflex_c = 92
 
+# Ambient input (risk R6/R8): bias the tier's skin target by the environment, so the same
+# tier behaves comparably hot and cold. `ambient_gain_pct = 0` (the default) disables it.
+# The ACPI thermal zone (`acpitz`) is the usual chassis/ambient proxy, e.g.:
+# ambient_sysfs = /sys/class/thermal/thermal_zone0/temp
+# ambient_gain_pct = 50
+# ambient_ref_c = 35
+
 # Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
 # governor never touches EC 0xCA/0xCB. A value sets BOTH PL1 and PL2 (the shape
 # the safe envelope was measured in) and must be 3-20 W; anything outside that is
