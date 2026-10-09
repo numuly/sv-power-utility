@@ -54,6 +54,11 @@ pub struct Params {
     /// against the tier's target +- dead-band instead of the package temperature. `false`
     /// (the default) keeps the ported v1 behaviour exactly.
     pub skin_first: bool,
+    /// Skin hysteresis band in °C ([`DEFAULT_SKIN_BAND_C`]): MUST exceed the fan's quiet<->cool
+    /// skin swing or the 1-bit actuator limit-cycles.
+    pub skin_band_c: i32,
+    /// Die reflex in °C ([`DIE_REFLEX_C`]).
+    pub die_reflex_c: i32,
 }
 
 /// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
@@ -80,6 +85,8 @@ impl Default for Params {
             pl_step_interval: 20,
             skin_gate_c: None,
             skin_first: false,
+            skin_band_c: DEFAULT_SKIN_BAND_C,
+            die_reflex_c: DIE_REFLEX_C,
         }
     }
 }
@@ -173,6 +180,15 @@ impl Params {
                     "skin_gate_c ({gate}) must be in 1..=60 C (unset it to disable the gate)"
                 ));
             }
+        }
+        if self.skin_band_c <= 0 {
+            errors.push("skin_band_c must be > 0 (a band of 0 would flap every tick)".to_owned());
+        }
+        if !(60..=110).contains(&self.die_reflex_c) {
+            errors.push(format!(
+                "die_reflex_c ({}) must be in 60..=110 C",
+                self.die_reflex_c
+            ));
         }
         if errors.is_empty() {
             Ok(())
@@ -499,6 +515,86 @@ pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
     }
 }
 
+/// The IEC 62368-1 hard line for a long-contact surface (SKIN-THERMAL §12.1-2), in °C.
+pub const SKIN_HARD_LINE_C: i32 = 46;
+/// The die reflex (SKIN-THERMAL §12.1-8): at or above this package temperature the curve is
+/// pinned cool regardless of the skin.
+pub const DIE_REFLEX_C: i32 = 92;
+/// The default skin hysteresis band in °C. MUST exceed the fan's quiet<->cool skin swing
+/// (measured +6.1 °C at 5 W and up to ~13 °C at 20 W); with a narrower band the 1-bit actuator
+/// limit-cycles (measured: a ~450 s quiet<->cool cycle).
+pub const DEFAULT_SKIN_BAND_C: i32 = 12;
+
+/// The skin-first hysteresis window for a tier (SKIN-THERMAL §12, revised 2026-10-09).
+///
+/// The fan is a 1-bit actuator with a large skin gain, so the band MUST be wider than that
+/// swing or the loop limit-cycles. The tier picks the WINDOW, not a tight target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinWindow {
+    /// At or below this skin temperature `quiet` is allowed (after the dwell).
+    pub low: i32,
+    /// At or above this skin temperature the curve must be `cool` (never above the hard line).
+    pub high: i32,
+}
+
+impl SkinWindow {
+    /// Build a tier's window from its target, the swing-derived band, and the hard cap.
+    #[must_use]
+    pub fn for_tier(target_c: i32, band_c: i32, hard_c: i32) -> Self {
+        let half = band_c.max(0) / 2;
+        Self {
+            low: target_c - half,
+            high: (target_c + half).min(hard_c),
+        }
+    }
+}
+
+/// The skin-first inputs for one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinInputs {
+    /// Hottest skin reading, if the executor can report it.
+    pub skin_c: Option<i32>,
+    /// Package temperature, if known.
+    pub die_c: Option<i32>,
+    /// The curve currently wanted (held inside the band / while cold).
+    pub prev: Curve,
+    /// When the continuous-cold window began, if it is running.
+    pub cold_since: Option<BootTime>,
+    /// Now.
+    pub now: BootTime,
+}
+
+/// The single priority-ordered skin decision -- ONE rule for one actuator (risk R9). Returns
+/// the curve to want and the (possibly updated) continuous-cold start.
+///
+/// Priority: **die reflex** > **window high (cool)** > **window low (quiet after the dwell)** >
+/// **hold**. A missing skin reading fails SAFE: unknown wants cool, never quiet (risk R4).
+#[must_use]
+pub fn skin_desired(
+    window: SkinWindow,
+    i: SkinInputs,
+    dwell_s: u64,
+    die_reflex_c: i32,
+) -> (Curve, Option<BootTime>) {
+    if i.die_c.is_some_and(|d| d >= die_reflex_c) {
+        return (Curve::Cool, None);
+    }
+    let Some(skin) = i.skin_c else {
+        return (Curve::Cool, None);
+    };
+    if skin >= window.high {
+        return (Curve::Cool, None);
+    }
+    if skin <= window.low {
+        let since = i.cold_since.unwrap_or(i.now);
+        if i.now.saturating_since(since) >= dwell_s {
+            return (Curve::Quiet, Some(since));
+        }
+        return (i.prev, Some(since));
+    }
+    (i.prev, None)
+}
+
 /// The skin safety gate (TASKS T8 / SKIN-THERMAL §12.1-2): above `gate_c` the governor must
 /// never rest on the eco (`quiet`) curve, whatever the package-temperature policy wants.
 ///
@@ -720,6 +816,77 @@ mod tier_tests {
         assert_eq!(battery_envelope(perf, false), perf);
         let eco = PowerLimits::clamped(8);
         assert_eq!(battery_envelope(eco, true), eco);
+    }
+
+    // T8 redesign: the ONE priority-ordered skin rule, with a fail-safe direction.
+    #[test]
+    fn the_skin_rule_orders_safety_and_fails_safe() {
+        fn call(
+            w: SkinWindow,
+            skin: Option<i32>,
+            die: Option<i32>,
+            prev: Curve,
+            cold: Option<BootTime>,
+            now: BootTime,
+        ) -> (Curve, Option<BootTime>) {
+            let inputs = SkinInputs {
+                skin_c: skin,
+                die_c: die,
+                prev,
+                cold_since: cold,
+                now,
+            };
+            skin_desired(w, inputs, 180, 92)
+        }
+
+        let w = SkinWindow::for_tier(41, 12, 46); // low 35, high 46
+        assert_eq!(w, SkinWindow { low: 35, high: 46 });
+        let now = BootTime(1000);
+        // A hot skin -> cool, immediately.
+        assert_eq!(
+            call(w, Some(46), Some(40), Curve::Quiet, None, now).0,
+            Curve::Cool
+        );
+        // The die reflex wins even with a cool skin.
+        assert_eq!(
+            call(w, Some(35), Some(95), Curve::Quiet, None, now).0,
+            Curve::Cool
+        );
+        // A missing skin reading -> cool (fail safe), never quiet.
+        assert_eq!(
+            call(w, None, Some(40), Curve::Quiet, None, now).0,
+            Curve::Cool
+        );
+        // Cold but not long enough -> hold, and start the timer.
+        let (want, cold) = call(w, Some(30), Some(40), Curve::Cool, None, now);
+        assert_eq!(want, Curve::Cool);
+        assert_eq!(cold, Some(now));
+        // Cold and sustained -> quiet.
+        let (want, _) = call(w, Some(30), Some(40), Curve::Cool, Some(BootTime(0)), now);
+        assert_eq!(want, Curve::Quiet);
+        // Inside the band -> hold, and drop the cold timer.
+        let (want, cold) = call(w, Some(40), Some(40), Curve::Cool, Some(BootTime(0)), now);
+        assert_eq!(want, Curve::Cool);
+        assert_eq!(cold, None);
+    }
+
+    // The window must never exceed the hard line, whatever the tier target.
+    #[test]
+    fn the_window_caps_at_the_hard_line() {
+        assert_eq!(SkinWindow::for_tier(44, 12, 46).high, 46);
+        assert_eq!(
+            SkinWindow::for_tier(38, 12, 46),
+            SkinWindow { low: 32, high: 44 }
+        );
+    }
+
+    #[test]
+    fn a_zero_band_is_rejected() {
+        let p = Params {
+            skin_band_c: 0,
+            ..Params::default()
+        };
+        assert!(p.validate().is_err());
     }
 }
 
