@@ -137,7 +137,21 @@ trip() {
   if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
     log "forced cool via $SV_BIN"
   else
-    log "WARN: forcing cool failed (executor unreachable?)"
+    # The executor IS the only EC writer -- so with it dead there is NO software path left that
+    # goes through it. Write the release DIRECTLY, as the last resort: measured, the EC HOLDS
+    # `_FSL` when the writer dies, so a dead writer otherwise leaves the fan seized (the one
+    # combination that truly locks it). Safe here: the executor is dead, so there is no second
+    # writer to race with.
+    log "WARN: forcing cool failed (executor unreachable?) -- writing _FSL 0 directly"
+    if printf '%s' '\_SB.PC00.LPCB.EC0.TFN1._FSL 0' > /proc/acpi/call 2>/dev/null; then
+      if cat /proc/acpi/call >/dev/null 2>&1; then
+        log "released the fan directly (_FSL 0)"
+      else
+        log "ERROR: direct _FSL write issued but the mailbox did not answer"
+      fi
+    else
+      log "ERROR: cannot reach /proc/acpi/call -- the fan may stay seized"
+    fi
   fi
   date +%s > "$STAMP_FILE"
 }
