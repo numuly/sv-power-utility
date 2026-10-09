@@ -194,20 +194,35 @@ impl Spp {
         }
     }
 
-    /// Parse a tier name from the wire (the same kebab-case [`Self::name`] emits).
+    /// The Panasonic-official display name (UI-DESIGN §6.6): the tier's user-facing label.
     ///
-    /// The user's three tiers are the SPP vocabulary, so a tier chosen in the panel and a
+    /// The wire/intent token stays the stable PPD-compatible kebab ([`Self::name`]); the
+    /// *display* is the official trio, so the tray, the CLI and the docs speak one vocabulary.
+    #[must_use]
+    pub const fn official_name(self) -> &'static str {
+        match self {
+            Spp::PowerSaver => "Best power efficiency",
+            Spp::Balanced => "Balanced",
+            Spp::Performance => "Best performance",
+        }
+    }
+
+    /// Parse a tier name from the wire (the same kebab-case [`Self::name`] emits), accepting
+    /// the Panasonic-official names as aliases (UI-DESIGN §6.6) so `sv intent` takes either.
+    ///
+    /// The user's three tiers are the SPP vocabulary, so a tier chosen in the tray and a
     /// profile reported by PPD speak one language (TASKS T3).
     ///
     /// # Errors
-    /// Returns the offending string when it is not one of the three known tiers.
+    /// Returns the offending string when it is not one of the known tiers.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
-            "performance" => Ok(Self::Performance),
+            "performance" | "best-performance" => Ok(Self::Performance),
             "balanced" => Ok(Self::Balanced),
-            "power-saver" => Ok(Self::PowerSaver),
+            "power-saver" | "best-power-efficiency" => Ok(Self::PowerSaver),
             other => Err(format!(
-                "unknown intent {other:?} (expected power-saver, balanced or performance)"
+                "unknown intent {other:?} (expected power-saver, balanced or performance, \
+                 or the official names best-power-efficiency / best-performance)"
             )),
         }
     }
