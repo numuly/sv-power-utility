@@ -49,10 +49,11 @@ socket = /run/sv/control.sock
 # has been measured; unset to disable.
 # skin_gate_c = 45
 
-# Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). MUST exceed the fan's
-# quiet<->cool skin swing (measured +6.1 C at 5 W up to ~13 C at 20 W) or the 1-bit actuator
-# limit-cycles. The tier picks the window; this is its width.
-# skin_band_c = 12
+# Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). The window is anchored
+# at the hard line and extends DOWNWARD only, so its width is always this. It MUST exceed the
+# fan's quiet<->cool skin swing (measured +6.1 C at 5 W up to ~13 C at 20 W) or the 1-bit
+# actuator limit-cycles; a per-tier target cannot hold a tight band.
+# skin_band_c = 14
 
 # Die reflex in degrees C: at or above this package temperature the curve is pinned cool,
 # whatever the skin says.
