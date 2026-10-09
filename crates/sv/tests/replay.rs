@@ -2,8 +2,8 @@
 //! (DESIGN.md §6 Phase 2, erratum B7). The Python counterpart is
 //! `scripts/shadow_python.py`; both must produce the same `decision` strings.
 
-use nagi::{replay, ReplayDecision, Sample};
-use nagi_core::{Curve, Observed, Params};
+use sv::{replay, ReplayDecision, Sample};
+use sv_core::{Curve, Observed, Params};
 
 fn sample(now: u64, temp_c: i32, fan: &str) -> Sample {
     Sample {

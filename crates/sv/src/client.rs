@@ -2,20 +2,20 @@
 //!
 //! This used to speak the legacy JSON protocol (ported from the Python `send` /
 //! `status_value` / `apply_profile`), because the deployed executor was the Python one.
-//! After the E1 migration the governor speaks `nagi-ipc::typed` end to end — and that
+//! After the E1 migration the governor speaks `sv-ipc::typed` end to end — and that
 //! buys real protocol checking: the typed decoder rejects an unknown command or field,
 //! so drift fails loudly instead of being ignored (DESIGN.md §4.7).
 //!
 //! The transport stays a trait so the whole thing is testable without a socket.
 
-use nagi_core::{Curve, PowerLimits};
-use nagi_ipc::observe::StatusView;
-use nagi_ipc::typed::{Reply, Request};
-use nagi_ipc::EcState;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use sv_core::{Curve, PowerLimits};
+use sv_ipc::observe::StatusView;
+use sv_ipc::typed::{Reply, Request};
+use sv_ipc::EcState;
 
 /// Outcome of an attempted curve write.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct ApplyOutcome {
 /// socket client and mocked in tests.
 pub trait HwClient: Send + Sync {
     /// The executor's status, already reduced to what the governor consumes
-    /// (`nagi_ipc::observe::StatusView`) — so a missing field is a compile error rather
+    /// (`sv_ipc::observe::StatusView`) — so a missing field is a compile error rather
     /// than a runtime `Unknown`.
     fn status(&self) -> Option<StatusView>;
 
@@ -41,6 +41,14 @@ pub trait HwClient: Send + Sync {
     /// Required rather than defaulted: a mock that silently "succeeds" without
     /// writing would let a PL test pass while asserting nothing.
     fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome;
+
+    /// Hottest skin reading (`skin1`/`skin2`) the executor can report, if any (TASKS T8).
+    ///
+    /// Defaulted to `None` so a client that cannot read skin -- or a test mock -- leaves the
+    /// skin safety gate inert instead of forcing a curve on no evidence.
+    fn skin_max_c(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Raw request/response transport.
@@ -193,6 +201,18 @@ impl<T: Transport> Client<T> {
         }
         ApplyOutcome { ok, warnings }
     }
+
+    /// Hottest skin reading, from the EC telemetry (`state`). `None` when the executor cannot
+    /// answer or the sensors are absent -- the caller's gate then stays inert.
+    #[must_use]
+    pub fn skin_max_c(&self) -> Option<i32> {
+        let state = self.state()?;
+        ["skin1", "skin2"]
+            .iter()
+            .filter_map(|key| state.temperatures_c.get(*key).copied().flatten())
+            .map(|c| c.round() as i32)
+            .max()
+    }
 }
 
 impl<T: Transport> HwClient for Client<T> {
@@ -206,6 +226,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome {
         Client::set_power_limits(self, limits)
+    }
+
+    fn skin_max_c(&self) -> Option<i32> {
+        Client::skin_max_c(self)
     }
 }
 

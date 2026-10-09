@@ -3,12 +3,12 @@
 //! The transport is scripted so the exact request order and the post-apply
 //! sanity check can be observed without a daemon.
 
-use nagi::client::{Client, Transport};
-use nagi_core::{Curve, PowerLimits};
-use nagi_ipc::typed::{ProfileFanConfig, Reply, Request};
-use nagi_ipc::EcState;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use sv::client::{Client, Transport};
+use sv_core::{Curve, PowerLimits};
+use sv_ipc::typed::{ProfileFanConfig, Reply, Request};
+use sv_ipc::EcState;
 
 #[derive(Debug)]
 struct Scripted {
@@ -238,7 +238,7 @@ fn status_carries_the_profile_map_the_governor_checks() {
     })]);
     let status = Client::new(transport).status().expect("status");
     assert_eq!(status.fan, "auto:cool");
-    let (covered, missing) = nagi_ipc::observe::check_fan_profile_covers_profiles(&status);
+    let (covered, missing) = sv_ipc::observe::check_fan_profile_covers_profiles(&status);
     assert!(!covered);
     assert_eq!(missing, vec!["balanced"]);
 }

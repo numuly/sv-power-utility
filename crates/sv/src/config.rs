@@ -6,22 +6,42 @@
 //! `rust-ini`; configparser's surface we need is small (sections, `key = value`,
 //! `#`/`;` comments including inline, integer/list/bool values).
 
-use nagi_core::{Params, PlControl, PowerLimits};
+use sv_core::{Params, PlControl, PowerLimits};
 
-// Re-exported so callers (and the ported tests) keep naming `nagi::config::Ini`.
-pub use nagi_core::Ini;
+// Re-exported so callers (and the ported tests) keep naming `sv::config::Ini`.
 use std::path::{Path, PathBuf};
+pub use sv_core::Ini;
 
 /// Default config path (shared with the upstream executor).
 pub const DEFAULT_CONFIG: &str = "/etc/panafanpwrd.conf";
 /// Default control socket.
-pub const DEFAULT_SOCKET: &str = "/run/panafanpwr.sock";
+pub const DEFAULT_SOCKET: &str = "/run/sv/control.sock";
+
+/// Default governor config path — the file the shipped `sv.service` points at with
+/// `--config`.
+///
+/// The CLI loads this by default so a bare `sv status` / `sv sensors` reaches the same
+/// control socket the daemon was told about (TASKS T4), instead of falling back to the dead
+/// upstream `/run/panafanpwr.sock`.
+pub const DEFAULT_GOVERNOR_CONFIG: &str = "/etc/sv.conf";
+
+/// Default location of the user-tier intent file (TASKS T3).
+///
+/// The governor reads the tier here and the panel writes it; the directory is group
+/// (`panafanpwr`)-writable so the unprivileged panel can express an intent without a
+/// second channel to the executor.
+pub const DEFAULT_INTENT_FILE: &str = "/run/sv-sentinel/intent";
 
 /// Everything the governor needs to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GovernorConfig {
     pub params: Params,
     pub socket: PathBuf,
+    /// Where the user's tier (policy preset) is read from each tick (TASKS T3).
+    ///
+    /// The panel writes this file; the governor turns the tier into its own decision. The
+    /// panel never writes the executor directly, so there is exactly one strategy source.
+    pub intent_file: PathBuf,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
@@ -55,6 +75,7 @@ impl Default for GovernorConfig {
         Self {
             params: Params::default(),
             socket: PathBuf::from(DEFAULT_SOCKET),
+            intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             dry_run: false,
             max_ticks: None,
             heartbeat: None,
@@ -65,9 +86,9 @@ impl Default for GovernorConfig {
     }
 }
 
-// The INI parser lives in `nagi_core::ini` (shared with `nagi-hw`, so the config
+// The INI parser lives in `sv_core::ini` (shared with `sv-hw`, so the config
 // surfaces cannot drift into three dialects). Only the file read stays here, because
-// `nagi-core`'s contract forbids filesystem access.
+// `sv-core`'s contract forbids filesystem access.
 
 /// Read an INI file into the shared parser.
 #[must_use]
@@ -79,7 +100,7 @@ pub fn load_ini(path: &Path) -> Ini {
 }
 
 // Remove `#`/`;` comments, including inline ones preceded by whitespace, moved with the
-// parser into `nagi_core::ini` (which is why this is a plain comment, not a doc one).
+// parser into `sv_core::ini` (which is why this is a plain comment, not a doc one).
 
 impl GovernorConfig {
     /// Load governor tunables from an INI file, falling back to defaults.
@@ -121,6 +142,32 @@ impl GovernorConfig {
         }
         if let Some(v) = ini.get("governor", "socket") {
             cfg.socket = PathBuf::from(v);
+        }
+        if let Some(v) = ini.get("governor", "intent_file") {
+            cfg.intent_file = PathBuf::from(v);
+        }
+        if let Some(raw) = ini.get("governor", "skin_first") {
+            let raw = raw.trim().to_ascii_lowercase();
+            match raw.as_str() {
+                "" | "false" | "0" | "no" | "off" => cfg.params.skin_first = false,
+                "true" | "1" | "yes" | "on" => cfg.params.skin_first = true,
+                _ => warnings.push(format!(
+                    "[governor] skin_first={raw:?} is not a boolean; keeping it off"
+                )),
+            }
+        }
+        if let Some(raw) = ini.get("governor", "skin_gate_c") {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                cfg.params.skin_gate_c = None;
+            } else {
+                match raw.parse::<i32>() {
+                    Ok(v) => cfg.params.skin_gate_c = Some(v),
+                    Err(_) => warnings.push(format!(
+                        "[governor] skin_gate_c={raw:?} is not an integer; keeping the skin gate off"
+                    )),
+                }
+            }
         }
         if let Some(v) = ini.get("governor", "heartbeat") {
             cfg.heartbeat = Some(PathBuf::from(v));

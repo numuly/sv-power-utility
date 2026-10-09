@@ -2,20 +2,20 @@
 //! the shipped example, tolerate comments and section ordering, the CLI
 //! overrides must win, and invalid tunables must be rejected loudly.
 
-use nagi::config::{GovernorConfig, Ini};
-use nagi_core::Params;
 use std::path::PathBuf;
+use sv::config::{GovernorConfig, Ini};
+use sv_core::Params;
 
 #[test]
 fn example_config_parses_to_defaults() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../systemd/nagi.conf.example");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../systemd/sv.conf.example");
     let cfg = GovernorConfig::load(&path);
     let default = Params::default();
     assert_eq!(
         cfg.params, default,
         "example must document the real defaults"
     );
-    assert_eq!(cfg.socket, PathBuf::from("/run/panafanpwr.sock"));
+    assert_eq!(cfg.socket, PathBuf::from("/run/sv/control.sock"));
     assert!(!cfg.dry_run);
     assert!(
         cfg.warnings.is_empty(),
@@ -42,7 +42,7 @@ fn cli_overrides_file() {
 
 #[test]
 fn missing_file_is_all_defaults() {
-    let cfg = GovernorConfig::load(PathBuf::from("/nonexistent/nagi.conf").as_path());
+    let cfg = GovernorConfig::load(PathBuf::from("/nonexistent/sv.conf").as_path());
     assert_eq!(cfg, GovernorConfig::default());
     assert!(cfg.warnings.is_empty());
 }
@@ -185,9 +185,9 @@ fn parse(text: &str) -> GovernorConfig {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("nagi-cfg-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sv-cfg-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("nagi.conf");
+    let path = dir.join("sv.conf");
     std::fs::write(&path, text).unwrap();
     let cfg = GovernorConfig::load(&path);
     let _ = std::fs::remove_dir_all(&dir);

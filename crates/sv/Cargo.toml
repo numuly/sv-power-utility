@@ -1,6 +1,6 @@
 [package]
-name = "nagi"
-description = "nagi v2 — temperature-driven fan quiet/cool governor (unprivileged)"
+name = "sv"
+description = "sv v2 — temperature-driven fan quiet/cool governor (unprivileged)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,16 +8,16 @@ license.workspace = true
 authors.workspace = true
 
 [lib]
-name = "nagi"
+name = "sv"
 path = "src/lib.rs"
 
 [[bin]]
-name = "nagi"
+name = "sv"
 path = "src/main.rs"
 
 [dependencies]
-nagi-core = { workspace = true }
-nagi-ipc = { workspace = true, features = ["m4"] }
+sv-core = { workspace = true }
+sv-ipc = { workspace = true, features = ["m4"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

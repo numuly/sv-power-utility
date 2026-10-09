@@ -1,30 +1,30 @@
-//! `nagi` — governor daemon plus a thin CLI (DESIGN.md §4.7).
+//! `sv` — governor daemon plus a thin CLI (DESIGN.md §4.7).
 //!
 //! * no subcommand (or `daemon`/`run`): run the governor.
 //! * `status`, `fan-profile`, `fan-speed`, `power-modes`, `fan-profiles`,
 //!   `ctl ...`: proxy one command to the existing socket and print the reply.
 
 use anyhow::{Context, Result};
-use nagi::client::unix_client;
-use nagi::config::GovernorConfig;
-use nagi::daemon::DaemonError;
-use nagi::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
-use nagi_core::{Curve, PowerLimits};
-use nagi_ipc::typed::{FanSpeed, Reply, Request};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use sv::client::unix_client;
+use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
+use sv::daemon::DaemonError;
+use sv::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
+use sv_core::{Curve, PowerLimits, Spp};
+use sv_ipc::typed::{FanSpeed, Reply, Request};
 
 const USAGE: &str = "\
-nagi — temperature-driven fan quiet/cool governor (CF-SV1)
+sv — temperature-driven fan quiet/cool governor (CF-SV1)
 
 USAGE:
-    nagi [daemon] [OPTIONS]     run the governor
-    nagi <COMMAND> [ARGS]       talk to the executor over the control socket
+    sv [daemon] [OPTIONS]     run the governor
+    sv <COMMAND> [ARGS]       talk to the executor over the control socket
 
 DAEMON OPTIONS:
     --config PATH    INI file to read (default: /etc/panafanpwrd.conf)
-    --socket PATH    control socket (default: /run/panafanpwr.sock)
+    --socket PATH    control socket (default: /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        shadow mode: decide but never write registers
     --shadow        alias of --dry-run
@@ -40,6 +40,7 @@ COMMANDS:
     fan-speed <0-100>            override fan speed (0 releases to auto)
     power-modes                  list available power modes
     fan-profiles                 list available fan profiles
+    intent [tier]                read or set the user tier (power-saver|balanced|performance)
     replay --samples FILE        replay a shadow-soak sample stream (offline)
     version                      print version
 ";
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
     match dispatch(&args) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("nagi: {err:#}");
+            eprintln!("sv: {err:#}");
             ExitCode::from(1)
         }
     }
@@ -57,7 +58,11 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<ExitCode> {
     // Split off daemon options from the subcommand.
-    let mut config = GovernorConfig::default();
+    //
+    // Start from the file the service is configured with, NOT the bare upstream default:
+    // the control socket lives in `[governor] socket`, so a bare `sv status`/`sv sensors`
+    // must read it (TASKS T4). A missing file degrades to the documented defaults.
+    let mut config = GovernorConfig::load(&PathBuf::from(DEFAULT_GOVERNOR_CONFIG));
     let mut once = false;
     let mut socket_override: Option<PathBuf> = None;
     let mut heartbeat: Option<PathBuf> = None;
@@ -109,7 +114,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             "-V" | "--version" | "version" => {
-                println!("nagi {}", env!("CARGO_PKG_VERSION"));
+                println!("sv {}", env!("CARGO_PKG_VERSION"));
                 return Ok(ExitCode::SUCCESS);
             }
             other if other.starts_with('-') => {
@@ -128,6 +133,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         if cmd == "replay" {
             return replay_cmd(extra, &config);
         }
+        if cmd == "intent" {
+            return intent_cmd(extra, &config);
+        }
         return cli(&cmd, extra, socket_override, config.socket);
     }
 
@@ -136,11 +144,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     // Surface parse problems (typos keep their default) and refuse to start on
     // semantic mistakes that could cause a write storm (DESIGN.md §4.6).
     for warning in &config.warnings {
-        eprintln!("nagi: warn: {warning}");
+        eprintln!("sv: warn: {warning}");
     }
     if let Err(errors) = config.validate() {
         for error in &errors {
-            eprintln!("nagi: FATAL: invalid configuration: {error}");
+            eprintln!("sv: FATAL: invalid configuration: {error}");
         }
         anyhow::bail!("refusing to start with an invalid [governor] configuration");
     }
@@ -154,6 +162,34 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     ) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(DaemonError::Protocol(_)) => Ok(ExitCode::from(3)),
+    }
+}
+
+/// Read or set the user's tier (TASKS T3).
+///
+/// The tier is a **policy preset**, not a hardware write: the panel expresses an intent by
+/// writing this one file, and the governor — the single decision maker — turns it into
+/// curves and power limits. That is what keeps the panel from becoming a second strategy
+/// source (HISTORY §31.1/§31.3).
+fn intent_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
+    match extra {
+        [] => {
+            let tier = std::fs::read_to_string(&config.intent_file)
+                .ok()
+                .and_then(|raw| Spp::parse(raw.trim()).ok())
+                .unwrap_or(Spp::Balanced); // nothing recorded = the governor's own default
+            println!("{}", tier.name());
+            Ok(ExitCode::SUCCESS)
+        }
+        [tier] => {
+            let parsed = Spp::parse(tier).map_err(|err| anyhow::anyhow!(err))?;
+            std::fs::write(&config.intent_file, format!("{}\n", parsed.name())).with_context(
+                || format!("writing the intent file {}", config.intent_file.display()),
+            )?;
+            println!("{}", parsed.name());
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => anyhow::bail!("intent takes at most one tier: power-saver|balanced|performance"),
     }
 }
 
@@ -236,13 +272,13 @@ fn build_command(name: &str, rest: &[String]) -> Result<Request> {
     })
 }
 
-/// `nagi sensors` — read-only EC telemetry (ROADMAP Stage A3).
+/// `sv sensors` — read-only EC telemetry (ROADMAP Stage A3).
 ///
 /// Needs the executor's `state` command (`scripts/panafanpwrd-state-patch`).
 /// Temperatures are `EC50` readings; `null` means the register reported
 /// invalid, never a guess. The `aml` block is the executor's view of its own
 /// state variables — a claim, not EC confirmation (DESIGN.md §4.3/B1).
-fn sensors_cmd(client: &nagi::Client<nagi::UnixTransport>) -> Result<ExitCode> {
+fn sensors_cmd(client: &sv::Client<sv::UnixTransport>) -> Result<ExitCode> {
     match client.state() {
         Some(state) => {
             println!("{}", serde_json::to_string_pretty(&state)?);
@@ -250,7 +286,7 @@ fn sensors_cmd(client: &nagi::Client<nagi::UnixTransport>) -> Result<ExitCode> {
         }
         None => {
             eprintln!(
-                "nagi: EC telemetry unavailable — the executor did not answer the `state` \
+                "sv: EC telemetry unavailable — the executor did not answer the `state` \
                  command.\n      Apply scripts/panafanpwrd-state-patch and restart \
                  panafanpwrd-ppd.service."
             );
@@ -267,15 +303,15 @@ fn parse_curve(value: &str) -> Result<Curve> {
     }
 }
 
-/// `nagi replay [--samples FILE] [--config PATH]`
+/// `sv replay [--samples FILE] [--config PATH]`
 ///
 /// Replays a recorded shadow-soak sample stream through the pure state machine
 /// and prints the decision JSONL. Used by `scripts/shadow-soak.sh` so both the
-/// Python oracle and nagi consume byte-identical samples (erratum B7).
+/// Python oracle and sv consume byte-identical samples (erratum B7).
 ///
 /// `--config` (defaults to the value already parsed by the top level) makes the
 /// replay use the SAME tunables as the running governor, so a tuned
-/// `/etc/nagi.conf` does not silently invalidate the comparison.
+/// `/etc/sv.conf` does not silently invalidate the comparison.
 fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
     let mut path: Option<String> = None;
     let mut cfg = config.clone();
@@ -291,7 +327,7 @@ fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
                 let p = extra.get(idx).context("--config needs a path")?;
                 cfg = GovernorConfig::load(std::path::Path::new(p));
                 for warning in &cfg.warnings {
-                    eprintln!("nagi: warn: {warning}");
+                    eprintln!("sv: warn: {warning}");
                 }
             }
             other => anyhow::bail!("unknown replay option {other:?}"),
@@ -305,7 +341,7 @@ fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
         if line.trim().is_empty() {
             continue;
         }
-        let sample: nagi::Sample = serde_json::from_str(line)
+        let sample: sv::Sample = serde_json::from_str(line)
             .with_context(|| format!("{path}:{}: bad sample line", lineno + 1))?;
         samples.push(sample);
     }

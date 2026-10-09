@@ -32,15 +32,15 @@ impl StderrJournal {
 
 impl Journal for StderrJournal {
     fn event(&self, msg: &str) {
-        tracing::info!(target: "nagi", "{}", msg);
+        tracing::info!(target: "sv", "{}", msg);
     }
 
     fn warn(&self, msg: &str) {
-        tracing::warn!(target: "nagi", "{}", msg);
+        tracing::warn!(target: "sv", "{}", msg);
     }
 
     fn fatal(&self, msg: &str) {
-        tracing::error!(target: "nagi", "{}", msg);
+        tracing::error!(target: "sv", "{}", msg);
     }
 }
 

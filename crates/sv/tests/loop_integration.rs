@@ -3,17 +3,17 @@
 //! and capturing journal. This is the load-bearing behavioral port for
 //! DESIGN.md §6 Phase 1.
 
-use nagi::client::{ApplyOutcome, HwClient};
-use nagi::clock::Clock;
-use nagi::config::GovernorConfig;
-use nagi::daemon::{run, TempSource};
-use nagi::journal::Journal;
-use nagi_core::{BootTime, Curve, Params, PlControl, PowerLimits};
-use nagi_ipc::observe::StatusView;
-use nagi_ipc::typed::ProfileFanConfig;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use sv::client::{ApplyOutcome, HwClient};
+use sv::clock::Clock;
+use sv::config::GovernorConfig;
+use sv::daemon::{run, TempSource};
+use sv::journal::Journal;
+use sv_core::{BootTime, Curve, Params, PlControl, PowerLimits};
+use sv_ipc::observe::StatusView;
+use sv_ipc::typed::ProfileFanConfig;
 
 // ---------------------------------------------------------------------------
 // Capturing journal
@@ -86,6 +86,8 @@ struct State {
     plant: Option<(f64, f64)>,
     /// The last PL the fake executor was asked to write (the plant's input).
     pl_last: u8,
+    /// Hottest skin reading the fake executor reports, if any (TASKS T8 gate tests).
+    skin_c: Option<i32>,
 }
 
 impl State {
@@ -194,6 +196,10 @@ impl HwClient for FakeHw {
             }
         }
     }
+
+    fn skin_max_c(&self) -> Option<i32> {
+        self.0.lock().unwrap().skin_c
+    }
 }
 
 fn all_covered() -> BTreeMap<String, ProfileFanConfig> {
@@ -243,6 +249,7 @@ fn setup(
         sensor_off: false,
         plant: None,
         pl_last: 0,
+        skin_c: None,
     }));
     let mut params = Params {
         interval,
@@ -596,4 +603,123 @@ fn closed_loop_ceiling_reflex_drops_to_the_floor() {
 
     assert!(log.contains("pl loop:"), "{log}");
     assert_eq!(pl_writes(&state).last().unwrap().0, 3, "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// T3: the user tier is a policy preset the governor consumes, not a second writer
+// ---------------------------------------------------------------------------
+
+/// T3: the governor reads the user's tier from the intent file, journals it, and honours it
+/// as a floor. With `performance` a cold machine must NOT be relaxed onto the eco curve; with
+/// no tier recorded the same cold run does relax -- the control that makes the first
+/// assertion mean something.
+#[test]
+fn performance_tier_keeps_the_governor_off_the_eco_curve() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    // Control: no intent file, a cold run -> the base logic relaxes to the eco curve.
+    let (control_state, _control_log) = drive(setup(vec![35], BTreeMap::new(), 80, None, None));
+    assert!(
+        applies(&control_state).contains(&Curve::Quiet),
+        "control must reach the eco curve with no tier: {:?}",
+        applies(&control_state)
+    );
+
+    // With `performance` recorded, the same cold run must never apply the eco curve.
+    let intent = std::env::temp_dir().join(format!("sv-intent-{}", std::process::id()));
+    std::fs::write(&intent, "performance\n").unwrap();
+    let _cleanup = Cleanup(intent.clone());
+    let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
+    setup.config.intent_file = intent;
+    let (state, log) = drive(setup);
+
+    assert!(
+        log.contains("intent: performance"),
+        "the tier must be observed: {log}"
+    );
+    assert!(
+        !applies(&state).is_empty(),
+        "the governor still writes the curve"
+    );
+    assert!(
+        applies(&state).iter().all(|c| *c == Curve::Cool),
+        "performance must never apply the eco curve: {:?}",
+        applies(&state)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T8: the skin safety gate
+// ---------------------------------------------------------------------------
+
+/// T8: with a hot skin the governor must never rest on the eco curve, even when the package
+/// temperature would. Control: the same cold run relaxes to quiet when the gate is off.
+#[test]
+fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
+    // Control: no gate -> a cold run relaxes to the eco curve (mirrors the T3 control).
+    let (control, _) = drive(setup(vec![35], BTreeMap::new(), 80, None, None));
+    assert!(
+        applies(&control).contains(&Curve::Quiet),
+        "control must reach the eco curve with no gate: {:?}",
+        applies(&control)
+    );
+
+    // Gate on at 44 C, skin reporting 48 C: never quiet.
+    let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
+    setup.config.params.skin_gate_c = Some(44);
+    setup.state.lock().unwrap().skin_c = Some(48);
+    let (state, _log) = drive(setup);
+    assert!(
+        !applies(&state).is_empty(),
+        "the governor still writes the curve"
+    );
+    assert!(
+        !applies(&state).contains(&Curve::Quiet),
+        "a hot skin must never apply the eco curve: {:?}",
+        applies(&state)
+    );
+}
+
+/// T8: skin-first — the curve decision follows the SKIN, not the package temperature.
+#[test]
+fn skin_first_decides_on_the_skin_not_the_package() {
+    // Skin cool (35 C), package warm but below the reflex (45 C): skin-first relaxes to quiet...
+    let mut s = setup(vec![45], BTreeMap::new(), 80, None, None);
+    s.config.params.skin_first = true;
+    s.state.lock().unwrap().skin_c = Some(35);
+    let (state, _) = drive(s);
+    assert!(
+        applies(&state).contains(&Curve::Quiet),
+        "a cool skin must relax to quiet: {:?}",
+        applies(&state)
+    );
+
+    // ...whereas v1 (skin_first off) with the same 45 C package holds cool.
+    let v1 = setup(vec![45], BTreeMap::new(), 80, None, None);
+    v1.state.lock().unwrap().skin_c = Some(35);
+    let (v1state, _) = drive(v1);
+    assert!(
+        !applies(&v1state).contains(&Curve::Quiet),
+        "v1 must keep the package behaviour: {:?}",
+        applies(&v1state)
+    );
+}
+
+/// T8: the junction/load reflex — even skin-first must not sit on `quiet` under load.
+#[test]
+fn a_hot_package_forces_cool_even_when_skin_first() {
+    let mut s = setup(vec![55], BTreeMap::new(), 80, None, None);
+    s.config.params.skin_first = true;
+    s.state.lock().unwrap().skin_c = Some(35); // a cool skin would otherwise relax
+    let (state, _) = drive(s);
+    assert!(
+        !applies(&state).contains(&Curve::Quiet),
+        "a hot package must force cool even skin-first: {:?}",
+        applies(&state)
+    );
 }

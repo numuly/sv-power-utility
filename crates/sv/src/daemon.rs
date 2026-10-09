@@ -10,15 +10,15 @@ use crate::clock::Clock;
 use crate::config::GovernorConfig;
 use crate::journal::Journal;
 use crate::sensors;
-use nagi_core::{
-    pl_step, plan_action, BootstrapDisposition, Curve, Governor, Observed, PlControl, PowerLimits,
-    Transition, Verdict, WriteCause,
+use std::time::Duration;
+use sv_core::{
+    battery_envelope, pl_step, plan_action, quiet_gate, tier_floor, BootstrapDisposition, Curve,
+    Governor, Observed, PlControl, PowerLimits, Spp, Transition, Verdict, WriteCause,
 };
-use nagi_ipc::observe::{
+use sv_ipc::observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
     StatusView,
 };
-use std::time::Duration;
 
 /// Temperature source (read-only).
 pub trait TempSource: Send + Sync {
@@ -51,21 +51,25 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     journal: J,
     config: GovernorConfig,
     gov: Governor,
-    last_tick: Option<nagi_core::BootTime>,
-    last_reassert: nagi_core::BootTime,
+    last_tick: Option<sv_core::BootTime>,
+    last_reassert: sv_core::BootTime,
     /// When custom PL was last **attempted** (Stage A4); `None` = not yet.
-    last_pl_send: Option<nagi_core::BootTime>,
+    last_pl_send: Option<sv_core::BootTime>,
     /// Closed-loop PL control, if configured (Stage B).
     pl_control: Option<PlControl>,
     /// The PL the governor currently wants; `None` = never touch `0xCA`/`0xCB`.
     pl_current: Option<PowerLimits>,
     /// When the loop last evaluated; `None` = not yet.
-    last_pl_step: Option<nagi_core::BootTime>,
+    last_pl_step: Option<sv_core::BootTime>,
     pending_resume: bool,
     daemon_down: bool,
     sensor_down: bool,
     checked: bool,
     last_fp: Option<String>,
+    /// The user's tier (policy preset), read from `config.intent_file` each tick (TASKS T3).
+    intent: Spp,
+    /// The raw text last read from the intent file, so an unchanged file is not re-decided.
+    intent_raw: Option<String>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -115,6 +119,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             sensor_down: false,
             checked: false,
             last_fp: None,
+            intent: Spp::Balanced,
+            intent_raw: None,
         }
     }
 
@@ -161,6 +167,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
             self.last_tick = Some(now);
 
+            // The user's tier is an INPUT to the single decision maker, not a second writer
+            // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
+            // own curve/limit choice.
+            self.refresh_intent();
+
             // Liveness beacon for the external sentinel (§11.3(a)): touch it
             // every tick so a stale file means this process is hung, not merely
             // quiet. Best-effort — never let it disturb the control loop.
@@ -189,21 +200,39 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         Ok(())
     }
 
-    fn step_and_act(&mut self, t: i32, now: nagi_core::BootTime) -> Result<(), DaemonError> {
+    fn step_and_act(&mut self, t: i32, now: sv_core::BootTime) -> Result<(), DaemonError> {
+        // Skin-first (TASKS T8): with it enabled and a skin reading available, the hysteresis
+        // runs on max(skin1,skin2) against the tier's target +- dead-band instead of the
+        // package temperature. Disabled (the default) keeps the ported v1 behaviour byte for
+        // byte -- the journal strings below are identical in that case.
+        let (temp, params) = if self.gov.params.skin_first {
+            match self.hw.skin_max_c() {
+                Some(skin) => {
+                    let target = sv_core::skin_target_c(self.intent);
+                    let mut p = self.gov.params.clone();
+                    p.high = target + sv_core::SKIN_DEADBAND_C;
+                    p.low = target - sv_core::SKIN_DEADBAND_C;
+                    (skin, p)
+                }
+                // No skin reading -> keep the package policy rather than decide on nothing.
+                None => (t, self.gov.params.clone()),
+            }
+        } else {
+            (t, self.gov.params.clone())
+        };
         let prev = self.gov.ledger.desired;
-        for transition in self.gov.step(Some(t), now) {
+        for transition in sv_core::step(&mut self.gov.ledger, Some(temp), now, &params) {
             match transition {
-                Transition::ToCool => self.journal.event(&format!(
-                    "temp={t}C >= {}: {prev} -> cool",
-                    self.gov.params.high
-                )),
+                Transition::ToCool => self
+                    .journal
+                    .event(&format!("temp={temp}C >= {}: {prev} -> cool", params.high)),
                 Transition::QuietStart => self.journal.event(&format!(
-                    "temp={t}C <= {}: cooling, quiet in {}s if stays cold",
-                    self.gov.params.low, self.gov.params.quiet_hold
+                    "temp={temp}C <= {}: cooling, quiet in {}s if stays cold",
+                    params.low, params.quiet_hold
                 )),
                 Transition::ToQuiet => self.journal.event(&format!(
-                    "temp={t}C sustained <= {}: {prev} -> quiet",
-                    self.gov.params.low
+                    "temp={temp}C sustained <= {}: {prev} -> quiet",
+                    params.low
                 )),
             }
         }
@@ -237,7 +266,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let periodic =
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
         let external = self.pending_resume || periodic;
-        let (verdict, disposition) = plan_action(cur, self.gov.ledger.desired, boot, external);
+        // The tier is a floor on aggressiveness, applied to the governor's own decision --
+        // the governor still decides; the user only constrains how low the curve may go.
+        let mut desired = tier_floor(self.gov.ledger.desired, self.intent);
+        // The skin safety gate (TASKS T8): a hot skin must never rest on the eco curve,
+        // whatever the package policy wants. Skin is read only when the gate is configured,
+        // so the default configuration pays nothing for it.
+        if let Some(gate) = self.gov.params.skin_gate_c {
+            desired = quiet_gate(desired, self.hw.skin_max_c(), Some(gate));
+        }
+        // Junction/load reflex (SKIN-THERMAL §12.1-8): even skin-first must not cook the die or
+        // sit on `quiet` under sustained load, so a hot package forces cool too. This is what
+        // keeps the fan steady under load instead of cycling quiet/cool on the skin alone.
+        if self.gov.params.skin_first && t >= self.gov.params.high {
+            desired = Curve::Cool;
+        }
+        let (verdict, disposition) = plan_action(cur, desired, boot, external);
         let applied = self.execute(cur, t, verdict, disposition);
         if applied {
             self.pending_resume = false;
@@ -397,7 +441,30 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// `pl_watts` it is that fixed cap; with `pl_target_c` it is the closed loop's
     /// running value, which `step_and_act` moves.
     fn pl_limits(&self) -> Option<PowerLimits> {
-        self.pl_current
+        let limits = self.pl_current?;
+        // §12.1-7: on battery our envelope is capped, whatever the tier would otherwise ask.
+        Some(battery_envelope(limits, self.on_battery()))
+    }
+
+    /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
+    ///
+    /// Best-effort: unreadable sysfs is treated as AC so the cap is not applied on unknown
+    /// state (the safe default is the firmware's own limit, which is what we started from).
+    fn on_battery(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("AC") {
+                continue;
+            }
+            if let Ok(value) = std::fs::read_to_string(entry.path().join("online")) {
+                if value.trim() == "0" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Send custom PL, honouring dry-run, and remember the attempt.
@@ -407,7 +474,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// config the operator got wrong) cannot become a 5 s retry storm. A refusal
     /// is journalled but never fatal — the worst case is the firmware's own
     /// limit, which is where we started from.
-    fn reassert_pl(&mut self, limits: PowerLimits, now: nagi_core::BootTime) -> bool {
+    fn reassert_pl(&mut self, limits: PowerLimits, now: sv_core::BootTime) -> bool {
         self.last_pl_send = Some(now);
         if self.config.dry_run {
             return true;
@@ -427,8 +494,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// source as `/proc/uptime`. The sentinel reads this rather than the file
     /// mtime so the check is immune to wall-clock (NTP) steps. Note that
     /// BOOTTIME itself *includes* suspend time, so the sentinel must ALSO grant
-    /// a grace window after a resume — see `sentinel/nagi-sentinel.sh`.
-    fn touch_heartbeat(&self, now: nagi_core::BootTime) {
+    /// a grace window after a resume — see `sentinel/sv-sentinel.sh`.
+    fn touch_heartbeat(&self, now: sv_core::BootTime) {
         let Some(path) = &self.config.heartbeat else {
             return;
         };
@@ -436,6 +503,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, now.0.to_string());
+    }
+
+    /// Read the user's tier from the intent file (TASKS T3).
+    ///
+    /// Best-effort and idempotent: a missing file leaves the tier unchanged (so the default
+    /// `balanced` stands when nothing asked otherwise), an unchanged file is not re-decided,
+    /// and an unparseable line is journalled once and ignored rather than changing behaviour
+    /// on the strength of a string we did not recognise.
+    fn refresh_intent(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.config.intent_file) else {
+            return;
+        };
+        let raw = text.trim();
+        if self.intent_raw.as_deref() == Some(raw) {
+            return;
+        }
+        self.intent_raw = Some(raw.to_owned());
+        match Spp::parse(raw) {
+            Ok(tier) => {
+                if tier != self.intent {
+                    self.intent = tier;
+                    self.journal.event(&format!("intent: {tier}"));
+                }
+            }
+            // An empty file is "no intent", not a typo: keep the current tier silently.
+            Err(_) if raw.is_empty() => {}
+            Err(err) => self.journal.warn(&err),
+        }
     }
 
     fn preflight(&self, value: &StatusView) -> Result<(), DaemonError> {
@@ -526,19 +621,19 @@ pub enum ReplayDecision {
 /// `force-boot` forever. The Python counterpart (`scripts/shadow_python.py`)
 /// does the same, so both remain comparable (erratum B7).
 #[must_use]
-pub fn replay(samples: &[Sample], params: &nagi_core::Params) -> Vec<Decision> {
+pub fn replay(samples: &[Sample], params: &sv_core::Params) -> Vec<Decision> {
     let mut out = Vec::with_capacity(samples.len());
     if samples.is_empty() {
         return out;
     }
-    let start = nagi_core::BootTime(samples[0].now);
+    let start = sv_core::BootTime(samples[0].now);
     let mut gov = Governor::new(start, Curve::Cool, params.clone());
-    let mut last_tick: Option<nagi_core::BootTime> = None;
+    let mut last_tick: Option<sv_core::BootTime> = None;
     let mut last_reassert = start;
     let mut pending_resume = false;
 
     for sample in samples {
-        let now = nagi_core::BootTime(sample.now);
+        let now = sv_core::BootTime(sample.now);
         if let Some(last) = last_tick {
             if now.saturating_since(last) > params.gap_reset {
                 gov.note_gap();

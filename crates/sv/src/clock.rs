@@ -10,8 +10,8 @@
 //! first field is `ktime_get_boottime` — i.e. exactly `CLOCK_BOOTTIME`, and is
 //! available through safe `std::fs`.
 
-use nagi_core::BootTime;
 use std::time::Duration;
+use sv_core::BootTime;
 
 /// A time source the daemon can be tested against.
 pub trait Clock: Send + Sync {

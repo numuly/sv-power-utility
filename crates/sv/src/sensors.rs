@@ -84,7 +84,7 @@ mod tests {
     fn fake_sys(coretemp_milli: Option<i64>, tcpu_milli: Option<i64>) -> TempTree {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("nagi-sys-{}-{n}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("sv-sys-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
         let hw = root.join("class/hwmon/hwmon0");
