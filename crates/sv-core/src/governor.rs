@@ -562,6 +562,47 @@ pub fn pl_envelope_step(
     clamp(current_w)
 }
 
+/// Continuous-fan control parameters (SKIN-THERMAL §12 Stage 2; 0x77 / `_FSL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanDutyCfg {
+    /// Quietest duty that still moves air (the idle floor).
+    pub duty_min: u8,
+    /// The cap for the comfort controller (below 100 so the safety override is distinct).
+    pub duty_max: u8,
+    /// The skin target in °C.
+    pub target_c: i32,
+    /// Proportional gain in duty-percent per °C of error.
+    pub kp_pct_c: i32,
+    /// Slew limit in duty-percent per step (keeps the fan's acoustics sane).
+    pub rate_pct: u8,
+}
+
+/// The continuous fan duty in percent (SKIN-THERMAL §12 Stage 2): replaces the 1-bit curve
+/// hysteresis with a P controller so the skin settles on the target and the fan is quiet at
+/// idle -- what a 2-curve `0x79` cannot do.
+///
+/// Safety first (measured: killing the writer leaves the EC holding `_FSL`, so the fan is a
+/// hard, persistent actuator): `die >= DIE_HARD_C` or `skin >= SKIN_HARD_LINE_C` -> 100 %; a
+/// missing skin reading -> `duty_max` (more air is the safe direction); otherwise the
+/// proportional demand, rate-limited toward it, clamped to `[duty_min, duty_max]`.
+#[must_use]
+pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &FanDutyCfg) -> u8 {
+    if die_c.is_some_and(|d| d >= DIE_HARD_C) || skin_c.is_some_and(|s| s >= SKIN_HARD_LINE_C) {
+        return 100;
+    }
+    let Some(skin) = skin_c else {
+        return cfg.duty_max;
+    };
+    let lo = cfg.duty_min;
+    let hi = cfg.duty_max.max(cfg.duty_min);
+    let want = i32::from(lo) + cfg.kp_pct_c * (skin - cfg.target_c);
+    let want = want.clamp(i32::from(lo), i32::from(hi));
+    let rate = i32::from(cfg.rate_pct);
+    let step = (want - i32::from(prev_duty)).clamp(-rate, rate);
+    let next = i32::from(prev_duty) + step;
+    next.clamp(i32::from(lo), i32::from(hi)) as u8
+}
+
 /// §12.1-7: on battery the envelope is capped -- the tier's 10/15/20 W becomes at most 10 W.
 ///
 /// Firmware still owns the battery's own state awareness (S0i3 etc.); this only stops *our*
@@ -983,6 +1024,30 @@ mod tier_tests {
             SkinWindow::fixed(0, 45, 0),
             SkinWindow { low: 45, high: 45 }
         );
+    }
+
+    // Stage 2: the continuous fan duty -- P control with a safety override + a slew limit.
+    #[test]
+    fn the_fan_duty_is_proportional_and_fails_hot() {
+        let cfg = FanDutyCfg {
+            duty_min: 20,
+            duty_max: 80,
+            target_c: 40,
+            kp_pct_c: 4,
+            rate_pct: 5,
+        };
+        // On target -> the idle floor.
+        assert_eq!(fan_duty(Some(40), Some(60), 20, &cfg), 20);
+        // 5 C over target -> +20 demand, rate-limited from 20 -> 25, then 30.
+        assert_eq!(fan_duty(Some(45), Some(60), 20, &cfg), 25);
+        assert_eq!(fan_duty(Some(45), Some(60), 25, &cfg), 30);
+        // Hard safety -> 100 %, whatever the comfort demand.
+        assert_eq!(fan_duty(Some(46), Some(60), 30, &cfg), 100);
+        assert_eq!(fan_duty(Some(35), Some(92), 30, &cfg), 100);
+        // Missing skin -> duty_max (more air is the safe direction).
+        assert_eq!(fan_duty(None, Some(60), 30, &cfg), 80);
+        // Below target -> demand the floor, slewed.
+        assert_eq!(fan_duty(Some(30), Some(60), 40, &cfg), 35);
     }
 
     #[test]
