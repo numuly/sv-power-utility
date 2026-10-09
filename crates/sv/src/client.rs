@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sv_core::{Curve, PowerLimits};
 use sv_ipc::observe::StatusView;
-use sv_ipc::typed::{Reply, Request};
+use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
 
 /// Outcome of an attempted curve write.
@@ -54,6 +54,16 @@ pub trait HwClient: Send + Sync {
     /// Defaulted to `None` so a mock/unknown executor holds rather than raises the cap.
     fn vr_c(&self) -> Option<i32> {
         None
+    }
+
+    /// Set the fan-speed override in percent (0-100); `0` releases it back to the curve
+    /// (`0x77` / `_FSL`, SKIN-THERMAL §12 Stage 2). Defaulted to a refusal so a mock executor
+    /// cannot silently claim it moved the fan.
+    fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["set-fan-speed is not supported by this client".to_owned()],
+        }
     }
 }
 
@@ -208,6 +218,32 @@ impl<T: Transport> Client<T> {
         ApplyOutcome { ok, warnings }
     }
 
+    /// Set the fan-speed override (`0x77`); `0` releases it back to the curve.
+    #[must_use]
+    pub fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
+        let mut warnings = Vec::new();
+        let ok = match FanSpeed::try_from(pct) {
+            Ok(value) => match self.send(Request::SetFanSpeed { value }) {
+                Some(Reply::Ack) => true,
+                Some(Reply::Refused { note }) if !note.is_empty() => {
+                    warnings.push(note);
+                    false
+                }
+                _ => {
+                    warnings.push(format!(
+                        "set-fan-speed {pct} refused or executor unreachable"
+                    ));
+                    false
+                }
+            },
+            Err(err) => {
+                warnings.push(err.to_string());
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
+    }
+
     /// Hottest skin reading, from the EC telemetry (`state`). `None` when the executor cannot
     /// answer or the sensors are absent -- the caller's gate then stays inert.
     #[must_use]
@@ -252,6 +288,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn vr_c(&self) -> Option<i32> {
         Client::vr_c(self)
+    }
+
+    fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
+        Client::set_fan_speed(self, pct)
     }
 }
 

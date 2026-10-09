@@ -61,6 +61,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     pl_current: Option<PowerLimits>,
     /// The VR/die envelope loop's current cap in W (`pl_per_tier` mode); `None` = not yet.
     pl_env_w: Option<u8>,
+    /// The continuous fan's current duty in percent (`fan_continuous` mode).
+    fan_duty: u8,
     /// When the loop last evaluated; `None` = not yet.
     last_pl_step: Option<sv_core::BootTime>,
     pending_resume: bool,
@@ -116,6 +118,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             pl_control,
             pl_current,
             pl_env_w: None,
+            fan_duty: 0,
             last_pl_step: None,
             pending_resume: false,
             daemon_down: false,
@@ -355,6 +358,33 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 }
                 self.pl_env_w = Some(next);
                 self.last_pl_step = Some(now);
+            }
+        }
+
+        // Stage 2: the continuous fan (`0x77`). It takes the fan from the EC's curve, which is
+        // why it is opt-in and why the sentinel must release it (measured: the EC HOLDS `_FSL`
+        // if the writer dies). While `_FSL!=0` the curve writes are ignored, so the curve is the
+        // release-state fallback -- and `duty=0` IS a release, which is exactly the idle state.
+        if self.config.fan_continuous {
+            let cfg = sv_core::FanDutyCfg {
+                duty_min: self.config.fan_duty_min,
+                duty_max: self.config.fan_duty_max,
+                target_c: self.config.fan_target_c,
+                kp_pct_c: self.config.fan_kp_pct_c,
+                rate_pct: self.config.fan_rate_pct,
+            };
+            let skin = self.hw.skin_max_c();
+            let duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
+            if duty != self.fan_duty {
+                let outcome = self.hw.set_fan_speed(duty);
+                for warning in &outcome.warnings {
+                    self.journal.warn(warning);
+                }
+                self.journal.event(&format!(
+                    "fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
+                    self.fan_duty
+                ));
+                self.fan_duty = duty;
             }
         }
 

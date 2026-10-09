@@ -72,6 +72,18 @@ pub struct GovernorConfig {
     /// envelope (10/15/20 W), so the tiers differ in watts and the VR/die constraint gets an
     /// actuator. Off by default; mutually exclusive with `pl_watts` and `pl_control`.
     pub pl_per_tier: bool,
+    /// Continuous-fan mode (SKIN-THERMAL §12 Stage 2): drive the fan with `0x77` (`_FSL`)
+    /// instead of the 2-curve `0x79`, so the skin can settle on a target and the fan can be
+    /// quiet at idle. OFF by default: `_FSL!=0` takes the fan from the EC's policy, so the
+    /// sentinel must be able to release it (measured: the EC HOLDS `_FSL` if the writer dies).
+    pub fan_continuous: bool,
+    /// Fan controller: idle floor (%), cap (%), P gain (duty-% per °C), slew (%/step).
+    pub fan_duty_min: u8,
+    pub fan_duty_max: u8,
+    pub fan_kp_pct_c: i32,
+    pub fan_rate_pct: u8,
+    /// The fan controller's skin target in °C.
+    pub fan_target_c: i32,
     /// Non-fatal parse problems collected during [`GovernorConfig::load`]
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
@@ -90,6 +102,12 @@ impl Default for GovernorConfig {
             pl_watts: None,
             pl_control: None,
             pl_per_tier: false,
+            fan_continuous: false,
+            fan_duty_min: 0,
+            fan_duty_max: 100,
+            fan_kp_pct_c: 4,
+            fan_rate_pct: 5,
+            fan_target_c: 41,
             warnings: Vec::new(),
         }
     }
@@ -195,6 +213,21 @@ impl GovernorConfig {
                 )),
             }
         }
+        if let Some(raw) = ini.get("governor", "fan_continuous") {
+            let raw = raw.trim().to_ascii_lowercase();
+            match raw.as_str() {
+                "" | "false" | "0" | "no" | "off" => cfg.fan_continuous = false,
+                "true" | "1" | "yes" | "on" => cfg.fan_continuous = true,
+                _ => warnings.push(format!(
+                    "[governor] fan_continuous={raw:?} is not a boolean; keeping it off"
+                )),
+            }
+        }
+        cfg.fan_duty_min = get_u8(&ini, "fan_duty_min", cfg.fan_duty_min, &mut warnings);
+        cfg.fan_duty_max = get_u8(&ini, "fan_duty_max", cfg.fan_duty_max, &mut warnings);
+        cfg.fan_kp_pct_c = get_i32(&ini, "fan_kp_pct_c", cfg.fan_kp_pct_c, &mut warnings);
+        cfg.fan_rate_pct = get_u8(&ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
+        cfg.fan_target_c = get_i32(&ini, "fan_target_c", cfg.fan_target_c, &mut warnings);
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {
