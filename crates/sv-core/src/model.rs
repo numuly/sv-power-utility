@@ -194,6 +194,18 @@ impl Spp {
         }
     }
 
+    /// The tier's power-limit envelope in W (SKIN-THERMAL §12.1-4): eco 10 / balanced 15 /
+    /// perf 20. Used by the `pl_per_tier` mode so the three tiers differ in watts, and so the
+    /// VR/die constraint (which the fan barely moves) has an actuator.
+    #[must_use]
+    pub const fn pl_envelope_w(self) -> u8 {
+        match self {
+            Spp::PowerSaver => 10,
+            Spp::Balanced => 15,
+            Spp::Performance => 20,
+        }
+    }
+
     /// The Panasonic-official display name (UI-DESIGN §6.6): the tier's user-facing label.
     ///
     /// The wire/intent token stays the stable PPD-compatible kebab ([`Self::name`]); the

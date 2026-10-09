@@ -837,6 +837,14 @@ mod tier_tests {
         assert_eq!(skin_target_c(Spp::Performance), 44);
     }
 
+    // T8 §12.1-4: the per-tier PL envelope is where the VR/die constraint gets an actuator.
+    #[test]
+    fn the_pl_envelope_follows_the_tier() {
+        assert_eq!(Spp::PowerSaver.pl_envelope_w(), 10);
+        assert_eq!(Spp::Balanced.pl_envelope_w(), 15);
+        assert_eq!(Spp::Performance.pl_envelope_w(), 20);
+    }
+
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.
     #[test]
     fn the_battery_envelope_caps_at_ten_watts() {
