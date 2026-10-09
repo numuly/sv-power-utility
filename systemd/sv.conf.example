@@ -73,6 +73,18 @@ socket = /run/sv/control.sock
 # Mutually exclusive with pl_watts / pl_target_c. OFF by default: enabling it writes 0xCA/0xCB.
 # pl_per_tier = true
 
+# Continuous fan (SKIN-THERMAL §12 Stage 2): drive the fan with 0x77 (_FSL) instead of the
+# 2-curve 0x79, so the skin can settle on fan_target_c and the fan is proportional. duty 0 is a
+# RELEASE back to the curve (the idle/release state). OFF by default: _FSL!=0 takes the fan from
+# the EC's policy and the EC HOLDS _FSL if the writer dies (measured), so the sentinel and
+# ExecStopPost must release it -- they do, via `fan-profile cool`.
+# fan_continuous = true
+# fan_target_c = 41
+# fan_kp_pct_c = 4       # duty-% per degree C of skin error
+# fan_rate_pct = 5       # max slew, duty-% per tick
+# fan_duty_min = 0       # 0 = release to the curve at/below target
+# fan_duty_max = 100
+
 # Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
 # governor never touches EC 0xCA/0xCB. A value sets BOTH PL1 and PL2 (the shape
 # the safe envelope was measured in) and must be 3-20 W; anything outside that is
