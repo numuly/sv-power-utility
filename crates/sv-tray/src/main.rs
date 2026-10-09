@@ -1,6 +1,8 @@
-//! sv-tray — the SV1 Power Utility tray icon.
+//! sv-tray — the SV Power Utility tray icon.
 //!
-//! Thin client: it speaks to the executor's socket and nothing else. It never touches
+//! A **policy client** (UI-DESIGN §6.4): it READS status/state from the executor's socket to
+//! display them, and its only WRITE is the governor's intent file. It never sends the executor
+//! a command, so it cannot become a second strategy source -- and it never touches
 //! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
 //! mailbox would be a second one (UI-DESIGN §0, hard constraint 1).
 //!
@@ -42,7 +44,6 @@ struct Text {
     pl_cap: &'static str,
     firmware_default: &'static str,
     tier_labels: [&'static str; 3],
-    release: &'static str,
     quit: &'static str,
 }
 
@@ -58,8 +59,7 @@ const EN: Text = Text {
     max_temp: "max temp",
     pl_cap: "PL cap",
     firmware_default: "firmware default",
-    tier_labels: ["Quiet (power-saver)", "Balanced", "Performance"],
-    release: "Release fan to governor",
+    tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
     quit: "Quit",
 };
 
@@ -75,8 +75,7 @@ const ZH: Text = Text {
     max_temp: "最高温",
     pl_cap: "功耗上限",
     firmware_default: "固件默认",
-    tier_labels: ["安静（节能）", "平衡", "性能"],
-    release: "把风扇交回治理器",
+    tier_labels: ["最佳能效", "平衡", "最佳性能"],
     quit: "退出",
 };
 
@@ -182,10 +181,27 @@ fn read_intent() -> String {
 }
 
 /// Express the user's tier: write the intent file the governor reads (TASKS T3).
+///
+/// **Write-then-rename**, not in place: the intent file may be owned by root (the soak driver
+/// maintains it), and an in-place write then needs write permission on THAT FILE, which the
+/// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
+/// group-writable (panafanpwr), so creating our own temp file there and renaming over the
+/// target needs only directory write, and the rename is atomic for the governor reading it.
 fn set_intent(tier: &str) {
-    if let Err(err) = std::fs::write(INTENT, format!("{tier}\n")) {
-        eprintln!("sv-tray: cannot write {INTENT}: {err}");
+    if let Err(err) = write_intent(std::path::Path::new(INTENT), tier) {
+        eprintln!("sv-tray: cannot set intent {INTENT}: {err}");
     }
+}
+
+fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = dir.join(format!(".intent.{}.tmp", std::process::id()));
+    let result =
+        std::fs::write(&tmp, format!("{tier}\n")).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The menu label for a tier, marking the one currently in force.
@@ -237,14 +253,6 @@ struct Tray {
 }
 
 impl Tray {
-    /// The quick actions, all of them socket writes -- identical to the CLI's.
-    fn send(&self, payload: &str) {
-        if let Err(err) = ask(&self.socket, payload) {
-            eprintln!("sv-tray: {err}");
-        }
-        self.refresh();
-    }
-
     fn refresh(&self) {
         if let Ok(mut view) = self.view.lock() {
             *view = read_view(&self.socket);
@@ -277,7 +285,7 @@ impl ksni::Tray for Tray {
     }
 
     fn title(&self) -> String {
-        "SV1 Power Utility".to_owned()
+        "SV Power Utility".to_owned()
     }
 
     fn icon_name(&self) -> String {
@@ -315,7 +323,7 @@ impl ksni::Tray for Tray {
             )
         };
         ksni::ToolTip {
-            title: "SV1 Power Utility".to_owned(),
+            title: "SV Power Utility".to_owned(),
             description,
             ..Default::default()
         }
@@ -385,9 +393,6 @@ impl ksni::Tray for Tray {
                 |tray| tray.set_tier("performance"),
             ),
             MenuItem::Separator,
-            item(t.release, view.reachable, |tray| {
-                tray.send(r#"{"command":"release-fan-speed"}"#)
-            }),
             item(t.quit, true, |tray| {
                 tray.stop.store(true, Ordering::SeqCst);
                 std::process::exit(0);
@@ -401,8 +406,8 @@ fn main() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "sv-tray — SV1 Power Utility tray menu\n\n  Left click opens the menu: \
-                     tier presets (policy), release the fan, quit."
+                    "sv-tray — SV Power Utility tray menu\n\n  Left click opens the menu: \
+                     tier presets (policy) and quit."
                 );
                 return;
             }
