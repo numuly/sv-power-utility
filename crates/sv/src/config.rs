@@ -42,6 +42,9 @@ pub struct GovernorConfig {
     /// The panel writes this file; the governor turns the tier into its own decision. The
     /// panel never writes the executor directly, so there is exactly one strategy source.
     pub intent_file: PathBuf,
+    /// Where to read an ambient/chassis temperature from, if any (risk R6/R8). `None` = no
+    /// ambient input, so the tier target is not biased by the environment.
+    pub ambient_sysfs: Option<std::path::PathBuf>,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
@@ -76,6 +79,7 @@ impl Default for GovernorConfig {
             params: Params::default(),
             socket: PathBuf::from(DEFAULT_SOCKET),
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
+            ambient_sysfs: None,
             dry_run: false,
             max_ticks: None,
             heartbeat: None,
@@ -156,6 +160,26 @@ impl GovernorConfig {
                 )),
             }
         }
+        if let Some(v) = ini.get("governor", "ambient_sysfs") {
+            let v = v.trim();
+            cfg.ambient_sysfs = if v.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
+        }
+        cfg.params.ambient_gain_pct = get_i32(
+            &ini,
+            "ambient_gain_pct",
+            cfg.params.ambient_gain_pct,
+            &mut warnings,
+        );
+        cfg.params.ambient_ref_c = get_i32(
+            &ini,
+            "ambient_ref_c",
+            cfg.params.ambient_ref_c,
+            &mut warnings,
+        );
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {

@@ -212,11 +212,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 .params
                 .skin_gate_c
                 .unwrap_or(sv_core::SKIN_HARD_LINE_C);
-            let window = sv_core::SkinWindow::for_tier(
+            let target = sv_core::ambient_bias(
                 sv_core::skin_target_c(self.intent),
-                self.gov.params.skin_band_c,
-                hard,
+                self.ambient_c(),
+                self.gov.params.ambient_ref_c,
+                self.gov.params.ambient_gain_pct,
             );
+            let window = sv_core::SkinWindow::for_tier(target, self.gov.params.skin_band_c, hard);
             let skin = self.hw.skin_max_c();
             let inputs = sv_core::SkinInputs {
                 skin_c: skin,
@@ -458,6 +460,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let limits = self.pl_current?;
         // §12.1-7: on battery our envelope is capped, whatever the tier would otherwise ask.
         Some(battery_envelope(limits, self.on_battery()))
+    }
+
+    /// The ambient/chassis temperature, if configured (risk R6/R8). Best-effort: an unreadable
+    /// or unparseable file leaves the target unbiased -- a missing input must not invent one.
+    fn ambient_c(&self) -> Option<i32> {
+        let path = self.config.ambient_sysfs.as_ref()?;
+        let milli: f64 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+        Some((milli / 1000.0).round() as i32)
     }
 
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
