@@ -68,6 +68,10 @@ pub struct GovernorConfig {
     /// with [`Self::pl_watts`] (a fixed cap and a loop would fight over the same
     /// register), which [`Self::validate`] enforces.
     pub pl_control: Option<PlControl>,
+    /// Per-tier PL envelope (SKIN-THERMAL §12.1-4): when true the power cap IS the tier's
+    /// envelope (10/15/20 W), so the tiers differ in watts and the VR/die constraint gets an
+    /// actuator. Off by default; mutually exclusive with `pl_watts` and `pl_control`.
+    pub pl_per_tier: bool,
     /// Non-fatal parse problems collected during [`GovernorConfig::load`]
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
@@ -85,6 +89,7 @@ impl Default for GovernorConfig {
             heartbeat: None,
             pl_watts: None,
             pl_control: None,
+            pl_per_tier: false,
             warnings: Vec::new(),
         }
     }
@@ -180,6 +185,16 @@ impl GovernorConfig {
             cfg.params.ambient_ref_c,
             &mut warnings,
         );
+        if let Some(raw) = ini.get("governor", "pl_per_tier") {
+            let raw = raw.trim().to_ascii_lowercase();
+            match raw.as_str() {
+                "" | "false" | "0" | "no" | "off" => cfg.pl_per_tier = false,
+                "true" | "1" | "yes" | "on" => cfg.pl_per_tier = true,
+                _ => warnings.push(format!(
+                    "[governor] pl_per_tier={raw:?} is not a boolean; keeping it off"
+                )),
+            }
+        }
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {
@@ -262,6 +277,13 @@ impl GovernorConfig {
             if let Err(e) = PowerLimits::new(watts, watts) {
                 errors.push(format!("[governor] pl_watts={watts} is invalid: {e}"));
             }
+        }
+        if self.pl_per_tier && (self.pl_watts.is_some() || self.pl_control.is_some()) {
+            errors.push(
+                "[governor] pl_per_tier is mutually exclusive with pl_watts / pl_target_c: \
+                 they would all drive 0xCA/0xCB"
+                    .to_owned(),
+            );
         }
         if self.pl_watts.is_some() && self.pl_control.is_some() {
             errors.push(

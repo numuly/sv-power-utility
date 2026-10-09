@@ -458,8 +458,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// `pl_watts` it is that fixed cap; with `pl_target_c` it is the closed loop's
     /// running value, which `step_and_act` moves.
     fn pl_limits(&self) -> Option<PowerLimits> {
-        let limits = self.pl_current?;
-        // §12.1-7: on battery our envelope is capped, whatever the tier would otherwise ask.
+        // Per-tier envelope mode (opt-in, off by default): the cap IS the tier's envelope, so
+        // the tiers differ in watts and the VR/die constraint gets an actuator (the fan barely
+        // moves VR). Otherwise the configured cap / closed loop stands.
+        let limits = if self.config.pl_per_tier {
+            let w = self.intent.pl_envelope_w();
+            PowerLimits::new(w, w).ok()?
+        } else {
+            self.pl_current?
+        };
         Some(battery_envelope(limits, self.on_battery()))
     }
 
