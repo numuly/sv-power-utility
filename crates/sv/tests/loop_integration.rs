@@ -693,10 +693,11 @@ fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
 /// T8: skin-first — the curve decision follows the SKIN, not the package temperature.
 #[test]
 fn skin_first_decides_on_the_skin_not_the_package() {
-    // Skin cool (35 C), package warm but below the reflex (45 C): skin-first relaxes to quiet...
+    // Skin cold (30 C <= the window low), package warm but below the die reflex (45 C): the
+    // skin-first rule relaxes to quiet...
     let mut s = setup(vec![45], BTreeMap::new(), 80, None, None);
     s.config.params.skin_first = true;
-    s.state.lock().unwrap().skin_c = Some(35);
+    s.state.lock().unwrap().skin_c = Some(30);
     let (state, _) = drive(s);
     assert!(
         applies(&state).contains(&Curve::Quiet),

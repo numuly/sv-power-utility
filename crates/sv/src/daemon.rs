@@ -212,13 +212,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 .params
                 .skin_gate_c
                 .unwrap_or(sv_core::SKIN_HARD_LINE_C);
-            let target = sv_core::ambient_bias(
-                sv_core::skin_target_c(self.intent),
+            // The window extends DOWNWARD from the hard line only, so its width is always the
+            // swing-derived band -- a 1-bit actuator cannot hold a tight per-tier band.
+            let quiet_bias = sv_core::ambient_quiet_bias(
                 self.ambient_c(),
                 self.gov.params.ambient_ref_c,
                 self.gov.params.ambient_gain_pct,
             );
-            let window = sv_core::SkinWindow::for_tier(target, self.gov.params.skin_band_c, hard);
+            let window = sv_core::SkinWindow::fixed(self.gov.params.skin_band_c, hard, quiet_bias);
             let skin = self.hw.skin_max_c();
             let inputs = sv_core::SkinInputs {
                 skin_c: skin,
