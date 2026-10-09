@@ -1,5 +1,5 @@
 [package]
-name = "sv1-tray"
+name = "sv-tray"
 version.workspace = true
 edition.workspace = true
 description = "SV1 Power Utility — tray icon (thin client over the executor's socket)"

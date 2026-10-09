@@ -1,12 +1,12 @@
-//! sv1-tray — the SV1 Power Utility tray icon.
+//! sv-tray — the SV1 Power Utility tray icon.
 //!
 //! Thin client: it speaks to the executor's socket and nothing else. It never touches
 //! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
 //! mailbox would be a second one (UI-DESIGN §0, hard constraint 1).
 //!
 //! Degraded path (UI-DESIGN §6.4): a desktop with no StatusNotifierItem host cannot show a
-//! tray at all, so `--window` starts the panel directly and exits. The utility stays usable
-//! either way -- the tray is an entry point, not the only one.
+//! tray at all. The tray menu is the whole UI (TASKS T7): there is no separate panel window,
+//! so no second binary and no GUI toolkit dependency.
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
@@ -17,9 +17,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const CONF: &str = "/etc/nagi.conf";
-const PANEL: &str = "/usr/local/bin/sv1-panel";
+const CONF: &str = "/etc/sv.conf";
+/// The user-tier intent file the governor reads (TASKS T3). The tray is a *policy client*:
+/// it expresses an intent here and the governor -- the single decision maker -- turns it into
+/// curves and limits. The tray never writes the executor's hardware directly.
+const INTENT: &str = "/run/sv-sentinel/intent";
 const REFRESH: Duration = Duration::from_secs(3);
+/// The three tiers, in menu order: (wire name, label).
+const TIERS: [(&str, &str); 3] = [
+    ("power-saver", "Quiet (power-saver)"),
+    ("balanced", "Balanced"),
+    ("performance", "Performance"),
+];
 
 /// What the tray displays. One struct, so the tooltip and the menu cannot disagree.
 #[derive(Clone, Debug, Default)]
@@ -27,6 +36,8 @@ struct View {
     claim: String,
     mode: String,
     spp: String,
+    /// The user tier in force, read from the intent file (TASKS T3).
+    intent: String,
     t_max: Option<f64>,
     limits: Option<(u8, u8)>,
     reachable: bool,
@@ -56,7 +67,7 @@ fn socket_of() -> PathBuf {
             .map(|value| value.trim().to_owned())
             .next_back()
     });
-    PathBuf::from(found.unwrap_or_else(|| "/run/nagi-hw/nagi.sock".to_owned()))
+    PathBuf::from(found.unwrap_or_else(|| "/run/sv/control.sock".to_owned()))
 }
 
 fn ask(socket: &Path, payload: &str) -> Result<serde_json::Value, String> {
@@ -79,8 +90,29 @@ fn ask(socket: &Path, payload: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
 
+fn read_intent() -> String {
+    std::fs::read_to_string(INTENT)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Express the user's tier: write the intent file the governor reads (TASKS T3).
+fn set_intent(tier: &str) {
+    if let Err(err) = std::fs::write(INTENT, format!("{tier}\n")) {
+        eprintln!("sv-tray: cannot write {INTENT}: {err}");
+    }
+}
+
+/// The menu label for a tier, marking the one currently in force.
+fn tier_label(active: &str, current: &str, label: &str) -> String {
+    format!("{} {label}", if active == current { "[x]" } else { "[ ]" })
+}
+
 fn read_view(socket: &Path) -> View {
-    let mut view = View::default();
+    let mut view = View {
+        intent: read_intent(),
+        ..View::default()
+    };
     match ask(socket, r#"{"command":"status"}"#) {
         Ok(status) => {
             view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
@@ -123,7 +155,7 @@ impl Tray {
     /// The quick actions, all of them socket writes -- identical to the CLI's.
     fn send(&self, payload: &str) {
         if let Err(err) = ask(&self.socket, payload) {
-            eprintln!("sv1-tray: {err}");
+            eprintln!("sv-tray: {err}");
         }
         self.refresh();
     }
@@ -132,6 +164,12 @@ impl Tray {
         if let Ok(mut view) = self.view.lock() {
             *view = read_view(&self.socket);
         }
+    }
+
+    /// Express a tier (TASKS T3): a policy preset for the governor, not a hardware write.
+    fn set_tier(&mut self, tier: &str) {
+        set_intent(tier);
+        self.refresh();
     }
 }
 
@@ -150,7 +188,7 @@ impl ksni::Tray for Tray {
     const MENU_ON_ACTIVATE: bool = true;
 
     fn id(&self) -> String {
-        "sv1-tray".to_owned()
+        "sv-tray".to_owned()
     }
 
     fn title(&self) -> String {
@@ -167,9 +205,14 @@ impl ksni::Tray for Tray {
             format!("executor unreachable: {}", view.error)
         } else {
             format!(
-                "control: {}\nmode: {}   power: {}\nmax temp: {}\nPL cap: {}",
+                "control: {}\nmode: {}   power: {}\ntier: {}\nmax temp: {}\nPL cap: {}",
                 view.control(),
                 view.mode,
+                if view.intent.is_empty() {
+                    "balanced"
+                } else {
+                    &view.intent
+                },
                 view.spp,
                 view.t_max
                     .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} C")),
@@ -211,23 +254,39 @@ impl ksni::Tray for Tray {
                 false,
                 |_| {},
             ),
-            item("Curve: quiet", view.reachable, |tray| {
-                tray.send(r#"{"command":"set-fan-profile","name":"quiet"}"#)
-            }),
-            item("Curve: cool", view.reachable, |tray| {
-                tray.send(r#"{"command":"set-fan-profile","name":"cool"}"#)
-            }),
-            item("Fan: release to governor", view.reachable, |tray| {
-                tray.send(r#"{"command":"release-fan-speed"}"#)
-            }),
-            item("Power limits: reset", view.reachable, |tray| {
-                tray.send(r#"{"command":"reset"}"#)
-            }),
             MenuItem::Separator,
-            item("Open panel…", true, |_| {
-                if let Err(err) = std::process::Command::new(PANEL).spawn() {
-                    eprintln!("sv1-tray: cannot start {PANEL}: {err}");
-                }
+            // The three tiers are POLICY PRESETS (TASKS T3): each writes the intent the
+            // governor reads, so the tray never becomes a second strategy source.
+            item(
+                format!(
+                    "Tier: {}",
+                    if view.intent.is_empty() {
+                        "balanced"
+                    } else {
+                        &view.intent
+                    }
+                ),
+                false,
+                |_| {},
+            ),
+            item(
+                tier_label(TIERS[0].0, &view.intent, TIERS[0].1),
+                true,
+                |tray| tray.set_tier("power-saver"),
+            ),
+            item(
+                tier_label(TIERS[1].0, &view.intent, TIERS[1].1),
+                true,
+                |tray| tray.set_tier("balanced"),
+            ),
+            item(
+                tier_label(TIERS[2].0, &view.intent, TIERS[2].1),
+                true,
+                |tray| tray.set_tier("performance"),
+            ),
+            MenuItem::Separator,
+            item("Release fan to governor", view.reachable, |tray| {
+                tray.send(r#"{"command":"release-fan-speed"}"#)
             }),
             item("Quit", true, |tray| {
                 tray.stop.store(true, Ordering::SeqCst);
@@ -238,29 +297,18 @@ impl ksni::Tray for Tray {
 }
 
 fn main() {
-    let mut window_only = false;
-    for arg in std::env::args().skip(1) {
+    if let Some(arg) = std::env::args().nth(1) {
         match arg.as_str() {
-            "--window" => window_only = true,
             "-h" | "--help" => {
                 println!(
-                    "sv1-tray [--window]\n\n  --window   no tray host? start the panel directly and exit"
+                    "sv-tray — SV1 Power Utility tray menu\n\n  Left click opens the menu: \
+                     tier presets (policy), release the fan, quit."
                 );
                 return;
             }
             other => {
-                eprintln!("sv1-tray: unknown argument {other:?}");
+                eprintln!("sv-tray: unknown argument {other:?}");
                 std::process::exit(2);
-            }
-        }
-    }
-
-    if window_only {
-        match std::process::Command::new(PANEL).spawn() {
-            Ok(_) => return,
-            Err(err) => {
-                eprintln!("sv1-tray: cannot start {PANEL}: {err}");
-                std::process::exit(1);
             }
         }
     }
@@ -276,12 +324,12 @@ fn main() {
     let handle = match tray.spawn() {
         Ok(handle) => handle,
         Err(err) => {
-            eprintln!("sv1-tray: no StatusNotifierItem host ({err}); try --window");
+            eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
             std::process::exit(1);
         }
     };
     println!(
-        "sv1-tray: registered on the session bus, following {}",
+        "sv-tray: registered on the session bus, following {}",
         socket.display()
     );
 
