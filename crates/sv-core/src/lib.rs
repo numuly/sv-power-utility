@@ -21,9 +21,10 @@ pub mod model;
 
 pub use core::num::NonZeroU16;
 pub use governor::{
-    battery_envelope, due_bootstrap, pl_step, plan_action, quiet_gate, reassert_period,
-    skin_desired, skin_target_c, step, tier_floor, Bootstrap, BootstrapDisposition, Governor,
-    Ledger, Params, PlControl, SkinInputs, SkinWindow, DEFAULT_SKIN_BAND_C, DIE_REFLEX_C,
+    ambient_bias, battery_envelope, due_bootstrap, pl_step, plan_action, quiet_gate,
+    reassert_period, skin_desired, skin_target_c, step, tier_floor, Bootstrap,
+    BootstrapDisposition, Governor, Ledger, Params, PlControl, SkinInputs, SkinWindow,
+    DEFAULT_AMBIENT_GAIN_PCT, DEFAULT_AMBIENT_REF_C, DEFAULT_SKIN_BAND_C, DIE_REFLEX_C,
     SKIN_DEADBAND_C, SKIN_HARD_LINE_C, SKIN_TARGETS_C,
 };
 pub use ini::Ini;

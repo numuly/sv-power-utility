@@ -59,6 +59,10 @@ pub struct Params {
     pub skin_band_c: i32,
     /// Die reflex in °C ([`DIE_REFLEX_C`]).
     pub die_reflex_c: i32,
+    /// Nominal ambient in °C ([`DEFAULT_AMBIENT_REF_C`]); the reference for [`ambient_bias`].
+    pub ambient_ref_c: i32,
+    /// Ambient bias strength in percent ([`DEFAULT_AMBIENT_GAIN_PCT`]); 0 = no bias.
+    pub ambient_gain_pct: i32,
 }
 
 /// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
@@ -87,6 +91,8 @@ impl Default for Params {
             skin_first: false,
             skin_band_c: DEFAULT_SKIN_BAND_C,
             die_reflex_c: DIE_REFLEX_C,
+            ambient_ref_c: DEFAULT_AMBIENT_REF_C,
+            ambient_gain_pct: DEFAULT_AMBIENT_GAIN_PCT,
         }
     }
 }
@@ -188,6 +194,12 @@ impl Params {
             errors.push(format!(
                 "die_reflex_c ({}) must be in 60..=110 C",
                 self.die_reflex_c
+            ));
+        }
+        if !(0..=200).contains(&self.ambient_gain_pct) {
+            errors.push(format!(
+                "ambient_gain_pct ({}) must be in 0..=200",
+                self.ambient_gain_pct
             ));
         }
         if errors.is_empty() {
@@ -524,6 +536,22 @@ pub const DIE_REFLEX_C: i32 = 92;
 /// (measured +6.1 °C at 5 W and up to ~13 °C at 20 W); with a narrower band the 1-bit actuator
 /// limit-cycles (measured: a ~450 s quiet<->cool cycle).
 pub const DEFAULT_SKIN_BAND_C: i32 = 12;
+/// Nominal ambient in °C: the reference for [`ambient_bias`].
+pub const DEFAULT_AMBIENT_REF_C: i32 = 35;
+/// Ambient bias strength in percent; `0` means the bias is off until tuned on the plant.
+pub const DEFAULT_AMBIENT_GAIN_PCT: i32 = 0;
+
+/// Bias a tier's skin target by the environment (SKIN-THERMAL §12.1; risk R6/R8): a hotter
+/// ambient aims the target cooler and a colder one allows warmer, so the same tier behaves
+/// comparably hot and cold. `gain_pct` is the fraction of the ambient deviation applied --
+/// `0` (the default) means no bias until it is tuned on the plant.
+#[must_use]
+pub fn ambient_bias(target_c: i32, ambient_c: Option<i32>, ref_c: i32, gain_pct: i32) -> i32 {
+    match ambient_c {
+        Some(a) => target_c - (a - ref_c) * gain_pct / 100,
+        None => target_c,
+    }
+}
 
 /// The skin-first hysteresis window for a tier (SKIN-THERMAL §12, revised 2026-10-09).
 ///
@@ -887,6 +915,18 @@ mod tier_tests {
             ..Params::default()
         };
         assert!(p.validate().is_err());
+    }
+
+    // R6/R8: the ambient bias couples the target to the environment; off by default.
+    #[test]
+    fn the_ambient_bias_tracks_the_environment() {
+        // gain 0 -> no bias, whatever the ambient.
+        assert_eq!(ambient_bias(41, Some(45), 35, 0), 41);
+        // A hotter ambient aims cooler; a colder one allows warmer (gain 100 = 1:1).
+        assert_eq!(ambient_bias(41, Some(45), 35, 100), 31);
+        assert_eq!(ambient_bias(41, Some(25), 35, 100), 51);
+        // Missing ambient -> unchanged.
+        assert_eq!(ambient_bias(41, None, 35, 100), 41);
     }
 }
 
