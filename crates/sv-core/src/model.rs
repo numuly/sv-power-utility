@@ -12,7 +12,7 @@ use std::fmt;
 
 /// A validated custom power-limit pair, in whole watts (ROADMAP Stage A4).
 ///
-/// The envelope is the one measured on this machine (`sv1-spec §3`): the
+/// The envelope is the one measured on this machine (`sv-spec §3`): the
 /// platform accepts 1..20 W but floors near 3.7 W, `0xFF` means "unlimited", and
 /// `0x00` was never tested. An out-of-envelope request is a caller bug, so
 /// construction **fails** instead of clamping: silently doing something other
@@ -191,6 +191,24 @@ impl Spp {
             Spp::Performance => "performance",
             Spp::Balanced => "balanced",
             Spp::PowerSaver => "power-saver",
+        }
+    }
+
+    /// Parse a tier name from the wire (the same kebab-case [`Self::name`] emits).
+    ///
+    /// The user's three tiers are the SPP vocabulary, so a tier chosen in the panel and a
+    /// profile reported by PPD speak one language (TASKS T3).
+    ///
+    /// # Errors
+    /// Returns the offending string when it is not one of the three known tiers.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "performance" => Ok(Self::Performance),
+            "balanced" => Ok(Self::Balanced),
+            "power-saver" => Ok(Self::PowerSaver),
+            other => Err(format!(
+                "unknown intent {other:?} (expected power-saver, balanced or performance)"
+            )),
         }
     }
 }
@@ -382,7 +400,7 @@ pub enum Event {
 /// The compile-fail doctest below is the machine-checked proof:
 ///
 /// ```compile_fail
-/// use nagi_core::Fact;
+/// use sv_core::Fact;
 /// // The only variant needs an `Infallible` value, which cannot exist.
 /// let _: Fact<u8> = Fact::Unconstructible(core::convert::Infallible, core::marker::PhantomData);
 /// ```

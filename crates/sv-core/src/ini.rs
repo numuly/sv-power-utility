@@ -1,5 +1,5 @@
 //! A minimal INI document — the dialect the governor, the upstream daemon and
-//! `nagi-hw` all read.
+//! `sv-hw` all read.
 //!
 //! Deliberately **pure**: parsing only. Reading a file is the consumer's business,
 //! because this crate's contract is "no filesystem, socket, clock or D-Bus access"

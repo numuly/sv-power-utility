@@ -1,6 +1,6 @@
 [package]
-name = "nagi-core"
-description = "nagi v2 — pure domain model and governor state machine (no I/O)"
+name = "sv-core"
+description = "sv v2 — pure domain model and governor state machine (no I/O)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

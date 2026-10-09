@@ -1,4 +1,4 @@
-//! nagi-core — the pure, I/O-free heart of nagi v2.
+//! sv-core — the pure, I/O-free heart of sv v2.
 //!
 //! Everything in this crate is a plain value type or a pure function so the
 //! whole governor can be replayed offline (DESIGN.md §4.2, §7). There is no
@@ -21,8 +21,9 @@ pub mod model;
 
 pub use core::num::NonZeroU16;
 pub use governor::{
-    due_bootstrap, pl_step, plan_action, reassert_period, step, Bootstrap, BootstrapDisposition,
-    Governor, Ledger, Params, PlControl,
+    battery_envelope, due_bootstrap, pl_step, plan_action, quiet_gate, reassert_period,
+    skin_target_c, step, tier_floor, Bootstrap, BootstrapDisposition, Governor, Ledger, Params,
+    PlControl, SKIN_DEADBAND_C, SKIN_TARGETS_C,
 };
 pub use ini::Ini;
 pub use model::{

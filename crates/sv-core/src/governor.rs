@@ -1,14 +1,14 @@
 //! The governor: a pure state machine plus a write ledger (DESIGN.md §4.2).
 //!
 //! `step` and `plan_action` are the exact ported semantics of the original
-//! Python `nagi.py`, but typed. Keeping them as free functions with no hidden
+//! Python `sv.py`, but typed. Keeping them as free functions with no hidden
 //! state makes them replayable and directly testable against the Python oracle
 //! (DESIGN.md §6 Phase 1).
 
-use crate::model::{BootTime, Curve, Observed, PowerLimits, Transition, Verdict};
+use crate::model::{BootTime, Curve, Observed, PowerLimits, Spp, Transition, Verdict};
 use std::collections::BTreeSet;
 
-/// Governor tuning parameters (defaults match the deployed `nagi.py`).
+/// Governor tuning parameters (defaults match the deployed `sv.py`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     /// °C — at or above this, go to `Cool` immediately.
@@ -44,6 +44,16 @@ pub struct Params {
     /// 3-10 tau: slow enough never to fight the plant, fast enough to track a load.
     /// Only used when `pl_target_c` is set.
     pub pl_step_interval: u64,
+    /// Skin safety gate in °C (TASKS T8 / SKIN-THERMAL §12.1-2): at or above this skin
+    /// temperature the governor must never rest on `quiet`, whatever the package-temperature
+    /// policy wants. `quiet` was measured 12.9 °C hotter than `cool` at 20 W (§6.4), which
+    /// put the skin at 48.23 °C -- past the 46 °C hard line. `None` (the default) leaves the
+    /// gate off, so the ported behaviour is unchanged until an operator opts in.
+    pub skin_gate_c: Option<i32>,
+    /// Skin-first policy (TASKS T8): when true the hysteresis runs on `max(skin1,skin2)`
+    /// against the tier's target +- dead-band instead of the package temperature. `false`
+    /// (the default) keeps the ported v1 behaviour exactly.
+    pub skin_first: bool,
 }
 
 /// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
@@ -68,6 +78,8 @@ impl Default for Params {
             bootstrap_at: vec![45, 180],
             pl_reassert: 60,
             pl_step_interval: 20,
+            skin_gate_c: None,
+            skin_first: false,
         }
     }
 }
@@ -154,6 +166,13 @@ impl Params {
                  otherwise fire before an earlier one)",
                 self.bootstrap_at
             ));
+        }
+        if let Some(gate) = self.skin_gate_c {
+            if !(1..=60).contains(&gate) {
+                errors.push(format!(
+                    "skin_gate_c ({gate}) must be in 1..=60 C (unset it to disable the gate)"
+                ));
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -450,6 +469,68 @@ impl PlControl {
     }
 }
 
+/// Per-tier skin targets in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
+/// performance.
+pub const SKIN_TARGETS_C: [i32; 3] = [38, 41, 44];
+/// The skin dead-band in °C around the target (SKIN-THERMAL §12.1-8).
+pub const SKIN_DEADBAND_C: i32 = 2;
+
+/// The skin target for a user tier (TASKS T8 / SKIN-THERMAL §12.1-3).
+#[must_use]
+pub fn skin_target_c(tier: Spp) -> i32 {
+    match tier {
+        Spp::PowerSaver => SKIN_TARGETS_C[0],
+        Spp::Balanced => SKIN_TARGETS_C[1],
+        Spp::Performance => SKIN_TARGETS_C[2],
+    }
+}
+
+/// §12.1-7: on battery the envelope is capped -- the tier's 10/15/20 W becomes at most 10 W.
+///
+/// Firmware still owns the battery's own state awareness (S0i3 etc.); this only stops *our*
+/// cap from asking for more than the battery should sensibly give. Pure, so the clamp is
+/// testable offline (the sysfs read stays in the daemon).
+#[must_use]
+pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
+    if on_battery {
+        PowerLimits::clamped(limits.pl1().min(10))
+    } else {
+        limits
+    }
+}
+
+/// The skin safety gate (TASKS T8 / SKIN-THERMAL §12.1-2): above `gate_c` the governor must
+/// never rest on the eco (`quiet`) curve, whatever the package-temperature policy wants.
+///
+/// `quiet` was measured 12.9 °C hotter than `cool` at 20 W (SKIN-THERMAL §6.4), which put the
+/// skin at 48.23 °C -- over the 46 °C hard line. The gate is the safety net, and it is
+/// fail-safe: a missing skin reading (`None`) leaves the decision unchanged rather than
+/// forcing a curve on no evidence.
+#[must_use]
+pub fn quiet_gate(desired: Curve, skin_max_c: Option<i32>, gate_c: Option<i32>) -> Curve {
+    match (skin_max_c, gate_c) {
+        (Some(skin), Some(gate)) if skin >= gate => Curve::Cool,
+        _ => desired,
+    }
+}
+
+/// The user's tier is a **floor** on how aggressive the curve may be (TASKS T3).
+///
+/// The governor stays the single decision maker: the tier never writes hardware, it only
+/// constrains the decision. A user who asked for **performance** must never be left on the
+/// eco (`quiet`) curve, so `Performance` raises the floor to `Cool`; the other tiers leave
+/// the temperature logic untouched (they nudge the target band, which the skin-first policy
+/// owns, not this floor).
+///
+/// Kept pure and free-standing so the whole tier contract is testable offline.
+#[must_use]
+pub fn tier_floor(desired: Curve, tier: Spp) -> Curve {
+    match tier {
+        Spp::Performance => Curve::Cool,
+        Spp::Balanced | Spp::PowerSaver => desired,
+    }
+}
+
 /// One step of the closed loop: what should the custom power limit become?
 ///
 /// Pure, so the loop is replayable and testable offline like the rest of the policy
@@ -581,6 +662,64 @@ mod validate_tests {
 
         let mut ledger = Ledger::new(BootTime(0), Curve::Cool);
         let _ = step(&mut ledger, Some(60), BootTime(1), &p); // must not panic
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    // T3: the user tier is a *floor* on the governor's own decision, never a hardware write.
+    #[test]
+    fn performance_lifts_the_floor_to_cool_and_the_others_leave_the_decision_alone() {
+        // The governor's own pick is respected for the two non-performance tiers...
+        for tier in [Spp::Balanced, Spp::PowerSaver] {
+            assert_eq!(tier_floor(Curve::Quiet, tier), Curve::Quiet, "{tier}");
+            assert_eq!(tier_floor(Curve::Cool, tier), Curve::Cool, "{tier}");
+        }
+        // ...but a user who asked for performance must never be left on the eco curve.
+        assert_eq!(tier_floor(Curve::Quiet, Spp::Performance), Curve::Cool);
+        assert_eq!(tier_floor(Curve::Cool, Spp::Performance), Curve::Cool);
+    }
+
+    #[test]
+    fn the_intent_vocabulary_is_round_trippable_and_rejects_strangers() {
+        for tier in [Spp::Performance, Spp::Balanced, Spp::PowerSaver] {
+            assert_eq!(Spp::parse(tier.name()), Ok(tier));
+        }
+        assert_eq!(Spp::parse("  balanced  "), Ok(Spp::Balanced));
+        assert!(Spp::parse("turbo").is_err());
+        assert!(Spp::parse("").is_err());
+    }
+
+    // T8: the skin safety gate forces `cool` only when the skin is actually hot AND an
+    // operator set a gate; a missing reading never forces a curve.
+    #[test]
+    fn the_skin_gate_forces_cool_only_when_hot_and_configured() {
+        assert_eq!(quiet_gate(Curve::Quiet, Some(50), None), Curve::Quiet);
+        assert_eq!(quiet_gate(Curve::Quiet, None, Some(44)), Curve::Quiet);
+        assert_eq!(quiet_gate(Curve::Quiet, Some(43), Some(44)), Curve::Quiet);
+        assert_eq!(quiet_gate(Curve::Quiet, Some(44), Some(44)), Curve::Cool);
+        assert_eq!(quiet_gate(Curve::Quiet, Some(48), Some(44)), Curve::Cool);
+        assert_eq!(quiet_gate(Curve::Cool, Some(48), Some(44)), Curve::Cool);
+    }
+
+    // T8: the skin target is the tier's, per SKIN-THERMAL §12.1-3.
+    #[test]
+    fn skin_targets_follow_the_tier() {
+        assert_eq!(skin_target_c(Spp::PowerSaver), 38);
+        assert_eq!(skin_target_c(Spp::Balanced), 41);
+        assert_eq!(skin_target_c(Spp::Performance), 44);
+    }
+
+    // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.
+    #[test]
+    fn the_battery_envelope_caps_at_ten_watts() {
+        let perf = PowerLimits::clamped(20);
+        assert_eq!(battery_envelope(perf, true).pl1(), 10);
+        assert_eq!(battery_envelope(perf, false), perf);
+        let eco = PowerLimits::clamped(8);
+        assert_eq!(battery_envelope(eco, true), eco);
     }
 }
 
