@@ -535,44 +535,45 @@ pub const DIE_REFLEX_C: i32 = 92;
 /// The default skin hysteresis band in °C. MUST exceed the fan's quiet<->cool skin swing
 /// (measured +6.1 °C at 5 W and up to ~13 °C at 20 W); with a narrower band the 1-bit actuator
 /// limit-cycles (measured: a ~450 s quiet<->cool cycle).
-pub const DEFAULT_SKIN_BAND_C: i32 = 12;
+pub const DEFAULT_SKIN_BAND_C: i32 = 14;
 /// Nominal ambient in °C: the reference for [`ambient_bias`].
 pub const DEFAULT_AMBIENT_REF_C: i32 = 35;
 /// Ambient bias strength in percent; `0` means the bias is off until tuned on the plant.
 pub const DEFAULT_AMBIENT_GAIN_PCT: i32 = 0;
 
-/// Bias a tier's skin target by the environment (SKIN-THERMAL §12.1; risk R6/R8): a hotter
-/// ambient aims the target cooler and a colder one allows warmer, so the same tier behaves
-/// comparably hot and cold. `gain_pct` is the fraction of the ambient deviation applied --
-/// `0` (the default) means no bias until it is tuned on the plant.
+/// How far to RAISE the quiet edge for the environment (SKIN-THERMAL §12.1; risk R6/R8): in a
+/// hotter ambient the governor should stay off `quiet` (use `cool`) more, and vice versa. The
+/// offset is a fraction of the ambient deviation from nominal; `gain_pct` `0` (the default)
+/// means no bias until it is tuned on the plant.
 #[must_use]
-pub fn ambient_bias(target_c: i32, ambient_c: Option<i32>, ref_c: i32, gain_pct: i32) -> i32 {
+pub fn ambient_quiet_bias(ambient_c: Option<i32>, ref_c: i32, gain_pct: i32) -> i32 {
     match ambient_c {
-        Some(a) => target_c - (a - ref_c) * gain_pct / 100,
-        None => target_c,
+        Some(a) => (a - ref_c) * gain_pct / 100,
+        None => 0,
     }
 }
 
-/// The skin-first hysteresis window for a tier (SKIN-THERMAL §12, revised 2026-10-09).
+/// The skin-first hysteresis window (SKIN-THERMAL §12, revised 2026-10-09).
 ///
 /// The fan is a 1-bit actuator with a large skin gain, so the band MUST be wider than that
-/// swing or the loop limit-cycles. The tier picks the WINDOW, not a tight target.
+/// swing or the loop limit-cycles. The window is anchored at the hard line and extends only
+/// DOWNWARD, so its WIDTH is always `band_c` -- a per-tier target cannot hold a tight band with
+/// this actuator, so the tiers differ through PL/EPP, not the curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SkinWindow {
     /// At or below this skin temperature `quiet` is allowed (after the dwell).
     pub low: i32,
-    /// At or above this skin temperature the curve must be `cool` (never above the hard line).
+    /// At or above this skin temperature the curve must be `cool` (the hard cap).
     pub high: i32,
 }
 
 impl SkinWindow {
-    /// Build a tier's window from its target, the swing-derived band, and the hard cap.
+    /// Build the window from the swing-derived band, the hard cap, and the quiet-edge bias.
     #[must_use]
-    pub fn for_tier(target_c: i32, band_c: i32, hard_c: i32) -> Self {
-        let half = band_c.max(0) / 2;
+    pub fn fixed(band_c: i32, hard_c: i32, quiet_bias_c: i32) -> Self {
         Self {
-            low: target_c - half,
-            high: (target_c + half).min(hard_c),
+            low: hard_c - band_c.max(0) + quiet_bias_c,
+            high: hard_c,
         }
     }
 }
@@ -867,8 +868,8 @@ mod tier_tests {
             skin_desired(w, inputs, 180, 92)
         }
 
-        let w = SkinWindow::for_tier(41, 12, 46); // low 35, high 46
-        assert_eq!(w, SkinWindow { low: 35, high: 46 });
+        let w = SkinWindow::fixed(14, 46, 0); // low 32, high 46
+        assert_eq!(w, SkinWindow { low: 32, high: 46 });
         let now = BootTime(1000);
         // A hot skin -> cool, immediately.
         assert_eq!(
@@ -900,11 +901,18 @@ mod tier_tests {
 
     // The window must never exceed the hard line, whatever the tier target.
     #[test]
-    fn the_window_caps_at_the_hard_line() {
-        assert_eq!(SkinWindow::for_tier(44, 12, 46).high, 46);
+    fn the_window_extends_downward_from_the_hard_line() {
         assert_eq!(
-            SkinWindow::for_tier(38, 12, 46),
-            SkinWindow { low: 32, high: 44 }
+            SkinWindow::fixed(14, 45, 0),
+            SkinWindow { low: 31, high: 45 }
+        );
+        assert_eq!(
+            SkinWindow::fixed(14, 45, 3),
+            SkinWindow { low: 34, high: 45 }
+        );
+        assert_eq!(
+            SkinWindow::fixed(0, 45, 0),
+            SkinWindow { low: 45, high: 45 }
         );
     }
 
@@ -919,14 +927,11 @@ mod tier_tests {
 
     // R6/R8: the ambient bias couples the target to the environment; off by default.
     #[test]
-    fn the_ambient_bias_tracks_the_environment() {
-        // gain 0 -> no bias, whatever the ambient.
-        assert_eq!(ambient_bias(41, Some(45), 35, 0), 41);
-        // A hotter ambient aims cooler; a colder one allows warmer (gain 100 = 1:1).
-        assert_eq!(ambient_bias(41, Some(45), 35, 100), 31);
-        assert_eq!(ambient_bias(41, Some(25), 35, 100), 51);
-        // Missing ambient -> unchanged.
-        assert_eq!(ambient_bias(41, None, 35, 100), 41);
+    fn the_ambient_quiet_bias_tracks_the_environment() {
+        assert_eq!(ambient_quiet_bias(Some(45), 35, 0), 0); // gain 0 -> no bias
+        assert_eq!(ambient_quiet_bias(Some(45), 35, 100), 10); // hot -> raise the quiet edge
+        assert_eq!(ambient_quiet_bias(Some(25), 35, 100), -10); // cold -> lower it
+        assert_eq!(ambient_quiet_bias(None, 35, 100), 0); // no reading -> no bias
     }
 }
 
