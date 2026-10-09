@@ -66,10 +66,11 @@ socket = /run/sv/control.sock
 # ambient_gain_pct = 50
 # ambient_ref_c = 35
 
-# Per-tier power envelope (SKIN-THERMAL §12.1-4): when true the cap IS the tier's envelope
-# (eco 10 / balanced 15 / perf 20 W), so the three tiers differ in watts and the VR/die
-# constraint gets an actuator (the fan barely moves VR). Mutually exclusive with pl_watts /
-# pl_target_c. OFF by default: enabling it writes 0xCA/0xCB.
+# Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 15 /
+# perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it
+# down, VR >= 52 or die >= 92 drop it to the 3 W floor, and it returns to the ceiling when
+# VR <= 49 and die <= 85. This is the VR constraint's only actuator (the fan barely moves VR).
+# Mutually exclusive with pl_watts / pl_target_c. OFF by default: enabling it writes 0xCA/0xCB.
 # pl_per_tier = true
 
 # Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
