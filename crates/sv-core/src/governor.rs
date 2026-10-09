@@ -513,15 +513,21 @@ pub fn skin_target_c(tier: Spp) -> i32 {
     }
 }
 
-/// VR pressure / hard lines in °C (SKIN-THERMAL §12.1-4, §6.3). The fan barely moves VR, so
-/// PL is the VR constraint's only actuator.
+/// VR pressure / hard / room lines in °C (SKIN-THERMAL §12.1-4, §6.3). The fan barely moves
+/// VR, so PL is the VR constraint's only actuator. The 3 °C gap between [`VR_ROOM_C`] and
+/// [`VR_PRESSURE_C`] is the DEAD-BAND -- without it a VR hovering at the line jitters the cap
+/// +-1 W every step (a ceiling/floor oscillator, not a regulator).
 pub const VR_PRESSURE_C: i32 = 50;
 /// See [`VR_PRESSURE_C`].
+pub const VR_ROOM_C: i32 = 47;
+/// See [`VR_PRESSURE_C`].
 pub const VR_HARD_C: i32 = 52;
-/// Die pressure / hard lines in °C for the envelope loop.
+/// Die pressure / hard / room lines in °C for the envelope loop.
 pub const DIE_PRESSURE_C: i32 = 88;
 /// See [`DIE_PRESSURE_C`].
 pub const DIE_HARD_C: i32 = 92;
+/// See [`DIE_PRESSURE_C`].
+pub const DIE_ROOM_C: i32 = 85;
 
 /// One step of the VR/die-targeted PL envelope loop (SKIN-THERMAL §12.1-4).
 ///
@@ -537,19 +543,23 @@ pub fn pl_envelope_step(
     floor_w: u8,
 ) -> u8 {
     let floor = floor_w.min(ceiling_w);
+    let clamp = |w: u8| w.max(floor).min(ceiling_w);
     if vr_c.is_some_and(|v| v >= VR_HARD_C) || die_c.is_some_and(|d| d >= DIE_HARD_C) {
-        return floor;
+        // Graded, not a cliff: dropping straight to the floor starves the package (measured
+        // 3.9 W for ~2 min) and then the room rule jumps straight back -- a 3 W <-> ceiling
+        // bang-bang. Step down hard, but keep a working cap.
+        return clamp(current_w.saturating_sub(3));
     }
     if vr_c.is_some_and(|v| v >= VR_PRESSURE_C) || die_c.is_some_and(|d| d >= DIE_PRESSURE_C) {
-        return current_w.saturating_sub(1).max(floor);
+        return clamp(current_w.saturating_sub(1));
     }
-    // Room to breathe only on EVIDENCE of a cool VR and die; an unknown reading holds.
-    let room =
-        vr_c.is_some_and(|v| v < VR_PRESSURE_C) && die_c.is_some_and(|d| d <= DIE_PRESSURE_C - 3);
+    // Room: step UP by one, do NOT jump to the ceiling -- a full-width jump overshoots the VR
+    // line and the hard reflex then slams it back down (the oscillator this loop had).
+    let room = vr_c.is_some_and(|v| v <= VR_ROOM_C) && die_c.is_some_and(|d| d <= DIE_ROOM_C);
     if room {
-        return ceiling_w.max(floor);
+        return clamp(current_w.saturating_add(1));
     }
-    current_w.max(floor)
+    clamp(current_w)
 }
 
 /// §12.1-7: on battery the envelope is capped -- the tier's 10/15/20 W becomes at most 10 W.
@@ -887,12 +897,13 @@ mod tier_tests {
     // §12.1-4: the VR/die envelope loop -- ceiling with a VR/die pull-down and a hard floor.
     #[test]
     fn the_pl_envelope_loop_watches_vr_and_die() {
-        assert_eq!(pl_envelope_step(20, 10, Some(45), Some(70), 3), 20); // room -> ceiling
+        assert_eq!(pl_envelope_step(20, 10, Some(45), Some(70), 3), 11); // room -> +1W
+        assert_eq!(pl_envelope_step(20, 18, Some(48), Some(70), 3), 18); // dead-band -> hold
         assert_eq!(pl_envelope_step(20, 20, Some(50), Some(70), 3), 19); // VR pressure -> -1W
-        assert_eq!(pl_envelope_step(20, 20, Some(52), Some(70), 3), 3); // VR hard -> floor
-        assert_eq!(pl_envelope_step(20, 20, Some(45), Some(92), 3), 3); // die hard -> floor
+        assert_eq!(pl_envelope_step(20, 20, Some(52), Some(70), 3), 17); // VR hard -> -3W
+        assert_eq!(pl_envelope_step(20, 20, Some(45), Some(92), 3), 17); // die hard -> -3W
         assert_eq!(pl_envelope_step(20, 12, None, None, 3), 12); // unknown -> hold, never raise
-        assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // floor <= ceiling
+        assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // clamped into [floor, ceiling]
     }
 
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.
