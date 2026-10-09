@@ -79,7 +79,9 @@ socket = /run/sv/control.sock
 # the EC's policy and the EC HOLDS _FSL if the writer dies (measured), so the sentinel and
 # ExecStopPost must release it -- they do, via `fan-profile cool`.
 # fan_continuous = true
-# fan_target_c = 41
+# fan_target_c = 41       # a SINGLE global value: the tiers' skin targets (38/41/44) do NOT drive it
+# fan_die_target_c = 88   # the fast term (die is the load-following constraint)
+# fan_die_scale = 5
 # fan_kp_pct_c = 4       # duty-% per degree C of skin error
 # fan_rate_pct = 5       # max slew, duty-% per tick
 # fan_duty_min = 0       # 0 = release to the curve at/below target
