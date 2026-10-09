@@ -23,12 +23,97 @@ const CONF: &str = "/etc/sv.conf";
 /// curves and limits. The tray never writes the executor's hardware directly.
 const INTENT: &str = "/run/sv-sentinel/intent";
 const REFRESH: Duration = Duration::from_secs(3);
-/// The three tiers, in menu order: (wire name, label).
-const TIERS: [(&str, &str); 3] = [
-    ("power-saver", "Quiet (power-saver)"),
-    ("balanced", "Balanced"),
-    ("performance", "Performance"),
-];
+/// The three tiers' wire names, in menu order.
+const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
+
+/// UI strings, chosen from the environment so the tray follows the system language (the
+/// retired panel did the same; HISTORY gui commits). English is the fallback.
+#[derive(Clone, Copy)]
+struct Text {
+    unreachable: &'static str,
+    unreachable_prefix: &'static str,
+    governor: &'static str,
+    manual: &'static str,
+    control: &'static str,
+    mode: &'static str,
+    power: &'static str,
+    tier: &'static str,
+    max_temp: &'static str,
+    pl_cap: &'static str,
+    firmware_default: &'static str,
+    tier_labels: [&'static str; 3],
+    release: &'static str,
+    quit: &'static str,
+}
+
+const EN: Text = Text {
+    unreachable: "unreachable",
+    unreachable_prefix: "executor unreachable",
+    governor: "governor",
+    manual: "manual",
+    control: "control",
+    mode: "mode",
+    power: "power",
+    tier: "tier",
+    max_temp: "max temp",
+    pl_cap: "PL cap",
+    firmware_default: "firmware default",
+    tier_labels: ["Quiet (power-saver)", "Balanced", "Performance"],
+    release: "Release fan to governor",
+    quit: "Quit",
+};
+
+const ZH: Text = Text {
+    unreachable: "不可达",
+    unreachable_prefix: "执行器不可达",
+    governor: "治理器",
+    manual: "手动",
+    control: "控制",
+    mode: "模式",
+    power: "电源",
+    tier: "档位",
+    max_temp: "最高温",
+    pl_cap: "功耗上限",
+    firmware_default: "固件默认",
+    tier_labels: ["安静（节能）", "平衡", "性能"],
+    release: "把风扇交回治理器",
+    quit: "退出",
+};
+
+fn text_for(lang: &str) -> Text {
+    if lang.to_ascii_lowercase().starts_with("zh") {
+        ZH
+    } else {
+        EN
+    }
+}
+
+fn text() -> Text {
+    let lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    text_for(&lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_follows_the_system_language() {
+        assert_eq!(text_for("zh_CN.UTF-8").quit, ZH.quit);
+        assert_eq!(text_for("zh_TW").quit, ZH.quit);
+        assert_eq!(text_for("en_US.UTF-8").quit, EN.quit);
+        assert_eq!(
+            text_for("").quit,
+            EN.quit,
+            "unknown language falls back to English"
+        );
+        assert_ne!(ZH.quit, EN.quit);
+        assert_eq!(ZH.tier_labels.len(), 3);
+    }
+}
 
 /// What the tray displays. One struct, so the tooltip and the menu cannot disagree.
 #[derive(Clone, Debug, Default)]
@@ -45,14 +130,14 @@ struct View {
 }
 
 impl View {
-    fn control(&self) -> String {
+    fn control(&self, t: &Text) -> String {
         if !self.reachable {
-            return "unreachable".to_owned();
+            return t.unreachable.to_owned();
         }
         if self.claim.starts_with("auto:") {
-            format!("governor ({})", self.claim)
+            format!("{} ({})", t.governor, self.claim)
         } else if self.claim.starts_with("override") {
-            format!("manual ({})", self.claim)
+            format!("{} ({})", t.manual, self.claim)
         } else {
             self.claim.clone()
         }
@@ -201,23 +286,30 @@ impl ksni::Tray for Tray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let view = self.view.lock().map(|v| v.clone()).unwrap_or_default();
+        let t = text();
         let description = if !view.reachable {
-            format!("executor unreachable: {}", view.error)
+            format!("{}: {}", t.unreachable_prefix, view.error)
         } else {
             format!(
-                "control: {}\nmode: {}   power: {}\ntier: {}\nmax temp: {}\nPL cap: {}",
-                view.control(),
+                "{}: {}\n{}: {}   {}: {}\n{}: {}\n{}: {}\n{}: {}",
+                t.control,
+                view.control(&t),
+                t.mode,
                 view.mode,
+                t.power,
+                view.spp,
+                t.tier,
                 if view.intent.is_empty() {
                     "balanced"
                 } else {
                     &view.intent
                 },
-                view.spp,
+                t.max_temp,
                 view.t_max
-                    .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} C")),
+                    .map_or_else(|| "-".to_owned(), |x| format!("{x:.1} C")),
+                t.pl_cap,
                 view.limits.map_or_else(
-                    || "firmware default".to_owned(),
+                    || t.firmware_default.to_owned(),
                     |(a, b)| format!("{a}/{b} W")
                 )
             )
@@ -231,13 +323,19 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let view = self.view.lock().map(|v| v.clone()).unwrap_or_default();
+        let t = text();
         vec![
-            item(format!("control: {}", view.control()), false, |_| {}),
+            item(
+                format!("{}: {}", t.control, view.control(&t)),
+                false,
+                |_| {},
+            ),
             item(
                 format!(
-                    "max temp: {}",
+                    "{}: {}",
+                    t.max_temp,
                     view.t_max
-                        .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} C"))
+                        .map_or_else(|| "-".to_owned(), |x| format!("{x:.1} C"))
                 ),
                 false,
                 |_| {},
@@ -245,9 +343,10 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             item(
                 format!(
-                    "PL cap: {}",
+                    "{}: {}",
+                    t.pl_cap,
                     view.limits.map_or_else(
-                        || "firmware default".to_owned(),
+                        || t.firmware_default.to_owned(),
                         |(a, b)| format!("{a}/{b} W")
                     )
                 ),
@@ -259,7 +358,8 @@ impl ksni::Tray for Tray {
             // governor reads, so the tray never becomes a second strategy source.
             item(
                 format!(
-                    "Tier: {}",
+                    "{}: {}",
+                    t.tier,
                     if view.intent.is_empty() {
                         "balanced"
                     } else {
@@ -270,25 +370,25 @@ impl ksni::Tray for Tray {
                 |_| {},
             ),
             item(
-                tier_label(TIERS[0].0, &view.intent, TIERS[0].1),
+                tier_label(TIERS[0], &view.intent, t.tier_labels[0]),
                 true,
                 |tray| tray.set_tier("power-saver"),
             ),
             item(
-                tier_label(TIERS[1].0, &view.intent, TIERS[1].1),
+                tier_label(TIERS[1], &view.intent, t.tier_labels[1]),
                 true,
                 |tray| tray.set_tier("balanced"),
             ),
             item(
-                tier_label(TIERS[2].0, &view.intent, TIERS[2].1),
+                tier_label(TIERS[2], &view.intent, t.tier_labels[2]),
                 true,
                 |tray| tray.set_tier("performance"),
             ),
             MenuItem::Separator,
-            item("Release fan to governor", view.reachable, |tray| {
+            item(t.release, view.reachable, |tray| {
                 tray.send(r#"{"command":"release-fan-speed"}"#)
             }),
-            item("Quit", true, |tray| {
+            item(t.quit, true, |tray| {
                 tray.stop.store(true, Ordering::SeqCst);
                 std::process::exit(0);
             }),
