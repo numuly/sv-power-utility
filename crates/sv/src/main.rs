@@ -178,19 +178,37 @@ fn intent_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
                 .ok()
                 .and_then(|raw| Spp::parse(raw.trim()).ok())
                 .unwrap_or(Spp::Balanced); // nothing recorded = the governor's own default
-            println!("{}", tier.name());
+            println!("{}", tier.official_name());
             Ok(ExitCode::SUCCESS)
         }
         [tier] => {
             let parsed = Spp::parse(tier).map_err(|err| anyhow::anyhow!(err))?;
-            std::fs::write(&config.intent_file, format!("{}\n", parsed.name())).with_context(
-                || format!("writing the intent file {}", config.intent_file.display()),
-            )?;
-            println!("{}", parsed.name());
+            write_intent(&config.intent_file, parsed.name()).with_context(|| {
+                format!("writing the intent file {}", config.intent_file.display())
+            })?;
+            println!("{}", parsed.official_name());
             Ok(ExitCode::SUCCESS)
         }
         _ => anyhow::bail!("intent takes at most one tier: power-saver|balanced|performance"),
     }
+}
+
+/// Write the intent via a temp file + rename (TASKS T3).
+///
+/// The intent file may be owned by root (the soak driver maintains it), so an in-place write
+/// needs write permission the desktop user does not have -- the trap that made the tray
+/// buttons dead. The DIRECTORY is group-writable (panafanpwr), so writing our own temp file
+/// there and renaming over the target needs only directory write, and the rename is atomic
+/// for the governor reading it.
+fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = dir.join(format!(".intent.{}.tmp", std::process::id()));
+    let result =
+        std::fs::write(&tmp, format!("{tier}\n")).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn cli(
