@@ -372,6 +372,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 target_c: self.config.fan_target_c,
                 kp_pct_c: self.config.fan_kp_pct_c,
                 rate_pct: self.config.fan_rate_pct,
+                die_target_c: self.config.fan_die_target_c,
+                die_scale: self.config.fan_die_scale,
             };
             let skin = self.hw.skin_max_c();
             let duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);

@@ -84,6 +84,9 @@ pub struct GovernorConfig {
     pub fan_rate_pct: u8,
     /// The fan controller's skin target in °C.
     pub fan_target_c: i32,
+    /// The fan controller's die target/scale (the fast term).
+    pub fan_die_target_c: i32,
+    pub fan_die_scale: i32,
     /// Non-fatal parse problems collected during [`GovernorConfig::load`]
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
@@ -108,6 +111,8 @@ impl Default for GovernorConfig {
             fan_kp_pct_c: 4,
             fan_rate_pct: 5,
             fan_target_c: 41,
+            fan_die_target_c: 88,
+            fan_die_scale: 5,
             warnings: Vec::new(),
         }
     }
@@ -228,6 +233,13 @@ impl GovernorConfig {
         cfg.fan_kp_pct_c = get_i32(&ini, "fan_kp_pct_c", cfg.fan_kp_pct_c, &mut warnings);
         cfg.fan_rate_pct = get_u8(&ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
         cfg.fan_target_c = get_i32(&ini, "fan_target_c", cfg.fan_target_c, &mut warnings);
+        cfg.fan_die_target_c = get_i32(
+            &ini,
+            "fan_die_target_c",
+            cfg.fan_die_target_c,
+            &mut warnings,
+        );
+        cfg.fan_die_scale = get_i32(&ini, "fan_die_scale", cfg.fan_die_scale, &mut warnings);
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {
