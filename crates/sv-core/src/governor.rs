@@ -575,6 +575,11 @@ pub struct FanDutyCfg {
     pub kp_pct_c: i32,
     /// Slew limit in duty-percent per step (keeps the fan's acoustics sane).
     pub rate_pct: u8,
+    /// Die target in °C: the die is the FAST, load-following constraint (SKIN-THERMAL §6.3),
+    /// so it must enter the proportional term, not only the 100 % override.
+    pub die_target_c: i32,
+    /// Divisor turning die-error into an equivalent skin-error (die °C per skin °C).
+    pub die_scale: i32,
 }
 
 /// The continuous fan duty in percent (SKIN-THERMAL §12 Stage 2): replaces the 1-bit curve
@@ -595,7 +600,12 @@ pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &Fa
     };
     let lo = cfg.duty_min;
     let hi = cfg.duty_max.max(cfg.duty_min);
-    let want = i32::from(lo) + cfg.kp_pct_c * (skin - cfg.target_c);
+    // The error is the WORST of the slow (skin, comfort) and the fast (die, load-following)
+    // constraints -- a short burst raises the fan on the die before the skin has moved.
+    let skin_err = skin - cfg.target_c;
+    let die_err = die_c.map_or(0, |d| (d - cfg.die_target_c) / cfg.die_scale.max(1));
+    let err = skin_err.max(die_err);
+    let want = i32::from(lo) + cfg.kp_pct_c * err;
     let want = want.clamp(i32::from(lo), i32::from(hi));
     let rate = i32::from(cfg.rate_pct);
     let step = (want - i32::from(prev_duty)).clamp(-rate, rate);
@@ -1035,6 +1045,8 @@ mod tier_tests {
             target_c: 40,
             kp_pct_c: 4,
             rate_pct: 5,
+            die_target_c: 85,
+            die_scale: 5,
         };
         // On target -> the idle floor.
         assert_eq!(fan_duty(Some(40), Some(60), 20, &cfg), 20);
@@ -1048,6 +1060,9 @@ mod tier_tests {
         assert_eq!(fan_duty(None, Some(60), 30, &cfg), 80);
         // Below target -> demand the floor, slewed.
         assert_eq!(fan_duty(Some(30), Some(60), 40, &cfg), 35);
+        // The FAST die term raises the fan before the skin does: die 95 pulls (95-85)/5=2 C of
+        // equivalent error even while the skin is on target.
+        assert!(fan_duty(Some(40), Some(95), 20, &cfg) > 20);
     }
 
     #[test]
