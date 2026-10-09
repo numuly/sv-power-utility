@@ -49,6 +49,15 @@ socket = /run/sv/control.sock
 # has been measured; unset to disable.
 # skin_gate_c = 45
 
+# Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). MUST exceed the fan's
+# quiet<->cool skin swing (measured +6.1 C at 5 W up to ~13 C at 20 W) or the 1-bit actuator
+# limit-cycles. The tier picks the window; this is its width.
+# skin_band_c = 12
+
+# Die reflex in degrees C: at or above this package temperature the curve is pinned cool,
+# whatever the skin says.
+# die_reflex_c = 92
+
 # Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
 # governor never touches EC 0xCA/0xCB. A value sets BOTH PL1 and PL2 (the shape
 # the safe envelope was measured in) and must be 3-20 W; anything outside that is
