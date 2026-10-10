@@ -455,9 +455,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             let skin = skin_control;
             let trusted = self.skin_trust.trusted();
             let mut duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
-            // One-way while the skin is untrusted: never LOWER the duty on evidence we do not
-            // trust (SKIN-THERMAL §9.1 recovery hysteresis). Only the trusted path may back off.
-            if envelope && duty < self.fan_duty {
+            // One-way only BRIEFLY: while the skin is untrusted the fan is driven by the
+            // die-based estimate, which is trustworthy evidence, so it must not be pinned at the
+            // peak for the whole recovery window (2026-10-11: a false trip pinned 100% for five
+            // minutes). Hold the peak for at most SKIN_LATCH_MAX_S.
+            let latched = envelope
+                && duty < self.fan_duty
+                && self
+                    .skin_trust
+                    .untrusted_for(now)
+                    .is_some_and(|s| s < sv_core::SKIN_LATCH_MAX_S);
+            if latched {
                 duty = self.fan_duty;
             }
             // Overriding (duty>0): re-assert after any curve write, which RELEASES `_FSL`

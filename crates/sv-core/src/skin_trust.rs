@@ -78,6 +78,18 @@ pub const SKIN_DEBOUNCE_TICKS: u32 = 3;
 pub const SKIN_RECOVER_S: u64 = 300;
 /// Seconds a changed die with an unmoving skin counts as "frozen".
 pub const SKIN_FREEZE_S: u64 = 300;
+
+/// The measured skin time constant in seconds (~2.3 min). The die-envelope vote uses die and
+/// power LOW-PASSED with this constant: the envelope is a STEADY-STATE relation, so comparing a
+/// fast-rising die against a lagging skin is a legal transient, not a fault (2026-10-11: a game
+/// load drove die 45->63 while the skin lagged at 43 -> false "skin below the die envelope" ->
+/// the fan pinned at 100% for five minutes).
+pub const SKIN_LAG_TAU_S: f64 = 137.0;
+
+/// How long the one-way latch may hold the fan's peak after trust is lost. Beyond it the fan
+/// follows the (die-based, TRUSTED) estimate down: the estimate is trustworthy evidence even
+/// while the SKIN is not, so it must not be pinned (2026-10-11, 5-minute 100% pin).
+pub const SKIN_LATCH_MAX_S: u64 = 60;
 /// How far the die must move for an unmoving skin to count as "the sensor is blind".
 ///
 /// At idle the die wanders a couple of degrees while the skin legitimately holds constant
@@ -173,6 +185,10 @@ pub struct SkinTrust {
     last_die: Option<i32>,
     move_since: Option<BootTime>,
     all_ok_since: Option<BootTime>,
+    untrusted_since: Option<BootTime>,
+    last_ts: Option<BootTime>,
+    die_lag: Option<f64>,
+    power_lag: Option<f64>,
     reason: &'static str,
 }
 
@@ -194,6 +210,10 @@ impl SkinTrust {
             last_die: None,
             move_since: None,
             all_ok_since: None,
+            untrusted_since: None,
+            last_ts: None,
+            die_lag: None,
+            power_lag: None,
             reason: "",
         }
     }
@@ -208,6 +228,36 @@ impl SkinTrust {
     #[must_use]
     pub const fn reason(&self) -> &'static str {
         self.reason
+    }
+
+    /// How long trust has been lost, or `None` while it is held.
+    #[must_use]
+    pub fn untrusted_for(&self, now: BootTime) -> Option<u64> {
+        self.untrusted_since
+            .map(|since| now.saturating_since(since))
+    }
+
+    /// Low-pass the die and the power with the skin's own time constant, so the steady-state
+    /// envelope is compared against a lagging die rather than an instant one.
+    fn observe(&mut self, s: &SkinSample, now: BootTime) {
+        let dt = self
+            .last_ts
+            .map_or(f64::from(u32::MAX), |t0| now.saturating_since(t0) as f64);
+        self.last_ts = Some(now);
+        let alpha = 1.0 - (-dt / SKIN_LAG_TAU_S).exp();
+        if let Some(d) = s.die_c {
+            let d = f64::from(d);
+            self.die_lag = Some(match self.die_lag {
+                Some(p) => p + alpha * (d - p),
+                None => d,
+            });
+        }
+        if let Some(p) = s.power_w {
+            self.power_lag = Some(match self.power_lag {
+                Some(q) => q + alpha * (p - q),
+                None => p,
+            });
+        }
     }
 
     /// Restart the settle window: a resume moves every sensor at once, which must not be judged.
@@ -230,8 +280,8 @@ impl SkinTrust {
         }
         let v = skin?;
 
-        if let (Some(die), Some(pw)) = (s.die_c, s.power_w) {
-            if v < skin_lo_c(die, Some(pw)) {
+        if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
+            if f64::from(v) < die_lag - delta_hi_c(power_lag) {
                 return Some("skin below the die envelope");
             }
         }
@@ -266,6 +316,8 @@ impl SkinTrust {
 
     /// Vote on one sample and return the new trust state.
     pub fn step(&mut self, s: &SkinSample, now: BootTime) -> bool {
+        self.observe(s, now);
+
         let settle_since = *self.settle_since.get_or_insert(now);
         if now.saturating_since(settle_since) < SKIN_SETTLE_S {
             self.bad_streak = 0;
@@ -288,6 +340,9 @@ impl SkinTrust {
                 self.bad_streak = self.bad_streak.saturating_add(1);
                 self.all_ok_since = None;
                 if self.bad_streak >= SKIN_DEBOUNCE_TICKS {
+                    if self.trusted {
+                        self.untrusted_since = Some(now);
+                    }
                     self.trusted = false;
                     self.reason = why;
                 }
@@ -299,6 +354,7 @@ impl SkinTrust {
                     Some(start) => {
                         if now.saturating_since(start) >= SKIN_RECOVER_S {
                             self.trusted = true;
+                            self.untrusted_since = None;
                             self.reason = "";
                         }
                     }
@@ -546,5 +602,55 @@ mod tests {
                 assert!(skin_hi_c(die, Some(p)) >= skin_lo_c(die, Some(p)));
             }
         }
+    }
+
+    #[test]
+    fn a_fast_die_rise_is_not_a_stuck_skin() {
+        // 2026-10-11: a game load drove die 45 -> 63 in ~2 min while the skin lagged at 43; the
+        // steady-state envelope judged that a fault and pinned the fan at 100% for five minutes.
+        let mut tr = primed();
+        tr.step(
+            &s(Some(43), Some(43), Some(45), Some(42), Some(7.0)),
+            t(JUDGE),
+        );
+        let mut trusted = true;
+        for i in 0..24u64 {
+            let die = 45 + (18 * i as i32) / 23;
+            trusted &= tr.step(
+                &s(Some(43), Some(43), Some(die), Some(42), Some(7.0)),
+                t(JUDGE + 5 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a lagging skin during a fast die rise is physics, not a fault: {}",
+            tr.reason()
+        );
+    }
+
+    #[test]
+    fn a_power_step_down_with_a_lagging_die_is_not_a_stuck_skin() {
+        let mut tr = primed();
+        for i in 0..6u64 {
+            tr.step(
+                &s(Some(43), Some(43), Some(63), Some(50), Some(14.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(tr.trusted(), "steady at 14 W: {}", tr.reason());
+        // PL steps to 7 W; the die is hot and lags, so the INSTANT power would put the bound
+        // above the skin and trip the vote.
+        let mut trusted = true;
+        for i in 0..6u64 {
+            trusted &= tr.step(
+                &s(Some(43), Some(43), Some(63), Some(50), Some(7.0)),
+                t(JUDGE + 30 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a lagging die after a power step is not a fault: {}",
+            tr.reason()
+        );
     }
 }
