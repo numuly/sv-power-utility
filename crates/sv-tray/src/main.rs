@@ -23,10 +23,10 @@ const CONF: &str = "/etc/sv.conf";
 /// The user-tier intent file the governor reads (TASKS T3). The tray is a *policy client*:
 /// it expresses an intent here and the governor -- the single decision maker -- turns it into
 /// curves and limits. The tray never writes the executor's hardware directly.
-const INTENT: &str = "/run/sv-sentinel/intent";
+const INTENT: &str = "/var/lib/sv/tier";
 /// The control-mode file (TASKS A): `system` hands the fan/PL/EPP back to the firmware / PPD,
 /// `sv` runs the closed loop. The tray writes it; the governor reads it each tick.
-const MODE: &str = "/run/sv-sentinel/mode";
+const MODE: &str = "/var/lib/sv/mode";
 const REFRESH: Duration = Duration::from_secs(3);
 /// The three tiers' wire names, in menu order.
 const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
@@ -67,7 +67,7 @@ const EN: Text = Text {
     firmware_default: "firmware default",
     tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
     mode_labels: ["System default", "Smart control"],
-    quit: "Quit",
+    quit: "Quit tray",
 };
 
 const ZH: Text = Text {
@@ -85,7 +85,7 @@ const ZH: Text = Text {
     firmware_default: "固件默认",
     tier_labels: ["最佳能效", "平衡", "最佳性能"],
     mode_labels: ["系统默认", "智能调节（推荐）"],
-    quit: "退出",
+    quit: "退出托盘",
 };
 
 fn text_for(lang: &str) -> Text {
@@ -128,8 +128,8 @@ mod tests {
         assert_eq!(mode_index("sv"), 1);
         assert_eq!(
             mode_index(""),
-            1,
-            "no mode file means the smart (sv) default"
+            0,
+            "no mode file means the safe system default"
         );
         assert_eq!(tier_index("power-saver"), 0);
         assert_eq!(tier_index("performance"), 2);
@@ -244,9 +244,10 @@ fn write_mode(mode: &str) {
     }
 }
 
-/// Menu index of the control mode: 0 = system default, 1 = smart (sv, the default).
+/// Menu index of the control mode: 0 = system default, 1 = smart (sv). Anything that is not
+/// exactly `sv` is the default `system` (TASKS T1).
 fn mode_index(mode: &str) -> usize {
-    usize::from(mode != "system")
+    usize::from(mode == "sv")
 }
 
 /// Menu index of the tier; an unrecorded intent falls back to balanced (index 1).
@@ -327,9 +328,10 @@ fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<T
     })
 }
 
-fn radio(label: &str) -> RadioItem {
+fn radio(label: &str, enabled: bool) -> RadioItem {
     RadioItem {
         label: label.to_owned(),
+        enabled,
         ..Default::default()
     }
 }
@@ -391,6 +393,9 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let view = self.view.lock().map(|v| v.clone()).unwrap_or_default();
         let t = text();
+        // The tiers are the CLOSED LOOP's knobs: inert while the firmware owns the fan/PL/EPP
+        // (`system`), so gray them out rather than let a click look effective (TASKS T3).
+        let smart = view.control_mode == "sv";
         vec![
             item(
                 format!("{}: {}", t.control, view.control(&t)),
@@ -428,7 +433,7 @@ impl ksni::Tray for Tray {
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     tray.set_mode(if i == 0 { "system" } else { "sv" });
                 }),
-                options: vec![radio(t.mode_labels[0]), radio(t.mode_labels[1])],
+                options: vec![radio(t.mode_labels[0], true), radio(t.mode_labels[1], true)],
             }
             .into(),
             MenuItem::Separator,
@@ -453,7 +458,7 @@ impl ksni::Tray for Tray {
                 options: TIERS
                     .iter()
                     .zip(t.tier_labels.iter())
-                    .map(|(_, label)| radio(label))
+                    .map(|(_, label)| radio(label, smart))
                     .collect(),
             }
             .into(),
