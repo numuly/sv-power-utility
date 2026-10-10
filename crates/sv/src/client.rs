@@ -56,6 +56,18 @@ pub trait HwClient: Send + Sync {
         None
     }
 
+    /// Both skin sensors in °C, for the pair vote (SKIN-THERMAL §9.1(a)-3).
+    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
+        (None, None)
+    }
+
+    /// Package power in watts as the executor measured it (RAPL), for the die envelope
+    /// (SKIN-THERMAL §9.1(b)). Defaulted to `None`: a client that cannot measure it leaves the
+    /// die-consistency vote inert rather than inventing a power.
+    fn power_watts_c(&self) -> Option<f64> {
+        None
+    }
+
     /// Set the fan-speed override in percent (0-100); `0` releases it back to the curve
     /// (`0x77` / `_FSL`, SKIN-THERMAL §12 Stage 2). Defaulted to a refusal so a mock executor
     /// cannot silently claim it moved the fan.
@@ -296,6 +308,32 @@ impl<T: Transport> Client<T> {
             .flatten()
             .map(|c| c.round() as i32)
     }
+
+    /// Both skin sensors (`skin1`, `skin2`) in one telemetry read, for the pair vote.
+    #[must_use]
+    pub fn skins_c(&self) -> (Option<i32>, Option<i32>) {
+        let Some(state) = self.state() else {
+            return (None, None);
+        };
+        let get = |key: &str| {
+            state
+                .temperatures_c
+                .get(key)
+                .copied()
+                .flatten()
+                .map(|c| c.round() as i32)
+        };
+        (get("skin1"), get("skin2"))
+    }
+
+    /// Package power in watts as measured by the executor (RAPL). `None` when it cannot answer.
+    #[must_use]
+    pub fn power_watts_c(&self) -> Option<f64> {
+        match self.send(Request::Status)? {
+            Reply::Status { power_watts, .. } => power_watts,
+            _ => None,
+        }
+    }
 }
 
 impl<T: Transport> HwClient for Client<T> {
@@ -317,6 +355,14 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn vr_c(&self) -> Option<i32> {
         Client::vr_c(self)
+    }
+
+    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
+        Client::skins_c(self)
+    }
+
+    fn power_watts_c(&self) -> Option<f64> {
+        Client::power_watts_c(self)
     }
 
     fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {

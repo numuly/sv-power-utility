@@ -136,6 +136,10 @@ pub struct GovernorConfig {
     /// The fan controller's die target/scale (the fast term).
     pub fan_die_target_c: i32,
     pub fan_die_scale: i32,
+    /// Trust the EC skin readings only while the validity votes pass (SKIN-THERMAL §9.1). On a
+    /// lost vote the fan falls back to the die-based conservative envelope. ON by default: a
+    /// safety net that is off when it matters is not a safety net.
+    pub skin_trust: bool,
     /// Non-fatal parse problems collected during [`GovernorConfig::load`]
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
@@ -164,6 +168,7 @@ impl Default for GovernorConfig {
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
+            skin_trust: true,
             warnings: Vec::new(),
         }
     }
@@ -295,6 +300,17 @@ impl GovernorConfig {
             &mut warnings,
         );
         cfg.fan_die_scale = get_i32(&ini, "fan_die_scale", cfg.fan_die_scale, &mut warnings);
+        if let Some(raw) = ini.get("governor", "skin_trust") {
+            let raw = raw.trim().to_ascii_lowercase();
+            match raw.as_str() {
+                "" | "false" | "0" | "no" | "off" => cfg.skin_trust = false,
+                "true" | "1" | "yes" | "on" => cfg.skin_trust = true,
+                _ => warnings.push(format!(
+                    "[governor] skin_trust={raw:?} is not a boolean; keeping {}",
+                    cfg.skin_trust
+                )),
+            }
+        }
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {

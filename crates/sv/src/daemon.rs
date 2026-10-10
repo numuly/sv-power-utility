@@ -63,6 +63,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     pl_env_w: Option<u8>,
     /// The continuous fan's current duty in percent (`fan_continuous` mode).
     fan_duty: u8,
+    /// Whether the EC skin readings may be trusted this tick, and why they may not
+    /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
+    skin_trust: sv_core::SkinTrust,
     /// When the loop last evaluated; `None` = not yet.
     last_pl_step: Option<sv_core::BootTime>,
     pending_resume: bool,
@@ -125,6 +128,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             pl_current,
             pl_env_w: None,
             fan_duty: 0,
+            skin_trust: sv_core::SkinTrust::new(),
             last_pl_step: None,
             pending_resume: false,
             daemon_down: false,
@@ -404,8 +408,40 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 die_target_c: self.config.fan_die_target_c,
                 die_scale: self.config.fan_die_scale,
             };
-            let skin = self.hw.skin_max_c();
-            let duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
+            let (skin1, skin2) = self.hw.skins_c();
+            let power_w = self.hw.power_watts_c();
+            let sample = sv_core::SkinSample {
+                skin1,
+                skin2,
+                die_c: Some(t),
+                vr_c: self.hw.vr_c(),
+                power_w,
+            };
+            let was_trusted = self.skin_trust.trusted();
+            let trusted = self.skin_trust.step(&sample, now);
+            if trusted != was_trusted {
+                if trusted {
+                    self.journal
+                        .event("skin trust restored: back on the measured skin path");
+                } else {
+                    self.journal.event(&format!(
+                        "skin trust lost ({}): driving the fan from the die envelope",
+                        self.skin_trust.reason()
+                    ));
+                }
+            }
+            let envelope = self.config.skin_trust && !trusted;
+            let skin = if envelope {
+                Some(sv_core::skin_hi_c(t, power_w))
+            } else {
+                sample.skin_max()
+            };
+            let mut duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
+            // One-way while the skin is untrusted: never LOWER the duty on evidence we do not
+            // trust (SKIN-THERMAL §9.1 recovery hysteresis). Only the trusted path may back off.
+            if envelope && duty < self.fan_duty {
+                duty = self.fan_duty;
+            }
             // Overriding (duty>0): re-assert after any curve write, which RELEASES `_FSL`
             // (platform.rs) and would otherwise cancel the fan silently.
             // Releasing (duty==0): write at most ONCE. A per-tick `set-fan-speed 0` would flip
@@ -421,7 +457,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 // in a run the operator asked to be non-mutating (the curve and PL are gated).
                 if self.config.dry_run {
                     self.journal.event(&format!(
-                        "[dry-run] would set fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
+                        "[dry-run] would set fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
                         self.fan_duty
                     ));
                 } else {
@@ -430,7 +466,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                         self.journal.warn(warning);
                     }
                     self.journal.event(&format!(
-                        "fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
+                        "fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
                         self.fan_duty
                     ));
                 }

@@ -18,6 +18,7 @@
 pub mod governor;
 pub mod ini;
 pub mod model;
+pub mod skin_trust;
 
 pub use core::num::NonZeroU16;
 pub use governor::{
@@ -32,4 +33,8 @@ pub use ini::Ini;
 pub use model::{
     Belief, BootTime, Curve, Event, Fact, Observed, PowerLimitError, PowerLimitField, PowerLimits,
     Spp, Transition, Verdict, WriteCause, WriteOnly,
+};
+pub use skin_trust::{
+    delta_hi_c, delta_lo_c, skin_hi_c, skin_lo_c, SkinSample, SkinTrust, SKIN_FREEZE_S,
+    SKIN_HI_MARGIN_C, SKIN_PAIR_GAP_C, SKIN_PAIR_TICKS, SKIN_RANGE_C, SKIN_RECOVER_S, VR_TOL_C,
 };
