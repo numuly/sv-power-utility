@@ -371,6 +371,38 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
 
+        // The skin-trust vote runs ONCE per tick, before the actuators: the PL margin term and
+        // the fan must read the SAME verdict (SKIN-THERMAL §9.1/§11.3).
+        let (skin1, skin2) = self.hw.skins_c();
+        let power_w = self.hw.power_watts_c();
+        let vr = self.vr_c();
+        let skin_sample = sv_core::SkinSample {
+            skin1,
+            skin2,
+            die_c: Some(t),
+            vr_c: vr,
+            power_w,
+        };
+        let was_trusted = self.skin_trust.trusted();
+        let trusted = self.skin_trust.step(&skin_sample, now);
+        if trusted != was_trusted {
+            if trusted {
+                self.journal
+                    .event("skin trust restored: back on the measured skin path");
+            } else {
+                self.journal.event(&format!(
+                    "skin trust lost ({}): driving the fan from the die envelope",
+                    self.skin_trust.reason()
+                ));
+            }
+        }
+        let envelope = self.config.skin_trust && !trusted;
+        let skin_control = if envelope {
+            Some(sv_core::skin_hi_c(t, power_w))
+        } else {
+            skin_sample.skin_max()
+        };
+
         // VR/die envelope loop (SKIN-THERMAL §12.1-4): the tier's envelope is the CEILING and
         // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
         // shares `pl_step_interval` -- VR follows power fast, unlike the skin's ~137 s mass.
@@ -380,13 +412,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
             if step_due {
                 let ceiling = self.intent.pl_envelope_w();
-                let vr = self.vr_c();
                 let current = self.pl_env_w.unwrap_or(ceiling);
                 // 3 W is the executor's safe envelope floor.
-                let next = sv_core::pl_envelope_step(ceiling, current, vr, Some(t), 3);
+                let after_vr = sv_core::pl_envelope_step(ceiling, current, vr, Some(t), 3);
+                // §11.3: the skin gates how high PL may run INSIDE the tier envelope. A skin we
+                // rejected contributes nothing -- never raise a cap on evidence we reject.
+                let pl_skin = if envelope { None } else { skin_control };
+                let skin_cfg = sv_core::PlSkinCfg {
+                    target_c: sv_core::skin_target_c(self.intent),
+                    deadband_c: sv_core::PL_SKIN_DEADBAND_C,
+                    ceiling_w: ceiling,
+                    floor_w: 3,
+                };
+                let next = sv_core::pl_skin_step(after_vr, pl_skin, vr, Some(t), &skin_cfg);
                 if next != current {
                     self.journal.event(&format!(
-                        "temp={t}C vr={vr:?}C pl envelope: {current}W -> {next}W \
+                        "temp={t}C vr={vr:?}C skin={pl_skin:?} pl: {current}W -> {next}W \
                          (ceiling={ceiling}W)"
                     ));
                     pl_moved = true;
@@ -411,34 +452,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 die_target_c: self.config.fan_die_target_c,
                 die_scale: self.config.fan_die_scale,
             };
-            let (skin1, skin2) = self.hw.skins_c();
-            let power_w = self.hw.power_watts_c();
-            let sample = sv_core::SkinSample {
-                skin1,
-                skin2,
-                die_c: Some(t),
-                vr_c: self.hw.vr_c(),
-                power_w,
-            };
-            let was_trusted = self.skin_trust.trusted();
-            let trusted = self.skin_trust.step(&sample, now);
-            if trusted != was_trusted {
-                if trusted {
-                    self.journal
-                        .event("skin trust restored: back on the measured skin path");
-                } else {
-                    self.journal.event(&format!(
-                        "skin trust lost ({}): driving the fan from the die envelope",
-                        self.skin_trust.reason()
-                    ));
-                }
-            }
-            let envelope = self.config.skin_trust && !trusted;
-            let skin = if envelope {
-                Some(sv_core::skin_hi_c(t, power_w))
-            } else {
-                sample.skin_max()
-            };
+            let skin = skin_control;
+            let trusted = self.skin_trust.trusted();
             let mut duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
             // One-way while the skin is untrusted: never LOWER the duty on evidence we do not
             // trust (SKIN-THERMAL §9.1 recovery hysteresis). Only the trusted path may back off.

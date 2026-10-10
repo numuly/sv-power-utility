@@ -562,6 +562,52 @@ pub fn pl_envelope_step(
     clamp(current_w)
 }
 
+/// The dead band around the tier's skin target for the PL margin term (SKIN-THERMAL §11.3).
+pub const PL_SKIN_DEADBAND_C: i32 = 2;
+
+/// The tier envelope and skin target the PL margin term works inside (SKIN-THERMAL §11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlSkinCfg {
+    /// The tier's skin target in °C.
+    pub target_c: i32,
+    /// Hold inside this band around the target (the skin is slow; a tight band chases noise).
+    pub deadband_c: i32,
+    /// The tier envelope's ceiling in watts.
+    pub ceiling_w: u8,
+    /// The executor's safe envelope floor in watts.
+    pub floor_w: u8,
+}
+
+/// The skin-margin term on top of the VR/die envelope (SKIN-THERMAL §11.3, STAPM-style).
+///
+/// Inside the tier envelope the skin gates how high the cap may run: a comfortable skin lets it
+/// step up (so the VR/die room rule stops being the only brake), a skin at or above its target
+/// steps it down. Safety first: a pressured VR/die is never raised through, and a missing -- or
+/// rejected (untrusted) -- skin contributes nothing, so the cap is never raised on no evidence.
+#[must_use]
+pub fn pl_skin_step(
+    prev_w: u8,
+    skin_c: Option<i32>,
+    vr_c: Option<i32>,
+    die_c: Option<i32>,
+    cfg: &PlSkinCfg,
+) -> u8 {
+    let floor = cfg.floor_w.min(cfg.ceiling_w);
+    let clamp = |w: u8| w.max(floor).min(cfg.ceiling_w);
+    let Some(skin) = skin_c else {
+        return clamp(prev_w);
+    };
+    if skin >= cfg.target_c {
+        return clamp(prev_w.saturating_sub(1));
+    }
+    let pressured =
+        vr_c.is_some_and(|v| v >= VR_PRESSURE_C) || die_c.is_some_and(|d| d >= DIE_PRESSURE_C);
+    if !pressured && skin <= cfg.target_c - cfg.deadband_c {
+        return clamp(prev_w.saturating_add(1));
+    }
+    clamp(prev_w)
+}
+
 /// Continuous-fan control parameters (SKIN-THERMAL §12 Stage 2; 0x77 / `_FSL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanDutyCfg {
@@ -963,6 +1009,29 @@ mod tier_tests {
         assert_eq!(pl_envelope_step(20, 20, Some(45), Some(92), 3), 17); // die hard -> -3W
         assert_eq!(pl_envelope_step(20, 12, None, None, 3), 12); // unknown -> hold, never raise
         assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // clamped into [floor, ceiling]
+    }
+
+    #[test]
+    fn the_pl_skin_margin_gates_the_cap_inside_the_envelope() {
+        let c = PlSkinCfg {
+            target_c: 41,
+            deadband_c: 2,
+            ceiling_w: 15,
+            floor_w: 3,
+        };
+        // A comfortable skin steps the cap up while VR/die are not pressured.
+        assert_eq!(pl_skin_step(10, Some(30), Some(45), Some(70), &c), 11);
+        // A skin at or above its target steps it down.
+        assert_eq!(pl_skin_step(10, Some(41), Some(45), Some(70), &c), 9);
+        // Dead band: hold.
+        assert_eq!(pl_skin_step(10, Some(40), Some(45), Some(70), &c), 10);
+        // VR pressure blocks the raise.
+        assert_eq!(pl_skin_step(10, Some(30), Some(50), Some(70), &c), 10);
+        // No skin: never raise a cap on no evidence.
+        assert_eq!(pl_skin_step(10, None, Some(45), Some(70), &c), 10);
+        // Clamped inside [floor, ceiling].
+        assert_eq!(pl_skin_step(15, Some(30), Some(45), Some(70), &c), 15);
+        assert_eq!(pl_skin_step(3, Some(41), Some(45), Some(70), &c), 3);
     }
 
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.
