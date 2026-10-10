@@ -66,6 +66,18 @@ def main() -> int:
     args = ap.parse_args()
     jsonl = Path(args.jsonl) if args.jsonl else EVID / "soak.jsonl"
 
+    # Control mode (TASKS T5): while the firmware owns the fan/PL/EPP (`system`) the soak has
+    # nothing SV-specific to watch, so sample nothing -- a row there would only blur the
+    # window. Only `sv` is sampled.
+    mode = "system"
+    try:
+        mode = Path("/var/lib/sv/mode").read_text().strip() or "system"
+    except OSError:
+        pass
+    if mode != "sv":
+        print(f"soak-sample: mode={mode}; not sampling (TASKS T5)")
+        return 0
+
     sock = socket_of()
     row: dict = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     row["units"] = {u: sh(f"systemctl is-active {u}") for u in UNITS}

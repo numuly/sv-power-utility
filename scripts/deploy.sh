@@ -131,6 +131,13 @@ install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
 install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
 install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
 
+# 4c) Soak tooling: installed here so a deploy keeps the trio in sync with the source the
+#     timer runs (sv-soak.service -> /usr/local/bin/sv-soak-sample). It was installed by hand
+#     before, which let the sampler drift from the source.
+install -m 0755 "$ROOT/scripts/soak-sample.py" /usr/local/bin/sv-soak-sample
+install -m 0755 "$ROOT/scripts/soak-verdict.py" /usr/local/bin/sv-soak-verdict
+install -m 0755 "$ROOT/scripts/soak-drive.py" /usr/local/bin/sv-soak-drive
+
 # 5) Executor patches: read-only telemetry (A3) + guarded power limits (A4).
 #
 # `sv sensors` needs the executor's `state` command and `sv pl` needs the
