@@ -50,7 +50,10 @@ pub const SKIN_HI_MARGIN_C: i32 = 2;
 /// r=0.97; residual spread -2.8..+4.3 °C).
 const VR_A: f64 = -13.22;
 const VR_B: f64 = 1.117;
-/// Tolerance for the VR cross-check in °C: the measured residual spread rounded up to 5.
+/// Tolerance for the VR cross-check in °C. The check is **one-sided**: only a skin reading
+/// BELOW the VR-implied value is suspicious (a stuck-low sensor). A skin reading above it is
+/// the safe direction (more cooling), and splitting the difference there cost a false trip on
+/// 2026-10-10 (idle residual ~+5 C, right on a two-sided threshold).
 pub const VR_TOL_C: i32 = 5;
 
 /// Plausible skin range in °C (SKIN-THERMAL §9.1(a)-1).
@@ -224,8 +227,8 @@ impl SkinTrust {
         if failed.is_none() {
             if let (Some(v), Some(vr)) = (skin, s.vr_c) {
                 let expect = VR_A + VR_B * f64::from(vr);
-                if (f64::from(v) - expect).abs() > f64::from(VR_TOL_C) {
-                    failed = Some("skin disagrees with VR");
+                if f64::from(v) < expect - f64::from(VR_TOL_C) {
+                    failed = Some("skin below the VR envelope");
                 }
             }
         }
@@ -338,10 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn a_skin_that_disagrees_with_vr_drops_trust() {
+    fn a_skin_below_the_vr_envelope_drops_trust() {
         let mut tr = SkinTrust::new();
         assert!(!tr.step(&s(Some(36), Some(36), Some(45), Some(60), Some(8.0)), t(0)));
-        assert_eq!(tr.reason(), "skin disagrees with VR");
+        assert_eq!(tr.reason(), "skin below the VR envelope");
+    }
+
+    #[test]
+    fn a_skin_above_the_vr_envelope_is_the_safe_direction() {
+        let mut tr = SkinTrust::new();
+        assert!(
+            tr.step(&s(Some(36), Some(36), Some(45), Some(36), Some(8.0)), t(0)),
+            "a skin reading hotter than VR implies means more cooling, not a fault"
+        );
     }
 
     #[test]
