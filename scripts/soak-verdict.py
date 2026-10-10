@@ -6,6 +6,8 @@ anything failed. The checks are the ones that would actually matter on this mach
 
   * the executor answered EVERY sample (a reachable=false row is a real failure);
   * no journal errors accumulated;
+  * no skin-trust false trips accumulated (a false trip is safe and silent in the journal, so
+    the sampler counts them explicitly; TASKS §10.2);
   * no unit flapped (a unit that restarted mid-soak is a different soak);
   * the Python executor stayed inactive AND disabled -- the two-writer hole staying shut is
     the single most important thing a long run can confirm;
@@ -81,8 +83,18 @@ def main() -> int:
     check("every sample reached the executor",
           all(r.get("reachable") for r in rows),
           f"{sum(1 for r in rows if r.get('reachable'))}/{len(rows)}")
-    check("no journal errors",
-          all(str(r.get("journal_errors")) == "0" for r in rows))
+    check(
+        "no journal errors",
+        all(str(r.get("journal_errors")) == "0" for r in rows),
+    )
+    # TASKS §10.2: a skin-trust false trip is safe (the fan just blows more) and leaves no
+    # journal error, so it must be counted explicitly or a window can PASS while carrying one.
+    measured = [r for r in rows if "trust_lost" in r]
+    check(
+        "no skin-trust false trips",
+        bool(measured) and all(str(r["trust_lost"]) == "0" for r in measured),
+        f"{len(measured)}/{len(rows)} rows measured",
+    )
     for unit in UNITS:
         check(f"{unit} active in every sample",
               all(r["units"].get(unit) == "active" for r in rows))

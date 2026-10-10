@@ -104,6 +104,12 @@ def main() -> int:
         "journalctl -u sv.service -u sv-hw.service --since '-5min' --no-pager "
         "| grep -ciE 'error|panic|failed' || true"
     )
+    # A trust false trip is SAFE (it only makes the fan blow more) and so produces no journal
+    # error -- the verdict would otherwise PASS while carrying them (TASKS §10.2).
+    row["trust_lost"] = sh(
+        "journalctl -u sv.service --since '-6min' --no-pager "
+        "| grep -c 'skin trust lost' || true"
+    )
     with jsonl.open("a") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(json.dumps(row, ensure_ascii=False))
