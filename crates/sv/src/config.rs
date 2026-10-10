@@ -30,11 +30,11 @@ pub const DEFAULT_GOVERNOR_CONFIG: &str = "/etc/sv.conf";
 /// The governor reads the tier here and the panel writes it; the directory is group
 /// (`panafanpwr`)-writable so the unprivileged panel can express an intent without a
 /// second channel to the executor.
-pub const DEFAULT_INTENT_FILE: &str = "/run/sv-sentinel/intent";
+pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 
 /// Where the "control mode" is read from each tick (TASKS A). `system` hands the fan, PL and
 /// EPP back to the firmware/PPD; `sv` runs the closed loop. Written by the tray / `sv mode`.
-pub const DEFAULT_MODE_FILE: &str = "/run/sv-sentinel/mode";
+pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
 
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
 /// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `Sv` by
@@ -65,6 +65,14 @@ impl Mode {
             "sv" => Some(Mode::Sv),
             _ => None,
         }
+    }
+}
+
+impl Default for Mode {
+    /// The safe default for a fresh install: hand everything back to the firmware (`system`)
+    /// until the user explicitly asks for the closed loop (TASKS T1).
+    fn default() -> Self {
+        Mode::System
     }
 }
 

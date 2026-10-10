@@ -133,7 +133,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             last_fp: None,
             intent: Spp::Balanced,
             intent_raw: None,
-            mode: Mode::Sv,
+            mode: Mode::default(),
             mode_raw: None,
             dormant: false,
         }
@@ -663,7 +663,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             return;
         }
         self.mode_raw = Some(raw.clone());
-        let mode = Mode::parse(&raw).unwrap_or(Mode::Sv);
+        let mode = Mode::parse(&raw).unwrap_or_default();
         if mode != self.mode {
             self.mode = mode;
             self.journal.event(&format!("mode: {}", mode.name()));

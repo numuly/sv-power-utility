@@ -261,13 +261,23 @@ fn setup(
     if let Some(quiet) = quiet {
         params.reassert_quiet = quiet;
     }
+    // The default control mode is `system` (dormant); these tests exercise the CLOSED LOOP, so
+    // point the mode file at a hermetic temp `sv` or the governor would write nothing.
+    static MODE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mode_file = std::env::temp_dir().join(format!(
+        "sv-test-mode-{}-{}",
+        std::process::id(),
+        MODE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&mode_file, "sv\n").expect("write the hermetic mode file");
     let config = GovernorConfig {
         params,
         dry_run: false,
         // Hermetic: the daemon reads the intent file every tick, so a test must NOT pick up the
-        // machine's /run/sv-sentinel/intent (it changes under a soak). A path that does not
-        // exist leaves the tier at its default `balanced`.
+        // machine's tier (it changes under a soak). A path that does not exist leaves the tier
+        // at its default `balanced`.
         intent_file: std::path::PathBuf::from("/nonexistent/sv-test-intent"),
+        mode_file,
         ..GovernorConfig::default()
     };
     Setup {

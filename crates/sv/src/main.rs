@@ -180,7 +180,7 @@ fn mode_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
             let mode = std::fs::read_to_string(&config.mode_file)
                 .ok()
                 .and_then(|raw| Mode::parse(&raw))
-                .unwrap_or(Mode::Sv); // nothing recorded = the governor's own default
+                .unwrap_or_default(); // nothing recorded = the default (system)
             println!("{}", mode.name());
             Ok(ExitCode::SUCCESS)
         }

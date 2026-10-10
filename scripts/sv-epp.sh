@@ -3,15 +3,15 @@
 # section 12.1-6 + TASKS A/B). The governor runs unprivileged and cannot write these root
 # sysfs nodes, so this tiny root oneshot (driven by sv-epp.timer) is the ONE place that does.
 #
-# Ownership follows /run/sv-sentinel/mode:
+# Ownership follows /var/lib/sv/mode:
 #   * `sv`     -- sv OWNS EPP: enforce the tier mapping every run (idempotent, so steady state
 #                 writes nothing; if PPD changes it, sv re-asserts).
 #   * `system` -- hand EPP back to PPD: set the neutral ONCE on the transition and then never
 #                 touch it again, so a later PPD profile change is not fought.
 set -u
 
-MODE_FILE="${SV_MODE_FILE:-/run/sv-sentinel/mode}"
-INTENT_FILE="${SV_INTENT_FILE:-/run/sv-sentinel/intent}"
+MODE_FILE="${SV_MODE_FILE:-/var/lib/sv/mode}"
+INTENT_FILE="${SV_INTENT_FILE:-/var/lib/sv/tier}"
 STATE_FILE="${SV_EPP_STATE:-/run/sv-sentinel/epp-state}"
 NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
 
