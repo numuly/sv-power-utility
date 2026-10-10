@@ -7,7 +7,7 @@
 
 use crate::client::{ApplyOutcome, HwClient};
 use crate::clock::Clock;
-use crate::config::GovernorConfig;
+use crate::config::{GovernorConfig, Mode};
 use crate::journal::Journal;
 use crate::sensors;
 use std::time::Duration;
@@ -74,6 +74,12 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     intent: Spp,
     /// The raw text last read from the intent file, so an unchanged file is not re-decided.
     intent_raw: Option<String>,
+    /// The control mode (TASKS A), read from `config.mode_file` each tick.
+    mode: Mode,
+    /// The raw text last read from the mode file, so an unchanged file is not re-read.
+    mode_raw: Option<String>,
+    /// True while `system` mode has released everything and is dormant (no writes).
+    dormant: bool,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -127,6 +133,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             last_fp: None,
             intent: Spp::Balanced,
             intent_raw: None,
+            mode: Mode::Sv,
+            mode_raw: None,
+            dormant: false,
         }
     }
 
@@ -177,6 +186,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
             // own curve/limit choice.
             self.refresh_intent();
+            self.refresh_mode();
 
             // Liveness beacon for the external sentinel (§11.3(a)): touch it
             // every tick so a stale file means this process is hung, not merely
@@ -207,6 +217,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     }
 
     fn step_and_act(&mut self, t: i32, now: sv_core::BootTime) -> Result<(), DaemonError> {
+        // Control mode (TASKS A): in `system` the governor is DORMANT -- it released the fan
+        // and PL once on entry and now writes nothing, so the machine runs on the firmware /
+        // PPD as if sv were not installed. EPP is likewise handed back by `sv-epp`.
+        if self.mode == Mode::System {
+            if !self.dormant {
+                self.dormant = true;
+                self.release_to_system();
+            }
+            return Ok(());
+        }
+        if self.dormant {
+            self.dormant = false;
+            // A resume is a re-entry to the loop: re-run the protocol self-check and rebind
+            // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
+            self.checked = false;
+            self.gov.ledger.bootstrap.reset(now);
+            self.journal.event("mode=sv: resuming the closed loop");
+        }
         let prev = self.gov.ledger.desired;
         if self.gov.params.skin_first {
             // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
@@ -377,15 +405,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             };
             let skin = self.hw.skin_max_c();
             let duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
-            if duty != self.fan_duty {
-                let outcome = self.hw.set_fan_speed(duty);
-                for warning in &outcome.warnings {
-                    self.journal.warn(warning);
+            // Overriding (duty>0): re-assert after any curve write, which RELEASES `_FSL`
+            // (platform.rs) and would otherwise cancel the fan silently.
+            // Releasing (duty==0): write at most ONCE. A per-tick `set-fan-speed 0` would flip
+            // the executor's claim to `override:0` (parsed as Unknown), and the governor would
+            // then reconcile -- rewriting the curve -- every tick, i.e. permanent EC churn.
+            let needs_write = if duty > 0 {
+                duty != self.fan_duty || applied
+            } else {
+                self.fan_duty != 0
+            };
+            if needs_write {
+                // Shadow mode must cover the fan too: an ungated write here would seize `_FSL`
+                // in a run the operator asked to be non-mutating (the curve and PL are gated).
+                if self.config.dry_run {
+                    self.journal.event(&format!(
+                        "[dry-run] would set fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
+                        self.fan_duty
+                    ));
+                } else {
+                    let outcome = self.hw.set_fan_speed(duty);
+                    for warning in &outcome.warnings {
+                        self.journal.warn(warning);
+                    }
+                    self.journal.event(&format!(
+                        "fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
+                        self.fan_duty
+                    ));
                 }
-                self.journal.event(&format!(
-                    "fan duty: {}% -> {duty}% (skin={skin:?} die={t})",
-                    self.fan_duty
-                ));
                 self.fan_duty = duty;
             }
         }
@@ -601,6 +648,49 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, now.0.to_string());
+    }
+
+    /// Read the control mode from the mode file (TASKS A).
+    ///
+    /// Best-effort and idempotent like `refresh_intent`. A missing or empty file, or text that
+    /// is not `system`/`sv`, means `sv` -- a fresh machine keeps the closed loop. The mode is
+    /// only journalled when it CHANGES, so a steady file costs nothing.
+    fn refresh_mode(&mut self) {
+        let raw = std::fs::read_to_string(&self.config.mode_file)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        if self.mode_raw.as_deref() == Some(raw.as_str()) {
+            return;
+        }
+        self.mode_raw = Some(raw.clone());
+        let mode = Mode::parse(&raw).unwrap_or(Mode::Sv);
+        if mode != self.mode {
+            self.mode = mode;
+            self.journal.event(&format!("mode: {}", mode.name()));
+        }
+    }
+
+    /// Hand the fan and PL back to the firmware (TASKS A: entering `system` mode).
+    ///
+    /// ONCE, on the transition -- the neutral state must not churn (a per-tick release is
+    /// exactly the defect the continuous-fan work fixed). The fan is released with a
+    /// `set-fan-speed 0` (`_FSL` -> 0, back to the EC curve) and the custom PL is cleared with
+    /// `clear-power-limits` (a SEPL re-derive restores the firmware table). `fan_duty` is reset
+    /// so the closed loop re-asserts the fan on resume.
+    fn release_to_system(&mut self) {
+        let fan = self.hw.set_fan_speed(0);
+        for warning in &fan.warnings {
+            self.journal.warn(warning);
+        }
+        self.fan_duty = 0;
+        let pl = self.hw.clear_power_limits();
+        for warning in &pl.warnings {
+            self.journal.warn(warning);
+        }
+        self.journal.event(&format!(
+            "mode=system: released the fan (ok={}) and the PL (ok={}); EPP handed back to PPD",
+            fan.ok, pl.ok
+        ));
     }
 
     /// Read the user's tier from the intent file (TASKS T3).

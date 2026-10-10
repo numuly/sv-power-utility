@@ -90,6 +90,10 @@ mkdir -p "$BACKUP"
 save /usr/local/bin/sv
 install -m 0755 "$ROOT/target/release/sv" /usr/local/bin/sv
 install -m 0755 "$ROOT/target/release/sv-hw" /usr/local/bin/sv-hw
+# The tray was installed by hand before (TASKS T7); install it here so a deploy keeps it in
+# sync with the source it shares -- the tray reads /etc/sv.conf and writes the intent files.
+save /usr/local/bin/sv-tray
+install -m 0755 "$ROOT/target/release/sv-tray" /usr/local/bin/sv-tray
 
 # 2) Governor unit + drop-ins.
 save /etc/systemd/system/sv.service
@@ -119,6 +123,13 @@ install -m 0644 "$ROOT/systemd/sv-sentinel.service" /etc/systemd/system/sv-senti
 install -m 0644 "$ROOT/systemd/sv-sentinel.timer" /etc/systemd/system/sv-sentinel.timer
 install -m 0644 "$ROOT/systemd/sv-sentinel.tmpfiles.conf" /etc/tmpfiles.d/sv-sentinel.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
+
+# 4b) EPP/turbo applier (SKIN-THERMAL section 12.1-6): the unprivileged governor cannot write
+#     the intel_pstate nodes, so this small root oneshot does -- on a timer, reading the same
+#     intent file. Idempotent, so a steady intent writes nothing.
+install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
+install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
+install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
 
 # 5) Executor patches: read-only telemetry (A3) + guarded power limits (A4).
 #
@@ -150,6 +161,7 @@ systemctl restart sv.service
 # Reload the executor so it serves the patched `state` command right away.
 systemctl restart panafanpwrd-ppd.service || true
 systemctl enable --now sv-sentinel.timer
+systemctl enable --now sv-epp.timer
 sleep 1
 systemctl --no-pager --lines=8 status sv.service || true
 systemctl --no-pager status sv-sentinel.timer 2>/dev/null | head -4 || true

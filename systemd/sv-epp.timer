@@ -1,0 +1,9 @@
+[Unit]
+Description=SV EPP/turbo applier timer
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=30s
+
+[Install]
+WantedBy=timers.target

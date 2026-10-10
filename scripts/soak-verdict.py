@@ -89,15 +89,20 @@ def main() -> int:
     check("python executor inactive in every sample",
           all(r["units"].get("panafanpwrd-ppd.service") == "inactive" for r in rows))
     check("python executor DISABLED in every sample",
-          all(r["enabled"].get("panafanpwrd-ppd.service") == "disabled" for r in rows))
+          all(r["enabled"].get("panafanpwrd-ppd.service") in ("disabled", "masked") for r in rows))
     check("live + authoritative in every sample",
           all(r.get("mode") == "live" and r.get("authoritative") is True for r in rows))
 
     claims = {r.get("claim") for r in rows}
-    check("the governor actually moved the curve (claim changed)", len(claims) > 1,
-          f"claims seen: {sorted(claims)}")
+    # With fan_continuous the claim is `override:<duty>` (or a steady `override:0` at idle),
+    # which is the fan mode's legitimate steady state -- so a single claim is not a stuck
+    # governor there, while the curve modes must still show movement.
+    fan_mode = bool(claims) and all(str(c).startswith("override:") for c in claims)
+    check("the governor actually moved the curve (claim changed)",
+          len(claims) > 1 or fan_mode, f"claims seen: {sorted(claims)}")
     check("no claim outside the vocabulary",
-          all(str(c).startswith("auto:") for c in claims), f"{sorted(claims)}")
+          all(str(c).startswith("auto:") or str(c).startswith("override:") for c in claims),
+          f"{sorted(claims)}")
 
     temps = [r["t_max_c"] for r in rows if r.get("t_max_c") is not None]
     check("thermal band sane (max < 60 C)", bool(temps) and max(temps) < 60,

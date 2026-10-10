@@ -32,6 +32,42 @@ pub const DEFAULT_GOVERNOR_CONFIG: &str = "/etc/sv.conf";
 /// second channel to the executor.
 pub const DEFAULT_INTENT_FILE: &str = "/run/sv-sentinel/intent";
 
+/// Where the "control mode" is read from each tick (TASKS A). `system` hands the fan, PL and
+/// EPP back to the firmware/PPD; `sv` runs the closed loop. Written by the tray / `sv mode`.
+pub const DEFAULT_MODE_FILE: &str = "/run/sv-sentinel/mode";
+
+/// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
+/// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `Sv` by
+/// the governor, so a fresh machine keeps the current behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Hand the fan, PL and EPP back to the firmware / PPD (the neutral state).
+    System,
+    /// The SV closed loop owns the fan, PL and EPP.
+    Sv,
+}
+
+impl Mode {
+    /// The wire/display name (`system` | `sv`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mode::System => "system",
+            Mode::Sv => "sv",
+        }
+    }
+
+    /// Parse the mode file's text; `None` for anything that is not exactly `system`/`sv`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "system" => Some(Mode::System),
+            "sv" => Some(Mode::Sv),
+            _ => None,
+        }
+    }
+}
+
 /// Everything the governor needs to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GovernorConfig {
@@ -42,6 +78,9 @@ pub struct GovernorConfig {
     /// The panel writes this file; the governor turns the tier into its own decision. The
     /// panel never writes the executor directly, so there is exactly one strategy source.
     pub intent_file: PathBuf,
+    /// Where the control mode (`system`/`sv`) is read from each tick (TASKS A). Missing or
+    /// empty = `sv` (the closed loop), so a fresh machine keeps the current behaviour.
+    pub mode_file: PathBuf,
     /// Where to read an ambient/chassis temperature from, if any (risk R6/R8). `None` = no
     /// ambient input, so the tier target is not biased by the environment.
     pub ambient_sysfs: Option<std::path::PathBuf>,
@@ -98,6 +137,7 @@ impl Default for GovernorConfig {
             params: Params::default(),
             socket: PathBuf::from(DEFAULT_SOCKET),
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
+            mode_file: PathBuf::from(DEFAULT_MODE_FILE),
             ambient_sysfs: None,
             dry_run: false,
             max_ticks: None,
@@ -177,6 +217,9 @@ impl GovernorConfig {
         }
         if let Some(v) = ini.get("governor", "intent_file") {
             cfg.intent_file = PathBuf::from(v);
+        }
+        if let Some(v) = ini.get("governor", "mode_file") {
+            cfg.mode_file = PathBuf::from(v);
         }
         if let Some(raw) = ini.get("governor", "skin_first") {
             let raw = raw.trim().to_ascii_lowercase();

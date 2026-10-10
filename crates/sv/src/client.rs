@@ -65,6 +65,16 @@ pub trait HwClient: Send + Sync {
             warnings: vec!["set-fan-speed is not supported by this client".to_owned()],
         }
     }
+
+    /// Clear the custom power limits, re-deriving them from the firmware profile (TASKS A:
+    /// the `system` mode's PL release). Defaulted to a refusal so a mock cannot silently
+    /// claim it restored the firmware table.
+    fn clear_power_limits(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["clear-power-limits is not supported by this client".to_owned()],
+        }
+    }
 }
 
 /// Raw request/response transport.
@@ -192,6 +202,25 @@ impl<T: Transport> Client<T> {
         ApplyOutcome { ok, warnings }
     }
 
+    /// Clear the custom power limits: re-derive PL1/PL2 from the firmware profile (a SEPL
+    /// re-derive). The undo for a cap that would otherwise stick -- `sv mode system`.
+    #[must_use]
+    pub fn clear_power_limits(&self) -> ApplyOutcome {
+        let mut warnings = Vec::new();
+        let ok = match self.send(Request::ClearPowerLimits) {
+            Some(Reply::Ack) => true,
+            Some(Reply::Refused { note }) if !note.is_empty() => {
+                warnings.push(note);
+                false
+            }
+            _ => {
+                warnings.push("clear-power-limits refused or executor unreachable".to_owned());
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
+    }
+
     /// Release `_FSL` then write the firmware curve.
     ///
     /// 0x79 is write-only; the post-apply status read only detects a *third
@@ -292,6 +321,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
         Client::set_fan_speed(self, pct)
+    }
+
+    fn clear_power_limits(&self) -> ApplyOutcome {
+        Client::clear_power_limits(self)
     }
 }
 

@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use sv::client::unix_client;
-use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
+use sv::config::{GovernorConfig, Mode, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
 use sv::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
 use sv_core::{Curve, PowerLimits, Spp};
@@ -41,6 +41,7 @@ COMMANDS:
     power-modes                  list available power modes
     fan-profiles                 list available fan profiles
     intent [tier]                read or set the user tier (power-saver|balanced|performance)
+    mode [system|sv]             read or set the control mode (system default | smart control)
     replay --samples FILE        replay a shadow-soak sample stream (offline)
     version                      print version
 ";
@@ -136,6 +137,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         if cmd == "intent" {
             return intent_cmd(extra, &config);
         }
+        if cmd == "mode" {
+            return mode_cmd(extra, &config);
+        }
         return cli(&cmd, extra, socket_override, config.socket);
     }
 
@@ -162,6 +166,33 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     ) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(DaemonError::Protocol(_)) => Ok(ExitCode::from(3)),
+    }
+}
+
+/// Read or set the control mode (TASKS A).
+///
+/// The mode is a policy input the governor reads each tick, not a hardware write: `system`
+/// hands the fan, PL and EPP back to the firmware / PPD, `sv` runs the closed loop. The tray
+/// and this CLI are its only writers, both via the same write-then-rename.
+fn mode_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
+    match extra {
+        [] => {
+            let mode = std::fs::read_to_string(&config.mode_file)
+                .ok()
+                .and_then(|raw| Mode::parse(&raw))
+                .unwrap_or(Mode::Sv); // nothing recorded = the governor's own default
+            println!("{}", mode.name());
+            Ok(ExitCode::SUCCESS)
+        }
+        [name] => {
+            let mode = Mode::parse(name)
+                .ok_or_else(|| anyhow::anyhow!("mode must be system|sv, got {name:?}"))?;
+            write_intent(&config.mode_file, mode.name())
+                .with_context(|| format!("writing the mode file {}", config.mode_file.display()))?;
+            println!("{}", mode.name());
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => anyhow::bail!("mode takes at most one value: system|sv"),
     }
 }
 

@@ -11,7 +11,7 @@
 //! so no second binary and no GUI toolkit dependency.
 
 use ksni::blocking::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ const CONF: &str = "/etc/sv.conf";
 /// it expresses an intent here and the governor -- the single decision maker -- turns it into
 /// curves and limits. The tray never writes the executor's hardware directly.
 const INTENT: &str = "/run/sv-sentinel/intent";
+/// The control-mode file (TASKS A): `system` hands the fan/PL/EPP back to the firmware / PPD,
+/// `sv` runs the closed loop. The tray writes it; the governor reads it each tick.
+const MODE: &str = "/run/sv-sentinel/mode";
 const REFRESH: Duration = Duration::from_secs(3);
 /// The three tiers' wire names, in menu order.
 const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
@@ -38,12 +41,14 @@ struct Text {
     manual: &'static str,
     control: &'static str,
     mode: &'static str,
+    control_mode: &'static str,
     power: &'static str,
     tier: &'static str,
     max_temp: &'static str,
     pl_cap: &'static str,
     firmware_default: &'static str,
     tier_labels: [&'static str; 3],
+    mode_labels: [&'static str; 2],
     quit: &'static str,
 }
 
@@ -54,12 +59,14 @@ const EN: Text = Text {
     manual: "manual",
     control: "control",
     mode: "mode",
+    control_mode: "Control mode",
     power: "power",
     tier: "tier",
     max_temp: "max temp",
     pl_cap: "PL cap",
     firmware_default: "firmware default",
     tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
+    mode_labels: ["System default", "Smart control"],
     quit: "Quit",
 };
 
@@ -70,12 +77,14 @@ const ZH: Text = Text {
     manual: "手动",
     control: "控制",
     mode: "模式",
+    control_mode: "控制方式",
     power: "电源",
     tier: "档位",
     max_temp: "最高温",
     pl_cap: "功耗上限",
     firmware_default: "固件默认",
     tier_labels: ["最佳能效", "平衡", "最佳性能"],
+    mode_labels: ["系统默认", "智能调节（推荐）"],
     quit: "退出",
 };
 
@@ -112,6 +121,21 @@ mod tests {
         assert_ne!(ZH.quit, EN.quit);
         assert_eq!(ZH.tier_labels.len(), 3);
     }
+
+    #[test]
+    fn the_control_mode_and_tier_map_to_radio_indices() {
+        assert_eq!(mode_index("system"), 0);
+        assert_eq!(mode_index("sv"), 1);
+        assert_eq!(
+            mode_index(""),
+            1,
+            "no mode file means the smart (sv) default"
+        );
+        assert_eq!(tier_index("power-saver"), 0);
+        assert_eq!(tier_index("performance"), 2);
+        assert_eq!(tier_index(""), 1, "no intent means balanced");
+        assert_eq!(text_for("zh_CN").control_mode, ZH.control_mode);
+    }
 }
 
 /// What the tray displays. One struct, so the tooltip and the menu cannot disagree.
@@ -122,6 +146,8 @@ struct View {
     spp: String,
     /// The user tier in force, read from the intent file (TASKS T3).
     intent: String,
+    /// The control mode in force, read from the mode file (TASKS A): `system` or `sv`.
+    control_mode: String,
     t_max: Option<f64>,
     limits: Option<(u8, u8)>,
     reachable: bool,
@@ -204,14 +230,34 @@ fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
     result
 }
 
-/// The menu label for a tier, marking the one currently in force.
-fn tier_label(active: &str, current: &str, label: &str) -> String {
-    format!("{} {label}", if active == current { "[x]" } else { "[ ]" })
+fn read_mode() -> String {
+    std::fs::read_to_string(MODE)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Express the control mode (TASKS A): a policy input the governor reads, never a hardware
+/// write. Same write-then-rename as the intent, for the same directory-permission reason.
+fn write_mode(mode: &str) {
+    if let Err(err) = write_intent(std::path::Path::new(MODE), mode) {
+        eprintln!("sv-tray: cannot set mode {MODE}: {err}");
+    }
+}
+
+/// Menu index of the control mode: 0 = system default, 1 = smart (sv, the default).
+fn mode_index(mode: &str) -> usize {
+    usize::from(mode != "system")
+}
+
+/// Menu index of the tier; an unrecorded intent falls back to balanced (index 1).
+fn tier_index(intent: &str) -> usize {
+    TIERS.iter().position(|&x| x == intent).unwrap_or(1)
 }
 
 fn read_view(socket: &Path) -> View {
     let mut view = View {
         intent: read_intent(),
+        control_mode: read_mode(),
         ..View::default()
     };
     match ask(socket, r#"{"command":"status"}"#) {
@@ -264,6 +310,12 @@ impl Tray {
         set_intent(tier);
         self.refresh();
     }
+
+    /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
+    fn set_mode(&mut self, mode: &str) {
+        write_mode(mode);
+        self.refresh();
+    }
 }
 
 fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<Tray> {
@@ -273,6 +325,13 @@ fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<T
         activate: Box::new(f),
         ..Default::default()
     })
+}
+
+fn radio(label: &str) -> RadioItem {
+    RadioItem {
+        label: label.to_owned(),
+        ..Default::default()
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -362,6 +421,17 @@ impl ksni::Tray for Tray {
                 |_| {},
             ),
             MenuItem::Separator,
+            // The control mode (TASKS A): a top-level switch, kept apart from the tiers.
+            item(t.control_mode, false, |_| {}),
+            RadioGroup {
+                selected: mode_index(&view.control_mode),
+                select: Box::new(|tray: &mut Tray, i: usize| {
+                    tray.set_mode(if i == 0 { "system" } else { "sv" });
+                }),
+                options: vec![radio(t.mode_labels[0]), radio(t.mode_labels[1])],
+            }
+            .into(),
+            MenuItem::Separator,
             // The three tiers are POLICY PRESETS (TASKS T3): each writes the intent the
             // governor reads, so the tray never becomes a second strategy source.
             item(
@@ -377,21 +447,16 @@ impl ksni::Tray for Tray {
                 false,
                 |_| {},
             ),
-            item(
-                tier_label(TIERS[0], &view.intent, t.tier_labels[0]),
-                true,
-                |tray| tray.set_tier("power-saver"),
-            ),
-            item(
-                tier_label(TIERS[1], &view.intent, t.tier_labels[1]),
-                true,
-                |tray| tray.set_tier("balanced"),
-            ),
-            item(
-                tier_label(TIERS[2], &view.intent, t.tier_labels[2]),
-                true,
-                |tray| tray.set_tier("performance"),
-            ),
+            RadioGroup {
+                selected: tier_index(&view.intent),
+                select: Box::new(|tray: &mut Tray, i: usize| tray.set_tier(TIERS[i])),
+                options: TIERS
+                    .iter()
+                    .zip(t.tier_labels.iter())
+                    .map(|(_, label)| radio(label))
+                    .collect(),
+            }
+            .into(),
             MenuItem::Separator,
             item(t.quit, true, |tray| {
                 tray.stop.store(true, Ordering::SeqCst);
