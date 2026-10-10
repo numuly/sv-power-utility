@@ -571,6 +571,9 @@ pub struct FanDutyCfg {
     pub duty_max: u8,
     /// The skin target in °C.
     pub target_c: i32,
+    /// Hold the duty while the error is within this many °C -- stops the duty chattering on the
+    /// 1-degree quantisation of the skin reading (measured: 0<->5 % at ~43/h at the target).
+    pub deadband_c: i32,
     /// Proportional gain in duty-percent per °C of error.
     pub kp_pct_c: i32,
     /// Slew limit in duty-percent per step (keeps the fan's acoustics sane).
@@ -605,6 +608,11 @@ pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &Fa
     let skin_err = skin - cfg.target_c;
     let die_err = die_c.map_or(0, |d| (d - cfg.die_target_c) / cfg.die_scale.max(1));
     let err = skin_err.max(die_err);
+    // Hold inside the dead band: a ±deadband around the target stops the duty chattering on the
+    // 1-degree quantisation of the skin reading (measured: 0<->5 % at ~43/h on the CF-SV1).
+    if err.abs() <= cfg.deadband_c {
+        return prev_duty.clamp(lo, hi);
+    }
     let want = i32::from(lo) + cfg.kp_pct_c * err;
     let want = want.clamp(i32::from(lo), i32::from(hi));
     let rate = i32::from(cfg.rate_pct);
@@ -1043,6 +1051,7 @@ mod tier_tests {
             duty_min: 20,
             duty_max: 80,
             target_c: 40,
+            deadband_c: 0,
             kp_pct_c: 4,
             rate_pct: 5,
             die_target_c: 85,
@@ -1063,6 +1072,16 @@ mod tier_tests {
         // The FAST die term raises the fan before the skin does: die 95 pulls (95-85)/5=2 C of
         // equivalent error even while the skin is on target.
         assert!(fan_duty(Some(40), Some(95), 20, &cfg) > 20);
+        // A dead band holds the duty against the 1-degree quantisation wobble at the target.
+        let db = FanDutyCfg {
+            deadband_c: 1,
+            ..cfg
+        };
+        assert_eq!(fan_duty(Some(41), Some(60), 25, &db), 25);
+        assert_eq!(fan_duty(Some(39), Some(60), 25, &db), 25);
+        // ...but a real error still moves it, and the safety override still wins.
+        assert_eq!(fan_duty(Some(45), Some(60), 25, &db), 30);
+        assert_eq!(fan_duty(Some(46), Some(60), 25, &db), 100);
     }
 
     #[test]

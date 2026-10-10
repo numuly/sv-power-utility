@@ -131,6 +131,8 @@ pub struct GovernorConfig {
     pub fan_rate_pct: u8,
     /// The fan controller's skin target in °C.
     pub fan_target_c: i32,
+    /// Hold the fan duty while the error is within this many °C (stops target chatter).
+    pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
     pub fan_die_target_c: i32,
     pub fan_die_scale: i32,
@@ -159,6 +161,7 @@ impl Default for GovernorConfig {
             fan_kp_pct_c: 4,
             fan_rate_pct: 5,
             fan_target_c: 41,
+            fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
             warnings: Vec::new(),
@@ -284,6 +287,7 @@ impl GovernorConfig {
         cfg.fan_kp_pct_c = get_i32(&ini, "fan_kp_pct_c", cfg.fan_kp_pct_c, &mut warnings);
         cfg.fan_rate_pct = get_u8(&ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
         cfg.fan_target_c = get_i32(&ini, "fan_target_c", cfg.fan_target_c, &mut warnings);
+        cfg.fan_deadband_c = get_i32(&ini, "fan_deadband_c", cfg.fan_deadband_c, &mut warnings);
         cfg.fan_die_target_c = get_i32(
             &ini,
             "fan_die_target_c",
