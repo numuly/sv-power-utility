@@ -180,6 +180,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                         self.gov.params.gap_reset
                     ));
                     self.gov.note_gap();
+                    // A resume moves every sensor at once: restart the skin settle window so the
+                    // transient is not judged as a sensor fault (SKIN-THERMAL §9.4-3).
+                    self.skin_trust.note_gap(now);
                     // WAK->REFM may have overwritten 0x79 while we slept.
                     self.pending_resume = true;
                 }
