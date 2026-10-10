@@ -565,6 +565,10 @@ pub fn pl_envelope_step(
 /// The dead band around the tier's skin target for the PL margin term (SKIN-THERMAL §11.3).
 pub const PL_SKIN_DEADBAND_C: i32 = 2;
 
+/// The prudential CONTINUOUS power cap in watts (SKIN-THERMAL §9.3): the tier envelope above it
+/// is granted as short-term headroom only, because the VRM's long-term stress cannot be measured.
+pub const PL_CONTINUOUS_CEILING_W: u8 = 15;
+
 /// The tier envelope and skin target the PL margin term works inside (SKIN-THERMAL §11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlSkinCfg {

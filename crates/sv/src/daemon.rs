@@ -625,7 +625,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // moves VR). Otherwise the configured cap / closed loop stands.
         let limits = if self.config.pl_per_tier {
             let w = self.pl_env_w.unwrap_or_else(|| self.intent.pl_envelope_w());
-            PowerLimits::new(w, w).ok()?
+            // SKIN-THERMAL §9.3: hold the CONTINUOUS cap at 15 W (the VRM's long-term stress is
+            // unmeasurable) and grant the tier envelope above it as short-term headroom only.
+            let long = w.min(sv_core::PL_CONTINUOUS_CEILING_W);
+            PowerLimits::new(long, w).ok()?
         } else {
             self.pl_current?
         };
