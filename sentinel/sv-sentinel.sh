@@ -56,6 +56,14 @@ COOLDOWN_SECS="${SV_SENTINEL_COOLDOWN_SECS:-300}"
 # long enough to look stale is then always caught by the grace gate.
 GRACE_SECS="${SV_SENTINEL_GRACE_SECS:-90}"
 
+# Control mode (TASKS T5): while the firmware owns the fan/PL/EPP (`system`) there is nothing
+# for this sentinel to release -- the governor is dormant and the EC runs its own policy -- so
+# it must NOT trip: a trip would write `cool` and fight the EC. Only `sv` arms it.
+MODE_FILE="${SV_MODE_FILE:-/var/lib/sv/mode}"
+if [ "$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || printf 'system')" != sv ]; then
+  exit 0
+fi
+
 mkdir -p "$STATE_DIR"
 STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
