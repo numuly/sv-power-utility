@@ -36,6 +36,6 @@ pub use model::{
 };
 pub use skin_trust::{
     delta_hi_c, delta_lo_c, skin_hi_c, skin_lo_c, SkinSample, SkinTrust, SKIN_DEBOUNCE_TICKS,
-    SKIN_FREEZE_S, SKIN_HI_MARGIN_C, SKIN_PAIR_GAP_C, SKIN_RANGE_C, SKIN_RECOVER_S, SKIN_SETTLE_S,
-    VR_TOL_C,
+    SKIN_FREEZE_DIE_DELTA_C, SKIN_FREEZE_S, SKIN_HI_MARGIN_C, SKIN_PAIR_GAP_C, SKIN_RANGE_C,
+    SKIN_RECOVER_S, SKIN_SETTLE_S, VR_TOL_C,
 };

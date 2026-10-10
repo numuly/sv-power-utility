@@ -78,6 +78,12 @@ pub const SKIN_DEBOUNCE_TICKS: u32 = 3;
 pub const SKIN_RECOVER_S: u64 = 300;
 /// Seconds a changed die with an unmoving skin counts as "frozen".
 pub const SKIN_FREEZE_S: u64 = 300;
+/// How far the die must move for an unmoving skin to count as "the sensor is blind".
+///
+/// At idle the die wanders a couple of degrees while the skin legitimately holds constant
+/// (the EC reports in 0.5 C steps), so a small delta fires on a healthy machine -- observed
+/// 2026-10-10, 18 minutes into a smoke run with the old 2 C delta.
+pub const SKIN_FREEZE_DIE_DELTA_C: i32 = 10;
 
 fn interp(table: &[(f64, f64)], p: f64) -> f64 {
     let first = table[0];
@@ -245,9 +251,10 @@ impl SkinTrust {
 
         if s.die_c.is_some()
             && self.last_skin == Some(v)
-            && self
-                .last_die
-                .is_some_and(|d0| s.die_c.is_some_and(|d| (d - d0).abs() >= 2))
+            && self.last_die.is_some_and(|d0| {
+                s.die_c
+                    .is_some_and(|d| (d - d0).abs() >= SKIN_FREEZE_DIE_DELTA_C)
+            })
             && self
                 .move_since
                 .is_some_and(|s0| now.saturating_since(s0) >= SKIN_FREEZE_S)
@@ -457,10 +464,10 @@ mod tests {
     fn a_frozen_skin_while_the_die_moves_drops_trust() {
         let mut tr = primed();
         tr.step(
-            &s(Some(36), Some(36), Some(45), Some(44), Some(8.0)),
+            &s(Some(42), Some(42), Some(45), Some(49), Some(8.0)),
             t(JUDGE),
         );
-        let climbed = s(Some(36), Some(36), Some(48), Some(44), Some(8.0));
+        let climbed = s(Some(42), Some(42), Some(58), Some(49), Some(8.0));
         drive(
             &mut tr,
             &climbed,
@@ -472,6 +479,22 @@ mod tests {
             "a skin that has not moved while the die climbed for 5 minutes is frozen"
         );
         assert_eq!(tr.reason(), "skin frozen while die moved");
+    }
+
+    #[test]
+    fn an_idle_die_wander_does_not_look_frozen() {
+        let mut tr = primed();
+        for i in 0u64..80 {
+            let die = 45 + (i % 3) as i32;
+            tr.step(
+                &s(Some(42), Some(42), Some(die), Some(49), Some(8.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(
+            tr.trusted(),
+            "a skin holding still while the idle die wanders is normal, not a fault"
+        );
     }
 
     #[test]
