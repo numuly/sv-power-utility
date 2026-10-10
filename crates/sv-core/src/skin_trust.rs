@@ -189,6 +189,7 @@ pub struct SkinTrust {
     last_ts: Option<BootTime>,
     die_lag: Option<f64>,
     power_lag: Option<f64>,
+    vr_lag: Option<f64>,
     reason: &'static str,
 }
 
@@ -214,6 +215,7 @@ impl SkinTrust {
             last_ts: None,
             die_lag: None,
             power_lag: None,
+            vr_lag: None,
             reason: "",
         }
     }
@@ -258,6 +260,13 @@ impl SkinTrust {
                 None => p,
             });
         }
+        if let Some(v) = s.vr_c {
+            let v = f64::from(v);
+            self.vr_lag = Some(match self.vr_lag {
+                Some(q) => q + alpha * (v - q),
+                None => v,
+            });
+        }
     }
 
     /// Restart the settle window: a resume moves every sensor at once, which must not be judged.
@@ -292,8 +301,8 @@ impl SkinTrust {
             }
         }
 
-        if let Some(vr) = s.vr_c {
-            let expect = VR_A + VR_B * f64::from(vr);
+        if let Some(vr_lag) = self.vr_lag {
+            let expect = VR_A + VR_B * vr_lag;
             if f64::from(v) < expect - f64::from(VR_TOL_C) {
                 return Some("skin below the VR envelope");
             }
@@ -593,6 +602,32 @@ mod tests {
             assert!(v >= prev, "delta_lo must be monotone non-decreasing");
             prev = v;
         }
+    }
+
+    #[test]
+    fn a_fast_vr_rise_is_not_a_stuck_skin() {
+        // 2026-10-11, the live reproduction: under sustained load vr climbs faster than the skin,
+        // so the steady-state VR line is passed legitimately (die 60 / vr 50.9 / skin 37.3 tripped
+        // "skin below the VR envelope").
+        let mut tr = primed();
+        tr.step(
+            &s(Some(35), Some(35), Some(45), Some(41), Some(16.0)),
+            t(JUDGE),
+        );
+        let mut trusted = true;
+        for i in 0..30u64 {
+            let vr = 41 + (10 * i as i32) / 29;
+            let skin = 35 + (2 * i as i32) / 29;
+            trusted &= tr.step(
+                &s(Some(skin), Some(skin), Some(60), Some(vr), Some(16.0)),
+                t(JUDGE + 5 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a vr rise that outruns the lagging skin is physics, not a fault: {}",
+            tr.reason()
+        );
     }
 
     #[test]
