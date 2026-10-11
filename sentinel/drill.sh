@@ -39,7 +39,7 @@ run_case() {
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_BIN="$BIN/sv" \
     PATH="$BIN:$PATH" \
-    bash /root/sv1/nagi/sentinel/sv-sentinel.sh
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
   local n
   n=$(wc -l < "$DRILL_LOG")
   echo "   actions recorded: $n"
@@ -83,7 +83,7 @@ env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=999 SV_SENTINEL_STALE_SECS=60 SV_SENTINEL_GRACE_SECS=90 \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-    bash /root/sv1/nagi/sentinel/sv-sentinel.sh
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
 echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
 sed 's/^/     /' "$DRILL_LOG" || true
 
@@ -96,7 +96,7 @@ for i in 1 2; do
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 SV_SENTINEL_COOLDOWN_SECS=300 \
       SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-      bash /root/sv1/nagi/sentinel/sv-sentinel.sh
+      bash /root/sv1/sv/sentinel/sv-sentinel.sh
 done
 n=$(wc -l < "$DRILL_LOG")
 echo "   actions recorded: $n (expected 2: one trip only)"

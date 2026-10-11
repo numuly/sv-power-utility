@@ -32,7 +32,7 @@ sudo NOTE="my-run" TICKS=60 INTERVAL=5 bash scripts/shadow-soak.sh
 # 摘要追加到 tests/shadow-summary.jsonl；原始流在 /tmp/opencode/<OUTDIR>/
 ```
 
-`shadow-soak.sh` 默认 `OUTDIR=/root/sv1/nagi/tests/shadow`（已 gitignore），
+`shadow-soak.sh` 默认 `OUTDIR=/root/sv1/sv/tests/shadow`（已 gitignore），
 可用 `OUTDIR=` 覆盖。校验已有摘要：
 
 ```sh

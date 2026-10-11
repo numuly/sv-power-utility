@@ -1,7 +1,7 @@
 # Thermal sentinel — run the watchdog script once (DESIGN.md §11.3(a)).
 [Unit]
 Description=SV thermal sentinel (independent watchdog)
-Documentation=file:/root/sv1/nagi/DESIGN.md
+Documentation=file:/root/sv1/sv/DESIGN.md
 
 [Service]
 Type=oneshot
