@@ -9,10 +9,10 @@ to "on par" -- the script prints which criterion failed rather than fudging it.
 
 Arms -- the only variable is the governor's POLICY; the executor, the load and the
 curve are identical:
-  upstream  no PL control at all, so the firmware eco limit (10 W) stays in force.
-            That is exactly what the upstream governor does.
-  loop42    the closed loop holds 42 C (a target upstream cannot express at all).
-  loop45    the closed loop holds 45 C.
+  upstream  no sv PL control at all, so the firmware eco limit stays in force -- the
+            upstream-equivalent behaviour.
+  skin      the live skin-aware loop (`pl_per_tier`): the tier envelope is the ceiling,
+            VR/die pull it down and the skin margin lifts it.
 
 Protocol notes, each learned from a real failure:
   * arms are INTERLEAVED (upstream loop42 upstream loop42 ...) because this machine's
@@ -71,9 +71,8 @@ def _configured_socket() -> str:
 SOCKET = _configured_socket()
 
 ARMS = {
-    "upstream": [],  # no PL control: the firmware eco limit stays in force
-    "loop42": ["pl_target_c = 42"],
-    "loop45": ["pl_target_c = 45"],
+    "upstream": ["pl_per_tier = false"],  # no sv PL control: the firmware limit stays in force
+    "skin": ["pl_per_tier = true"],  # the live skin-aware loop (the tier envelope is the ceiling)
 }
 
 
@@ -109,11 +108,18 @@ def pin_curve() -> str:
 
 
 def write_config(arm: str) -> None:
-    base = BAK.read_text()
+    # Strip any pl_* line first, so an arm REPLACES the base policy instead of stacking on it
+    # (the production config already sets pl_per_tier, and a duplicate key is a coin flip).
+    kept = [
+        ln
+        for ln in BAK.read_text().splitlines()
+        if not ln.lstrip().startswith(("pl_per_tier", "pl_watts"))
+    ]
     extra = ARMS[arm]
+    base = "\n".join(kept).rstrip("\n")
     if extra:
-        base = base.rstrip("\n") + "\n\n# bench-ab.py arm: " + arm + "\n" + "\n".join(extra) + "\n"
-    CONF.write_text(base)
+        base += "\n\n# bench-ab.py arm: " + arm + "\n" + "\n".join(extra)
+    CONF.write_text(base + "\n")
 
 
 def restart_governor() -> str:
@@ -134,11 +140,11 @@ def loop_stats(since_epoch: int, window_s: int) -> dict:
     def moves(since: str) -> list:
         txt = sh(
             f"journalctl -u {GOVERNOR} --since '{since}' --no-pager -o short-iso "
-            "| grep 'pl loop:'"
+            "| grep 'pl env:'"
         )
         out = []
         for ln in txt.splitlines():
-            if "pl loop:" not in ln:
+            if "pl env:" not in ln:
                 continue
             try:
                 out.append(datetime.fromisoformat(ln.split()[0]))
@@ -179,7 +185,7 @@ def measure(label: str, secs: int, settle: int, cpu: int, raw: Path) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=2)
-    ap.add_argument("--arms", default="upstream,loop42")
+    ap.add_argument("--arms", default="upstream,skin")
     ap.add_argument("--secs", type=int, default=25)
     ap.add_argument("--settle", type=int, default=20)
     ap.add_argument("--cpu", type=int, default=8)

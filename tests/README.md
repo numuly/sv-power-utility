@@ -19,26 +19,11 @@
 入库；摘要把"tick 数、场景、一致率、时间、哈希、revision"这些可审计要素固化下来。
 原始流仍可在本机复现（见下）。
 
-> **replay 语义**：`sv replay` 与 `scripts/shadow_python.py` 都**在决策后把
-> bootstrap 点标记为已完成**，与线上主循环一致。因此决策流会在 bootstrap@45/@180
-> 之后**收敛到 reconcile/noop/yield**，而不是无限重复 `force-boot`——这让证据真正
-> 覆盖稳态路径（见下表 `scenarios`）。
+> **历史（已删除，§11 R5）**：这一节描述的 `sv replay` / `scripts/shadow_python.py` /
+> `scripts/shadow-soak.sh` 影子对拍脚手架已随 Python 执行器退役删除。下面是当时的记录。
 
-## 复现一次对拍
-
-```sh
-# 只读采样（不写寄存器），同时喂给 Python oracle 与 sv replay（B7：共享样本）
-sudo NOTE="my-run" TICKS=60 INTERVAL=5 bash scripts/shadow-soak.sh
-# 摘要追加到 tests/shadow-summary.jsonl；原始流在 /tmp/opencode/<OUTDIR>/
-```
-
-`shadow-soak.sh` 默认 `OUTDIR=/root/sv1/sv/tests/shadow`（已 gitignore），
-可用 `OUTDIR=` 覆盖。校验已有摘要：
-
-```sh
-# 若手上有对应 decisions*.jsonl，重新计算哈希并与摘要比对
-sha256sum <outdir>/decisions_py.jsonl <outdir>/decisions.jsonl
-```
+  `shadow-soak.sh` 默认 `OUTDIR=/root/sv1/sv/tests/shadow`（已 gitignore），
+  可用 `OUTDIR=` 覆盖。
 
 ## 场景覆盖（2026-10-05 实测，见 `shadow-summary.jsonl`）
 
