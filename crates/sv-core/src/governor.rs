@@ -671,6 +671,35 @@ pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &Fa
     next.clamp(i32::from(lo), i32::from(hi)) as u8
 }
 
+/// §12.1-7: the battery caps the envelope at this many watts (the tier's 10/15/20 W becomes
+/// at most 10 W on battery). One constant for both the send path and the loop's ceiling, so
+/// the loop state cannot claim more than the executor is allowed to apply (§10①).
+pub const BATTERY_PL_CAP_W: u8 = 10;
+
+/// The PL ceiling the envelope loop may actually command (§10①): the tier envelope, capped by
+/// the battery. The loop's state must never exceed what `battery_envelope` will let through,
+/// or its journal (and the cap it converges to) claims a wattage the executor never applies.
+#[must_use]
+pub const fn pl_loop_ceiling(tier_w: u8, on_battery: bool) -> u8 {
+    if on_battery && tier_w > BATTERY_PL_CAP_W {
+        BATTERY_PL_CAP_W
+    } else {
+        tier_w
+    }
+}
+
+/// The `PowerLimits` the executor will ACTUALLY receive for an envelope value `w`
+/// (SKIN-THERMAL §9.3 + §12.1-7): the continuous cap is held at
+/// [`PL_CONTINUOUS_CEILING_W`] and the battery ceilings both at [`BATTERY_PL_CAP_W`]. One
+/// source of truth, so the send path and the loop's journal agree on the applied value
+/// (§10①/④).
+#[must_use]
+pub fn applied_pl_limits(w: u8, on_battery: bool) -> PowerLimits {
+    let long = w.min(PL_CONTINUOUS_CEILING_W);
+    let limits = PowerLimits::new(long, w).unwrap_or_else(|_| PowerLimits::clamped(w));
+    battery_envelope(limits, on_battery)
+}
+
 /// §12.1-7: on battery the envelope is capped -- the tier's 10/15/20 W becomes at most 10 W.
 ///
 /// Firmware still owns the battery's own state awareness (S0i3 etc.); this only stops *our*
@@ -679,7 +708,7 @@ pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &Fa
 #[must_use]
 pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
     if on_battery {
-        PowerLimits::clamped(limits.pl1().min(10))
+        PowerLimits::clamped(limits.pl1().min(BATTERY_PL_CAP_W))
     } else {
         limits
     }
@@ -1046,6 +1075,24 @@ mod tier_tests {
         assert_eq!(battery_envelope(perf, false), perf);
         let eco = PowerLimits::clamped(8);
         assert_eq!(battery_envelope(eco, true), eco);
+    }
+
+    // §10①/④: the loop's ceiling and the applied limits must agree with the battery cap, so a
+    // journal that prints the APPLIED PL never claims a wattage the executor will not take.
+    #[test]
+    fn the_loop_ceiling_and_applied_limits_respect_the_battery_cap() {
+        assert_eq!(pl_loop_ceiling(20, false), 20);
+        assert_eq!(pl_loop_ceiling(20, true), 10);
+        assert_eq!(pl_loop_ceiling(15, true), 10);
+        assert_eq!(pl_loop_ceiling(10, true), 10);
+
+        // AC perf: the continuous cap is 15 W, the short-term PL2 is the full 20 W envelope.
+        assert_eq!(applied_pl_limits(20, false).pl1(), 15);
+        assert_eq!(applied_pl_limits(20, false).pl2(), 20);
+        assert_eq!(applied_pl_limits(12, false).pl1(), 12);
+        // On battery both collapse to the cap, so the loop's value IS the applied one.
+        assert_eq!(applied_pl_limits(20, true).pl1(), 10);
+        assert_eq!(applied_pl_limits(20, true).pl2(), 10);
     }
 
     // T8 redesign: the ONE priority-ordered skin rule, with a fail-safe direction.

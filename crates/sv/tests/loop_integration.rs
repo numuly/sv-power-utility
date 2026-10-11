@@ -200,6 +200,14 @@ impl HwClient for FakeHw {
     fn skin_max_c(&self) -> Option<i32> {
         self.0.lock().unwrap().skin_c
     }
+
+    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
+        // Keep the pair consistent with `skin_max_c`: the trust vote reads THESE, and a real
+        // client reports the same sensors it maxes. An inconsistent fake would make the vote
+        // fail for a reason the hardware never would (SKIN-THERMAL §9.1(a)-3).
+        let c = self.0.lock().unwrap().skin_c;
+        (c, c)
+    }
 }
 
 fn all_covered() -> BTreeMap<String, ProfileFanConfig> {
@@ -736,6 +744,27 @@ fn the_die_reflex_wins_over_a_cool_skin() {
     assert!(
         !applies(&state).contains(&Curve::Quiet),
         "a hot die must force cool even skin-first: {:?}",
+        applies(&state)
+    );
+}
+
+/// §10②: the curve decision must read the TRUST-VALIDATED skin, not the raw reading. A sensor
+/// stuck at an implausible low value would otherwise release the fan to the eco curve -- the
+/// exact leak the trust layer exists to close.
+#[test]
+fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
+    // skin stays at 3 C (below the plausible range, so the vote fails); the die is comfortable.
+    let mut s = setup(vec![45], BTreeMap::new(), 60, None, None);
+    s.config.params.skin_first = true;
+    s.state.lock().unwrap().skin_c = Some(3);
+    let (state, log) = drive(s);
+    assert!(
+        log.contains("skin trust lost"),
+        "the stuck-low sensor must lose trust: {log}"
+    );
+    assert!(
+        !applies(&state).contains(&Curve::Quiet),
+        "an untrusted skin must never release to the eco curve: {:?}",
         applies(&state)
     );
 }

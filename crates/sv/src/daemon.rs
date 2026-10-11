@@ -242,6 +242,41 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.gov.ledger.bootstrap.reset(now);
             self.journal.event("mode=sv: resuming the closed loop");
         }
+        // The skin-trust vote runs ONCE per tick, before the actuators, so the curve, the PL
+        // margin term and the fan all read the SAME verdict (SKIN-THERMAL §9.1/§11.3).
+        let (skin1, skin2) = self.hw.skins_c();
+        let power_w = self.hw.power_watts_c();
+        let vr = self.vr_c();
+        let skin_sample = sv_core::SkinSample {
+            skin1,
+            skin2,
+            die_c: Some(t),
+            vr_c: vr,
+            power_w,
+        };
+        let was_trusted = self.skin_trust.trusted();
+        let trusted = self.skin_trust.step(&skin_sample, now);
+        if trusted != was_trusted {
+            if trusted {
+                self.journal
+                    .event("skin trust restored: back on the measured skin path");
+            } else {
+                self.journal.event(&format!(
+                    "skin trust lost ({}): driving the fan from the die envelope",
+                    self.skin_trust.reason()
+                ));
+            }
+        }
+        let envelope = self.config.skin_trust && !trusted;
+        // The skin the actuators may use: the measured max when trusted, else the conservative
+        // die-based estimate (L1). §10②: the CURVE must read this VALIDATED value, never the raw
+        // reading -- a stuck-low sensor must not be able to release the fan to the eco curve.
+        let skin_control = if envelope {
+            Some(sv_core::skin_hi_c(t, power_w))
+        } else {
+            skin_sample.skin_max()
+        };
+
         let prev = self.gov.ledger.desired;
         if self.gov.params.skin_first {
             // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
@@ -261,7 +296,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 self.gov.params.ambient_gain_pct,
             );
             let window = sv_core::SkinWindow::fixed(self.gov.params.skin_band_c, hard, quiet_bias);
-            let skin = self.hw.skin_max_c();
+            // §10②: decide on the TRUST-VALIDATED skin, not the raw sensor reading.
+            let skin = skin_control;
             let inputs = sv_core::SkinInputs {
                 skin_c: skin,
                 die_c: Some(t),
@@ -269,15 +305,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 cold_since: self.gov.ledger.cold_since,
                 now,
             };
-            let (want, cold) = sv_core::skin_desired(
+            let (want_raw, cold) = sv_core::skin_desired(
                 window,
                 inputs,
                 self.gov.params.quiet_hold,
                 self.gov.params.die_reflex_c,
             );
+            // While the skin is untrusted we cannot confirm the surface is cool, so the curve
+            // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
+            let want = if envelope { Curve::Cool } else { want_raw };
             if want != prev {
                 self.journal.event(&format!(
-                    "skin-first: skin={skin:?}C die={t}C window={}-{}: {prev} -> {want}",
+                    "skin-first: skin={skin:?}C die={t}C trusted={trusted} window={}-{}: \
+                     {prev} -> {want}",
                     window.low, window.high
                 ));
             }
@@ -318,6 +358,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                                   // Erratum B6: a reconnect means the executor (and thus the EC
                                   // lifecycle) restarted, so rebind the cold-boot schedule.
             self.gov.ledger.bootstrap.reset(now);
+            // The trust vote runs every tick, so it also ran while the executor was down (every
+            // sensor read failed). A reconnect is a fresh start, not a sensor fault: restart the
+            // settle window so the outage is not judged as a broken skin (§9.1/§9.4).
+            self.skin_trust.note_gap(now);
         }
 
         let fp = status_fingerprint(&value);
@@ -371,38 +415,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
 
-        // The skin-trust vote runs ONCE per tick, before the actuators: the PL margin term and
-        // the fan must read the SAME verdict (SKIN-THERMAL §9.1/§11.3).
-        let (skin1, skin2) = self.hw.skins_c();
-        let power_w = self.hw.power_watts_c();
-        let vr = self.vr_c();
-        let skin_sample = sv_core::SkinSample {
-            skin1,
-            skin2,
-            die_c: Some(t),
-            vr_c: vr,
-            power_w,
-        };
-        let was_trusted = self.skin_trust.trusted();
-        let trusted = self.skin_trust.step(&skin_sample, now);
-        if trusted != was_trusted {
-            if trusted {
-                self.journal
-                    .event("skin trust restored: back on the measured skin path");
-            } else {
-                self.journal.event(&format!(
-                    "skin trust lost ({}): driving the fan from the die envelope",
-                    self.skin_trust.reason()
-                ));
-            }
-        }
-        let envelope = self.config.skin_trust && !trusted;
-        let skin_control = if envelope {
-            Some(sv_core::skin_hi_c(t, power_w))
-        } else {
-            skin_sample.skin_max()
-        };
-
         // VR/die envelope loop (SKIN-THERMAL §12.1-4): the tier's envelope is the CEILING and
         // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
         // shares `pl_step_interval` -- VR follows power fast, unlike the skin's ~137 s mass.
@@ -411,7 +423,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 .last_pl_step
                 .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
             if step_due {
-                let ceiling = self.intent.pl_envelope_w();
+                // §10①: the ceiling is what we may ACTUALLY command, so the loop's state and
+                // its journal equal the applied PL on battery (never a 20 W claim over 10 W).
+                let ceiling = self.effective_pl_ceiling();
                 let current = self.pl_env_w.unwrap_or(ceiling);
                 // 3 W is the executor's safe envelope floor.
                 let after_vr = sv_core::pl_envelope_step(ceiling, current, vr, Some(t), 3);
@@ -426,9 +440,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 };
                 let next = sv_core::pl_skin_step(after_vr, pl_skin, vr, Some(t), &skin_cfg);
                 if next != current {
+                    // §10④: report the APPLIED limits, not the internal envelope value.
+                    let applied = self.applied_limits(next);
                     self.journal.event(&format!(
-                        "temp={t}C vr={vr:?}C skin={pl_skin:?} pl: {current}W -> {next}W \
-                         (ceiling={ceiling}W)"
+                        "temp={t}C vr={vr:?}C skin={pl_skin:?} pl env: {current}W -> {next}W \
+                         (applied {applied})"
                     ));
                     pl_moved = true;
                 }
@@ -453,7 +469,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 die_scale: self.config.fan_die_scale,
             };
             let skin = skin_control;
-            let trusted = self.skin_trust.trusted();
             let mut duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
             // One-way only BRIEFLY: while the skin is untrusted the fan is driven by the
             // die-based estimate, which is trustworthy evidence, so it must not be pinned at the
@@ -631,16 +646,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // Per-tier envelope mode (opt-in, off by default): the cap IS the tier's envelope, so
         // the tiers differ in watts and the VR/die constraint gets an actuator (the fan barely
         // moves VR). Otherwise the configured cap / closed loop stands.
-        let limits = if self.config.pl_per_tier {
+        if self.config.pl_per_tier {
             let w = self.pl_env_w.unwrap_or_else(|| self.intent.pl_envelope_w());
-            // SKIN-THERMAL §9.3: hold the CONTINUOUS cap at 15 W (the VRM's long-term stress is
-            // unmeasurable) and grant the tier envelope above it as short-term headroom only.
-            let long = w.min(sv_core::PL_CONTINUOUS_CEILING_W);
-            PowerLimits::new(long, w).ok()?
+            Some(self.applied_limits(w))
         } else {
-            self.pl_current?
-        };
-        Some(battery_envelope(limits, self.on_battery()))
+            self.pl_current
+                .map(|l| battery_envelope(l, self.on_battery()))
+        }
+    }
+
+    /// The `PowerLimits` the executor will ACTUALLY receive for an envelope value `w`
+    /// (SKIN-THERMAL §9.3 + §12.1-7), so the loop's journal can report the applied value
+    /// rather than the internal one (§10①/④).
+    fn applied_limits(&self, w: u8) -> PowerLimits {
+        sv_core::applied_pl_limits(w, self.on_battery())
+    }
+
+    /// The PL ceiling the loop may actually command this tick: the tier envelope, capped by the
+    /// battery when on battery, so the loop's state never exceeds the applied PL (§10①).
+    fn effective_pl_ceiling(&self) -> u8 {
+        sv_core::pl_loop_ceiling(self.intent.pl_envelope_w(), self.on_battery())
     }
 
     /// The EC VR (`SEN4`) reading, if the executor can report it. `None` leaves the envelope
