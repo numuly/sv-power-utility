@@ -38,11 +38,10 @@ pub struct Params {
     /// Re-sending is idempotent and costs two ACPI writes, so this can be much
     /// tighter than the curve heartbeat. Only used when `pl_watts` is set.
     pub pl_reassert: u64,
-    /// How often the closed loop may move the power limit, in seconds (Stage B).
+    /// How often the loop may move the power limit, in seconds.
     ///
     /// The plant's time constant is 2-8 s (measured, `ROADMAP §10`), so 20 s is
     /// 3-10 tau: slow enough never to fight the plant, fast enough to track a load.
-    /// Only used when `pl_target_c` is set.
     pub pl_step_interval: u64,
     /// Skin safety gate in °C (TASKS T8 / SKIN-THERMAL §12.1-2): at or above this skin
     /// temperature the governor must never rest on `quiet`, whatever the package-temperature
@@ -50,10 +49,6 @@ pub struct Params {
     /// put the skin at 48.23 °C -- past the 46 °C hard line. `None` (the default) leaves the
     /// gate off, so the ported behaviour is unchanged until an operator opts in.
     pub skin_gate_c: Option<i32>,
-    /// Skin-first policy (TASKS T8): when true the hysteresis runs on `max(skin1,skin2)`
-    /// against the tier's target +- dead-band instead of the package temperature. `false`
-    /// (the default) keeps the ported v1 behaviour exactly.
-    pub skin_first: bool,
     /// Skin hysteresis band in °C ([`DEFAULT_SKIN_BAND_C`]): MUST exceed the fan's quiet<->cool
     /// skin swing or the 1-bit actuator limit-cycles.
     pub skin_band_c: i32,
@@ -88,7 +83,6 @@ impl Default for Params {
             pl_reassert: 60,
             pl_step_interval: 20,
             skin_gate_c: None,
-            skin_first: false,
             skin_band_c: DEFAULT_SKIN_BAND_C,
             die_reflex_c: DIE_REFLEX_C,
             ambient_ref_c: DEFAULT_AMBIENT_REF_C,
@@ -293,11 +287,6 @@ impl Governor {
         }
     }
 
-    /// Advance the temperature policy by one sample.
-    pub fn step(&mut self, t: Option<i32>, now: BootTime) -> Vec<Transition> {
-        step(&mut self.ledger, t, now, &self.params)
-    }
-
     /// Resume-gap handling: break the cold timer; the caller forces a reassert.
     pub fn note_gap(&mut self) {
         self.ledger.cold_since = None;
@@ -422,78 +411,6 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
         p.reassert_cool
     } else {
         p.reassert_quiet
-    }
-}
-
-/// Closed-loop power-limit control parameters (ROADMAP Stage B).
-///
-/// The loop holds the package temperature at [`Self::target_c`] by moving the custom
-/// power limits, which makes the **target temperature the performance/quiet knob**: a
-/// cool target buys quiet and battery, a hot target buys performance. That is exactly
-/// the axis upstream cannot address (it has one fixed firmware limit and no read path).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlControl {
-    /// Package temperature the loop holds, in whole °C.
-    pub target_c: i32,
-    /// No write while `|t - target| <= deadband_c` (anti-flap; the heartbeat re-sends).
-    pub deadband_c: i32,
-    /// Largest change per control interval, in whole watts (the "one register, one
-    /// step" discipline from `REVIEW §7` applied to a closed loop).
-    pub max_step_w: u8,
-    /// At or above this temperature, drop to the envelope floor immediately,
-    /// regardless of the dead-band. The system-level thermal sentinel owns the
-    /// curve; this is the power-cap reflex underneath it.
-    pub ceiling_c: i32,
-    /// The cap the loop **recovers to** when the machine is cool, and never exceeds.
-    ///
-    /// This is what keeps the loop a *restriction* rather than a performance seeker:
-    /// with a pure "hold the target" law, an idle machine (whose temperature never
-    /// reaches the target) would walk the cap up to the envelope maximum and sit
-    /// there, spending power and leaving a load spike unmitigated until the next tick.
-    pub baseline_w: u8,
-}
-
-impl PlControl {
-    /// Validate the control parameters, returning **all** problems (empty = OK).
-    ///
-    /// A closed loop whose target sits outside the reachable range would saturate
-    /// against a limit and silently do nothing useful, so that is a startup error
-    /// rather than a surprise.
-    pub fn validate(&self) -> Result<(), Vec<String>> {
-        let mut errors = Vec::new();
-        if self.deadband_c < 0 {
-            errors.push("pl_deadband_c must be >= 0".to_owned());
-        }
-        if self.max_step_w == 0 {
-            errors.push("pl_max_step_w must be > 0 (else the loop can never move)".to_owned());
-        }
-        if self.max_step_w > PowerLimits::MAX_WATTS - PowerLimits::MIN_WATTS {
-            errors.push(format!(
-                "pl_max_step_w ({}) must be <= the envelope span ({} W)",
-                self.max_step_w,
-                PowerLimits::MAX_WATTS - PowerLimits::MIN_WATTS
-            ));
-        }
-        if self.ceiling_c <= self.target_c {
-            errors.push(format!(
-                "pl_ceiling_c ({}) must be > pl_target_c ({}) (else the reflex fires \
-                 on every tick)",
-                self.ceiling_c, self.target_c
-            ));
-        }
-        if !(PowerLimits::MIN_WATTS..=PowerLimits::MAX_WATTS).contains(&self.baseline_w) {
-            errors.push(format!(
-                "pl_baseline_w ({}) must be inside the envelope [{}, {}] W",
-                self.baseline_w,
-                PowerLimits::MIN_WATTS,
-                PowerLimits::MAX_WATTS
-            ));
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
     }
 }
 
@@ -826,49 +743,6 @@ pub fn quiet_gate(desired: Curve, skin_max_c: Option<i32>, gate_c: Option<i32>) 
     }
 }
 
-/// The user's tier is a **floor** on how aggressive the curve may be (TASKS T3).
-///
-/// The governor stays the single decision maker: the tier never writes hardware, it only
-/// constrains the decision. A user who asked for **performance** must never be left on the
-/// eco (`quiet`) curve, so `Performance` raises the floor to `Cool`; the other tiers leave
-/// the temperature logic untouched (they nudge the target band, which the skin-first policy
-/// owns, not this floor).
-///
-/// Kept pure and free-standing so the whole tier contract is testable offline.
-#[must_use]
-pub fn tier_floor(desired: Curve, tier: Spp) -> Curve {
-    match tier {
-        Spp::Performance => Curve::Cool,
-        Spp::Balanced | Spp::PowerSaver => desired,
-    }
-}
-
-/// One step of the closed loop: what should the custom power limit become?
-///
-/// Pure, so the loop is replayable and testable offline like the rest of the policy
-/// (DESIGN.md §4.2). The plant is close to 1.3 degrees per watt in the useful range
-/// (measured, `ROADMAP §10`), so a gain of one watt per degree — capped per step and
-/// muted by a dead-band — is enough. There is deliberately **no integral term**: the
-/// actuator is absolute (we set PL, we do not accumulate onto it), so the current value
-/// already carries the accumulated history.
-#[must_use]
-pub fn pl_step(current: PowerLimits, t_pkg: i32, cfg: &PlControl) -> PowerLimits {
-    // Hard reflex first: above the ceiling the dead-band does not apply.
-    if t_pkg >= cfg.ceiling_c {
-        return PowerLimits::clamped(PowerLimits::MIN_WATTS);
-    }
-    let error = t_pkg - cfg.target_c; // > 0 means too hot
-    if error.abs() <= cfg.deadband_c {
-        return current; // hold; the PL heartbeat keeps re-sending it
-    }
-    let step = error.clamp(-i32::from(cfg.max_step_w), i32::from(cfg.max_step_w));
-    let next = i32::from(current.pl1()) - step;
-    // Recovery is capped at the baseline (see `PlControl::baseline_w`); this also
-    // snaps the cap back down if the operator lowers the baseline while running.
-    let next = next.min(i32::from(cfg.baseline_w));
-    PowerLimits::clamped(next.clamp(0, i32::from(u8::MAX)) as u8)
-}
-
 #[cfg(test)]
 mod validate_tests {
     use super::*;
@@ -980,19 +854,6 @@ mod validate_tests {
 #[cfg(test)]
 mod tier_tests {
     use super::*;
-
-    // T3: the user tier is a *floor* on the governor's own decision, never a hardware write.
-    #[test]
-    fn performance_lifts_the_floor_to_cool_and_the_others_leave_the_decision_alone() {
-        // The governor's own pick is respected for the two non-performance tiers...
-        for tier in [Spp::Balanced, Spp::PowerSaver] {
-            assert_eq!(tier_floor(Curve::Quiet, tier), Curve::Quiet, "{tier}");
-            assert_eq!(tier_floor(Curve::Cool, tier), Curve::Cool, "{tier}");
-        }
-        // ...but a user who asked for performance must never be left on the eco curve.
-        assert_eq!(tier_floor(Curve::Quiet, Spp::Performance), Curve::Cool);
-        assert_eq!(tier_floor(Curve::Cool, Spp::Performance), Curve::Cool);
-    }
 
     #[test]
     fn the_intent_vocabulary_is_round_trippable_and_rejects_strangers() {
@@ -1220,213 +1081,5 @@ mod tier_tests {
         assert_eq!(ambient_quiet_bias(Some(45), 35, 100), 10); // hot -> raise the quiet edge
         assert_eq!(ambient_quiet_bias(Some(25), 35, 100), -10); // cold -> lower it
         assert_eq!(ambient_quiet_bias(None, 35, 100), 0); // no reading -> no bias
-    }
-}
-
-#[cfg(test)]
-mod pl_tests {
-    use super::*;
-
-    fn cfg() -> PlControl {
-        // deadband < max_step, so the proportional behaviour is actually reachable:
-        // with deadband >= max_step the controller degenerates to bang-bang (it can
-        // only ever move exactly max_step) and "one watt per degree" would be
-        // unobservable. Kept as a note because that degeneracy is easy to ship by
-        // accident.
-        PlControl {
-            target_c: 45,
-            deadband_c: 1,
-            max_step_w: 3,
-            ceiling_c: 85,
-            baseline_w: 10,
-        }
-    }
-
-    #[test]
-    fn holds_inside_the_deadband() {
-        for t in [44, 45, 46] {
-            let cur = PowerLimits::clamped(9);
-            assert_eq!(pl_step(cur, t, &cfg()), cur, "must hold at {t}C");
-        }
-    }
-
-    #[test]
-    fn lowers_proportionally_then_caps_at_max_step() {
-        let c = cfg();
-        assert_eq!(pl_step(PowerLimits::clamped(10), 47, &c).pl1(), 8); // err +2
-        assert_eq!(pl_step(PowerLimits::clamped(10), 48, &c).pl1(), 7); // err +3
-        assert_eq!(pl_step(PowerLimits::clamped(10), 60, &c).pl1(), 7); // err +15, capped
-    }
-
-    /// The loop is a *restriction*: it recovers toward the operator's baseline and
-    /// never above it. Without this, an idle machine (whose temperature never reaches
-    /// the target) would walk the cap to the envelope maximum and sit there.
-    #[test]
-    fn recovery_never_exceeds_the_baseline() {
-        let c = cfg();
-        // Cold and below the baseline: recover by the error, up to the baseline.
-        assert_eq!(pl_step(PowerLimits::clamped(5), 43, &c).pl1(), 7);
-        assert_eq!(pl_step(PowerLimits::clamped(5), 30, &c).pl1(), 8);
-        assert_eq!(pl_step(PowerLimits::clamped(9), 30, &c).pl1(), 10);
-        // Idle and already at the baseline: nothing to do (this is the failure mode
-        // a pure "hold the target" law would have).
-        assert_eq!(pl_step(PowerLimits::clamped(10), 20, &c).pl1(), 10);
-        // Above the baseline while cool: snap back down to it.
-        assert_eq!(pl_step(PowerLimits::clamped(20), 20, &c).pl1(), 10);
-    }
-
-    #[test]
-    fn never_leaves_the_envelope() {
-        let c = cfg();
-        // Warm and already at the floor: cannot go lower.
-        assert_eq!(pl_step(PowerLimits::clamped(3), 60, &c).pl1(), 3);
-        // Cold and at the top: it snaps to the baseline, never above it.
-        assert_eq!(pl_step(PowerLimits::clamped(20), 0, &c).pl1(), c.baseline_w);
-    }
-
-    #[test]
-    fn ceiling_reflex_ignores_the_deadband() {
-        let c = cfg();
-        // 85 C is inside the deadband relative to nothing -- the reflex must fire
-        // even though the error would otherwise be "hold".
-        let held = pl_step(PowerLimits::clamped(12), 45, &c);
-        assert_eq!(held.pl1(), 12, "sanity: this temperature holds");
-        assert_eq!(pl_step(PowerLimits::clamped(12), c.ceiling_c, &c).pl1(), 3);
-        assert_eq!(pl_step(PowerLimits::clamped(12), 99, &c).pl1(), 3);
-    }
-
-    #[test]
-    fn rejects_unusable_control_parameters() {
-        assert!(cfg().validate().is_ok());
-        for bad in [
-            PlControl {
-                max_step_w: 0,
-                ..cfg()
-            },
-            PlControl {
-                max_step_w: 200,
-                ..cfg()
-            },
-            PlControl {
-                deadband_c: -1,
-                ..cfg()
-            },
-            PlControl {
-                ceiling_c: 45,
-                ..cfg()
-            },
-            PlControl {
-                ceiling_c: 40,
-                ..cfg()
-            },
-            PlControl {
-                baseline_w: 0,
-                ..cfg()
-            },
-            PlControl {
-                baseline_w: 255,
-                ..cfg()
-            },
-        ] {
-            assert!(bad.validate().is_err(), "{bad:?} must be rejected");
-        }
-    }
-
-    /// The offline stand-in for a machine soak, and a **falsifiable prediction**:
-    /// the plant is the fit measured in `ROADMAP §10` (`t_ss = 34.2 + 1.29 * PL`,
-    /// full 8-thread load, curve pinned to cool), driven by the real `pl_step`.
-    ///
-    /// The guarantee of a dead-band controller is a **temperature band**, not a unique
-    /// wattage: every PL whose steady temperature lands inside `45 +/- 1` is a fixed
-    /// point, so which one you stop at depends on the approach direction. The fit puts
-    /// that band at PL 8..9 W (44.5 .. 45.8 C).
-    #[test]
-    fn closed_loop_holds_the_target_band_from_either_direction() {
-        let c = cfg();
-        let plant = |pl: u8| 34.2 + 1.29 * f64::from(pl);
-        for (start_w, tau_s) in [
-            (10_u8, 15.0_f64),
-            (10, 60.0),
-            (3, 15.0),
-            (3, 60.0),
-            (20, 30.0),
-        ] {
-            let interval_s = 20.0_f64;
-            let mut pl = PowerLimits::clamped(start_w);
-            let mut t = plant(start_w);
-            let mut history = Vec::new();
-            for _ in 0..60 {
-                t += (plant(pl.pl1()) - t) * (interval_s / tau_s).min(1.0);
-                pl = pl_step(pl, t.round() as i32, &c);
-                history.push((pl.pl1(), t));
-            }
-            let tail = &history[history.len() - 10..];
-            let temps: Vec<f64> = tail.iter().map(|(_, t)| *t).collect();
-            let max = temps.iter().cloned().fold(f64::MIN, f64::max);
-            let min = temps.iter().cloned().fold(f64::MAX, f64::min);
-            assert!(
-                (min - 45.0).abs() <= 2.0 && (max - 45.0).abs() <= 2.0,
-                "start={start_w} tau={tau_s}: settled at {min:.1}..{max:.1} C, wanted 45 +/- 2"
-            );
-            assert!(
-                (8..=9).contains(&pl.pl1()),
-                "start={start_w} tau={tau_s}: settled at {} W, predicted 8..9 W",
-                pl.pl1()
-            );
-            assert!(
-                max - min <= 2.5,
-                "start={start_w} tau={tau_s}: hunting, tail spread {:.1} C",
-                max - min
-            );
-        }
-    }
-
-    /// Regression guard for the limit cycle found on the machine (2026-10-06): the
-    /// **average** gain (1.29 C/W over 3..20 W) is not the **local** gain, which reaches
-    /// ~2.0 C/W around the operating point. A step of `max_step_w` therefore moves the
-    /// plant by up to `max_step_w * local_gain`; if that overshoots past the far edge of
-    /// the dead-band, the loop marches: 10 W -> 47 C -> 8 W -> 43 C -> 10 W -> ...
-    ///
-    /// `max_step_w = 1` with `deadband_c = 1` does not cycle, because a move happens only
-    /// when `|error| > deadband` (i.e. `>= 2 C` here) and one watt then moves the plant by
-    /// ~2 C, landing the error back inside the band. A dead-band wide enough to cover the
-    /// whole step (2 C) would also be legal, but it lets the loop sit at the *edge* of the
-    /// band -- at this plant that means parking at the upstream equivalent (10 W / 47 C)
-    /// instead of at the target.
-    #[test]
-    fn shipped_defaults_do_not_limit_cycle_at_the_local_gain() {
-        let c = PlControl {
-            target_c: 45,
-            deadband_c: 1,
-            max_step_w: 1,
-            ceiling_c: 85,
-            baseline_w: 10,
-        };
-        // The steeper, local gain: 2.0 C/W.
-        let plant = |pl: u8| 33.0 + 2.0 * f64::from(pl);
-        let interval_s = 20.0_f64;
-        let tau_s = 5.0_f64;
-        let mut pl = PowerLimits::clamped(10);
-        let mut t = plant(10);
-        let mut moves = Vec::new();
-        for i in 0..60 {
-            t += (plant(pl.pl1()) - t) * (interval_s / tau_s).min(1.0);
-            let next = pl_step(pl, t.round() as i32, &c);
-            if next != pl {
-                moves.push((i, pl.pl1(), next.pl1(), t.round() as i32));
-            }
-            pl = next;
-        }
-        let late: Vec<_> = moves.iter().filter(|(i, ..)| *i >= 30).collect();
-        assert!(
-            late.is_empty(),
-            "limit cycle: moves after convergence: {late:?}"
-        );
-        assert!(
-            (43..=47).contains(&(t.round() as i32)),
-            "ended at {t:.1} C, outside 45 +/- 2"
-        );
-        // And it must not have parked at the baseline while still above the target.
-        assert!(pl.pl1() < 10, "parked at the baseline at {t:.1} C");
     }
 }

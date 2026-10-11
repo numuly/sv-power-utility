@@ -15,28 +15,16 @@ scripts/run-all-tests.sh                          # 全门禁绿
 `due_bootstrap`/`reassert_period`。fixture 在
 `crates/sv-core/tests/fixtures/oracle.json`。
 
-重新生成（升级 oracle 或换阈值后）：
-
-```sh
-python3 scripts/gen_oracle.py --oracle /usr/local/bin/sv.py
-cargo test -p sv-core --test oracle
-```
+（生成脚本 `scripts/gen_oracle.py` 已随 Python oracle 退役删除；fixture 现为静态回归网。）
 
 ## Phase 2 — 影子模式（不写寄存器）
 
-`scripts/shadow-soak.sh` 每 tick **只采样一次**，把同一样本同时喂给
-Rust（`sv replay`）与 Python oracle（`scripts/shadow_python.py`），
-再由 `scripts/shadow_compare.py` 比对决策串（erratum B7：必须共享样本）。
+历史：影子阶段曾把同一样本同时喂给 Rust（`sv replay`）与 Python oracle
+（`scripts/shadow_python.py`）对拍。**Python 执行器已退役，这套脚手架（`shadow-soak.sh` /
+`shadow_python.py` / `shadow_compare.py` / `sv replay`）已删除（§11 R5/R6）**。
 
-```sh
-TICKS=720 INTERVAL=5 sudo scripts/shadow-soak.sh   # 约 1 小时
-# 输出 tests/shadow/decisions*.jsonl；不一致则 exit 1
-```
-
-覆盖四类场景（人工）：
-- sustained cold→quiet；hot→cool；suspend/resume；manual override。
-
-也可只跑 Rust 前台 `sv --dry-run` 观察 `would apply ... (cause=...)`。
+现在的影子模式就是前台 `sv --dry-run`：只决策、不写寄存器，观察
+`would apply ... (cause=...)`。
 
 ## Phase 3 — 接管写
 
@@ -51,7 +39,7 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 
 ## Phase 4 — 清理
 
-停用并归档旧 drop-in。执行层替换属 M4，**独立决策、推荐不做**。
+停用并删除旧 ppd drop-in（§11 R7）。执行层就是 `sv-hw`（唯一 EC 写者）。
 
 ## 验收判据（本机实测，2026-10-05）
 

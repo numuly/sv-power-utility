@@ -138,6 +138,14 @@ install -m 0755 "$ROOT/scripts/soak-sample.py" /usr/local/bin/sv-soak-sample
 install -m 0755 "$ROOT/scripts/soak-verdict.py" /usr/local/bin/sv-soak-verdict
 install -m 0755 "$ROOT/scripts/soak-drive.py" /usr/local/bin/sv-soak-drive
 
+# 4d) Soak-window verdict watch. Installed but NOT enabled here: it is armed only when the
+#     operator DECLARES a 24h window (set the timer's OnCalendar + /etc/sv-soak-window.conf).
+install -m 0644 "$ROOT/systemd/sv-soak-window-verdict.service" /etc/systemd/system/sv-soak-window-verdict.service
+install -m 0644 "$ROOT/systemd/sv-soak-window-verdict.timer" /etc/systemd/system/sv-soak-window-verdict.timer
+if [ ! -e /etc/sv-soak-window.conf ]; then
+  install -m 0644 "$ROOT/systemd/sv-soak-window.conf.example" /etc/sv-soak-window.conf
+fi
+
 # 5) Executor patches: read-only telemetry (A3) + guarded power limits (A4).
 #
 # `sv sensors` needs the executor's `state` command and `sv pl` needs the
@@ -149,12 +157,10 @@ save /usr/local/bin/panafanpwrd-state-patch
 install -m 0755 "$ROOT/scripts/panafanpwrd-state-patch" /usr/local/bin/panafanpwrd-state-patch
 save /usr/local/bin/panafanpwrd-pl-patch
 install -m 0755 "$ROOT/scripts/panafanpwrd-pl-patch" /usr/local/bin/panafanpwrd-pl-patch
-rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf
-save /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
-install -D -m 0644 "$ROOT/systemd/panafanpwrd-ppd.service.d/40-executor-patches.conf" \
-  /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
-/usr/local/bin/panafanpwrd-state-patch
 /usr/local/bin/panafanpwrd-pl-patch
+# The upstream drop-in was removed (R7: the ppd unit is masked); drop any deployed copy.
+rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf \
+      /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
 
 systemctl daemon-reload
 
@@ -164,6 +170,9 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 
+# Restart the executor FIRST, then the governor, so the governor reconnects to the freshly
+# installed binary (a redeploy used to leave the old sv-hw running).
+systemctl restart sv-hw.service
 systemctl restart sv.service
 # Reload the executor so it serves the patched `state` command right away.
 systemctl restart panafanpwrd-ppd.service || true

@@ -25,6 +25,24 @@ pub struct ApplyOutcome {
     pub warnings: Vec<String>,
 }
 
+/// One consistent per-tick snapshot of the executor: its status plus the EC temperatures the
+/// governor reads (SKIN-THERMAL §9.1/§11.3). §10③: the loop used to make four round trips per
+/// tick (`status`, then `state` three times, the skin read twice); this is ONE `status` + ONE
+/// `state`, so every field comes from the same instant and the loop makes two calls, not four.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Telemetry {
+    /// The executor's status, reduced to what the governor consumes.
+    pub status: StatusView,
+    /// Package power in watts (RAPL), from the same status reply.
+    pub power_watts: Option<f64>,
+    /// First skin sensor (SEN2).
+    pub skin1: Option<i32>,
+    /// Second skin sensor (SEN3).
+    pub skin2: Option<i32>,
+    /// EC VR (SEN4).
+    pub vr_c: Option<i32>,
+}
+
 /// What the governor needs from the hardware side. Implemented by the real
 /// socket client and mocked in tests.
 pub trait HwClient: Send + Sync {
@@ -32,6 +50,14 @@ pub trait HwClient: Send + Sync {
     /// (`sv_ipc::observe::StatusView`) — so a missing field is a compile error rather
     /// than a runtime `Unknown`.
     fn status(&self) -> Option<StatusView>;
+
+    /// One consistent per-tick snapshot of everything the governor reads (§10③).
+    ///
+    /// Defaulted to `None` so a mock that does not model the batched read leaves the loop
+    /// inert rather than inventing a snapshot.
+    fn telemetry(&self) -> Option<Telemetry> {
+        None
+    }
 
     /// Release `_FSL` then select `curve`, then sanity-check the post-state.
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome;
@@ -334,11 +360,41 @@ impl<T: Transport> Client<T> {
             _ => None,
         }
     }
+
+    /// §10③: ONE `status` + ONE `state`, aligned, instead of four round trips per tick.
+    #[must_use]
+    pub fn telemetry(&self) -> Option<Telemetry> {
+        let (status, power_watts) = match self.send(Request::Status)? {
+            Reply::Status {
+                fan,
+                profile_config,
+                power_watts,
+                ..
+            } => (StatusView::new(fan, profile_config), power_watts),
+            _ => return None,
+        };
+        let temps = match self.send(Request::State) {
+            Some(Reply::State { state }) => state.temperatures_c,
+            _ => std::collections::BTreeMap::new(),
+        };
+        let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
+        Some(Telemetry {
+            status,
+            power_watts,
+            skin1: get("skin1"),
+            skin2: get("skin2"),
+            vr_c: get("vr"),
+        })
+    }
 }
 
 impl<T: Transport> HwClient for Client<T> {
     fn status(&self) -> Option<StatusView> {
         Client::status(self)
+    }
+
+    fn telemetry(&self) -> Option<Telemetry> {
+        Client::telemetry(self)
     }
 
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome {

@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use sv::client::{ApplyOutcome, HwClient};
+use sv::client::{ApplyOutcome, HwClient, Telemetry};
 use sv::clock::Clock;
 use sv::config::GovernorConfig;
 use sv::daemon::{run, TempSource};
 use sv::journal::Journal;
-use sv_core::{BootTime, Curve, Params, PlControl, PowerLimits};
+use sv_core::{BootTime, Curve, Params, PowerLimits};
 use sv_ipc::observe::StatusView;
 use sv_ipc::typed::ProfileFanConfig;
 
@@ -207,6 +207,18 @@ impl HwClient for FakeHw {
         // fail for a reason the hardware never would (SKIN-THERMAL §9.1(a)-3).
         let c = self.0.lock().unwrap().skin_c;
         (c, c)
+    }
+
+    fn telemetry(&self) -> Option<Telemetry> {
+        // One aligned snapshot, matching a real client's single status + state read (§10③).
+        let state = self.0.lock().unwrap();
+        Some(Telemetry {
+            status: StatusView::new(state.fan.clone(), state.profile_config.clone()),
+            power_watts: None,
+            skin1: state.skin_c,
+            skin2: state.skin_c,
+            vr_c: None,
+        })
     }
 }
 
@@ -410,6 +422,7 @@ fn pl_refusal_warns_but_does_not_break_the_curve_write() {
     let mut setup = setup(vec![35], BTreeMap::new(), 40, None, None);
     setup.config.pl_watts = Some(6);
     setup.state.lock().unwrap().pl_ok = false;
+    setup.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
     let (state, log) = drive(setup);
 
     assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");
@@ -449,7 +462,9 @@ fn s1_full_lifecycle() {
     events.insert(60, EventKind::Manual);
     events.insert(70, EventKind::ManualClear);
     events.insert(80, EventKind::Resume);
-    let (state, log) = drive(setup(vec![35], events, 90, None, None));
+    let s = setup(vec![35], events, 90, None, None);
+    s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
+    let (state, log) = drive(s);
 
     assert_eq!(
         applies(&state),
@@ -516,13 +531,9 @@ fn s4_manual_blocks_periodic_and_bootstrap() {
 
 #[test]
 fn s5_no_periodic_in_safe_direction() {
-    let (state, log) = drive(setup(
-        vec![35],
-        BTreeMap::new(),
-        90,
-        Some(30),
-        Some(100_000),
-    ));
+    let s = setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000));
+    s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
+    let (state, log) = drive(s);
     assert!(!log.contains("periodic re-assert"), "{log}");
     // Only the two bootstrap points fire.
     assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");
@@ -560,140 +571,15 @@ fn s6_missing_sensor_skips_then_recovers() {
 }
 
 // ---------------------------------------------------------------------------
-// Stage B: the closed loop, against a fake plant
-// ---------------------------------------------------------------------------
-
-fn loop_cfg(target_c: i32) -> PlControl {
-    PlControl {
-        target_c,
-        deadband_c: 1,
-        max_step_w: 2,
-        ceiling_c: 85,
-        baseline_w: 10,
-    }
-}
-
-/// The loop must walk the cap down from the baseline and stop inside the target
-/// band. The fake plant is the fit measured in `ROADMAP §10`.
-#[test]
-fn closed_loop_moves_pl_toward_the_target_and_holds() {
-    let mut setup = setup(vec![0], BTreeMap::new(), 120, Some(100_000), None);
-    setup.state.lock().unwrap().plant = Some((34.2, 1.29));
-    setup.config.pl_control = Some(loop_cfg(45));
-    setup.config.params.pl_step_interval = 20;
-    let (state, log) = drive(setup);
-
-    assert!(log.contains("pl loop:"), "{log}");
-    let writes = pl_writes(&state);
-    let last = writes.last().expect("at least one PL write").0;
-    assert!(
-        (8..=9).contains(&last),
-        "settled at {last} W, the fit predicts 8..9 W for 45 +/- 1 C: {writes:?}"
-    );
-    // It must not have wandered below the band either.
-    assert!(
-        writes.iter().all(|w| w.0 >= 8),
-        "the loop overshot the band: {writes:?}"
-    );
-}
-
-/// The failure mode a naive "hold the target" law would have: an idle machine whose
-/// temperature never reaches the target would walk the cap to the envelope maximum.
-#[test]
-fn closed_loop_never_raises_the_cap_above_the_baseline() {
-    let mut setup = setup(vec![30], BTreeMap::new(), 120, Some(100_000), None);
-    setup.config.pl_control = Some(loop_cfg(45));
-    setup.config.params.pl_step_interval = 20;
-    let (state, log) = drive(setup);
-
-    let writes = pl_writes(&state);
-    assert!(!writes.is_empty(), "the baseline must still be sent");
-    assert!(
-        writes.iter().all(|w| w.0 <= 10),
-        "never above the baseline: {writes:?}"
-    );
-    assert!(!log.contains("pl loop:"), "nothing to do when idle: {log}");
-}
-
-/// The ceiling reflex must fire regardless of the dead-band.
-#[test]
-fn closed_loop_ceiling_reflex_drops_to_the_floor() {
-    let mut setup = setup(vec![90], BTreeMap::new(), 40, Some(100_000), None);
-    setup.config.pl_control = Some(loop_cfg(45));
-    setup.config.params.pl_step_interval = 20;
-    let (state, log) = drive(setup);
-
-    assert!(log.contains("pl loop:"), "{log}");
-    assert_eq!(pl_writes(&state).last().unwrap().0, 3, "{log}");
-}
-
-// ---------------------------------------------------------------------------
-// T3: the user tier is a policy preset the governor consumes, not a second writer
-// ---------------------------------------------------------------------------
-
-/// T3: the governor reads the user's tier from the intent file, journals it, and honours it
-/// as a floor. With `performance` a cold machine must NOT be relaxed onto the eco curve; with
-/// no tier recorded the same cold run does relax -- the control that makes the first
-/// assertion mean something.
-#[test]
-fn performance_tier_keeps_the_governor_off_the_eco_curve() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    // Control: no intent file, a cold run -> the base logic relaxes to the eco curve.
-    let (control_state, _control_log) = drive(setup(vec![35], BTreeMap::new(), 80, None, None));
-    assert!(
-        applies(&control_state).contains(&Curve::Quiet),
-        "control must reach the eco curve with no tier: {:?}",
-        applies(&control_state)
-    );
-
-    // With `performance` recorded, the same cold run must never apply the eco curve.
-    let intent = std::env::temp_dir().join(format!("sv-intent-{}", std::process::id()));
-    std::fs::write(&intent, "performance\n").unwrap();
-    let _cleanup = Cleanup(intent.clone());
-    let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
-    setup.config.intent_file = intent;
-    let (state, log) = drive(setup);
-
-    assert!(
-        log.contains("intent: performance"),
-        "the tier must be observed: {log}"
-    );
-    assert!(
-        !applies(&state).is_empty(),
-        "the governor still writes the curve"
-    );
-    assert!(
-        applies(&state).iter().all(|c| *c == Curve::Cool),
-        "performance must never apply the eco curve: {:?}",
-        applies(&state)
-    );
-}
-
-// ---------------------------------------------------------------------------
 // T8: the skin safety gate
 // ---------------------------------------------------------------------------
 
 /// T8: with a hot skin the governor must never rest on the eco curve, even when the package
-/// temperature would. Control: the same cold run relaxes to quiet with skin-first off.
+/// temperature would.
 #[test]
 fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
-    // Control: skin-first off -> a cold run relaxes to the eco curve.
-    let (control, _) = drive(setup(vec![35], BTreeMap::new(), 80, None, None));
-    assert!(
-        applies(&control).contains(&Curve::Quiet),
-        "control must reach the eco curve with skin-first off: {:?}",
-        applies(&control)
-    );
-
-    // Skin-first, hard cap 44 C, skin reporting 48 C: never quiet.
+    // Hard cap 44 C, skin reporting 48 C: never quiet.
     let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
-    setup.config.params.skin_first = true;
     setup.config.params.skin_gate_c = Some(44);
     setup.state.lock().unwrap().skin_c = Some(48);
     let (state, _log) = drive(setup);
@@ -708,13 +594,12 @@ fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
     );
 }
 
-/// T8: skin-first — the curve decision follows the SKIN, not the package temperature.
+/// T8: the curve decision follows the SKIN, not the package temperature.
 #[test]
-fn skin_first_decides_on_the_skin_not_the_package() {
+fn the_curve_decides_on_the_skin_not_the_package() {
     // Skin cold (30 C <= the window low), package warm but below the die reflex (45 C): the
     // skin-first rule relaxes to quiet...
-    let mut s = setup(vec![45], BTreeMap::new(), 80, None, None);
-    s.config.params.skin_first = true;
+    let s = setup(vec![45], BTreeMap::new(), 80, None, None);
     s.state.lock().unwrap().skin_c = Some(30);
     let (state, _) = drive(s);
     assert!(
@@ -722,23 +607,12 @@ fn skin_first_decides_on_the_skin_not_the_package() {
         "a cool skin must relax to quiet: {:?}",
         applies(&state)
     );
-
-    // ...whereas v1 (skin_first off) with the same 45 C package holds cool.
-    let v1 = setup(vec![45], BTreeMap::new(), 80, None, None);
-    v1.state.lock().unwrap().skin_c = Some(35);
-    let (v1state, _) = drive(v1);
-    assert!(
-        !applies(&v1state).contains(&Curve::Quiet),
-        "v1 must keep the package behaviour: {:?}",
-        applies(&v1state)
-    );
 }
 
 /// T8: the die reflex — skin-first must still never cook the die (SKIN-THERMAL §12.1-8).
 #[test]
 fn the_die_reflex_wins_over_a_cool_skin() {
-    let mut s = setup(vec![95], BTreeMap::new(), 80, None, None);
-    s.config.params.skin_first = true;
+    let s = setup(vec![95], BTreeMap::new(), 80, None, None);
     s.state.lock().unwrap().skin_c = Some(30); // a cool skin would otherwise relax
     let (state, _) = drive(s);
     assert!(
@@ -754,8 +628,7 @@ fn the_die_reflex_wins_over_a_cool_skin() {
 #[test]
 fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
     // skin stays at 3 C (below the plausible range, so the vote fails); the die is comfortable.
-    let mut s = setup(vec![45], BTreeMap::new(), 60, None, None);
-    s.config.params.skin_first = true;
+    let s = setup(vec![45], BTreeMap::new(), 60, None, None);
     s.state.lock().unwrap().skin_c = Some(3);
     let (state, log) = drive(s);
     assert!(
@@ -767,4 +640,30 @@ fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
         "an untrusted skin must never release to the eco curve: {:?}",
         applies(&state)
     );
+}
+
+/// §10⑤: a protocol mismatch is fatal BY DESIGN -- the loop stops (systemd restarts the unit)
+/// rather than driving the fan on a status shape it no longer understands. The stop is logged.
+#[test]
+fn a_protocol_mismatch_is_fatal_and_logged() {
+    let s = setup(vec![40], BTreeMap::new(), 5, None, None);
+    s.state.lock().unwrap().fan = "garbage".to_owned();
+    let Setup {
+        state,
+        journal,
+        config,
+    } = s;
+    let err = run(
+        FakeClock(state.clone()),
+        FakeTemps(state.clone()),
+        FakeHw(state.clone()),
+        journal.clone(),
+        config,
+    )
+    .expect_err("a protocol mismatch must stop the loop");
+    assert!(
+        matches!(err, sv::daemon::DaemonError::Protocol(_)),
+        "{err:?}"
+    );
+    assert!(journal.joined().contains("FATAL"), "{}", journal.joined());
 }

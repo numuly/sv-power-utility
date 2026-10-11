@@ -21,19 +21,15 @@ sv-v2/
 ├── crates/
 │   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
 │   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + legacy(词表辅助)
-│   ├── sv/        # 治理器二进制 + CLI（M1–M3 主体）
+│   ├── sv/        # 治理器二进制 + CLI
 │   └── sv-hw/     # 特权执行层：唯一 EC 写者
-├── data/
-│   └── platforms.toml        # 平台数据表（脚本从上游再生成）
 ├── scripts/
 │   ├── deploy.sh / rollback.sh        # 上线 / 秒级回滚
 │   ├── repro-build.sh                 # 复现构建 + 校验和
-│   ├── gen_platforms.py               # 平台表再生成 + --check 漂移告警
-│   ├── gen_oracle.py                  # 从 Python oracle 生成对拍 fixture
-│   ├── shadow-soak.sh / shadow_*.py   # 影子灰度对拍（共享温度样本，B7）
+│   ├── soak-*.py / sv-epp.sh          # soak 采样/判读/驱动 + EPP 应用
 │   └── run-all-tests.sh               # 全部验收门禁
-├── sentinel/sv-sentinel.sh          # 独立热哨兵（§11.3(a)）
-├── systemd/                           # 单元 + drop-in + 哨兵 timer
+├── sentinel/sv-sentinel.sh            # 独立热哨兵（§11.3(a)）
+├── systemd/                           # 单元 + drop-in + 定时器
 └── tests/                             # （Rust 测试在各 crate 内，见下）
 ```
 
@@ -92,19 +88,12 @@ sudo scripts/panafanpwrd-pl-patch      # 守卫式功耗上限：set-power-limit
 短 s2idle 周期又不会触发 30s 的 resume-gap 检测。所以除"跟着曲线写"之外，PL 还有自己的
 心跳（`pl_reassert`，默认 60s；只写 PL、不动曲线）。
 
-### 闭环功耗治理（Stage B）
+### 闭环功耗治理
 
-`pl_watts` 给的是**固定上限**；`pl_target_c` 给的是**目标温度**，治理器据此推导 PL：
-
-```ini
-[governor]
-pl_target_c = 45      # 目标封装温度（与 pl_watts 互斥）
-```
-
-控制律是**纯函数**（`sv_core::pl_step`），可离线重放与单测：死区 ±1 °C、每步 ≤2 W、
-20 s 一次（被控对象 τ≈2–8 s）、85 °C 硬反射到地板、**恢复不超过基线**（所以空闲时不会把
-上限抬到最大）。被控对象实测（`t ≈ 34.2 + 1.29×PL`，满载可达 40–60 °C）、参数依据与
-可证伪预测见 `../docs/CLOSED-LOOP.md`。**默认关闭**。
+`pl_watts` 给的是**固定上限**（与 `pl_per_tier` 互斥）；生产用的是 `pl_per_tier`：档位的
+包络（10/15/20 W）是**天花板**，VR/结温把它压下、皮肤裕度把它抬起
+（`sv_core::pl_envelope_step` + `pl_skin_step`，纯函数、可离线单测），日志报**实际施加**
+的 PL。旧的封装闭环（`pl_target_c` → `pl_step`）**已删除**（§11 R3）。
 
 ## 上线 / 回滚
 
@@ -120,17 +109,15 @@ sudo scripts/rollback.sh              # 秒级回到 Python 治理器
 ## 测试
 
 ```sh
-scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 套件 + 平台表漂移
+scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 套件
 ```
 
 覆盖（DESIGN.md §7）：
 
-- **状态机**：转移逐行测试 + `oracle.json` 与 Python `sv.py` 随机对拍
-  （`scripts/gen_oracle.py` 生成，`crates/sv-core/tests/oracle.rs` 回放）。
+- **状态机**：转移逐行测试 + `oracle.json`（静态 fixture，`crates/sv-core/tests/oracle.rs` 回放）。
 - **协议**：claim 解析、握手、覆盖率前提、指纹，含恶意/漂移输入。
 - **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。
-- **集成**：`test_loop_integration.py` 的 S1–S5 端口 +
-  影子 `replay` 决策流（`crates/sv/tests/loop_integration.rs`、`replay.rs`）。
+- **集成**：`test_loop_integration.py` 的 S1–S5 端口（`crates/sv/tests/loop_integration.rs`）。
 - **属性**：任意温度序列下 `desired ∈ {Quiet, Cool}`（`oracle.rs`）。
 
 > `proptest` / `Kani` 不在离线依赖内（§12 待办），已用确定性的长随机游走

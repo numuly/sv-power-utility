@@ -137,48 +137,6 @@ fn pl_reassert_is_tunable_and_guarded() {
     );
 }
 
-#[test]
-fn pl_target_c_enables_the_loop_with_defaults() {
-    let cfg = parse("[governor]\npl_target_c = 45\n");
-    let c = cfg.pl_control.expect("loop enabled");
-    assert_eq!(
-        (
-            c.target_c,
-            c.deadband_c,
-            c.max_step_w,
-            c.ceiling_c,
-            c.baseline_w
-        ),
-        (45, 1, 1, 85, 10)
-    );
-    assert_eq!(cfg.pl_watts, None);
-    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
-
-    // Absent or explicitly empty = no loop.
-    assert!(parse("[governor]\ninterval = 5\n").pl_control.is_none());
-    assert!(parse("[governor]\npl_target_c =\n").pl_control.is_none());
-}
-
-#[test]
-fn a_fixed_cap_and_a_loop_are_mutually_exclusive() {
-    let cfg = parse("[governor]\npl_watts = 6\npl_target_c = 45\n");
-    let errs = cfg.validate().unwrap_err();
-    assert!(
-        errs.iter().any(|e| e.contains("mutually exclusive")),
-        "{errs:?}"
-    );
-}
-
-#[test]
-fn an_unreachable_pl_target_is_rejected() {
-    let cfg = parse("[governor]\npl_target_c = 30\n");
-    let errs = cfg.validate().unwrap_err();
-    assert!(
-        errs.iter().any(|e| e.contains("reachable range")),
-        "{errs:?}"
-    );
-}
-
 fn parse(text: &str) -> GovernorConfig {
     // Exercise the real load path via a temp file, so comments/formatting are
     // handled exactly as in production. Unique name: tests run in parallel.

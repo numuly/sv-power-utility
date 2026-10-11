@@ -12,8 +12,8 @@ use crate::journal::Journal;
 use crate::sensors;
 use std::time::Duration;
 use sv_core::{
-    battery_envelope, pl_step, plan_action, tier_floor, BootstrapDisposition, Curve, Governor,
-    Observed, PlControl, PowerLimits, Spp, Transition, Verdict, WriteCause,
+    battery_envelope, plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits,
+    Spp, Verdict, WriteCause,
 };
 use sv_ipc::observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
@@ -35,7 +35,10 @@ impl TempSource for SysfsTemps {
     }
 }
 
-/// Fatal governor errors (anything else keeps retrying, fail-safe).
+/// A FATAL governor error: `run()` returns it and the loop STOPS (systemd restarts the unit;
+/// see `sv.service`'s restart policy). Only a protocol mismatch is fatal by design -- if the
+/// executor's status no longer has the shape the governor depends on, it must STOP driving the
+/// fan rather than act on a guess. Every other failure keeps retrying in-loop, fail-safe.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DaemonError {
     /// The daemon's status protocol no longer matches what we depend on.
@@ -55,8 +58,6 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     last_reassert: sv_core::BootTime,
     /// When custom PL was last **attempted** (Stage A4); `None` = not yet.
     last_pl_send: Option<sv_core::BootTime>,
-    /// Closed-loop PL control, if configured (Stage B).
-    pl_control: Option<PlControl>,
     /// The PL the governor currently wants; `None` = never touch `0xCA`/`0xCB`.
     pl_current: Option<PowerLimits>,
     /// The VR/die envelope loop's current cap in W (`pl_per_tier` mode); `None` = not yet.
@@ -106,14 +107,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             .and_then(Observed::curve)
             .unwrap_or(Curve::Cool);
         let start = clock.boot_time();
-        let pl_control = config.pl_control;
-        // A fixed cap wins if both are somehow set; `GovernorConfig::validate` rejects
-        // that combination, and this keeps a test-only config from misbehaving.
-        let pl_current = match (config.pl_watts, pl_control) {
-            (Some(watts), _) => PowerLimits::new(watts, watts).ok(),
-            (None, Some(control)) => Some(PowerLimits::clamped(control.baseline_w)),
-            (None, None) => None,
-        };
+        let pl_current = config
+            .pl_watts
+            .and_then(|watts| PowerLimits::new(watts, watts).ok());
         Self {
             clock,
             temps,
@@ -124,7 +120,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             last_tick: None,
             last_reassert: start,
             last_pl_send: None,
-            pl_control,
             pl_current,
             pl_env_w: None,
             fan_duty: 0,
@@ -146,7 +141,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         self.journal.event(&format!(
-            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?} pl={} pl_loop={}",
+            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?} pl={}",
             self.gov.ledger.desired,
             self.gov.params.high,
             self.gov.params.low,
@@ -155,10 +150,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.gov.params.interval,
             self.gov.params.bootstrap_at,
             self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
-            self.pl_control.map_or("off".to_owned(), |c| format!(
-                "{}C/deadband{}C/step{}W/baseline{}W/interval{}s",
-                c.target_c, c.deadband_c, c.max_step_w, c.baseline_w, self.gov.params.pl_step_interval
-            )),
         ));
         let mut ticks: u64 = 0;
         loop {
@@ -212,7 +203,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                         self.journal.event("temperature sensor back");
                         self.sensor_down = false;
                     }
-                    self.step_and_act(t, now)?;
+                    if let Err(err) = self.step_and_act(t, now) {
+                        self.journal.fatal(&format!(
+                            "{err} -- a FATAL error: the loop stops here (systemd restarts the \
+                             unit); the EC keeps its last state until then"
+                        ));
+                        return Err(err);
+                    }
                 }
             }
 
@@ -242,11 +239,29 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.gov.ledger.bootstrap.reset(now);
             self.journal.event("mode=sv: resuming the closed loop");
         }
-        // The skin-trust vote runs ONCE per tick, before the actuators, so the curve, the PL
-        // margin term and the fan all read the SAME verdict (SKIN-THERMAL §9.1/§11.3).
-        let (skin1, skin2) = self.hw.skins_c();
-        let power_w = self.hw.power_watts_c();
-        let vr = self.vr_c();
+        // §10③: ONE aligned snapshot per tick (a status + a state), so the trust vote, the
+        // curve decision, the reconcile and the PL/fan loops all read the same instant.
+        let Some(telemetry) = self.hw.telemetry() else {
+            if !self.daemon_down {
+                self.journal.event("daemon unreachable; will keep retrying");
+                self.daemon_down = true;
+            }
+            return Ok(());
+        };
+        if self.daemon_down {
+            self.journal.event("daemon reachable again");
+            self.daemon_down = false;
+            self.checked = false; // re-run self-check after reconnect
+                                  // Erratum B6: a reconnect means the executor (and thus the EC
+                                  // lifecycle) restarted, so rebind the cold-boot schedule.
+            self.gov.ledger.bootstrap.reset(now);
+            // The vote reads a single snapshot; a reconnect is a fresh start, not a sensor
+            // fault, so restart the settle window (§9.1/§9.4).
+            self.skin_trust.note_gap(now);
+        }
+        let (skin1, skin2) = (telemetry.skin1, telemetry.skin2);
+        let power_w = telemetry.power_watts;
+        let vr = telemetry.vr_c;
         let skin_sample = sv_core::SkinSample {
             skin1,
             skin2,
@@ -278,91 +293,51 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         };
 
         let prev = self.gov.ledger.desired;
-        if self.gov.params.skin_first {
-            // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
-            // -- die reflex > window high (cool) > window low (quiet after the dwell) > hold.
-            // The band comes from the fan's measured swing, so the loop does not limit-cycle;
-            // a missing skin reading fails SAFE to cool, never to quiet.
-            let hard = self
-                .gov
-                .params
-                .skin_gate_c
-                .unwrap_or(sv_core::SKIN_HARD_LINE_C);
-            // The window extends DOWNWARD from the hard line only, so its width is always the
-            // swing-derived band -- a 1-bit actuator cannot hold a tight per-tier band.
-            let quiet_bias = sv_core::ambient_quiet_bias(
-                self.ambient_c(),
-                self.gov.params.ambient_ref_c,
-                self.gov.params.ambient_gain_pct,
-            );
-            let window = sv_core::SkinWindow::fixed(self.gov.params.skin_band_c, hard, quiet_bias);
-            // §10②: decide on the TRUST-VALIDATED skin, not the raw sensor reading.
-            let skin = skin_control;
-            let inputs = sv_core::SkinInputs {
-                skin_c: skin,
-                die_c: Some(t),
-                prev,
-                cold_since: self.gov.ledger.cold_since,
-                now,
-            };
-            let (want_raw, cold) = sv_core::skin_desired(
-                window,
-                inputs,
-                self.gov.params.quiet_hold,
-                self.gov.params.die_reflex_c,
-            );
-            // While the skin is untrusted we cannot confirm the surface is cool, so the curve
-            // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
-            let want = if envelope { Curve::Cool } else { want_raw };
-            if want != prev {
-                self.journal.event(&format!(
-                    "skin-first: skin={skin:?}C die={t}C trusted={trusted} window={}-{}: \
-                     {prev} -> {want}",
-                    window.low, window.high
-                ));
-            }
-            self.gov.ledger.desired = want;
-            self.gov.ledger.cold_since = cold;
-        } else {
-            // v1 (the ported package hysteresis, byte for byte) as the fallback.
-            for transition in sv_core::step(&mut self.gov.ledger, Some(t), now, &self.gov.params) {
-                match transition {
-                    Transition::ToCool => self.journal.event(&format!(
-                        "temp={t}C >= {}: {prev} -> cool",
-                        self.gov.params.high
-                    )),
-                    Transition::QuietStart => self.journal.event(&format!(
-                        "temp={t}C <= {}: cooling, quiet in {}s if stays cold",
-                        self.gov.params.low, self.gov.params.quiet_hold
-                    )),
-                    Transition::ToQuiet => self.journal.event(&format!(
-                        "temp={t}C sustained <= {}: {prev} -> quiet",
-                        self.gov.params.low
-                    )),
-                }
-            }
-        }
-
-        let Some(value) = self.hw.status() else {
-            if !self.daemon_down {
-                self.journal.event("daemon unreachable; will keep retrying");
-                self.daemon_down = true;
-            }
-            return Ok(());
+        // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
+        // -- die reflex > window high (cool) > window low (quiet after the dwell) > hold.
+        // The band comes from the fan's measured swing, so the loop does not limit-cycle;
+        // a missing skin reading fails SAFE to cool, never to quiet.
+        let hard = self
+            .gov
+            .params
+            .skin_gate_c
+            .unwrap_or(sv_core::SKIN_HARD_LINE_C);
+        // The window extends DOWNWARD from the hard line only, so its width is always the
+        // swing-derived band -- a 1-bit actuator cannot hold a tight per-tier band.
+        let quiet_bias = sv_core::ambient_quiet_bias(
+            self.ambient_c(),
+            self.gov.params.ambient_ref_c,
+            self.gov.params.ambient_gain_pct,
+        );
+        let window = sv_core::SkinWindow::fixed(self.gov.params.skin_band_c, hard, quiet_bias);
+        // §10②: decide on the TRUST-VALIDATED skin, not the raw sensor reading.
+        let skin = skin_control;
+        let inputs = sv_core::SkinInputs {
+            skin_c: skin,
+            die_c: Some(t),
+            prev,
+            cold_since: self.gov.ledger.cold_since,
+            now,
         };
-
-        if self.daemon_down {
-            self.journal.event("daemon reachable again");
-            self.daemon_down = false;
-            self.checked = false; // re-run self-check after reconnect
-                                  // Erratum B6: a reconnect means the executor (and thus the EC
-                                  // lifecycle) restarted, so rebind the cold-boot schedule.
-            self.gov.ledger.bootstrap.reset(now);
-            // The trust vote runs every tick, so it also ran while the executor was down (every
-            // sensor read failed). A reconnect is a fresh start, not a sensor fault: restart the
-            // settle window so the outage is not judged as a broken skin (§9.1/§9.4).
-            self.skin_trust.note_gap(now);
+        let (want_raw, cold) = sv_core::skin_desired(
+            window,
+            inputs,
+            self.gov.params.quiet_hold,
+            self.gov.params.die_reflex_c,
+        );
+        // While the skin is untrusted we cannot confirm the surface is cool, so the curve
+        // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
+        let want = if envelope { Curve::Cool } else { want_raw };
+        if want != prev {
+            self.journal.event(&format!(
+                "skin-first: skin={skin:?}C die={t}C trusted={trusted} window={}-{}: \
+                     {prev} -> {want}",
+                window.low, window.high
+            ));
         }
+        self.gov.ledger.desired = want;
+        self.gov.ledger.cold_since = cold;
+        let value = telemetry.status;
 
         let fp = status_fingerprint(&value);
         if !self.checked || self.last_fp.as_deref() != Some(fp.as_str()) {
@@ -376,13 +351,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let periodic =
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
         let external = self.pending_resume || periodic;
-        // The skin path already produced the final desire (one rule); only the v1 fallback
-        // still applies the user's tier as a curve floor.
-        let desired = if self.gov.params.skin_first {
-            self.gov.ledger.desired
-        } else {
-            tier_floor(self.gov.ledger.desired, self.intent)
-        };
+        let desired = self.gov.ledger.desired;
         let (verdict, disposition) = plan_action(cur, desired, boot, external);
         let applied = self.execute(cur, t, verdict, disposition);
         if applied {
@@ -390,30 +359,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.last_reassert = now;
         }
 
-        // Closed loop (Stage B): derive the cap from the measured temperature. It runs
-        // on its own slower interval because the plant's time constant is 2-8 s
-        // (measured, ROADMAP §10) and the loop must not fight it.
         let mut pl_moved = false;
-        if let Some(control) = self.pl_control {
-            let step_due = self
-                .last_pl_step
-                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
-            if step_due {
-                let current = self
-                    .pl_current
-                    .unwrap_or_else(|| PowerLimits::clamped(control.baseline_w));
-                let next = pl_step(current, t, &control);
-                if next != current {
-                    self.journal.event(&format!(
-                        "temp={t}C pl loop: {current} -> {next} (target={}C baseline={}W)",
-                        control.target_c, control.baseline_w
-                    ));
-                    pl_moved = true;
-                }
-                self.pl_current = Some(next);
-                self.last_pl_step = Some(now);
-            }
-        }
 
         // VR/die envelope loop (SKIN-THERMAL §12.1-4): the tier's envelope is the CEILING and
         // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
@@ -640,7 +586,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// The PL the governor currently wants, if PL control is enabled at all.
     ///
     /// `None` (the default) means the governor never touches `0xCA`/`0xCB`. With
-    /// `pl_watts` it is that fixed cap; with `pl_target_c` it is the closed loop's
+    /// `pl_watts` it is that fixed cap; with `pl_per_tier` it is the envelope loop's
     /// running value, which `step_and_act` moves.
     fn pl_limits(&self) -> Option<PowerLimits> {
         // Per-tier envelope mode (opt-in, off by default): the cap IS the tier's envelope, so
@@ -666,12 +612,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// battery when on battery, so the loop's state never exceeds the applied PL (§10①).
     fn effective_pl_ceiling(&self) -> u8 {
         sv_core::pl_loop_ceiling(self.intent.pl_envelope_w(), self.on_battery())
-    }
-
-    /// The EC VR (`SEN4`) reading, if the executor can report it. `None` leaves the envelope
-    /// loop holding (it never raises the cap on a missing reading).
-    fn vr_c(&self) -> Option<i32> {
-        self.hw.vr_c()
     }
 
     /// The ambient/chassis temperature, if configured (risk R6/R8). Best-effort: an unreadable
@@ -849,121 +789,4 @@ pub fn run(
     config: GovernorConfig,
 ) -> Result<(), DaemonError> {
     Daemon::new(clock, temps, hw, journal, config).run()
-}
-
-/// One recorded sample in a shadow-soak stream (DESIGN.md §6 Phase 2).
-///
-/// Extra keys in the JSONL (e.g. `spp`) are ignored — the replay only needs the
-/// clock, the temperature and the executor's claim.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct Sample {
-    pub now: u64,
-    pub temp_milli: i64,
-    /// The executor's `fan` claim as reported at sample time.
-    pub fan: String,
-}
-
-/// One decision produced by replaying a [`Sample`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct Decision {
-    pub now: u64,
-    pub temp: i32,
-    pub observed: Observed,
-    pub desired: Curve,
-    pub external: bool,
-    pub decision: ReplayDecision,
-}
-
-/// The replay verdict, mirroring the Python shadow script's strings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub enum ReplayDecision {
-    #[serde(rename = "skip-boot")]
-    SkipBoot,
-    #[serde(rename = "force-boot")]
-    ForceBoot,
-    #[serde(rename = "force-external")]
-    ForceExternal,
-    #[serde(rename = "reconcile")]
-    Reconcile,
-    #[serde(rename = "yield")]
-    Yield,
-    #[serde(rename = "noop")]
-    Noop,
-}
-
-/// Replay a recorded sample stream through the pure state machine.
-///
-/// This mirrors the live loop's decision sequence: like the live loop, a
-/// bootstrap point is **marked done** after the decision that would write it
-/// (or consume it), so `due_bootstrap` advances to the next point and the
-/// stream settles into `reconcile`/`noop`/`yield` instead of repeating
-/// `force-boot` forever. The Python counterpart (`scripts/shadow_python.py`)
-/// does the same, so both remain comparable (erratum B7).
-#[must_use]
-pub fn replay(samples: &[Sample], params: &sv_core::Params) -> Vec<Decision> {
-    let mut out = Vec::with_capacity(samples.len());
-    if samples.is_empty() {
-        return out;
-    }
-    let start = sv_core::BootTime(samples[0].now);
-    let mut gov = Governor::new(start, Curve::Cool, params.clone());
-    let mut last_tick: Option<sv_core::BootTime> = None;
-    let mut last_reassert = start;
-    let mut pending_resume = false;
-
-    for sample in samples {
-        let now = sv_core::BootTime(sample.now);
-        if let Some(last) = last_tick {
-            if now.saturating_since(last) > params.gap_reset {
-                gov.note_gap();
-                pending_resume = true;
-            }
-        }
-        last_tick = Some(now);
-
-        let t = (sample.temp_milli / 1000) as i32;
-        gov.step(Some(t), now);
-
-        let observed = parse_observed(&StatusView::new(
-            sample.fan.clone(),
-            std::collections::BTreeMap::new(),
-        ));
-        let boot = gov.due_bootstrap(now);
-        let periodic = now.saturating_since(last_reassert) >= gov.reassert_period(Some(t));
-        let external = pending_resume || periodic;
-        let (verdict, disposition) = plan_action(observed, gov.ledger.desired, boot, external);
-        let decision = match (verdict, disposition) {
-            (Verdict::Yield, BootstrapDisposition::Consumed(_)) => ReplayDecision::SkipBoot,
-            (Verdict::Yield, _) => ReplayDecision::Yield,
-            (Verdict::Apply(_), BootstrapDisposition::Attempt(_)) => ReplayDecision::ForceBoot,
-            (Verdict::Apply(_), _) => ReplayDecision::Reconcile,
-            (Verdict::Reassert(_), _) => ReplayDecision::ForceExternal,
-            (Verdict::Noop, _) => ReplayDecision::Noop,
-        };
-        // Mirror the live loop: a bootstrap point is consumed once the round
-        // that writes (or yields on) it is decided.
-        match disposition {
-            BootstrapDisposition::Attempt(at) | BootstrapDisposition::Consumed(at) => {
-                gov.ledger.bootstrap.mark_done(at);
-            }
-            BootstrapDisposition::None => {}
-        }
-        let applied = matches!(
-            decision,
-            ReplayDecision::ForceBoot | ReplayDecision::ForceExternal | ReplayDecision::Reconcile
-        );
-        if applied {
-            pending_resume = false;
-            last_reassert = now;
-        }
-        out.push(Decision {
-            now: sample.now,
-            temp: t,
-            observed,
-            desired: gov.ledger.desired,
-            external,
-            decision,
-        });
-    }
-    out
 }

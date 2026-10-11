@@ -5,13 +5,12 @@
 //!   `ctl ...`: proxy one command to the existing socket and print the reply.
 
 use anyhow::{Context, Result};
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use sv::client::unix_client;
 use sv::config::{GovernorConfig, Mode, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
-use sv::{init_logging, replay, run, StderrJournal, SysfsTemps, SystemClock};
+use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
 use sv_core::{Curve, PowerLimits, Spp};
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 
@@ -42,7 +41,6 @@ COMMANDS:
     fan-profiles                 list available fan profiles
     intent [tier]                read or set the user tier (power-saver|balanced|performance)
     mode [system|sv]             read or set the control mode (system default | smart control)
-    replay --samples FILE        replay a shadow-soak sample stream (offline)
     version                      print version
 ";
 
@@ -131,9 +129,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
 
     if let Some(cmd) = subcommand {
         let extra = &args[idx..];
-        if cmd == "replay" {
-            return replay_cmd(extra, &config);
-        }
         if cmd == "intent" {
             return intent_cmd(extra, &config);
         }
@@ -350,55 +345,4 @@ fn parse_curve(value: &str) -> Result<Curve> {
         "cool" => Ok(Curve::Cool),
         other => anyhow::bail!("unknown fan profile {other:?} (expected quiet|cool)"),
     }
-}
-
-/// `sv replay [--samples FILE] [--config PATH]`
-///
-/// Replays a recorded shadow-soak sample stream through the pure state machine
-/// and prints the decision JSONL. Used by `scripts/shadow-soak.sh` so both the
-/// Python oracle and sv consume byte-identical samples (erratum B7).
-///
-/// `--config` (defaults to the value already parsed by the top level) makes the
-/// replay use the SAME tunables as the running governor, so a tuned
-/// `/etc/sv.conf` does not silently invalidate the comparison.
-fn replay_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
-    let mut path: Option<String> = None;
-    let mut cfg = config.clone();
-    let mut idx = 0;
-    while idx < extra.len() {
-        match extra[idx].as_str() {
-            "--samples" => {
-                idx += 1;
-                path = Some(extra.get(idx).context("--samples needs a path")?.clone());
-            }
-            "--config" => {
-                idx += 1;
-                let p = extra.get(idx).context("--config needs a path")?;
-                cfg = GovernorConfig::load(std::path::Path::new(p));
-                for warning in &cfg.warnings {
-                    eprintln!("sv: warn: {warning}");
-                }
-            }
-            other => anyhow::bail!("unknown replay option {other:?}"),
-        }
-        idx += 1;
-    }
-    let path = path.context("replay needs --samples FILE")?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
-    let mut samples = Vec::new();
-    for (lineno, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let sample: sv::Sample = serde_json::from_str(line)
-            .with_context(|| format!("{path}:{}: bad sample line", lineno + 1))?;
-        samples.push(sample);
-    }
-    let results = replay(&samples, &cfg.params);
-    let mut stdout = std::io::stdout().lock();
-    for decision in &results {
-        serde_json::to_writer(&mut stdout, decision)?;
-        writeln!(stdout)?;
-    }
-    Ok(ExitCode::SUCCESS)
 }

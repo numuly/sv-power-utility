@@ -6,7 +6,7 @@
 //! `rust-ini`; configparser's surface we need is small (sections, `key = value`,
 //! `#`/`;` comments including inline, integer/list/bool values).
 
-use sv_core::{Params, PlControl, PowerLimits};
+use sv_core::{Params, PowerLimits};
 
 // Re-exported so callers (and the ported tests) keep naming `sv::config::Ini`.
 use std::path::{Path, PathBuf};
@@ -108,16 +108,9 @@ pub struct GovernorConfig {
     /// enforced by [`PowerLimits`], so an out-of-range value is a startup error,
     /// not a clamped surprise.
     pub pl_watts: Option<u8>,
-    /// Closed-loop PL control (ROADMAP Stage B). `None` = no loop.
-    ///
-    /// Set by `pl_target_c` plus optional overrides; the loop then *derives* PL from
-    /// the measured temperature instead of holding a fixed cap. Mutually exclusive
-    /// with [`Self::pl_watts`] (a fixed cap and a loop would fight over the same
-    /// register), which [`Self::validate`] enforces.
-    pub pl_control: Option<PlControl>,
     /// Per-tier PL envelope (SKIN-THERMAL §12.1-4): when true the power cap IS the tier's
     /// envelope (10/15/20 W), so the tiers differ in watts and the VR/die constraint gets an
-    /// actuator. Off by default; mutually exclusive with `pl_watts` and `pl_control`.
+    /// actuator. Off by default; mutually exclusive with `pl_watts`.
     pub pl_per_tier: bool,
     /// Continuous-fan mode (SKIN-THERMAL §12 Stage 2): drive the fan with `0x77` (`_FSL`)
     /// instead of the 2-curve `0x79`, so the skin can settle on a target and the fan can be
@@ -157,7 +150,6 @@ impl Default for GovernorConfig {
             max_ticks: None,
             heartbeat: None,
             pl_watts: None,
-            pl_control: None,
             pl_per_tier: false,
             fan_continuous: false,
             fan_duty_min: 0,
@@ -236,16 +228,6 @@ impl GovernorConfig {
         }
         if let Some(v) = ini.get("governor", "mode_file") {
             cfg.mode_file = PathBuf::from(v);
-        }
-        if let Some(raw) = ini.get("governor", "skin_first") {
-            let raw = raw.trim().to_ascii_lowercase();
-            match raw.as_str() {
-                "" | "false" | "0" | "no" | "off" => cfg.params.skin_first = false,
-                "true" | "1" | "yes" | "on" => cfg.params.skin_first = true,
-                _ => warnings.push(format!(
-                    "[governor] skin_first={raw:?} is not a boolean; keeping it off"
-                )),
-            }
         }
         if let Some(v) = ini.get("governor", "ambient_sysfs") {
             let v = v.trim();
@@ -342,28 +324,6 @@ impl GovernorConfig {
                 }
             }
         }
-        if let Some(raw) = ini.get("governor", "pl_target_c") {
-            let raw = raw.trim();
-            if raw.is_empty() {
-                cfg.pl_control = None; // explicitly empty = loop off
-            } else {
-                match raw.parse::<i32>() {
-                    Ok(target_c) => {
-                        cfg.pl_control = Some(PlControl {
-                            target_c,
-                            deadband_c: get_i32(&ini, "pl_deadband_c", 1, &mut warnings),
-                            max_step_w: get_u8(&ini, "pl_max_step_w", 1, &mut warnings),
-                            ceiling_c: get_i32(&ini, "pl_ceiling_c", 85, &mut warnings),
-                            baseline_w: get_u8(&ini, "pl_baseline_w", 10, &mut warnings),
-                        });
-                    }
-                    Err(_) => warnings.push(format!(
-                        "[governor] pl_target_c={raw:?} is not an integer; \
-                         keeping closed-loop PL off"
-                    )),
-                }
-            }
-        }
         if let Some(v) = ini.get("governor", "dry_run") {
             match parse_bool(v) {
                 Some(b) => cfg.dry_run = b,
@@ -394,34 +354,12 @@ impl GovernorConfig {
                 errors.push(format!("[governor] pl_watts={watts} is invalid: {e}"));
             }
         }
-        if self.pl_per_tier && (self.pl_watts.is_some() || self.pl_control.is_some()) {
+        if self.pl_per_tier && self.pl_watts.is_some() {
             errors.push(
-                "[governor] pl_per_tier is mutually exclusive with pl_watts / pl_target_c: \
-                 they would all drive 0xCA/0xCB"
+                "[governor] pl_per_tier is mutually exclusive with pl_watts: \
+                 both would drive 0xCA/0xCB"
                     .to_owned(),
             );
-        }
-        if self.pl_watts.is_some() && self.pl_control.is_some() {
-            errors.push(
-                "[governor] pl_watts (a fixed cap) and pl_target_c (a closed loop) are \
-                 mutually exclusive: they would both drive 0xCA/0xCB"
-                    .to_owned(),
-            );
-        }
-        if let Some(control) = self.pl_control {
-            if let Err(more) = control.validate() {
-                errors.extend(more);
-            }
-            // A target the envelope cannot reach would saturate silently, so say so at
-            // startup. Reachability is load-dependent (measured 40-60 C at full load,
-            // ROADMAP §10), so this only rejects the clearly hopeless.
-            if control.target_c < 35 {
-                errors.push(format!(
-                    "[governor] pl_target_c={} is below the measured reachable range \
-                     (full load floors around 40 C); the loop would sit at the floor",
-                    control.target_c
-                ));
-            }
         }
         if errors.is_empty() {
             Ok(())
