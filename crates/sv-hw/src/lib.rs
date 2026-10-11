@@ -1,9 +1,8 @@
-//! sv-hw — the SV1 privileged EC executor (M4).
+//! sv-hw — the SV1 privileged EC executor.
 //!
-//! Rewriting the SV1 part of upstream `panafanpwrd` in Rust and fusing it with the
-//! governor is the project's stated end goal (DESIGN.md §13). This crate is being
-//! built inside-out: the **pure** layers first, so every decision is testable
-//! without a machine, and the privileged I/O last.
+//! It is the single writer of the EC control registers (`0x79` curve, `0x77` fan override,
+//! `0xCA`/`0xCB` power limits) and the authoritative executor `sv` drives over
+//! `/run/sv/control.sock`. It replaced the Python `panafanpwrd` (retired).
 //!
 //! * [`acpi`] — what to call and how to call it ([`acpi::AcpiAction`] + the
 //!   [`acpi::Acpi`] transport trait, with a mock for tests).
@@ -11,9 +10,6 @@
 //!   and the *ordered* action sequences, which is where the re-application
 //!   constraints are encoded.
 //! * [`planner`] — `Request -> Plan`, pure.
-//!
-//! Not yet present: the socket server and the executor loop (they land with the
-//! `sv-ipc::typed` wire and the PPD backend).
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 

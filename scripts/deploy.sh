@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy sv v2 (M1–M3) over the running stack, with rollback safety.
+# Deploy sv v2 over the running stack, with rollback safety.
 #
 # Safe by design: the Python sv.py stays at /usr/local/bin/sv.py, the old
 # unit is preserved, and `rollback.sh` restores the whole stack in seconds
@@ -76,7 +76,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 if [ "$BUILD" -eq 1 ]; then
-  # sv-hw's `ppd` feature is off by default (zbus + a runtime are an M4-only cost), so
+  # sv-hw's `ppd` feature is off by default (zbus + a runtime are a PPD-only cost), so
   # the executor is built with it explicitly — the unit starts it with --ppd.
   ( cd "$ROOT" && cargo build --release --offline --locked --features sv-hw/ppd )
 fi

@@ -7,7 +7,6 @@ use sv_ipc::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, parse_state,
     status_fingerprint, ClientCommand, EcState,
 };
-#[cfg(feature = "m4")]
 use sv_ipc::{FanSpeed, Push, Request};
 
 #[test]
@@ -166,7 +165,6 @@ fn fingerprint_port() {
 }
 
 #[test]
-#[cfg(feature = "m4")]
 fn typed_protocol_roundtrips() {
     let req = Request::SetFanSpeed {
         value: FanSpeed::try_from(100).unwrap(),
@@ -229,9 +227,8 @@ fn parse_observed_matches_python_with_locked_divergence() {
     }
 }
 
-/// The M4 push wrapper must round-trip too (it wraps the shared `Event`).
+/// The push wrapper must round-trip too (it wraps the shared `Event`).
 #[test]
-#[cfg(feature = "m4")]
 fn push_wraps_event_roundtrip() {
     use sv_core::{BootTime, Curve, Event, WriteCause};
     let push = Push::Event(Event::Wrote {

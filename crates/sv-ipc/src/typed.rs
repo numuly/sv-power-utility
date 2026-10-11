@@ -1,7 +1,5 @@
-//! Optional M4 strong-typed protocol (DESIGN.md §4.7).
-//!
-//! Only the recommended landing point (M1–M3) is deployed; these types exist so
-//! `sv-hw`, should it ever be built, shares one contract with the CLI.
+//! The strong-typed protocol `sv`, `sv-hw` and `sv-tray` share over
+//! `/run/sv/control.sock` (DESIGN.md §4.7).
 
 use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -45,7 +43,7 @@ impl FanSpeed {
     }
 }
 
-/// A request to the (M4) executor.
+/// A request to the executor.
 ///
 /// `Serialize` is a plain internally-tagged enum; `Deserialize` is hand-written
 /// so unknown fields are rejected (serde's `deny_unknown_fields` is not honored
@@ -210,11 +208,9 @@ pub enum Push {
     Event(Event),
 }
 
-/// A typed reply (M4).
+/// A typed reply.
 ///
-/// The M1–M3 bridge answers with the legacy `{ok,item,value,note}` envelope;
-/// this is the shape the *fused* system speaks (criterion E1). Every refusal
-/// carries a reason, and the wording is deliberately the same sentence the
+/// Every refusal carries a reason, and the wording is deliberately the same sentence the
 /// privileged side produces, so an operator reading either log sees one story.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case")]

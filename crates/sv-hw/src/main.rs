@@ -1,9 +1,8 @@
-//! `sv-hw` — the SV1 privileged EC executor (M4).
+//! `sv-hw` — the SV1 privileged EC executor.
 //!
-//! **Defaults to SHADOW**: it decides, reads for real, and writes nothing. That
-//! default is a safety property rather than a preference — the one failure this
-//! phase must not have is an executor that silently writes before the migration
-//! steps of DESIGN §13.5 are done.
+//! The single writer of the EC control registers. `--shadow` decides and reads without
+//! writing (a safety mode for experiments); the deployed unit runs `--live`, so this
+//! binary is the authoritative EC writer.
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -18,7 +17,7 @@ use sv_hw::planner::Context;
 use sv_hw::server::{FileJournal, Server};
 
 const USAGE: &str = "\
-sv-hw — the SV1 privileged EC executor (M4)
+sv-hw — the SV1 privileged EC executor
 
 USAGE:
     sv-hw [--socket PATH] [--log PATH] [--acpi PATH] [--shadow]

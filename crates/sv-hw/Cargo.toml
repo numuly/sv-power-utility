@@ -1,6 +1,6 @@
 [package]
 name = "sv-hw"
-description = "sv v2 — the SV1 privileged EC executor (M4 target; not yet implemented)"
+description = "sv v2 — the SV1 privileged EC executor (the single EC writer)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,21 +13,17 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Enable the D-Bus power-profiles-daemon backend. Off by default because the M4
-# executor is not implemented yet: until it lands, the upstream Python
-# `panafanpwrd` remains the authoritative EC writer (DESIGN.md §13). Also, zbus
-# needs an async runtime, which is exactly the M4-only trade-off the design
-# isolates.
+# Enable the D-Bus power-profiles-daemon backend. OFF by default because it pulls in
+# zbus and an async runtime -- a cost the governor does not need when PPD is read
+# through the co-installed helper. The unit enables it explicitly: `--features sv-hw/ppd`.
 ppd = ["dep:zbus", "dep:tokio"]
 
 [dependencies]
-# This crate is where the M4 executor lives. Rewriting the SV1 part of upstream
-# panafanpwrd in Rust and fusing it with the governor is the project's stated end
-# goal (DESIGN.md §13). The pure layers (acpi/platform/planner) are implemented and
-# tested; the socket server and the executor wiring land next (ROADMAP §11.3 C1),
-# which is why the binary still refuses to claim it is authoritative.
+# This crate is where the SV1 privileged executor lives: it owns `0x79`/`0x77`/`0xCA`/`0xCB`,
+# is the single EC writer, and is what `sv` drives over `/run/sv/control.sock`. It replaced the
+# Python `panafanpwrd` (retired).
 sv-core = { workspace = true }
-sv-ipc = { workspace = true, features = ["m4"] }
+sv-ipc = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # `nix` for the privilege drop (setgid/setuid). A SAFE wrapper on purpose: this crate is

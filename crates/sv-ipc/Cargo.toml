@@ -1,6 +1,6 @@
 [package]
 name = "sv-ipc"
-description = "sv v2 — IPC contracts (M1–M3 legacy JSON adapters and M4 typed protocol)"
+description = "sv v2 — IPC contracts (the typed executor protocol + the observability shapes)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,11 +11,4 @@ authors.workspace = true
 sv-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true, optional = true }
-
-[features]
-# The optional M4 strong-typed IPC contract (DESIGN.md §4.7). M1–M3 does not
-# depend on it (the governor speaks the legacy JSON protocol), so it is off by
-# default and enabled by `sv-hw` (and by `--all-features` in CI).
-default = []
-m4 = ["dep:thiserror"]
+thiserror = { workspace = true }

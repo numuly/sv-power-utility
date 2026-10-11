@@ -2,11 +2,8 @@
 
 温度驱动的风扇 quiet/cool 治理器（Panasonic CF-SV1）—— `DESIGN.md` 的落地实现。
 
-**当前落地范围：M1–M3、M5（DESIGN.md §11.5 + §13）。** 只重写**非特权治理器**，
-保留上游 Python 执行层 `panafanpwrd` 不动，走现有的 `/run/panafanpwr.sock` JSON 协议。
-
-> **2026-10-06 决策更新**：M4（`sv-hw` 替换 root 执行层 ＝ Rust 化 `panafanpwrd` 的 SV1 部分）
-> 已由"可选项、推荐不做"改为**既定目标**（DESIGN.md §13）。仓库中骨架保留，M1–M3 稳定后接线。
+**落地范围：完整的两进程系统。** 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）
+驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者，上游 Python `panafanpwrd` 已退役。
 
 ## 状态
 
@@ -15,7 +12,7 @@
 | M1 | `sv-core` 纯状态机 + 测试移植 + oracle 对拍 | ✅ |
 | M2 | `sv` 治理器 + 影子模式（`--dry-run` 说现有协议） | ✅ |
 | M3 | 接管写 + systemd 单元 + 回滚 + 热哨兵 | ✅ |
-| M4 | `sv-hw` 执行层 + 强类型 IPC（**既定目标**，DESIGN.md §13） | ⏸ 骨架（未接线；M1–M3 稳定后启动） |
+| M4 | `sv-hw` 执行层 + 强类型 IPC | ✅ 已部署（唯一 EC 写者） |
 
 ## 仓库结构
 
@@ -23,9 +20,9 @@
 sv-v2/
 ├── crates/
 │   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
-│   ├── sv-ipc/    # 协议类型：legacy(JSON 适配) + typed(M4)
+│   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + legacy(词表辅助)
 │   ├── sv/        # 治理器二进制 + CLI（M1–M3 主体）
-│   └── sv-hw/     # M4 特权执行层（骨架；Rust 化的 panafanpwr SV1，既定目标）
+│   └── sv-hw/     # 特权执行层：唯一 EC 写者
 ├── data/
 │   └── platforms.toml        # 平台数据表（脚本从上游再生成）
 ├── scripts/
@@ -179,10 +176,10 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 | 哨兵心跳（`sv --heartbeat` → 哨兵读**内容** `CLOCK_BOOTTIME`） | **已在生产生效**（生产单元已传 `--heartbeat`；tmpfiles 保证目录） |
 | `Fact` / `WriteOnly` | 类型演示（§10.1）：`Fact` 的不可构造由 **compile_fail doctest** 机器验证，`WriteOnly` 由单测覆盖 |
 | `Belief` | 仅单测引用；运行时不使用 |
-| `Event` / `Push` | 类型已定义；**M4 强类型 IPC 才投递**。M1–M3 走 legacy JSON，执行层不推事件 |
+| `Event` / `Push` | 类型已定义并随强类型 IPC 投递 |
 | `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
 | `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
-| `sv-hw` | 骨架，未接线 |
+| `sv-hw` | 已部署的唯一 EC 写者 |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
 
@@ -190,10 +187,8 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 2. **无 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
    `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。
 3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
-4. **M4 未实现**：`sv-hw` 仅在 cargo 中保持可编译骨架，单元为草稿；
-   强类型 `Request/Push`/`FanSpeed` 已就绪，但**用 `sv-ipc` 的 `m4` feature 门控**
-   （默认关闭，仅 `sv-hw` 与 `--all-features` 打开），对应设计"§5：M1–M3 不强依赖"。
-   接线**属既定目标**（DESIGN.md §13），前置条件满足后启动。
+4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request/Push`/`FanSpeed`
+   无条件编译（`m4` feature 门控已移除）。
 5. 配置默认独立 `/etc/sv.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
    两者可共存，`--config` 可切回共享文件。
 6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀

@@ -1,15 +1,14 @@
-# sv v2 workspace — see DESIGN.md.
+# sv v2 workspace.
 #
 # Members:
 #   sv-core  pure domain model + governor state machine (no I/O, forbid(unsafe))
-#   sv-ipc   serde types for the IPC contracts (M1–M3 JSON adapters + M4 typed)
-#   sv       the unprivileged governor daemon + thin CLI (M1–M3)
-#   sv-hw    optional privileged executor (M4; NOT part of the recommended landing)
+#   sv-ipc   serde types for the IPC contracts (the typed protocol + the observability shapes)
+#   sv       the unprivileged governor daemon + thin CLI
+#   sv-hw    the privileged EC executor: the single writer of 0x79/0x77/0xCA/0xCB
+#   sv-tray  the ksni status-notifier tray menu (the whole UI)
 #
-# The recommended deliverable (DESIGN.md §11.5) is M1–M3: `sv` talking the
-# existing /run/panafanpwr.sock JSON protocol to the upstream Python executor.
-# `sv-hw` is built by default so it stays compiling, but is never installed
-# unless the operator explicitly opts into M4.
+# `sv` speaks the typed protocol to `sv-hw` over /run/sv/control.sock. `sv-hw` is the
+# deployed, authoritative EC executor; the Python `panafanpwrd` it replaced is retired.
 [workspace]
 resolver = "2"
 members = ["crates/sv-core", "crates/sv-ipc", "crates/sv", "crates/sv-hw", "crates/sv-tray"]
