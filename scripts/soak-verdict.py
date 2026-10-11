@@ -104,6 +104,23 @@ def main() -> int:
           all(r["enabled"].get("panafanpwrd-ppd.service") in ("disabled", "masked") for r in rows))
     check("live + authoritative in every sample",
           all(r.get("mode") == "live" and r.get("authoritative") is True for r in rows))
+    # TASKS §7-0c: a window that crosses a boot -- or an `sv` restart -- is a DIFFERENT soak.
+    # The old verdict had no such check, so a machine reboot mid-window could read as a PASS
+    # (the 2026-10-10 window was voided for exactly this, and only by hand).
+    boots = [r.get("boot_id") for r in rows]
+    distinct_boots = {b for b in boots if b}
+    check(
+        "the window stays on one boot (no reboot)",
+        len(distinct_boots) == 1 and all(boots),
+        f"{len(distinct_boots)} boot id(s) across {len(boots)} rows"
+        + ("" if all(boots) else f"; {sum(1 for b in boots if not b)} row(s) lack a boot id"),
+    )
+    starts = {r.get("sv_start") for r in rows if r.get("sv_start")}
+    check(
+        "sv did not restart across the window",
+        len(starts) == 1,
+        f"{len(starts)} sv start time(s): {sorted(starts)}",
+    )
 
     claims = {r.get("claim") for r in rows}
     # With fan_continuous the claim is `override:<duty>` (or a steady `override:0` at idle),

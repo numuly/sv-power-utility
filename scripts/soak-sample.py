@@ -84,6 +84,11 @@ def main() -> int:
     row["enabled"] = {
         u: sh(f"systemctl is-enabled {u}") for u in ("panafanpwrd-ppd.service", "sv-hw.service")
     }
+    # TASKS §7-0c: the boot id and the governor's start time, so a verdict can reject a window
+    # that spans a reboot or an `sv` restart. The previous window carried no such evidence and
+    # a mid-window reboot would have read as a PASS.
+    row["boot_id"] = sh("cat /proc/sys/kernel/random/boot_id")
+    row["sv_start"] = sh("systemctl show sv.service -p ExecMainStartTimestamp --value")
     try:
         status = ask(sock, '{"command":"status"}')
         row["mode"] = status.get("mode")
