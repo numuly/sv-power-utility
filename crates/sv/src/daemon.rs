@@ -84,6 +84,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     mode_raw: Option<String>,
     /// True while `system` mode has released everything and is dormant (no writes).
     dormant: bool,
+    /// The last `(CEFM, EPLE)` read from the EC, for the external-writer drift check
+    /// (OWNERSHIP.md §2.4). `None` = nothing read yet.
+    last_firmware: Option<(Option<String>, Option<String>)>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -135,6 +138,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             mode: Mode::default(),
             mode_raw: None,
             dormant: false,
+            last_firmware: None,
         }
     }
 
@@ -262,6 +266,32 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let (skin1, skin2) = (telemetry.skin1, telemetry.skin2);
         let power_w = telemetry.power_watts;
         let vr = telemetry.vr_c;
+        // OWNERSHIP.md §2.4: the firmware re-derives CEFM/EPLE on every WAK/SEFM/SEPL, so a
+        // change from the last tick means an external writer (platform_profile/PPD) or a wake
+        // moved the policy layer. Pin CEFM=0 and force a reconcile the SAME tick, bounding that
+        // writer's masking window to <= 1 interval (not <= pl_reassert's 60 s).
+        let firmware = (
+            telemetry.aml.get("CEFM").cloned(),
+            telemetry.aml.get("EPLE").cloned(),
+        );
+        let first_tick = self.last_firmware.is_none();
+        let firmware_drift = self
+            .last_firmware
+            .as_ref()
+            .is_some_and(|prev| *prev != firmware);
+        if firmware_drift {
+            self.journal.event(&format!(
+                "firmware policy moved (CEFM={:?} EPLE={:?}); re-pinning and reconciling",
+                firmware.0, firmware.1
+            ));
+        }
+        self.last_firmware = Some(firmware);
+        // Pin the durable curve on the first tick and on any drift. Only a DRIFT forces the
+        // reconcile: at startup the cold-boot bootstrap already re-applies the curve, and a
+        // forced re-assert there would double the write in a steady state.
+        if first_tick || firmware_drift {
+            self.pin_durable_curve();
+        }
         let skin_sample = sv_core::SkinSample {
             skin1,
             skin2,
@@ -350,7 +380,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         let boot = self.gov.due_bootstrap(now);
         let periodic =
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
-        let external = self.pending_resume || periodic;
+        let external = self.pending_resume || periodic || firmware_drift;
         let desired = self.gov.ledger.desired;
         let (verdict, disposition) = plan_action(cur, desired, boot, external);
         let applied = self.execute(cur, t, verdict, disposition);
@@ -428,6 +458,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     .is_some_and(|s| s < sv_core::SKIN_LATCH_MAX_S);
             if latched {
                 duty = self.fan_duty;
+            }
+            // OWNERSHIP.md §2.1: `_FSL` is the ownership token -- journal each acquire/release
+            // so "who owns the fan, from when" is auditable rather than implicit state.
+            if self.fan_duty == 0 && duty > 0 {
+                self.journal.event(&format!(
+                    "_FSL acquired: sv now owns the fan (duty 0% -> {duty}%)"
+                ));
+            } else if self.fan_duty > 0 && duty == 0 {
+                self.journal
+                    .event("_FSL released: the EC curve owns the fan again (duty -> 0%)");
             }
             // Overriding (duty>0): re-assert after any curve write, which RELEASES `_FSL`
             // (platform.rs) and would otherwise cancel the fan silently.
@@ -641,6 +681,23 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
         false
+    }
+
+    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3), so the firmware re-derives
+    /// `0x79` to the safe `cool` curve on any `WAK`/`SEFM`. Best-effort: a refusal is journalled,
+    /// not fatal -- the closed loop still runs on its own curve writes.
+    fn pin_durable_curve(&mut self) {
+        if self.config.dry_run {
+            self.journal
+                .event("[dry-run] would pin CEFM=0 (durable cool)");
+            return;
+        }
+        let outcome = self.hw.pin_durable_curve();
+        for warning in &outcome.warnings {
+            self.journal.warn(warning);
+        }
+        self.journal
+            .event(&format!("durable curve pinned: CEFM=0 (ok={})", outcome.ok));
     }
 
     /// Send custom PL, honouring dry-run, and remember the attempt.

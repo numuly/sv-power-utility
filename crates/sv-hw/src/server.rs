@@ -337,14 +337,8 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
                 power_watts: self.sample_watts(),
             },
-            ReplyPlan::Read(ReadKind::State) => match state_from_readings(&execution.readings) {
-                Ok(state) => Reply::State { state },
-                Err(err) => {
-                    self.journal.event(&format!("read failed: {err}"));
-                    Reply::Refused {
-                        note: format!("EC read failed: {err}"),
-                    }
-                }
+            ReplyPlan::Read(ReadKind::State) => Reply::State {
+                state: state_from_readings(&execution.readings),
             },
         }
     }

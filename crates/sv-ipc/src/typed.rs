@@ -85,6 +85,12 @@ pub enum Request {
     /// a rewrite), so without this a client can set a cap and never drop it. Additive on
     /// purpose -- every Python-era command keeps its exact behaviour.
     ClearPowerLimits,
+    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3): the firmware then re-derives
+    /// `0x79` to `0x00` (cool) on every `WAK`/`SEFM`, so the worst case after any re-derivation
+    /// is the safe curve. `SEPL` is deliberately NOT touched (a `SEPL(0)` re-derive would set
+    /// `EPLE=0` -> the firmware's `0xFF` unlimited PL). The caller re-applies its own curve and
+    /// custom limits afterwards through the normal paths.
+    PinDurableCurve,
 }
 
 /// One system power profile's fan configuration, as `Reply::Status` reports it.
@@ -196,6 +202,10 @@ impl<'de> Deserialize<'de> for Request {
             "clear-power-limits" => {
                 ensure_keys(obj, &[])?;
                 Request::ClearPowerLimits
+            }
+            "pin-durable-curve" => {
+                ensure_keys(obj, &[])?;
+                Request::PinDurableCurve
             }
             other => return Err(de::Error::custom(format!("unknown command {other:?}"))),
         };

@@ -162,6 +162,17 @@ pub fn release_fan_speed_actions() -> Vec<AcpiAction> {
     vec![AcpiAction::Fsl(0)]
 }
 
+/// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3).
+///
+/// Only `SEFM` is written: the firmware's `REFM` pass then re-derives `0x79` to `0x00` (cool)
+/// on every `WAK`/`SEFM`, so the worst case after any re-derivation is the safe curve.
+/// `SEPL` is deliberately left alone -- a `SEPL(0)` re-derive sets `EPLE=0` and the firmware's
+/// `REPL` then writes `0xFF` (no limit), which is not the fail-safe direction.
+#[must_use]
+pub fn pin_durable_curve_actions() -> Vec<AcpiAction> {
+    vec![AcpiAction::Sefm(0)]
+}
+
 /// Set a fan-speed override. Note this intentionally leaves `0x79` alone: a
 /// non-zero `_FSL` is what makes the EC ignore the curve, which is the point.
 #[must_use]

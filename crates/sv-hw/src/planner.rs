@@ -164,6 +164,9 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             ctx.desired_curve,
             None,
         )),
+        // OWNERSHIP.md §2.3: pin the durable curve to `CEFM=0`; the caller re-applies its own
+        // curve/limits afterwards (this op only writes `SEFM(0)` and leaves `EPLE` alone).
+        Request::PinDurableCurve => ack(platform::pin_durable_curve_actions()),
         Request::Reset | Request::Resume => ack(platform::power_mode_actions(
             platform::mode_for(ctx.spp),
             ctx.desired_curve,

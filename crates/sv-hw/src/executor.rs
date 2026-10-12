@@ -150,28 +150,27 @@ pub fn deci_kelvin_to_c(raw: &str) -> Option<f64> {
 
 /// Assemble the typed telemetry from a plan's readings.
 ///
-/// All-or-nothing for the EC-scope reads, exactly like the deployed Python: an ACPI
-/// error on a temperature or an AML read fails the request rather than silently
-/// returning a partial state. Root-scope flags are the documented exception.
-pub fn state_from_readings(
-    readings: &[(AcpiAction, Result<String, AcpiError>)],
-) -> Result<EcState, AcpiError> {
+/// **Per-sensor, not all-or-nothing (§7.10-C8):** a refused EC register reads as `None` for
+/// THAT sensor (unknown) and the rest of the state stays usable, so one bad register no longer
+/// blanks every temperature. Root-scope flags degrade to `"unavailable"`.
+pub fn state_from_readings(readings: &[(AcpiAction, Result<String, AcpiError>)]) -> EcState {
     let mut temperatures_c: BTreeMap<String, Option<f64>> = BTreeMap::new();
     let mut aml: BTreeMap<String, String> = BTreeMap::new();
     let mut platform_flags: BTreeMap<String, String> = BTreeMap::new();
     for (action, result) in readings {
         match action {
             AcpiAction::Ec50(reg) => {
-                let raw = result.as_ref().map_err(Clone::clone)?;
                 let name = platform::TEMPERATURE_REGISTERS
                     .iter()
                     .find(|(_, r)| r == reg)
                     .map_or("unknown", |(n, _)| *n);
-                temperatures_c.insert(name.to_owned(), deci_kelvin_to_c(raw));
+                let value = result.as_ref().ok().and_then(|raw| deci_kelvin_to_c(raw));
+                temperatures_c.insert(name.to_owned(), value);
             }
             AcpiAction::EcRead(name) => {
-                let raw = result.as_ref().map_err(Clone::clone)?;
-                aml.insert((*name).to_owned(), raw.clone());
+                if let Ok(raw) = result {
+                    aml.insert((*name).to_owned(), raw.clone());
+                }
             }
             AcpiAction::RootRead(name) => {
                 let value = match result {
@@ -183,11 +182,11 @@ pub fn state_from_readings(
             _ => {}
         }
     }
-    Ok(EcState {
+    EcState {
         temperatures_c,
         aml,
         platform: platform_flags,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -237,7 +236,7 @@ mod tests {
         let p = plan(&Request::State, &Context::default());
         let ex = run(&mut acpi, &p, Mode::Shadow);
         assert_eq!(ex.skipped.len(), 0, "a read plan has nothing to skip");
-        let state = state_from_readings(&ex.readings).expect("all reads answered");
+        let state = state_from_readings(&ex.readings);
         assert_eq!(state.temperatures_c["memory"], Some(36.25));
         assert_eq!(state.temperatures_c["skin1"], Some(32.95));
         assert_eq!(
@@ -258,13 +257,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_ec_read_fails_the_request_but_root_flags_degrade() {
+    fn a_failed_ec_read_yields_per_sensor_none_not_a_whole_failure() {
         let mut acpi = MockAcpi::new();
         acpi.fail = true;
         let p = plan(&Request::State, &Context::default());
         let ex = run(&mut acpi, &p, Mode::Shadow);
         assert!(ex.read_failure().is_some());
-        assert!(state_from_readings(&ex.readings).is_err());
+        // C8: every refused register reads as `None` for that sensor, but the state is still
+        // returned (not a `Refused`), so the governor keeps whatever else it could read.
+        let failed = state_from_readings(&ex.readings);
+        assert!(failed.temperatures_c.values().all(Option::is_none));
+        assert!(failed.aml.is_empty());
 
         let readings = vec![
             (AcpiAction::Ec50(0x66), Ok("0xc16".to_owned())),
@@ -276,7 +279,7 @@ mod tests {
                 }),
             ),
         ];
-        let state = state_from_readings(&readings).expect("root failure is not fatal");
+        let state = state_from_readings(&readings);
         assert_eq!(state.platform["PWRS"], "unavailable");
         assert_eq!(state.temperatures_c["memory"], Some(36.25));
     }

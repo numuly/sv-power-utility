@@ -41,6 +41,9 @@ pub struct Telemetry {
     pub skin2: Option<i32>,
     /// EC VR (SEN4).
     pub vr_c: Option<i32>,
+    /// The EC0 AML state variables (`CEFM`/`EPLE`/`PEN1`/`PEN2`) from the same `state` reply.
+    /// The governor tracks `CEFM`/`EPLE` to detect a firmware re-derivation (OWNERSHIP.md §2.4).
+    pub aml: std::collections::BTreeMap<String, String>,
 }
 
 /// What the governor needs from the hardware side. Implemented by the real
@@ -85,6 +88,15 @@ pub trait HwClient: Send + Sync {
         ApplyOutcome {
             ok: false,
             warnings: vec!["clear-power-limits is not supported by this client".to_owned()],
+        }
+    }
+
+    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3). Defaulted to a refusal so a
+    /// mock cannot silently claim it pinned the firmware.
+    fn pin_durable_curve(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["pin-durable-curve is not supported by this client".to_owned()],
         }
     }
 }
@@ -233,7 +245,24 @@ impl<T: Transport> Client<T> {
         ApplyOutcome { ok, warnings }
     }
 
-    /// Release `_FSL` then write the firmware curve.
+    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3): the firmware then re-derives
+    /// `0x79` to `cool` on any `WAK`/`SEFM`, so the worst case after a re-derivation is safe.
+    #[must_use]
+    pub fn pin_durable_curve(&self) -> ApplyOutcome {
+        let mut warnings = Vec::new();
+        let ok = match self.send(Request::PinDurableCurve) {
+            Some(Reply::Ack) => true,
+            Some(Reply::Refused { note }) if !note.is_empty() => {
+                warnings.push(note);
+                false
+            }
+            _ => {
+                warnings.push("pin-durable-curve refused or executor unreachable".to_owned());
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
+    }
     ///
     /// 0x79 is write-only; the post-apply status read only detects a *third
     /// party* changing daemon state between calls — it is explicitly not a
@@ -295,9 +324,12 @@ impl<T: Transport> Client<T> {
             } => (StatusView::new(fan, profile_config), power_watts),
             _ => return None,
         };
-        let temps = match self.send(Request::State) {
-            Some(Reply::State { state }) => state.temperatures_c,
-            _ => std::collections::BTreeMap::new(),
+        let (temps, aml) = match self.send(Request::State) {
+            Some(Reply::State { state }) => (state.temperatures_c, state.aml),
+            _ => (
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+            ),
         };
         let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
         Some(Telemetry {
@@ -306,6 +338,7 @@ impl<T: Transport> Client<T> {
             skin1: get("skin1"),
             skin2: get("skin2"),
             vr_c: get("vr"),
+            aml,
         })
     }
 }
@@ -333,6 +366,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn clear_power_limits(&self) -> ApplyOutcome {
         Client::clear_power_limits(self)
+    }
+
+    fn pin_durable_curve(&self) -> ApplyOutcome {
+        Client::pin_durable_curve(self)
     }
 }
 

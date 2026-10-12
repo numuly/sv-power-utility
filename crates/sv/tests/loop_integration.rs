@@ -53,6 +53,7 @@ enum EventKind {
     EcoFailure,
     SensorOff,
     SensorOn,
+    FirmwareMove,
 }
 
 #[derive(Debug)]
@@ -88,6 +89,8 @@ struct State {
     pl_last: u8,
     /// Hottest skin reading the fake executor reports, if any (TASKS T8 gate tests).
     skin_c: Option<i32>,
+    /// The AML state the fake `state` reply reports (`CEFM`/`EPLE`), for drift tests (§7.5).
+    aml: BTreeMap<String, String>,
 }
 
 impl State {
@@ -116,6 +119,11 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::EcoFailure => state.ec = Some(Curve::Quiet),
         EventKind::SensorOff => state.sensor_off = true,
         EventKind::SensorOn => state.sensor_off = false,
+        // §7.5: an external writer moved the firmware policy layer (CEFM/EPLE).
+        EventKind::FirmwareMove => {
+            state.aml.insert("CEFM".to_owned(), "0x1".to_owned());
+            state.aml.insert("EPLE".to_owned(), "0x0".to_owned());
+        }
     }
 }
 
@@ -206,7 +214,15 @@ impl HwClient for FakeHw {
             skin1: state.skin_c,
             skin2: state.skin_c,
             vr_c: None,
+            aml: state.aml.clone(),
         })
+    }
+
+    fn pin_durable_curve(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: true,
+            warnings: Vec::new(),
+        }
     }
 }
 
@@ -258,6 +274,7 @@ fn setup(
         plant: None,
         pl_last: 0,
         skin_c: None,
+        aml: BTreeMap::new(),
     }));
     let mut params = Params {
         interval,
@@ -330,6 +347,29 @@ fn pl_at(state: &Arc<Mutex<State>>) -> Vec<u64> {
 // ---------------------------------------------------------------------------
 // Stage A4: custom power limits ride the curve's write events
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// §7.5: external-writer drift is caught within one tick
+// ---------------------------------------------------------------------------
+
+/// OWNERSHIP.md §2.4: a change in the EC's `CEFM`/`EPLE` means an external writer (or a wake)
+/// moved the firmware policy layer. The governor must catch it and re-assert, not wait for the
+/// 60 s PL heartbeat. Fails if the drift check is removed.
+#[test]
+fn a_firmware_policy_drift_is_caught_and_reconciled() {
+    let mut events = BTreeMap::new();
+    events.insert(40, EventKind::FirmwareMove);
+    let (state, log) = drive(setup(vec![35], events, 70, None, None));
+    assert!(log.contains("firmware policy moved"), "{log}");
+    assert!(
+        log.contains("durable curve pinned"),
+        "the durable curve must be pinned: {log}"
+    );
+    assert!(
+        !applies(&state).is_empty(),
+        "the drift must force a re-assert"
+    );
+}
 
 /// Off by default: the governor must not touch `0xCA`/`0xCB` unless asked.
 #[test]
