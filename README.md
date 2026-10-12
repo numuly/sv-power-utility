@@ -68,7 +68,8 @@ sv fan-profiles
 进程会互相抢答），所以它们加在**同一个**执行层里（`sv-hw`）。
 
 Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，无需补丁脚本；
-`deploy.sh` 曾安装的 `panafanpwrd-{state,pl}-patch` 与那个 ppd drop-in 已删除（A8）。
+`deploy.sh` 对 `panafanpwrd-{state,pl}-patch` 的安装与那个 ppd drop-in 已删除（A8）；脚本文件
+仍在仓库里，但已无人安装/调用（只保留供追溯）。
 
 **只读保证（state）**：只读温度 bank 寄存器（`0x66/0x60/0x61/0x70/0xA1`）；控制寄存器
 （`0x77/0x79/0xCA/0xCB`）永不入表——它们的唯一读法会先写 0。零 EC 写入、零 await。
