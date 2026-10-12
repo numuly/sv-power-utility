@@ -337,9 +337,16 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
                 power_watts: self.sample_watts(),
             },
-            ReplyPlan::Read(ReadKind::State) => Reply::State {
-                state: state_from_readings(&execution.readings),
-            },
+            ReplyPlan::Read(ReadKind::State) => {
+                if let Some((expr, err)) = execution.failed.first() {
+                    self.journal.event(&format!(
+                        "state read: a register failed ({expr}: {err}); reporting it as a per-sensor unknown"
+                    ));
+                }
+                Reply::State {
+                    state: state_from_readings(&execution.readings),
+                }
+            }
         }
     }
 

@@ -5,6 +5,10 @@
 **落地范围：完整的两进程系统。** 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）
 驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者，上游 Python `panafanpwrd` 已退役。
 
+> **现状（2026-10-12）：收尾。** 两进程系统在真机运行（连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
+> 对外部写者（PPD / 内核 `platform_profile`）已有**所有权协议**（`docs/OWNERSHIP.md`）。
+> **与上游 `panafanpwr` 的关系：借鉴其 EC 接口认知、独立实现——不依赖、不反哺。**
+
 ## 状态
 
 | 里程碑 | 内容 | 状态 |
