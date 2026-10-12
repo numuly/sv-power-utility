@@ -449,12 +449,16 @@ fn pl_heartbeat_bounds_staleness_without_any_curve_write() {
 fn pl_refusal_warns_but_does_not_break_the_curve_write() {
     let mut setup = setup(vec![35], BTreeMap::new(), 40, None, None);
     setup.config.pl_watts = Some(6);
-    setup.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
     setup.state.lock().unwrap().pl_ok = false;
-    setup.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
+    setup.state.lock().unwrap().skin_c = Some(30); // comfortable: the release state is quiet
     let (state, log) = drive(setup);
 
-    assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");
+    // closeout-4: the release state is QUIET, so an idle machine never writes the cooling curve.
+    assert!(
+        !applies(&state).is_empty() && applies(&state).iter().all(|c| *c == Curve::Quiet),
+        "idle -> quiet only: {:?}",
+        applies(&state)
+    );
     // The curve write is what matters; the refused PL is retried at the PL
     // heartbeat, never in a tight loop.
     assert!(
@@ -491,14 +495,15 @@ fn s1_full_lifecycle() {
     events.insert(60, EventKind::Manual);
     events.insert(70, EventKind::ManualClear);
     events.insert(80, EventKind::Resume);
-    let mut s = setup(vec![35], events, 90, None, None);
-    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
-    s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
+    let s = setup(vec![35], events, 90, None, None);
+    s.state.lock().unwrap().skin_c = Some(30); // comfortable: the release state is quiet
     let (state, log) = drive(s);
 
-    assert_eq!(
-        applies(&state),
-        vec![Curve::Cool, Curve::Quiet, Curve::Quiet, Curve::Quiet]
+    // closeout-4: quiet IS the release state, so the whole lifecycle rides the eco curve.
+    assert!(
+        applies(&state).len() >= 3 && applies(&state).iter().all(|c| *c == Curve::Quiet),
+        "every curve write is quiet: {:?}",
+        applies(&state)
     );
     assert!(log.contains("bootstrap@45s"), "{log}");
     assert!(log.contains("bootstrap@180s"), "{log}");
@@ -561,13 +566,15 @@ fn s4_manual_blocks_periodic_and_bootstrap() {
 
 #[test]
 fn s5_no_periodic_in_safe_direction() {
-    let mut s = setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000));
-    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
-    s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
+    let s = setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000));
+    s.state.lock().unwrap().skin_c = Some(30); // comfortable: the release state is quiet
     let (state, log) = drive(s);
     assert!(!log.contains("periodic re-assert"), "{log}");
-    // Only the two bootstrap points fire.
-    assert_eq!(applies(&state), vec![Curve::Cool, Curve::Quiet], "{log}");
+    // Only the two bootstrap points fire, and they stay quiet (closeout-4).
+    assert!(
+        applies(&state).len() == 3 && applies(&state).iter().all(|c| *c == Curve::Quiet),
+        "{log}"
+    );
 }
 
 /// Shadow mode must log the decision but never touch the hardware.
@@ -605,33 +612,33 @@ fn s6_missing_sensor_skips_then_recovers() {
 // T8: the skin safety gate
 // ---------------------------------------------------------------------------
 
-/// T8: with a hot skin the governor must never rest on the eco curve, even when the package
-/// temperature would.
+/// 2026-10-12 closeout-4: a hot skin is the CONTINUOUS FAN's job, not the curve's. The curve
+/// stays quiet (the EC's eco curve is no longer the hot-side protection); the fan's own rule pins
+/// 100 % at the 43 C hard line, covered by `the_fan_duty_is_proportional_and_fails_hot` in
+/// sv-core. This test pins the curve half of that split.
 #[test]
-fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
-    // Hard cap 44 C, skin reporting 48 C: never quiet.
-    let mut setup = setup(vec![35], BTreeMap::new(), 80, None, None);
-    setup.config.params.skin_gate_c = Some(44);
+fn a_hot_skin_is_the_continuous_fans_job_not_the_curves() {
+    let setup = setup(vec![35], BTreeMap::new(), 80, None, None);
     setup.state.lock().unwrap().skin_c = Some(48);
-    let (state, _log) = drive(setup);
+    let (state, log) = drive(setup);
     assert!(
         !applies(&state).is_empty(),
         "the governor still writes the curve"
     );
     assert!(
-        !applies(&state).contains(&Curve::Quiet),
-        "a hot skin must never apply the eco curve: {:?}",
+        applies(&state).iter().all(|c| *c == Curve::Quiet),
+        "a hot skin no longer pins the cooling curve (the fan owns the hot side): {:?}",
         applies(&state)
     );
+    assert!(!log.contains("FATAL"), "{log}");
 }
 
 /// T8: the curve decision follows the SKIN, not the package temperature.
 #[test]
 fn the_curve_decides_on_the_skin_not_the_package() {
-    // Skin cold (30 C <= the window low), package warm but below the die reflex (45 C): the
-    // skin-first rule relaxes to quiet...
-    let mut s = setup(vec![45], BTreeMap::new(), 80, None, None);
-    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
+    // Skin comfortable (30 C), package warm but below the die reflex (45 C): the release state
+    // is quiet (closeout-4), so the curve follows the skin and never the package.
+    let s = setup(vec![45], BTreeMap::new(), 80, None, None);
     s.state.lock().unwrap().skin_c = Some(30);
     let (state, _) = drive(s);
     assert!(
@@ -654,9 +661,10 @@ fn the_die_reflex_wins_over_a_cool_skin() {
     );
 }
 
-/// §10②: the curve decision must read the TRUST-VALIDATED skin, not the raw reading. A sensor
-/// stuck at an implausible low value would otherwise release the fan to the eco curve -- the
-/// exact leak the trust layer exists to close.
+/// §10②: once the trust vote fails, the curve must fail SAFE to cool and never release to the
+/// eco curve again. (2026-10-12 closeout-4: the release state itself is now quiet, so the EARLY
+/// ticks before the settle window closes do apply quiet -- what this test pins is that no quiet
+/// is applied AFTER the vote fails.)
 #[test]
 fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
     // skin stays at 3 C (below the plausible range, so the vote fails); the die is comfortable.
@@ -667,11 +675,13 @@ fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
         log.contains("skin trust lost"),
         "the stuck-low sensor must lose trust: {log}"
     );
-    assert!(
-        !applies(&state).contains(&Curve::Quiet),
-        "an untrusted skin must never release to the eco curve: {:?}",
-        applies(&state)
+    let applied = applies(&state);
+    assert_eq!(
+        applied.last(),
+        Some(&Curve::Cool),
+        "after the vote fails the curve must pin cool: {applied:?}"
     );
+    assert!(!log.contains("FATAL"), "{log}");
 }
 
 /// §10⑤: a protocol mismatch is fatal BY DESIGN -- the loop stops (systemd restarts the unit)

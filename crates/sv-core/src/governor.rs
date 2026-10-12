@@ -664,28 +664,28 @@ pub struct SkinInputs {
 /// **hold**. A missing skin reading fails SAFE: unknown wants cool, never quiet (risk R4).
 #[must_use]
 pub fn skin_desired(
-    window: SkinWindow,
+    _window: SkinWindow,
     i: SkinInputs,
-    dwell_s: u64,
+    _dwell_s: u64,
     die_reflex_c: i32,
 ) -> (Curve, Option<BootTime>) {
+    // Safety first (unchanged): a hot package or a missing skin still pins the cooling curve.
     if i.die_c.is_some_and(|d| d >= die_reflex_c) {
         return (Curve::Cool, None);
     }
-    let Some(skin) = i.skin_c else {
-        return (Curve::Cool, None);
-    };
-    if skin >= window.high {
+    if i.skin_c.is_none() {
         return (Curve::Cool, None);
     }
-    if skin <= window.low {
-        let since = i.cold_since.unwrap_or(i.now);
-        if i.now.saturating_since(since) >= dwell_s {
-            return (Curve::Quiet, Some(since));
-        }
-        return (i.prev, Some(since));
-    }
-    (i.prev, None)
+    // The RELEASE state is QUIET (2026-10-12, closeout-4). The old
+    // `skin >= window.high -> Cool` branch ran the EC's cooling curve whenever the skin sat
+    // inside `[window.low, window.high]` -- and the idle skin (29-32.5 C) does sit inside
+    // `[28, 42]`, so `desired` was stuck at `cool` and the fan never stopped. The hot side now
+    // belongs to the continuous fan (target 38 C + the 43 C hard line), so a released curve has
+    // no reason to be cool. The window and the dwell are kept in the signature only for the
+    // caller's journal line; they no longer decide anything, and no fragile `skin <= N`
+    // threshold may come back (the idle skin drifts 28.6-32.5 C with room temperature and this
+    // machine has no ambient sensor).
+    (Curve::Quiet, None)
 }
 
 #[cfg(test)]
@@ -972,7 +972,10 @@ mod tier_tests {
         assert_eq!(applied_pl_limits(20, true).pl2(), 10);
     }
 
-    // T8 redesign: the ONE priority-ordered skin rule, with a fail-safe direction.
+    // 2026-10-12 closeout-4: the skin rule is now "two safety branches, else release to QUIET".
+    // The window no longer decides anything: a hot skin is the continuous fan's problem (target
+    // 38 C + the 43 C hard line), and a released curve must be quiet so the EC never runs its
+    // cooling curve while the governor is not overriding the fan.
     #[test]
     fn the_skin_rule_orders_safety_and_fails_safe() {
         fn call(
@@ -996,12 +999,7 @@ mod tier_tests {
         let w = SkinWindow::fixed(14, 46, 0); // low 32, high 46
         assert_eq!(w, SkinWindow { low: 32, high: 46 });
         let now = BootTime(1000);
-        // A hot skin -> cool, immediately.
-        assert_eq!(
-            call(w, Some(46), Some(40), Curve::Quiet, None, now).0,
-            Curve::Cool
-        );
-        // The die reflex wins even with a cool skin.
+        // The die reflex wins whatever the skin says.
         assert_eq!(
             call(w, Some(35), Some(95), Curve::Quiet, None, now).0,
             Curve::Cool
@@ -1011,17 +1009,32 @@ mod tier_tests {
             call(w, None, Some(40), Curve::Quiet, None, now).0,
             Curve::Cool
         );
-        // Cold but not long enough -> hold, and start the timer.
+        // A HOT skin no longer pins `cool`: the continuous fan owns the hot side, and the curve
+        // stays quiet so the EC never runs the cooling curve while the fan is released.
+        assert_eq!(
+            call(w, Some(46), Some(40), Curve::Cool, None, now).0,
+            Curve::Quiet
+        );
+        // A comfortable (idle-band) skin -> quiet immediately, with no cold timer.
         let (want, cold) = call(w, Some(30), Some(40), Curve::Cool, None, now);
-        assert_eq!(want, Curve::Cool);
-        assert_eq!(cold, Some(now));
-        // Cold and sustained -> quiet.
-        let (want, _) = call(w, Some(30), Some(40), Curve::Cool, Some(BootTime(0)), now);
         assert_eq!(want, Curve::Quiet);
-        // Inside the band -> hold, and drop the cold timer.
-        let (want, cold) = call(w, Some(40), Some(40), Curve::Cool, Some(BootTime(0)), now);
-        assert_eq!(want, Curve::Cool);
         assert_eq!(cold, None);
+        // The window is decorative for the decision now: any window, any previous curve -> the
+        // same quiet answer (this is what stops the "fan always on" bug at its root).
+        for w in [
+            SkinWindow::fixed(14, 46, 0),
+            SkinWindow::fixed(14, 42, 0),
+            SkinWindow::fixed(0, 45, 0),
+        ] {
+            assert_eq!(
+                call(w, Some(44), Some(40), Curve::Cool, None, now).0,
+                Curve::Quiet
+            );
+            assert_eq!(
+                call(w, Some(29), Some(40), Curve::Cool, Some(BootTime(0)), now).0,
+                Curve::Quiet
+            );
+        }
     }
 
     // The window must never exceed the hard line, whatever the tier target.
