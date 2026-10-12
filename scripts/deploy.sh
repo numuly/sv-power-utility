@@ -17,8 +17,7 @@
 #   /usr/local/lib/sv/sv-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/sv-sentinel.{service,timer}
 #   /etc/tmpfiles.d/sv-sentinel.conf        (heartbeat dir)
-#   /usr/local/bin/panafanpwrd-{state,pl}-patch  (executor telemetry + power-limit patches)
-#   /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
+#   (retired) /usr/local/bin/panafanpwrd-{state,pl}-patch and the ppd drop-in -- removed (A8)
 #
 # The sentinel is installed AND enabled here (F2): without it a fresh deploy
 # would silently lack the §11.5 safety net. `rollback.sh` reverses it.
@@ -63,15 +62,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -rf /etc/systemd/system/sv-sentinel.service.d
   rm -rf /run/sv-sentinel
   "$ROOT/scripts/rollback.sh"
-  # The telemetry patch exists only for sv's `sensors`; take it back out too,
-  # otherwise an uninstall would leave a patched executor behind with no owner.
-  /usr/local/bin/panafanpwrd-state-patch --revert 2>/dev/null || true
-  /usr/local/bin/panafanpwrd-pl-patch --revert 2>/dev/null || true
-  rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf \
-        /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
+  # The Python-era executor patches are retired (A8): drop any deployed copy. There is no
+  # `--revert` call -- the scripts are gone, and there is no patched executor to restore.
+  rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
+  rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
   rm -f /usr/local/bin/sv
   systemctl daemon-reload || true
-  systemctl restart panafanpwrd-ppd.service 2>/dev/null || true
   echo "uninstalled sv v2 (sentinel disabled, Python governor restored, binary removed)"
   exit 0
 fi

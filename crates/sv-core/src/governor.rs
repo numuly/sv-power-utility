@@ -1,9 +1,8 @@
 //! The governor: a pure state machine plus a write ledger (DESIGN.md §4.2).
 //!
-//! `step` and `plan_action` are the exact ported semantics of the original
-//! Python `sv.py`, but typed. Keeping them as free functions with no hidden
-//! state makes them replayable and directly testable against the Python oracle
-//! (DESIGN.md §6 Phase 1).
+//! `plan_action` keeps the ported semantics of the original Python `sv.py`, but
+//! typed. As a free function with no hidden state it is directly unit-testable
+//! (DESIGN.md §4.2).
 
 use crate::model::{BootTime, Curve, Observed, PowerLimits, Spp, Verdict};
 use std::collections::BTreeSet;
@@ -776,7 +775,7 @@ mod validate_tests {
     #[test]
     fn extreme_values_do_not_overflow() {
         // `low + reset_band` overflows i32; saturating_add must keep validate
-        // honest (and step must not panic in debug).
+        // honest (and must not overflow in debug).
         let p = Params {
             low: 2_000_000_000,
             reset_band: 2_000_000_000,
@@ -787,6 +786,92 @@ mod validate_tests {
         assert!(
             errs.iter().any(|e| e.contains("dead-zone")),
             "saturating add must still report the dead-zone violation: {errs:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    // plan_action's decision table (DESIGN.md §4.2). This is the behavior the deleted
+    // Python oracle used to lock; pinned here so the write policy cannot drift unnoticed.
+    #[test]
+    fn plan_action_covers_the_decision_table() {
+        use BootstrapDisposition::{Attempt, Consumed, None as NoBoot};
+        let manual = Observed::Manual(60.try_into().unwrap());
+        // A manual override yields; a pending bootstrap point is consumed exactly once.
+        assert_eq!(
+            plan_action(manual, Curve::Cool, Some(45), false),
+            (Verdict::Yield, Consumed(45))
+        );
+        assert_eq!(
+            plan_action(manual, Curve::Cool, None, false),
+            (Verdict::Yield, NoBoot)
+        );
+        // A pending bootstrap point forces the desired curve (cold-boot catch-up).
+        assert_eq!(
+            plan_action(Observed::Unknown, Curve::Quiet, Some(180), false),
+            (Verdict::Apply(Curve::Quiet), Attempt(180))
+        );
+        // An external trigger (resume/periodic) re-asserts even when the claim matches.
+        assert_eq!(
+            plan_action(Observed::Cool, Curve::Cool, None, true),
+            (Verdict::Reassert(Curve::Cool), NoBoot)
+        );
+        // A claim that differs from the desire reconciles.
+        assert_eq!(
+            plan_action(Observed::Quiet, Curve::Cool, None, false),
+            (Verdict::Apply(Curve::Cool), NoBoot)
+        );
+        // Already in the desired state with no trigger: nothing to do.
+        assert_eq!(
+            plan_action(Observed::Cool, Curve::Cool, None, false),
+            (Verdict::Noop, NoBoot)
+        );
+    }
+
+    #[test]
+    fn due_bootstrap_fires_each_point_once_in_order() {
+        let points = [45, 180];
+        let none = BTreeSet::new();
+        assert_eq!(
+            due_bootstrap(BootTime(10), BootTime(0), &none, &points),
+            None
+        );
+        assert_eq!(
+            due_bootstrap(BootTime(45), BootTime(0), &none, &points),
+            Some(45)
+        );
+        let mut done = BTreeSet::new();
+        done.insert(45);
+        assert_eq!(
+            due_bootstrap(BootTime(100), BootTime(0), &done, &points),
+            None
+        );
+        assert_eq!(
+            due_bootstrap(BootTime(180), BootTime(0), &done, &points),
+            Some(180)
+        );
+    }
+
+    #[test]
+    fn reassert_period_tightens_toward_the_danger_direction() {
+        let p = Params::default();
+        // Cool while warm (or blind) is the danger direction: the tight period.
+        assert_eq!(
+            reassert_period(Curve::Cool, Some(p.low), &p),
+            p.reassert_cool
+        );
+        assert_eq!(reassert_period(Curve::Cool, None, &p), p.reassert_cool);
+        // Cool while clearly cold, or Quiet: the relaxed period.
+        assert_eq!(
+            reassert_period(Curve::Cool, Some(p.low - 1), &p),
+            p.reassert_quiet
+        );
+        assert_eq!(
+            reassert_period(Curve::Quiet, Some(99), &p),
+            p.reassert_quiet
         );
     }
 }

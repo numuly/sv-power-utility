@@ -207,6 +207,37 @@ mod tests {
         c.fan = "override:60".to_owned();
         assert_eq!(status_fingerprint(&a), status_fingerprint(&c));
     }
+
+    #[test]
+    fn state_parses_a_well_formed_payload_and_tolerates_drift() {
+        let value = serde_json::json!({
+            "temperatures_c": {"memory": 40.05, "skin2": null},
+            "aml": {"CEFM": "0x1", "PEN1": "0x0"},
+            "platform": {"PWRS": "0x1", "S0IX": "0x0"}
+        });
+        let state = parse_state(&value).expect("well-formed telemetry parses");
+        // A null temperature is "register reported invalid", not a missing key.
+        assert_eq!(state.temperatures_c.get("skin2"), Some(&None));
+        assert_eq!(state.aml.get("PEN1").map(String::as_str), Some("0x0"));
+        // Round-trips: `sv sensors` prints exactly this struct.
+        let text = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<EcState>(&text).unwrap(), state);
+        // Drift tolerance: never panic, and never invent a reading.
+        assert_eq!(
+            parse_state(&serde_json::json!({"unexpected": 1})),
+            Some(EcState::default())
+        );
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!("nope"),
+            serde_json::json!(null),
+            serde_json::json!(7),
+        ] {
+            assert_eq!(parse_state(&bad), None, "for {bad}");
+        }
+        // A wrong field type is drift, not a partial guess.
+        assert_eq!(parse_state(&serde_json::json!({"aml": {"CEFM": 1}})), None);
+    }
 }
 
 /// Decoded `state` response: read-only EC telemetry.

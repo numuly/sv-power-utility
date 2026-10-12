@@ -36,9 +36,8 @@ FALLBACK_UNIT="${SV_SENTINEL_FALLBACK:-}"
 EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/sv/control.sock}"
 SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
-# The CLI reads /etc/panafanpwrd.conf by default, but the governor's socket is configured
-# in /etc/sv.conf -- so without this the fail-safe would force cool through a socket
-# path that no longer exists after a takeover (ROADMAP §15.6).
+# The governor's socket is configured in /etc/sv.conf; without passing it the
+# fail-safe would force cool through a default socket path (ROADMAP §15.6).
 GOV_CONF="${SV_SENTINEL_GOVERNOR_CONF:-/etc/sv.conf}"
 # Heartbeat staleness. Must stay BELOW the governor's RestartMaxDelaySec (300s)
 # so that a crash-looping governor (which refreshes the heartbeat on every brief

@@ -7,6 +7,11 @@
 > **修订说明（AI）**：§13 及 §0/§1.2/§3.2/§4.7/§5/§6/§8/§11.5/§12-D 的 M4 定位更新，
 > 由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 依据 EC 读路径新证据与用户决策修订。
 > 全部改动见文末「修订记录（AI）」。
+>
+> **§7.0 落地清理（2026-10-11）**：本文在设计阶段列出的若干**预留/示例类型**已在代码中删除——
+> `Event`、`Push`、`Fact`、`Belief`、`WriteOnly`、`Transition`，以及纯函数 `step()`（连同其
+> Python oracle 对拍）。它们从未被生产消费（或已被 `plan_action` + 非对称心跳取代）。
+> **以仓库代码为准**；下文对它们的描述保留作设计史。
 
 ---
 
@@ -416,8 +421,8 @@ sv/                         # workspace
 ├── Cargo.toml
 ├── crates/
 │   ├── sv-core/            # #![forbid(unsafe_code)]；无 I/O
-│   │   ├── model.rs          # Curve/Observed/Transition/Verdict/Event/Ledger
-│   │   └── governor.rs       # 纯状态机 step()/plan_action()（可离线重放）
+│   │   ├── model.rs          # Curve/Observed/Verdict/WriteCause/Ledger
+│   │   └── governor.rs       # 纯状态机 plan_action()（可离线单测）
 │   ├── sv-ipc/             # M4 的 serde 请求/事件类型（M1–M3 不强依赖）
 │   ├── sv-hw/              # 二进制：sv-hw（root 执行层，M4；Rust 化的 panafanpwr SV1）
 │   │   ├── ec.rs             # acpi_call 封装（safe std::fs）

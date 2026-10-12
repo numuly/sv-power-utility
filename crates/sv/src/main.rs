@@ -318,7 +318,7 @@ fn build_command(name: &str, rest: &[String]) -> Result<Request> {
 
 /// `sv sensors` — read-only EC telemetry (ROADMAP Stage A3).
 ///
-/// Needs the executor's `state` command (`scripts/panafanpwrd-state-patch`).
+/// Needs the executor's `state` command (served natively by `sv-hw`).
 /// Temperatures are `EC50` readings; `null` means the register reported
 /// invalid, never a guess. The `aml` block is the executor's view of its own
 /// state variables — a claim, not EC confirmation (DESIGN.md §4.3/B1).
@@ -331,8 +331,7 @@ fn sensors_cmd(client: &sv::Client<sv::UnixTransport>) -> Result<ExitCode> {
         None => {
             eprintln!(
                 "sv: EC telemetry unavailable — the executor did not answer the `state` \
-                 command.\n      Apply scripts/panafanpwrd-state-patch and restart \
-                 panafanpwrd-ppd.service."
+                 command.\n      Is sv-hw.service running the current build?"
             );
             Ok(ExitCode::from(1))
         }

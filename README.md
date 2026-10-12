@@ -9,7 +9,7 @@
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M1 | `sv-core` 纯状态机 + 测试移植 + oracle 对拍 | ✅ |
+| M1 | `sv-core` 纯状态机 + 单测（转移表 / 决策表 / 属性） | ✅ |
 | M2 | `sv` 治理器 + 影子模式（`--dry-run` 说现有协议） | ✅ |
 | M3 | 接管写 + systemd 单元 + 回滚 + 热哨兵 | ✅ |
 | M4 | `sv-hw` 执行层 + 强类型 IPC | ✅ 已部署（唯一 EC 写者） |
@@ -20,7 +20,7 @@
 sv-v2/
 ├── crates/
 │   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
-│   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + legacy(词表辅助)
+│   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + observe(观测词表)
 │   ├── sv/        # 治理器二进制 + CLI
 │   └── sv-hw/     # 特权执行层：唯一 EC 写者
 ├── scripts/
@@ -61,20 +61,14 @@ sv fan-profile cool
 sv fan-profiles
 ```
 
-### 执行层补丁（`sv sensors` / `sv pl`）
+### `sv sensors` / `sv pl`（只读遥测 + 守卫式 PL）
 
 上游 `panafanpwrd` 既没有读路径也没有 PL 写路径。这两个能力**不能**另起一个特权助手进程
 （`DESIGN §1.2-7` 要求 EC 访问串行，`/proc/acpi/call` 是"写表达式再读回"的两步操作，两个
-进程会互相抢答），所以它们加在**同一个**执行层里，各由一个幂等补丁脚本安装：
+进程会互相抢答），所以它们加在**同一个**执行层里（`sv-hw`）。
 
-```sh
-sudo scripts/panafanpwrd-state-patch   # 只读遥测：EC50 温度 + AML 状态
-sudo scripts/panafanpwrd-pl-patch      # 守卫式功耗上限：set-power-limits
-# 两者都支持 --check / --revert，首次会存 .panafanpwrd.pre-*-patch
-```
-
-（历史：`deploy.sh` 曾安装这两个补丁并放入一个 ppd drop-in。Python 执行器退役后，`sv-hw`
-原生提供 `state`/`set-power-limits`，这段已删除（A8），补丁脚本也不再安装。）
+Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，无需补丁脚本；
+`deploy.sh` 曾安装的 `panafanpwrd-{state,pl}-patch` 与那个 ppd drop-in 已删除（A8）。
 
 **只读保证（state）**：只读温度 bank 寄存器（`0x66/0x60/0x61/0x70/0xA1`）；控制寄存器
 （`0x77/0x79/0xCA/0xCB`）永不入表——它们的唯一读法会先写 0。零 EC 写入、零 await。
@@ -108,16 +102,15 @@ sudo scripts/rollback.sh              # 秒级回到 Python 治理器
 ## 测试
 
 ```sh
-scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 套件
+scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植的 Python 套件
 ```
 
 覆盖（DESIGN.md §7）：
 
-- **状态机**：转移逐行测试 + `oracle.json`（静态 fixture，`crates/sv-core/tests/oracle.rs` 回放）。
-- **协议**：claim 解析、握手、覆盖率前提、指纹，含恶意/漂移输入。
+- **状态机**：转移逐行测试 + `plan_action` 决策表 + 心跳周期（`crates/sv-core/src/governor.rs` 内测）。
+- **协议**：claim 解析、握手、覆盖率前提、指纹、`Request` 线形/未知字段拒绝（`sv-ipc` 内测）。
 - **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。
 - **集成**：`test_loop_integration.py` 的 S1–S5 端口（`crates/sv/tests/loop_integration.rs`）。
-- **属性**：任意温度序列下 `desired ∈ {Quiet, Cool}`（`oracle.rs`）。
 
 > `proptest` / `Kani` 不在离线依赖内（§12 待办），已用确定性的长随机游走
 > 覆盖同类不变量；接入在线 registry 后可平替。
@@ -126,9 +119,9 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 
 | 设计/勘误 | 实现 |
 |---|---|
-| B1 claim ≠ fact | `sv-core::model::Observed`（运行时）；`Fact`/`Belief`/`WriteOnly` 为**设计预留的类型演示**（§10.1），不参与运行时 |
-| B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳**已在生产生效**；`Event` 类型已定义，**仅 M4 强类型 IPC 才投递**（M1–M3 走 legacy JSON，无事件流） |
-| B3 `override:0` → Unknown | `sv-ipc::legacy::parse_observed`（见 §4 的"故意更严格"） |
+| B1 claim ≠ fact | `sv-core::model::Observed` 是唯一状态（写寄存器只产生 claim，从不产生 fact） |
+| B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳**已在生产生效**；旧的事件枚举已随 §7.0 清理删除（无人投递） |
+| B3 `override:0` → Unknown | `sv-ipc::observe::parse_observed`（见 §4 的“故意更严格”） |
 | B4 `last_write_ok` 只是提示 | `Ledger::record_write`，从不据此判定 EC 状态 |
 | B5 结构性串行化 | 执行层仍为上游单线程 actor；治理器只读 sysfs |
 | B6 冷启动绑定 EC 生命周期 | `Bootstrap::reset` 于 `EcInitialized`/重连时重绑 |
@@ -160,9 +153,7 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 |---|---|
 | `Observed` / `parse_observed` / `Verdict` / 非对称心跳重写 | **已在生产生效** |
 | 哨兵心跳（`sv --heartbeat` → 哨兵读**内容** `CLOCK_BOOTTIME`） | **已在生产生效**（生产单元已传 `--heartbeat`；tmpfiles 保证目录） |
-| `Fact` / `WriteOnly` | 类型演示（§10.1）：`Fact` 的不可构造由 **compile_fail doctest** 机器验证，`WriteOnly` 由单测覆盖 |
-| `Belief` | 仅单测引用；运行时不使用 |
-| `Event` / `Push` | 类型已定义并随强类型 IPC 投递 |
+| `Fact` / `Belief` / `WriteOnly` / `Event` / `Push` | **已删除**（§7.0 清理：无人消费的预留类型，运行时从未使用） |
 | `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
 | `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
 | `sv-hw` | 已部署的唯一 EC 写者 |
@@ -173,7 +164,7 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
 2. **无 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
    `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。
 3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
-4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request/Push`/`FanSpeed`
+4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request`/`FanSpeed`
    无条件编译（`m4` feature 门控已移除）。
 5. 配置默认独立 `/etc/sv.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
    两者可共存，`--config` 可切回共享文件。
@@ -182,7 +173,8 @@ scripts/run-all-tests.sh              # Rust + oracle 对拍 + 移植的 Python 
    `manual`（让位），Rust 归 `Unknown`（接管）。真实 daemon 只发十进制
    `override:0..=100`，因此该分叉当前不可达；但方向是 **fail-safe＝更凉**——
    Python 的宽容会让治理器把控制权让给一个并不存在的"手动速度"，Rust 则强制对账。
-   此行为由 `oracle.rs` 的畸形用例锁定，防止未来被"对齐"回去。
+   此行为由 `sv-ipc` 的单测锁定（`observe::tests::override_is_manual_only_for_a_positive_number`），
+   防止未来被“对齐”回去。
 7. **删除了设计列出但无人消费的字段/类型**（见上表）：`Ledger.last_write_ok`
    系、`HwStatus`/`LastWriteWire`。设计把它们列为 M4/审计预留，但当前运行时无人
    读取；按"无冗余"原则删除，M4 需要时再加回。

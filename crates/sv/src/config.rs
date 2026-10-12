@@ -1,7 +1,7 @@
 //! Configuration (DESIGN.md §4.6).
 //!
-//! The recommended default is to keep reading `/etc/panafanpwrd.conf` so the
-//! governor's tunables live beside the executor's, in an `[governor]` section.
+//! The default config is `/etc/sv.conf` (the governor's own file); the upstream
+//! `panafanpwrd.conf` can still be read by passing `--config`.
 //! We hand-write a tiny INI reader because the offline registry has no
 //! `rust-ini`; configparser's surface we need is small (sections, `key = value`,
 //! `#`/`;` comments including inline, integer/list/bool values).

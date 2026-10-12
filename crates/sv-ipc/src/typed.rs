@@ -277,3 +277,79 @@ pub enum Reply {
     /// Refused, with the reason. Never silent, and never a clamp.
     Refused { note: String },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<Request, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    #[test]
+    fn request_wire_shapes_are_stable() {
+        assert_eq!(
+            serde_json::to_string(&Request::Status).unwrap(),
+            r#"{"command":"status"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::ClearPowerLimits).unwrap(),
+            r#"{"command":"clear-power-limits"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::SetPowerLimits { pl1: 6, pl2: 8 }).unwrap(),
+            r#"{"command":"set-power-limits","pl1":6,"pl2":8}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::SetFanSpeed {
+                value: FanSpeed::try_from(100).unwrap()
+            })
+            .unwrap(),
+            r#"{"command":"set-fan-speed","value":100}"#
+        );
+    }
+
+    #[test]
+    fn request_round_trips() {
+        let req = Request::SetFanSpeed {
+            value: FanSpeed::try_from(60).unwrap(),
+        };
+        let text = serde_json::to_string(&req).unwrap();
+        assert_eq!(parse(&text).unwrap(), req);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_for_every_command() {
+        // The decoder must reject drift loudly (DESIGN.md §4.7). clear-power-limits is
+        // listed explicitly: it was the one command that once accepted extras (A2).
+        for bad in [
+            r#"{"command":"status","extra":1}"#,
+            r#"{"command":"clear-power-limits","extra":1}"#,
+            r#"{"command":"set-fan-speed","value":60,"extra":1}"#,
+            r#"{"command":"set-power-limits","pl1":6,"pl2":8,"extra":1}"#,
+            r#"{"command":"reset","x":0}"#,
+        ] {
+            assert!(parse(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unknown_command_fails_loudly() {
+        assert!(parse(r#"{"pl1":6}"#).is_err(), "no command");
+        assert!(
+            parse(r#"{"command":"teleport"}"#).is_err(),
+            "unknown command"
+        );
+        assert!(
+            parse(r#"{"command":"set-power-limits","pl1":6}"#).is_err(),
+            "missing field"
+        );
+    }
+
+    #[test]
+    fn a_fan_speed_above_100_is_unrepresentable() {
+        assert!(FanSpeed::try_from(101).is_err());
+        assert!(parse(r#"{"command":"set-fan-speed","value":200}"#).is_err());
+        assert!(FanSpeed::try_from(100).is_ok());
+    }
+}
