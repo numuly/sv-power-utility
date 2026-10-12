@@ -4,7 +4,7 @@
 use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sv_core::{Curve, Event, Spp};
+use sv_core::{Curve, Spp};
 
 /// A fan speed percentage. Construction validates the 0–100 range, so an
 /// out-of-range value cannot be represented (`make illegal states
@@ -193,19 +193,14 @@ impl<'de> Deserialize<'de> for Request {
                     pl2: field(obj, "pl2")?,
                 }
             }
-            "clear-power-limits" => Request::ClearPowerLimits,
+            "clear-power-limits" => {
+                ensure_keys(obj, &[])?;
+                Request::ClearPowerLimits
+            }
             other => return Err(de::Error::custom(format!("unknown command {other:?}"))),
         };
         Ok(request)
     }
-}
-
-/// A server push. Wraps the shared [`Event`] so there is exactly one event
-/// enum in the system (DESIGN.md §4.7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "push")]
-pub enum Push {
-    Event(Event),
 }
 
 /// A typed reply.
@@ -244,7 +239,7 @@ pub enum Reply {
         /// broken bus cannot masquerade as "PPD absent".
         ppd_error: Option<String>,
         /// The executor's **claim** about the EC's fan state, in the exact vocabulary the
-        /// governor parses (`legacy::parse_observed`): `auto:<curve>`, `override:<n>`, or
+        /// governor parses (`observe::parse_observed`): `auto:<curve>`, `override:<n>`, or
         /// bare `auto`. The governor's reconcile loop reads nothing else from status, so
         /// without this field the typed contract cannot replace the legacy one -- and a
         /// claim that is *guessed* rather than tracked would be worse than none.
@@ -253,7 +248,7 @@ pub enum Reply {
         ///
         /// Carries a **safety precondition**, not just a fingerprint: a profile with no
         /// `fan_profile` lets firmware REFM overwrite `0x79` on a profile switch
-        /// (`legacy::check_fan_profile_covers_profiles`).
+        /// (`observe::check_fan_profile_covers_profiles`).
         profile_config: std::collections::BTreeMap<String, ProfileFanConfig>,
         /// The custom power limits **currently in force**, or `None` when the firmware's
         /// own table governs `0xCA/0xCB`.

@@ -141,7 +141,7 @@
          │ M4   : /run/sv/control.sock（强类型 Request/Event）
 ┌─ panafanpwrd (root, 上游 Python；M4 既定替换为 sv-hw，见 §13) ──▼───────┐
 │  server ──▶ executor(串行化) ──▶ ec(acpi_call) ──▶ /proc/acpi/call        │
-│  ppd(jeepney/zbus) ──▶ emit ProfileChanged ──▶ 广播事件给 sv            │
+│  ppd(jeepney/zbus) ──▶ 只读观测：status 里报 ppd/ppd_error（不驱动策略）  │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -756,7 +756,7 @@ WatchdogSec=30
 | 上游组件（`panafanpwrd`） | M4 是否 Rust 化 | 说明 |
 |---|---|---|
 | EC 写路径（SEFD/SEPL/SEFM/WAK 重应用、`fan-speed`） | ✅ | 核心；`acpi_call` + 串行 executor（§4.5） |
-| PPD（`PowerProfiles` D-Bus）监听与换档 | ✅ | `zbus::blocking`（§4.5） |
+| PPD（`PowerProfiles` D-Bus）只读观测（status 报 ppd/ppd_error） | ✅ | `zbus::blocking`（§4.5）；**不驱动策略**（策略源是 intent 文件） |
 | socket 服务 + 协议 | ✅ | 换强类型 `/run/sv/control.sock`（§4.7） |
 | 配置解析（`panafanpwrd.conf`） | ✅（兼容读） | 手写极小 INI 解析（§4.6） |
 | 多平台 SKU 表（QV9/SR4/FV4…） | ⚠️ 数据保留 | 抽到共享平台表（§11.3(b)），SV1 之外保持 experimental |

@@ -208,3 +208,31 @@ mod tests {
         assert_eq!(status_fingerprint(&a), status_fingerprint(&c));
     }
 }
+
+/// Decoded `state` response: read-only EC telemetry.
+///
+/// `temperatures_c` comes from the EC temperature bank (`EC50`); `aml` is the executor's own
+/// view of the `CEFM/EPLE/PEN1/PEN2` namespace variables, and `platform` holds the root-scope
+/// `PWRS`/`S0IX` flags. A `null` temperature means the register reported invalid (`0xFFFF`), never
+/// a guess.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EcState {
+    #[serde(default)]
+    pub temperatures_c: BTreeMap<String, Option<f64>>,
+    #[serde(default)]
+    pub aml: BTreeMap<String, String>,
+    #[serde(default)]
+    pub platform: BTreeMap<String, String>,
+}
+
+/// Parse a `state` response's `value` object.
+///
+/// Returns `None` for a non-object or a type-drifted payload, so a protocol change surfaces as
+/// "telemetry unavailable" and never as a panic.
+#[must_use]
+pub fn parse_state(value: &serde_json::Value) -> Option<EcState> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}

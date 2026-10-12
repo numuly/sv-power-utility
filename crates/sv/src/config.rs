@@ -37,8 +37,8 @@ pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
 
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
-/// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `Sv` by
-/// the governor, so a fresh machine keeps the current behaviour.
+/// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `System`
+/// by the governor, so a fresh machine stays dormant (the firmware keeps owning the fan/PL/EPP).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Hand the fan, PL and EPP back to the firmware / PPD (the neutral state).
@@ -87,7 +87,7 @@ pub struct GovernorConfig {
     /// panel never writes the executor directly, so there is exactly one strategy source.
     pub intent_file: PathBuf,
     /// Where the control mode (`system`/`sv`) is read from each tick (TASKS A). Missing or
-    /// empty = `sv` (the closed loop), so a fresh machine keeps the current behaviour.
+    /// empty = `system` (dormant: the firmware keeps owning the fan/PL/EPP).
     pub mode_file: PathBuf,
     /// Where to read an ambient/chassis temperature from, if any (risk R6/R8). `None` = no
     /// ambient input, so the tier target is not biased by the environment.

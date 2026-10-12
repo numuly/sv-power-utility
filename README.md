@@ -73,9 +73,8 @@ sudo scripts/panafanpwrd-pl-patch      # 守卫式功耗上限：set-power-limit
 # 两者都支持 --check / --revert，首次会存 .panafanpwrd.pre-*-patch
 ```
 
-`deploy.sh` 会安装它们，并放入 `systemd/panafanpwrd-ppd.service.d/40-executor-patches.conf`，
-以 `ExecStartPre` 在每次 (re)start 重申——上游 `make install` 能静默覆盖它们，但下次启动会自愈。
-任一命令不存在时，对应的 sv 子命令会明确报"不可用"并退出 1（**不会**假装成功）。
+（历史：`deploy.sh` 曾安装这两个补丁并放入一个 ppd drop-in。Python 执行器退役后，`sv-hw`
+原生提供 `state`/`set-power-limits`，这段已删除（A8），补丁脚本也不再安装。）
 
 **只读保证（state）**：只读温度 bank 寄存器（`0x66/0x60/0x61/0x70/0xA1`）；控制寄存器
 （`0x77/0x79/0xCA/0xCB`）永不入表——它们的唯一读法会先写 0。零 EC 写入、零 await。

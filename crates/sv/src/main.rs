@@ -22,7 +22,7 @@ USAGE:
     sv <COMMAND> [ARGS]       talk to the executor over the control socket
 
 DAEMON OPTIONS:
-    --config PATH    INI file to read (default: /etc/panafanpwrd.conf)
+    --config PATH    INI file to read (default: /etc/sv.conf)
     --socket PATH    control socket (default: /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        shadow mode: decide but never write registers

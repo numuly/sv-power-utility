@@ -2,8 +2,8 @@
 //!
 //! The central subtlety (erratum **B1**): the executor cannot read the EC fan
 //! register (0x79 is write-only), so every "the fan is in curve X" signal is a
-//! *claim*, never a *fact*. [`Observed`] carries claims; [`Fact`] is
-//! deliberately uninhabited so no code path can conjure an EC confirmation.
+//! *claim*, never a *fact*. [`Observed`] carries only claims, so no code path
+//! can conjure an EC confirmation.
 
 use core::num::NonZeroU16;
 use serde::de::{self, Visitor};
@@ -350,10 +350,6 @@ pub enum WriteCause {
     Reassert,
     /// Forced after a detected suspend/resume gap.
     Resume,
-    /// Forced after a system power profile change.
-    ProfileChange,
-    /// Initial write at governor start.
-    Startup,
 }
 
 impl fmt::Display for WriteCause {
@@ -363,20 +359,9 @@ impl fmt::Display for WriteCause {
             WriteCause::Reconcile => "reconcile",
             WriteCause::Reassert => "reassert",
             WriteCause::Resume => "resume",
-            WriteCause::ProfileChange => "profile_change",
-            WriteCause::Startup => "startup",
         };
         f.write_str(s)
     }
-}
-
-/// The governor's own internal state transition (for logs/audit).
-/// Distinct from the executor→governor [`Event`] stream.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Transition {
-    ToCool,
-    ToQuiet,
-    QuietStart,
 }
 
 /// What this round should do about the curve (DESIGN.md §4.2).
@@ -390,99 +375,6 @@ pub enum Verdict {
     Yield,
     /// Claim already equals desire — do nothing this round; heartbeat covers it.
     Noop,
-}
-
-/// Executor → governor events (DESIGN.md §4.3). These are **triggers**, not
-/// facts; they can only bring a heartbeat forward, never replace it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Event {
-    Wrote {
-        curve: Curve,
-        at: BootTime,
-        cause: WriteCause,
-    },
-    ProfileChanged {
-        spp: Spp,
-        applied_curve: Option<Curve>,
-        at: BootTime,
-    },
-    /// Cold-start window closed, or the executor restarted. Binds the cold-boot
-    /// bootstrap to the **EC lifecycle** (erratum B6), not the governor's.
-    EcInitialized,
-    ManualOverride {
-        speed: NonZeroU16,
-    },
-    ManualReleased,
-}
-
-// ---------------------------------------------------------------------------
-// claim vs. truth (erratum B1, DESIGN.md §10.1)
-// ---------------------------------------------------------------------------
-
-/// **Uninhabited.** There is no value of this type, therefore no function can
-/// return one: EC confirmation is unrepresentable by construction (erratum B1,
-/// DESIGN.md §10.1).
-///
-/// The compile-fail doctest below is the machine-checked proof:
-///
-/// ```compile_fail
-/// use sv_core::Fact;
-/// // The only variant needs an `Infallible` value, which cannot exist.
-/// let _: Fact<u8> = Fact::Unconstructible(core::convert::Infallible, core::marker::PhantomData);
-/// ```
-#[derive(Debug)]
-pub enum Fact<T> {
-    #[doc(hidden)]
-    Unconstructible(core::convert::Infallible, core::marker::PhantomData<T>),
-}
-
-/// What the governor knows about a write-only register: either a finite
-/// [`Belief`] or nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Belief<T> {
-    Known(T),
-    Unknown,
-}
-
-impl<T> Belief<T> {
-    #[must_use]
-    pub const fn is_known(&self) -> bool {
-        matches!(self, Belief::Known(_))
-    }
-
-    #[must_use]
-    pub fn known(self) -> Option<T> {
-        match self {
-            Belief::Known(v) => Some(v),
-            Belief::Unknown => None,
-        }
-    }
-}
-
-/// A register that can only be written. The type system offers no `read`.
-#[derive(Debug)]
-pub struct WriteOnly<T> {
-    _marker: core::marker::PhantomData<T>,
-}
-
-impl<T> WriteOnly<T> {
-    /// Constructing one is only meaningful in tests/fakes.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            _marker: core::marker::PhantomData,
-        }
-    }
-
-    /// Consume a write. There is intentionally no read counterpart.
-    pub fn write(self, _value: T) {}
-}
-
-impl<T> Default for WriteOnly<T> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]
@@ -557,15 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn write_only_register_has_no_read() {
-        // `WriteOnly` can only be written; the type offers no `read`. (The
-        // stronger claim — that `Fact` is uninhabited — is a compile-fail
-        // doctest on `Fact` itself.)
-        let register: WriteOnly<Curve> = WriteOnly::new();
-        register.write(Curve::Cool);
-    }
-
-    #[test]
     fn unknown_and_manual_differ_from_every_desire() {
         for desired in [Curve::Quiet, Curve::Cool] {
             assert!(Observed::Unknown.differs_from(desired));
@@ -609,27 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn belief_tracks_unknown() {
-        let known: Belief<Curve> = Belief::Known(Curve::Cool);
-        assert!(known.is_known());
-        assert_eq!(known.known(), Some(Curve::Cool));
-        let unknown: Belief<Curve> = Belief::Unknown;
-        assert!(!unknown.is_known());
-        assert_eq!(unknown.known(), None);
-    }
-
-    #[test]
     fn write_cause_display_matches_serde() {
         // `Display` and the serde `snake_case` rename are two separate mappings;
-        // this locks them together so they cannot drift. It also exercises every
-        // variant (including ProfileChange/Startup, which M1–M3 does not emit).
+        // this locks them together so they cannot drift. It exercises every variant.
         for cause in [
             WriteCause::Bootstrap,
             WriteCause::Reconcile,
             WriteCause::Reassert,
             WriteCause::Resume,
-            WriteCause::ProfileChange,
-            WriteCause::Startup,
         ] {
             let serde = serde_json::to_string(&cause).unwrap();
             assert_eq!(
@@ -649,33 +519,6 @@ mod tests {
                 serde.trim_matches('"'),
                 "Display/serde drift for {spp:?}"
             );
-        }
-    }
-
-    #[test]
-    fn event_serde_roundtrips() {
-        // The M4 event contract must at least round-trip.
-        let events = [
-            Event::Wrote {
-                curve: Curve::Cool,
-                at: BootTime(1),
-                cause: WriteCause::Reconcile,
-            },
-            Event::ProfileChanged {
-                spp: Spp::Balanced,
-                applied_curve: Some(Curve::Quiet),
-                at: BootTime(2),
-            },
-            Event::EcInitialized,
-            Event::ManualOverride {
-                speed: 60.try_into().unwrap(),
-            },
-            Event::ManualReleased,
-        ];
-        for event in events {
-            let text = serde_json::to_string(&event).unwrap();
-            let back: Event = serde_json::from_str(&text).unwrap();
-            assert_eq!(back, event, "roundtrip for {text}");
         }
     }
 }

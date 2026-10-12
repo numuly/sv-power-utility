@@ -5,7 +5,7 @@
 //! hides behind a trait, so the mapping is testable offline and the executor does not
 //! require a bus to be reasoned about.
 
-use sv_core::{Curve, Spp};
+use sv_core::Spp;
 
 /// The daemon's coordinates (same ones the Python backend uses).
 pub const PPD_BUS_NAME: &str = "org.freedesktop.UPower.PowerProfiles";
@@ -63,24 +63,23 @@ impl From<Profile> for Spp {
 
 /// What the executor would apply for a given profile.
 ///
-/// The curve is carried along because a mode change re-derives `0x79` (sv-spec §10
-/// constraint 3), so the intent is never "just the mode".
+/// The curve is NOT carried: `Intent` names only the mode/profile. The curve is re-derived from
+/// the governor's own desire when a mode change re-writes `0x79` (sv-spec §10 constraint 3), so a
+/// field here would only ever hold a hardcoded default rather than the governor's real curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub profile: Profile,
     pub spp: Spp,
-    pub curve: Curve,
 }
 
 /// The pure decision: which system profile implies which intent.
 ///
-/// `desired_curve` is what the governor wants pinned; PPD does not choose the curve.
+/// PPD does not choose the curve; it only names the profile.
 #[must_use]
-pub fn intent_for(profile: Profile, desired_curve: Curve) -> Intent {
+pub fn intent_for(profile: Profile) -> Intent {
     Intent {
         profile,
         spp: Spp::from(profile),
-        curve: desired_curve,
     }
 }
 
@@ -228,7 +227,6 @@ pub fn observe(
     view: PpdView,
     source: Box<dyn ProfileSource>,
     watcher: Box<dyn ProfileWatcher>,
-    curve: Curve,
     timeout: std::time::Duration,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -237,13 +235,13 @@ pub fn observe(
         // Seed from the current value: a subscription only reports *changes*, and the
         // profile in force when we start is not a change.
         match source.active_profile() {
-            Ok(profile) => view.set_intent(intent_for(profile, curve)),
+            Ok(profile) => view.set_intent(intent_for(profile)),
             Err(err) => view.set_error(&err),
         }
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             match watcher.next_change(timeout) {
                 Some(profile) => {
-                    let intent = intent_for(profile, curve);
+                    let intent = intent_for(profile);
                     if view.intent() != Some(intent) {
                         view.set_intent(intent);
                     }
@@ -257,7 +255,7 @@ pub fn observe(
                     // subscription only lowers latency; the re-read is what makes it TRUTH.
                     match source.active_profile() {
                         Ok(profile) => {
-                            let intent = intent_for(profile, curve);
+                            let intent = intent_for(profile);
                             if view.intent() != Some(intent) {
                                 view.set_intent(intent);
                             }
@@ -313,12 +311,12 @@ mod tests {
     }
 
     #[test]
-    fn intent_carries_the_desired_curve_not_a_profile_default() {
-        // A mode change re-derives 0x79, so the curve must ride along; the curve is the
-        // GOVERNOR's choice, not PPD's (sv-spec §10 constraint 3).
+    fn intent_names_the_profile_not_a_curve() {
+        // `Intent` carries only the mode/profile; a mode change re-derives `0x79` from the
+        // governor's own desire, so a curve field here would only ever hold a hardcoded default
+        // (sv-spec §20 constraint 3).
         for profile in [Profile::PowerSaver, Profile::Balanced, Profile::Performance] {
-            let intent = intent_for(profile, Curve::Quiet);
-            assert_eq!(intent.curve, Curve::Quiet, "{profile:?}");
+            let intent = intent_for(profile);
             assert_eq!(intent.spp, Spp::from(profile));
             assert_eq!(intent.profile, profile);
         }
@@ -347,7 +345,7 @@ mod tests {
     #[test]
     fn an_error_clears_the_last_good_intent_so_it_cannot_be_reported() {
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        view.set_intent(intent_for(Profile::PowerSaver));
         assert_eq!(view.intent().map(|i| i.profile), Some(Profile::PowerSaver));
 
         view.set_error("system bus: not available");
@@ -365,7 +363,7 @@ mod tests {
         assert_eq!(view.intent(), None);
         view.set_error("bus is down");
         assert_eq!(view.error().as_deref(), Some("bus is down"));
-        view.set_intent(intent_for(Profile::Performance, Curve::Cool));
+        view.set_intent(intent_for(Profile::Performance));
         assert_eq!(view.intent().map(|i| i.profile), Some(Profile::Performance));
         assert_eq!(view.error(), None, "a successful read clears the error");
     }
@@ -421,7 +419,6 @@ mod tests {
                 asked: Arc::clone(&asked),
                 cell: Arc::clone(&cell),
             }),
-            Curve::Quiet,
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
         );
@@ -436,11 +433,6 @@ mod tests {
         );
         let intent = view.intent().expect("an intent was recorded");
         assert_eq!(intent.profile, Profile::Performance, "the last change wins");
-        assert_eq!(
-            intent.curve,
-            Curve::Quiet,
-            "the governor's curve rides along"
-        );
     }
 
     /// T2, the half it missed: a change that lands in the gap between two short-lived signal
@@ -475,7 +467,6 @@ mod tests {
             view.clone(),
             Box::new(FlipSource(Arc::new(AtomicUsize::new(0)))),
             Box::new(NoSignal),
-            Curve::Cool,
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
         );
@@ -511,7 +502,6 @@ mod tests {
             view.clone(),
             Box::new(FixedProfileSource(Some(Profile::Balanced))),
             Box::new(SilentWatcher),
-            Curve::Cool,
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
         );

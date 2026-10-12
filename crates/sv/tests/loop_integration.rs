@@ -197,18 +197,6 @@ impl HwClient for FakeHw {
         }
     }
 
-    fn skin_max_c(&self) -> Option<i32> {
-        self.0.lock().unwrap().skin_c
-    }
-
-    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
-        // Keep the pair consistent with `skin_max_c`: the trust vote reads THESE, and a real
-        // client reports the same sensors it maxes. An inconsistent fake would make the vote
-        // fail for a reason the hardware never would (SKIN-THERMAL §9.1(a)-3).
-        let c = self.0.lock().unwrap().skin_c;
-        (c, c)
-    }
-
     fn telemetry(&self) -> Option<Telemetry> {
         // One aligned snapshot, matching a real client's single status + state read (§10③).
         let state = self.0.lock().unwrap();

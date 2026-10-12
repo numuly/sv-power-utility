@@ -796,7 +796,6 @@ mod tests {
     #[test]
     fn status_reports_the_ppd_view_when_attached() {
         use crate::ppd::{intent_for, PpdView, Profile};
-        use sv_core::Curve;
 
         // Attached but nothing read yet: enabled, pending.
         let mut s = server(Mode::Shadow, &[]).with_ppd(PpdView::default());
@@ -804,7 +803,7 @@ mod tests {
         assert!(pending.contains(r#""ppd":null"#), "{pending}");
 
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        view.set_intent(intent_for(Profile::PowerSaver));
         let mut s = server(Mode::Shadow, &[]).with_ppd(view);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(reply.contains(r#""ppd":"power-saver""#), "{reply}");
@@ -823,10 +822,9 @@ mod tests {
     #[test]
     fn status_reports_ppd_unknown_after_a_failed_observation() {
         use crate::ppd::{intent_for, PpdView, Profile};
-        use sv_core::Curve;
 
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver, Curve::Cool));
+        view.set_intent(intent_for(Profile::PowerSaver));
         let mut s = server(Mode::Shadow, &[]).with_ppd(view);
         assert!(s
             .handle_line(r#"{"command":"status"}"#)

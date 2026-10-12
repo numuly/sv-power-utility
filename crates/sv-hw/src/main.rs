@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use sv_core::Curve;
 use sv_hw::acpi::ProcAcpi;
 use sv_hw::config::{self, Config, Overrides};
 use sv_hw::executor::Mode;
@@ -214,7 +213,7 @@ fn main() -> ExitCode {
                     .intent()
                     .map_or("<pending>".to_owned(), |i| i.profile.as_str().to_owned());
                 server = server.with_ppd(view);
-                eprintln!("sv-hw: PPD observer enabled (poll 2 s), active profile={profile}");
+                eprintln!("sv-hw: PPD observer enabled (poll 30 s), active profile={profile}");
             }
             Err(err) => {
                 // Refused rather than silently degraded: --ppd means "follow PPD", and
@@ -239,12 +238,6 @@ fn usage_error(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// The curve to pin when a profile change re-derives `0x79` (sv-spec §10 constraint 3).
-///
-/// PPD does not choose the curve; in the fused system the governor does. Until that
-/// wiring exists, the executor pins the same default the deployed Python uses.
-const DEFAULT_CURVE: Curve = Curve::Cool;
-
 /// Start the PPD observer thread and return the view the server reports in `status`.
 ///
 /// # Errors
@@ -261,7 +254,6 @@ fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<sv_hw::ppd::PpdView, Str
             view.clone(),
             Box::new(sv_hw::ppd::ZbusProfileSource::connect()?),
             Box::new(source),
-            DEFAULT_CURVE,
             Duration::from_secs(30),
             Arc::clone(stop),
         );

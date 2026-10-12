@@ -5,7 +5,7 @@
 //! state makes them replayable and directly testable against the Python oracle
 //! (DESIGN.md §6 Phase 1).
 
-use crate::model::{BootTime, Curve, Observed, PowerLimits, Spp, Transition, Verdict};
+use crate::model::{BootTime, Curve, Observed, PowerLimits, Spp, Verdict};
 use std::collections::BTreeSet;
 
 /// Governor tuning parameters (defaults match the deployed `sv.py`).
@@ -305,46 +305,6 @@ impl Governor {
     }
 }
 
-/// Pure transition function, ported 1:1 from the Python `step`.
-///
-/// Returns the transitions that happened this round (empty for the common
-/// steady case). The [[`Ledger`]] is mutated in place, mirroring the original
-/// `(new_desired, new_cold_since, event)` triple.
-pub fn step(l: &mut Ledger, t: Option<i32>, now: BootTime, p: &Params) -> Vec<Transition> {
-    let Some(t) = t else {
-        // Sensor missing: skipping the temp policy makes the heartbeat period
-        // conservative (see `reassert_period`), which is the safe direction.
-        return Vec::new();
-    };
-    let mut events = Vec::new();
-    if t >= p.high {
-        if l.desired != Curve::Cool {
-            l.desired = Curve::Cool;
-            events.push(Transition::ToCool);
-        }
-        l.cold_since = None;
-    } else if t <= p.low {
-        match (l.desired, l.cold_since) {
-            (Curve::Quiet, _) => {}
-            (_, None) => {
-                l.cold_since = Some(now);
-                events.push(Transition::QuietStart);
-            }
-            (_, Some(s)) if now.saturating_since(s) >= p.quiet_hold => {
-                l.desired = Curve::Quiet;
-                events.push(Transition::ToQuiet);
-            }
-            _ => {}
-        }
-    } else if t >= p.low.saturating_add(p.reset_band) {
-        // Clearly warming: break the continuous cold window.
-        l.cold_since = None;
-    } else {
-        // Noise dead-zone: deliberately keep `cold_since` (anti-flap).
-    }
-    events
-}
-
 /// Why a bootstrap point was (or was not) consumed this round.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BootstrapDisposition {
@@ -417,8 +377,6 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
 /// Per-tier skin targets in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
 /// performance.
 pub const SKIN_TARGETS_C: [i32; 3] = [38, 41, 44];
-/// The skin dead-band in °C around the target (SKIN-THERMAL §12.1-8).
-pub const SKIN_DEADBAND_C: i32 = 2;
 
 /// The skin target for a user tier (TASKS T8 / SKIN-THERMAL §12.1-3).
 #[must_use]
@@ -728,21 +686,6 @@ pub fn skin_desired(
     (i.prev, None)
 }
 
-/// The skin safety gate (TASKS T8 / SKIN-THERMAL §12.1-2): above `gate_c` the governor must
-/// never rest on the eco (`quiet`) curve, whatever the package-temperature policy wants.
-///
-/// `quiet` was measured 12.9 °C hotter than `cool` at 20 W (SKIN-THERMAL §6.4), which put the
-/// skin at 48.23 °C -- over the 46 °C hard line. The gate is the safety net, and it is
-/// fail-safe: a missing skin reading (`None`) leaves the decision unchanged rather than
-/// forcing a curve on no evidence.
-#[must_use]
-pub fn quiet_gate(desired: Curve, skin_max_c: Option<i32>, gate_c: Option<i32>) -> Curve {
-    match (skin_max_c, gate_c) {
-        (Some(skin), Some(gate)) if skin >= gate => Curve::Cool,
-        _ => desired,
-    }
-}
-
 #[cfg(test)]
 mod validate_tests {
     use super::*;
@@ -845,9 +788,6 @@ mod validate_tests {
             errs.iter().any(|e| e.contains("dead-zone")),
             "saturating add must still report the dead-zone violation: {errs:?}"
         );
-
-        let mut ledger = Ledger::new(BootTime(0), Curve::Cool);
-        let _ = step(&mut ledger, Some(60), BootTime(1), &p); // must not panic
     }
 }
 
@@ -863,18 +803,6 @@ mod tier_tests {
         assert_eq!(Spp::parse("  balanced  "), Ok(Spp::Balanced));
         assert!(Spp::parse("turbo").is_err());
         assert!(Spp::parse("").is_err());
-    }
-
-    // T8: the skin safety gate forces `cool` only when the skin is actually hot AND an
-    // operator set a gate; a missing reading never forces a curve.
-    #[test]
-    fn the_skin_gate_forces_cool_only_when_hot_and_configured() {
-        assert_eq!(quiet_gate(Curve::Quiet, Some(50), None), Curve::Quiet);
-        assert_eq!(quiet_gate(Curve::Quiet, None, Some(44)), Curve::Quiet);
-        assert_eq!(quiet_gate(Curve::Quiet, Some(43), Some(44)), Curve::Quiet);
-        assert_eq!(quiet_gate(Curve::Quiet, Some(44), Some(44)), Curve::Cool);
-        assert_eq!(quiet_gate(Curve::Quiet, Some(48), Some(44)), Curve::Cool);
-        assert_eq!(quiet_gate(Curve::Cool, Some(48), Some(44)), Curve::Cool);
     }
 
     // T8: the skin target is the tier's, per SKIN-THERMAL §12.1-3.

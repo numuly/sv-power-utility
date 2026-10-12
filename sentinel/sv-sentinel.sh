@@ -33,7 +33,7 @@ FALLBACK_UNIT="${SV_SENTINEL_FALLBACK:-}"
 # The executor's control socket. The sentinel needs it to force cool, and after a
 # fallback start it must WAIT for it: `systemctl start` returns before the executor
 # has bound its socket, so a cool write issued immediately would silently miss.
-EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/panafanpwr.sock}"
+EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/sv/control.sock}"
 SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 # The CLI reads /etc/panafanpwrd.conf by default, but the governor's socket is configured

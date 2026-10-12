@@ -68,32 +68,6 @@ pub trait HwClient: Send + Sync {
     /// writing would let a PL test pass while asserting nothing.
     fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome;
 
-    /// Hottest skin reading (`skin1`/`skin2`) the executor can report, if any (TASKS T8).
-    ///
-    /// Defaulted to `None` so a client that cannot read skin -- or a test mock -- leaves the
-    /// skin safety gate inert instead of forcing a curve on no evidence.
-    fn skin_max_c(&self) -> Option<i32> {
-        None
-    }
-
-    /// The EC VR (`SEN4`) reading in °C, if the executor can report it (the PL envelope loop).
-    /// Defaulted to `None` so a mock/unknown executor holds rather than raises the cap.
-    fn vr_c(&self) -> Option<i32> {
-        None
-    }
-
-    /// Both skin sensors in °C, for the pair vote (SKIN-THERMAL §9.1(a)-3).
-    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
-        (None, None)
-    }
-
-    /// Package power in watts as the executor measured it (RAPL), for the die envelope
-    /// (SKIN-THERMAL §9.1(b)). Defaulted to `None`: a client that cannot measure it leaves the
-    /// die-consistency vote inert rather than inventing a power.
-    fn power_watts_c(&self) -> Option<f64> {
-        None
-    }
-
     /// Set the fan-speed override in percent (0-100); `0` releases it back to the curve
     /// (`0x77` / `_FSL`, SKIN-THERMAL §12 Stage 2). Defaulted to a refusal so a mock executor
     /// cannot silently claim it moved the fan.
@@ -311,58 +285,6 @@ impl<T: Transport> Client<T> {
         ApplyOutcome { ok, warnings }
     }
 
-    /// Hottest skin reading, from the EC telemetry (`state`). `None` when the executor cannot
-    /// answer or the sensors are absent -- the caller's gate then stays inert.
-    #[must_use]
-    pub fn skin_max_c(&self) -> Option<i32> {
-        let state = self.state()?;
-        ["skin1", "skin2"]
-            .iter()
-            .filter_map(|key| state.temperatures_c.get(*key).copied().flatten())
-            .map(|c| c.round() as i32)
-            .max()
-    }
-
-    /// The EC VR (`SEN4`) reading, from the EC telemetry. `None` when the executor cannot answer.
-    #[must_use]
-    pub fn vr_c(&self) -> Option<i32> {
-        let state = self.state()?;
-        state
-            .temperatures_c
-            .get("vr")
-            .copied()
-            .flatten()
-            .map(|c| c.round() as i32)
-    }
-
-    /// Both skin sensors (`skin1`, `skin2`) in one telemetry read, for the pair vote.
-    #[must_use]
-    pub fn skins_c(&self) -> (Option<i32>, Option<i32>) {
-        let Some(state) = self.state() else {
-            return (None, None);
-        };
-        let get = |key: &str| {
-            state
-                .temperatures_c
-                .get(key)
-                .copied()
-                .flatten()
-                .map(|c| c.round() as i32)
-        };
-        (get("skin1"), get("skin2"))
-    }
-
-    /// Package power in watts as measured by the executor (RAPL). `None` when it cannot answer.
-    #[must_use]
-    pub fn power_watts_c(&self) -> Option<f64> {
-        match self.send(Request::Status)? {
-            Reply::Status { power_watts, .. } => power_watts,
-            _ => None,
-        }
-    }
-
-    /// §10③: ONE `status` + ONE `state`, aligned, instead of four round trips per tick.
-    #[must_use]
     pub fn telemetry(&self) -> Option<Telemetry> {
         let (status, power_watts) = match self.send(Request::Status)? {
             Reply::Status {
@@ -403,22 +325,6 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome {
         Client::set_power_limits(self, limits)
-    }
-
-    fn skin_max_c(&self) -> Option<i32> {
-        Client::skin_max_c(self)
-    }
-
-    fn vr_c(&self) -> Option<i32> {
-        Client::vr_c(self)
-    }
-
-    fn skins_c(&self) -> (Option<i32>, Option<i32>) {
-        Client::skins_c(self)
-    }
-
-    fn power_watts_c(&self) -> Option<f64> {
-        Client::power_watts_c(self)
     }
 
     fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {

@@ -60,6 +60,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
         /etc/systemd/system/sv-sentinel.timer \
         /etc/tmpfiles.d/sv-sentinel.conf \
         /usr/local/lib/sv/sv-sentinel.sh
+  rm -rf /etc/systemd/system/sv-sentinel.service.d
   rm -rf /run/sv-sentinel
   "$ROOT/scripts/rollback.sh"
   # The telemetry patch exists only for sv's `sensors`; take it back out too,
@@ -122,6 +123,8 @@ install -D -m 0755 "$ROOT/sentinel/sv-sentinel.sh" /usr/local/lib/sv/sv-sentinel
 install -m 0644 "$ROOT/systemd/sv-sentinel.service" /etc/systemd/system/sv-sentinel.service
 install -m 0644 "$ROOT/systemd/sv-sentinel.timer" /etc/systemd/system/sv-sentinel.timer
 install -m 0644 "$ROOT/systemd/sv-sentinel.tmpfiles.conf" /etc/tmpfiles.d/sv-sentinel.conf
+install -D -m 0644 "$ROOT/systemd/sv-sentinel.service.d/40-fallback.conf" \
+  /etc/systemd/system/sv-sentinel.service.d/40-fallback.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
 
 # 4b) EPP/turbo applier (SKIN-THERMAL section 12.1-6): the unprivileged governor cannot write
@@ -146,19 +149,11 @@ if [ ! -e /etc/sv-soak-window.conf ]; then
   install -m 0644 "$ROOT/systemd/sv-soak-window.conf.example" /etc/sv-soak-window.conf
 fi
 
-# 5) Executor patches: read-only telemetry (A3) + guarded power limits (A4).
-#
-# `sv sensors` needs the executor's `state` command and `sv pl` needs the
-# guarded `set-power-limits` command. Install the (idempotent) patch scripts plus
-# a drop-in that re-asserts both on every (re)start, so an upstream `make install`
-# cannot silently take them away. Applying them here keeps the running daemon in
-# sync without waiting for the next boot.
-save /usr/local/bin/panafanpwrd-state-patch
-install -m 0755 "$ROOT/scripts/panafanpwrd-state-patch" /usr/local/bin/panafanpwrd-state-patch
-save /usr/local/bin/panafanpwrd-pl-patch
-install -m 0755 "$ROOT/scripts/panafanpwrd-pl-patch" /usr/local/bin/panafanpwrd-pl-patch
-/usr/local/bin/panafanpwrd-pl-patch
-# The upstream drop-in was removed (R7: the ppd unit is masked); drop any deployed copy.
+# 5) Executor patches: RETIRED (A8). The `panafanpwrd-{state,pl}-patch` scripts patched the
+#    Python executor; `sv-hw` serves `state`/`set-power-limits` natively, so installing or
+#    running them was Python-era residue (and running the pl-patch unconditionally used to
+#    abort the whole deploy under `set -e`). Drop any deployed copy.
+rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
 rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf \
       /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
 
@@ -174,8 +169,6 @@ fi
 # installed binary (a redeploy used to leave the old sv-hw running).
 systemctl restart sv-hw.service
 systemctl restart sv.service
-# Reload the executor so it serves the patched `state` command right away.
-systemctl restart panafanpwrd-ppd.service || true
 systemctl enable --now sv-sentinel.timer
 systemctl enable --now sv-epp.timer
 sleep 1

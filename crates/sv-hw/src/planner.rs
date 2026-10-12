@@ -61,7 +61,7 @@ fn ack(actions: Vec<AcpiAction>) -> Plan {
     }
 }
 
-/// The curve's name in the wire vocabulary (`legacy::parse_observed` parses `auto:quiet`
+/// The curve's name in the wire vocabulary (`observe::parse_observed` parses `auto:quiet`
 /// and `auto:cool`).
 #[must_use]
 pub fn curve_name(curve: Curve) -> &'static str {
@@ -80,7 +80,7 @@ fn curve_claim(curve: Curve) -> String {
 }
 
 /// The executor's **claim** about the EC fan state once `request` has run, in the exact
-/// vocabulary the governor parses (`legacy::parse_observed`): `auto:<curve>`,
+/// vocabulary the governor parses (`observe::parse_observed`): `auto:<curve>`,
 /// `override:<n>`, or bare `auto`. `None` means the request does not change the claim.
 ///
 /// A pure function beside `plan` rather than a field on `Plan`, so the existing plan
