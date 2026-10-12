@@ -374,8 +374,9 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
 }
 
 /// Per-tier skin targets in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
-/// performance.
-pub const SKIN_TARGETS_C: [i32; 3] = [38, 41, 44];
+/// performance. Lowered 2026-10-12 (§7.3): the long-contact comfort ceiling is ~38 °C, so
+/// even the hottest tier keeps the surface below the ISO 13732-1 long-contact line.
+pub const SKIN_TARGETS_C: [i32; 3] = [36, 38, 40];
 
 /// The skin target for a user tier (TASKS T8 / SKIN-THERMAL §12.1-3).
 #[must_use]
@@ -588,8 +589,10 @@ pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
     }
 }
 
-/// The IEC 62368-1 hard line for a long-contact surface (SKIN-THERMAL §12.1-2), in °C.
-pub const SKIN_HARD_LINE_C: i32 = 46;
+/// The ISO 13732-1 long-contact (8 h, metal) hard line for a surface (SKIN-THERMAL §12.1-2), in
+/// °C. Lowered 46 -> 43 on 2026-10-12 (§7.3): under a saturated fan the skin still reached 47,
+/// so the only remaining lever is to stop pulling power earlier (see the per-tier targets).
+pub const SKIN_HARD_LINE_C: i32 = 43;
 /// The die reflex (SKIN-THERMAL §12.1-8): at or above this package temperature the curve is
 /// pinned cool regardless of the skin.
 pub const DIE_REFLEX_C: i32 = 92;
@@ -893,9 +896,9 @@ mod tier_tests {
     // T8: the skin target is the tier's, per SKIN-THERMAL §12.1-3.
     #[test]
     fn skin_targets_follow_the_tier() {
-        assert_eq!(skin_target_c(Spp::PowerSaver), 38);
-        assert_eq!(skin_target_c(Spp::Balanced), 41);
-        assert_eq!(skin_target_c(Spp::Performance), 44);
+        assert_eq!(skin_target_c(Spp::PowerSaver), 36);
+        assert_eq!(skin_target_c(Spp::Balanced), 38);
+        assert_eq!(skin_target_c(Spp::Performance), 40);
     }
 
     // T8 §12.1-4: the per-tier PL envelope is where the VR/die constraint gets an actuator.
@@ -1044,7 +1047,7 @@ mod tier_tests {
         let cfg = FanDutyCfg {
             duty_min: 20,
             duty_max: 80,
-            target_c: 40,
+            target_c: 35,
             deadband_c: 0,
             kp_pct_c: 4,
             rate_pct: 5,
@@ -1052,30 +1055,30 @@ mod tier_tests {
             die_scale: 5,
         };
         // On target -> the idle floor.
-        assert_eq!(fan_duty(Some(40), Some(60), 20, &cfg), 20);
+        assert_eq!(fan_duty(Some(35), Some(60), 20, &cfg), 20);
         // 5 C over target -> +20 demand, rate-limited from 20 -> 25, then 30.
-        assert_eq!(fan_duty(Some(45), Some(60), 20, &cfg), 25);
-        assert_eq!(fan_duty(Some(45), Some(60), 25, &cfg), 30);
-        // Hard safety -> 100 %, whatever the comfort demand.
-        assert_eq!(fan_duty(Some(46), Some(60), 30, &cfg), 100);
+        assert_eq!(fan_duty(Some(40), Some(60), 20, &cfg), 25);
+        assert_eq!(fan_duty(Some(40), Some(60), 25, &cfg), 30);
+        // Hard safety -> 100 %, whatever the comfort demand (skin at the 43 C hard line).
+        assert_eq!(fan_duty(Some(43), Some(60), 30, &cfg), 100);
         assert_eq!(fan_duty(Some(35), Some(92), 30, &cfg), 100);
         // Missing skin -> duty_max (more air is the safe direction).
         assert_eq!(fan_duty(None, Some(60), 30, &cfg), 80);
         // Below target -> demand the floor, slewed.
-        assert_eq!(fan_duty(Some(30), Some(60), 40, &cfg), 35);
+        assert_eq!(fan_duty(Some(25), Some(60), 40, &cfg), 35);
         // The FAST die term raises the fan before the skin does: die 95 pulls (95-85)/5=2 C of
         // equivalent error even while the skin is on target.
-        assert!(fan_duty(Some(40), Some(95), 20, &cfg) > 20);
+        assert!(fan_duty(Some(35), Some(95), 20, &cfg) > 20);
         // A dead band holds the duty against the 1-degree quantisation wobble at the target.
         let db = FanDutyCfg {
             deadband_c: 1,
             ..cfg
         };
-        assert_eq!(fan_duty(Some(41), Some(60), 25, &db), 25);
-        assert_eq!(fan_duty(Some(39), Some(60), 25, &db), 25);
+        assert_eq!(fan_duty(Some(36), Some(60), 25, &db), 25);
+        assert_eq!(fan_duty(Some(34), Some(60), 25, &db), 25);
         // ...but a real error still moves it, and the safety override still wins.
-        assert_eq!(fan_duty(Some(45), Some(60), 25, &db), 30);
-        assert_eq!(fan_duty(Some(46), Some(60), 25, &db), 100);
+        assert_eq!(fan_duty(Some(40), Some(60), 25, &db), 30);
+        assert_eq!(fan_duty(Some(43), Some(60), 25, &db), 100);
     }
 
     #[test]

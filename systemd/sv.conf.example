@@ -49,6 +49,10 @@ socket = /run/sv/control.sock
 # has been measured; unset to disable.
 # skin_gate_c = 45
 
+# NOTE 2026-10-12 (§7.3): the per-tier skin targets are now 36/38/40 and the hard line 43 (was
+# 46); the shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6 and
+# fan_duty_min = 15.
+
 # Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). The window is anchored
 # at the hard line and extends DOWNWARD only, so its width is always this. It MUST exceed the
 # fan's quiet<->cool skin swing (measured +6.1 C at 5 W up to ~13 C at 20 W) or the 1-bit
@@ -79,7 +83,7 @@ socket = /run/sv/control.sock
 # the EC's policy and the EC HOLDS _FSL if the writer dies (measured), so the sentinel and
 # ExecStopPost must release it -- they do, via `fan-profile cool`.
 # fan_continuous = true
-# fan_target_c = 41       # a SINGLE global value: the tiers' skin targets (38/41/44) do NOT drive it
+# fan_target_c = 41       # a SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # fan_kp_pct_c = 4       # duty-% per degree C of skin error

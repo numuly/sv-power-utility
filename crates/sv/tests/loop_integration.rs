@@ -449,6 +449,7 @@ fn pl_heartbeat_bounds_staleness_without_any_curve_write() {
 fn pl_refusal_warns_but_does_not_break_the_curve_write() {
     let mut setup = setup(vec![35], BTreeMap::new(), 40, None, None);
     setup.config.pl_watts = Some(6);
+    setup.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
     setup.state.lock().unwrap().pl_ok = false;
     setup.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
     let (state, log) = drive(setup);
@@ -490,7 +491,8 @@ fn s1_full_lifecycle() {
     events.insert(60, EventKind::Manual);
     events.insert(70, EventKind::ManualClear);
     events.insert(80, EventKind::Resume);
-    let s = setup(vec![35], events, 90, None, None);
+    let mut s = setup(vec![35], events, 90, None, None);
+    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
     s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
     let (state, log) = drive(s);
 
@@ -559,7 +561,8 @@ fn s4_manual_blocks_periodic_and_bootstrap() {
 
 #[test]
 fn s5_no_periodic_in_safe_direction() {
-    let s = setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000));
+    let mut s = setup(vec![35], BTreeMap::new(), 90, Some(30), Some(100_000));
+    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
     s.state.lock().unwrap().skin_c = Some(30); // a cold skin: the skin-first rule relaxes
     let (state, log) = drive(s);
     assert!(!log.contains("periodic re-assert"), "{log}");
@@ -627,7 +630,8 @@ fn a_hot_skin_keeps_the_governor_off_the_eco_curve() {
 fn the_curve_decides_on_the_skin_not_the_package() {
     // Skin cold (30 C <= the window low), package warm but below the die reflex (45 C): the
     // skin-first rule relaxes to quiet...
-    let s = setup(vec![45], BTreeMap::new(), 80, None, None);
+    let mut s = setup(vec![45], BTreeMap::new(), 80, None, None);
+    s.config.params.skin_gate_c = Some(44); // window [30, 44]: 30 C skin is at/below the low
     s.state.lock().unwrap().skin_c = Some(30);
     let (state, _) = drive(s);
     assert!(
