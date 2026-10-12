@@ -49,9 +49,11 @@ socket = /run/sv/control.sock
 # has been measured; unset to disable.
 # skin_gate_c = 45
 
-# NOTE 2026-10-12 (§7.3): the per-tier skin targets are now 36/38/40 and the hard line 43 (was
-# 46); the shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6 and
-# fan_duty_min = 15.
+# NOTE 2026-10-12: the per-tier skin targets are 36/38/40 and the hard line 43 (was 46); the
+# shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6 and
+# fan_duty_min = 0 (duty 0 RELEASES the fan to the 0x79 curve, so it stops at idle). The fan is a
+# single GLOBAL scalar: the tiers differ in the PL envelope (10/15/20) + OS mode, NOT the fan
+# (SKIN-THERMAL: 拍板不做 per-tier 风扇).
 
 # Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). The window is anchored
 # at the hard line and extends DOWNWARD only, so its width is always this. It MUST exceed the
