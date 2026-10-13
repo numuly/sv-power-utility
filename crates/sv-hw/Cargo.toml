@@ -31,3 +31,6 @@ thiserror = { workspace = true }
 nix = { version = "0.31", default-features = false, features = ["user"] }
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros"], optional = true }
+
+[lints]
+workspace = true

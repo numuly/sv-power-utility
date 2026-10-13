@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
 //! The socket loop itself: a real unix socket, a real accept/read/write cycle.
 //!
 //! The unit tests cover `handle_line`; this proves the framing and the accept loop,

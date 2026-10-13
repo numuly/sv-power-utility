@@ -29,6 +29,15 @@ thiserror = "2.0.20"
 anyhow = "1.0.104"
 tracing = "0.1.44"
 
+# §7.2 quality pass: harden the lints on production paths (the gate runs `-D warnings`, so a
+# finding is a failure). Tests opt out per-crate via `#![cfg_attr(test, allow(...))]` and per
+# integration test via `#![allow(...)]`; a panic/mask on a real path is the bug this catches.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+redundant_clone = "warn"
+manual_let_else = "warn"
+
 # `sv` (governor) release profile — small and panic=abort (DESIGN.md §4.10).
 [profile.release]
 panic = "abort"

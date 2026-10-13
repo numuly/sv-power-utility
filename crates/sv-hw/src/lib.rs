@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! sv-hw — the SV1 privileged EC executor.
 //!
 //! It is the single writer of the EC control registers (`0x79` curve, `0x77` fan override,

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
 //! Ported config/CLI behavior tests (DESIGN.md §4.6): the INI parser must read
 //! the shipped example, tolerate comments and section ordering, the CLI
 //! overrides must win, and invalid tunables must be rejected loudly.

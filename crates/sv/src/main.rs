@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! `sv` — governor daemon plus a thin CLI (DESIGN.md §4.7).
 //!
 //! * no subcommand (or `daemon`/`run`): run the governor.

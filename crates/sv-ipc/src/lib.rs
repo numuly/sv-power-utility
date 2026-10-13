@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! sv-ipc — the wire contracts.
 //!
 //! * [`typed`] — the strong-typed protocol `sv` and `sv-hw` speak over

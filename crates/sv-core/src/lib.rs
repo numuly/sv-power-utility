@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! sv-core — the pure, I/O-free heart of sv v2.
 //!
 //! Everything in this crate is a plain value type or a pure function so the

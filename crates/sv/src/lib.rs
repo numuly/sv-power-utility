@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! sv v2 — the unprivileged governor.
 //!
 //! This crate contains **no privileged code and no `unsafe`**: it reads sysfs

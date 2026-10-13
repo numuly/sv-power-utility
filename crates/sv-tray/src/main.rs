@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
 //! sv-tray — the SV Power Utility tray icon.
 //!
 //! A **policy client** (docs/archive/UI-DESIGN.md §6.4): it READS status/state from the executor's socket to
@@ -517,7 +526,7 @@ fn main() {
     );
 
     let refresher = Arc::clone(&view);
-    let refresher_socket = socket.clone();
+    let refresher_socket = socket;
     std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(REFRESH);

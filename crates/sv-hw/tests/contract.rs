@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
 //! The M4 executor's contract tests.
 //!
 //! These are the load-bearing ones: they pin the three re-application constraints

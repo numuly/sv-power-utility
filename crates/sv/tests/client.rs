@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
 //! Ported client tests: `test_fan_gov.py` apply path + `test_robustness.py` A4/A5.
 //!
 //! The transport is scripted so the exact request order and the post-apply

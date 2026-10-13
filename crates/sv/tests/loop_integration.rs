@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
 //! Integration port of `test_loop_integration.py` (S1–S5): drives the real
 //! `run()` loop against a fake clock, fake temperature source, fake executor
 //! and capturing journal. This is the load-bearing behavioral port for
