@@ -119,6 +119,10 @@ pub struct GovernorConfig {
     pub fan_duty_min: u8,
     pub fan_duty_max: u8,
     pub fan_kp_pct_c: i32,
+    /// Integral gain for the continuous fan, in hundredths of a duty-percent per °C per tick
+    /// (hotfix v2.0.1; SKIN-THERMAL §12). Drives the pure P law's steady-state error to zero so
+    /// the skin settles on `fan_target_c`. `0` = pure P (the pre-hotfix behaviour, the rollback).
+    pub fan_ki_centi_pct_c: i32,
     pub fan_rate_pct: u8,
     /// The fan controller's skin target in °C.
     pub fan_target_c: i32,
@@ -153,6 +157,7 @@ impl Default for GovernorConfig {
             fan_duty_min: 0,
             fan_duty_max: 100,
             fan_kp_pct_c: 4,
+            fan_ki_centi_pct_c: 0,
             fan_rate_pct: 5,
             fan_target_c: 41,
             fan_deadband_c: 1,
@@ -270,6 +275,12 @@ impl GovernorConfig {
         cfg.fan_duty_min = get_u8(&ini, "fan_duty_min", cfg.fan_duty_min, &mut warnings);
         cfg.fan_duty_max = get_u8(&ini, "fan_duty_max", cfg.fan_duty_max, &mut warnings);
         cfg.fan_kp_pct_c = get_i32(&ini, "fan_kp_pct_c", cfg.fan_kp_pct_c, &mut warnings);
+        cfg.fan_ki_centi_pct_c = get_i32(
+            &ini,
+            "fan_ki_centi_pct_c",
+            cfg.fan_ki_centi_pct_c,
+            &mut warnings,
+        );
         cfg.fan_rate_pct = get_u8(&ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
         cfg.fan_target_c = get_i32(&ini, "fan_target_c", cfg.fan_target_c, &mut warnings);
         cfg.fan_deadband_c = get_i32(&ini, "fan_deadband_c", cfg.fan_deadband_c, &mut warnings);
@@ -356,6 +367,13 @@ impl GovernorConfig {
             errors.push(
                 "[governor] pl_per_tier is mutually exclusive with pl_watts: \
                  both would drive 0xCA/0xCB"
+                    .to_owned(),
+            );
+        }
+        if self.fan_ki_centi_pct_c < 0 {
+            errors.push(
+                "[governor] fan_ki_centi_pct_c must be >= 0 (a negative integral gain would \
+                 drive the fan the wrong way)"
                     .to_owned(),
             );
         }

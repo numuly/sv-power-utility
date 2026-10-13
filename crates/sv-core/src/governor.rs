@@ -373,20 +373,31 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
     }
 }
 
-/// The skin backstop in °C (SKIN-THERMAL §12.1-4). The fan is the skin's actuator and PL moves
-/// the skin only ~4.8 °C, so PL's skin role is a single backstop, not a controller: at or above
-/// this the cap drops to the floor. Set just below the 43 °C hard line (where the fan is already
-/// at 100 %), for the corner where the fan cannot hold the surface (hot ambient, saturated fan).
-pub const SKIN_BACKSTOP_C: i32 = 42;
+/// The skin backstop in °C (SKIN-THERMAL §12.1-4, hotfix v2.0.1). The fan is the skin's main
+/// actuator and PL moves the skin only ~4.8 °C, so PL's skin role is a BOUNDED backstop, not a
+/// controller. The line sits AT the fan's 100 % point ([`SKIN_HARD_LINE_C`], 43 °C): only when
+/// the fan is already saturated and the surface still climbs does PL assist. 42 °C was a cliff
+/// that fired while the fan was still ramping and dumped the cap to the floor (measured "hot but
+/// no fan": skin 42 -> 7 W -> 3 W), so the line moved up to the fan's own emergency point.
+pub const SKIN_BACKSTOP_C: i32 = 43;
 
-/// The PL skin backstop ([`SKIN_BACKSTOP_C`]). One comparison, not a controller: below the line
-/// it passes the VR/die envelope's decision through unchanged, at or above it the cap drops to
-/// the floor. A missing skin reading passes through -- the backstop needs no evidence, because
-/// the VR/die envelope is the fail-safe when the skin is unknown.
+/// How far the skin backstop steps the cap down per tick, in watts. Same magnitude as the VR/die
+/// hard reflex ([`pl_envelope_step`]'s `-3`), so a hot skin degrades GRACEFULLY (3 W per 20 s
+/// step) while keeping a working cap, instead of collapsing to the floor in one tick -- the fan
+/// keeps the lead and PL only nudges.
+pub const SKIN_BACKSTOP_STEP_W: u8 = 3;
+
+/// The PL skin backstop ([`SKIN_BACKSTOP_C`]): a BOUNDED push-down, not a cliff. Below the line
+/// it passes the VR/die envelope through unchanged; at or above it the cap steps DOWN by
+/// [`SKIN_BACKSTOP_STEP_W`] (never straight to the floor, so the package keeps a working cap that
+/// recovers as the skin falls). A missing skin reading passes through -- the VR/die envelope is
+/// the fail-safe when the skin is unknown.
 #[must_use]
 pub fn pl_skin_backstop(after_vr: u8, skin_c: Option<i32>, floor_w: u8) -> u8 {
     match skin_c {
-        Some(s) if s >= SKIN_BACKSTOP_C => floor_w.min(after_vr),
+        Some(s) if s >= SKIN_BACKSTOP_C => {
+            after_vr.saturating_sub(SKIN_BACKSTOP_STEP_W).max(floor_w)
+        }
         _ => after_vr,
     }
 }
@@ -466,42 +477,111 @@ pub struct FanDutyCfg {
     pub die_target_c: i32,
     /// Divisor turning die-error into an equivalent skin-error (die °C per skin °C).
     pub die_scale: i32,
+    /// Integral gain, in hundredths of a duty-percent per °C per tick (0.01 %-per-°C-per-step).
+    /// The P law alone holds a steady-state error (measured: the skin settled ~41.5-41.9 at target
+    /// 41, ~3 °C high), so a slow integral drives it to zero. Kept small (a closed-loop pole ~an
+    /// order slower than the skin's `tau`) so it never fights the dead band or the slew limit. `0`
+    /// disables it = pure P = the pre-hotfix behaviour (the instant rollback).
+    pub ki_centi_pct_c: i32,
 }
 
-/// The continuous fan duty in percent (SKIN-THERMAL §12 Stage 2): replaces the 1-bit curve
-/// hysteresis with a P controller so the skin settles on the target and the fan is quiet at
-/// idle -- what a 2-curve `0x79` cannot do.
+/// Bound on the per-tick error fed to the integral, in °C ([`fan_duty`]): a large transient must
+/// not slam the integral. The dead band already excludes the small end.
+pub const INTEGRAL_ERR_CLAMP_C: i32 = 8;
+
+/// The continuous fan's decision for one tick: the duty to apply and the integral state to carry
+/// into the next tick.
 ///
-/// Safety first (measured: killing the writer leaves the EC holding `_FSL`, so the fan is a
-/// hard, persistent actuator): `die >= DIE_HARD_C` or `skin >= SKIN_HARD_LINE_C` -> 100 %; a
-/// missing skin reading -> `duty_max` (more air is the safe direction); otherwise the
-/// proportional demand, rate-limited toward it, clamped to `[duty_min, duty_max]`.
+/// `fan_duty` stays a PURE function -- the integral term lives in the returned value, not in
+/// hidden state -- so the whole controller is unit-testable and the daemon owns the only copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanOutput {
+    /// The duty to apply, in percent.
+    pub duty: u8,
+    /// The integral term, in hundredths of a duty-percent (0.01 %); feed it back next tick.
+    pub integral_centi: i32,
+}
+
+/// The continuous fan duty in percent (SKIN-THERMAL §12 Stage 2, PI since hotfix v2.0.1): replaces
+/// the 1-bit curve hysteresis with a proportional+integral controller so the skin settles ON the
+/// target (not the ~3 °C high a pure P law held) and the fan is quiet at idle -- what a 2-curve
+/// `0x79` cannot do.
+///
+/// Safety first (measured: killing the writer leaves the EC holding `_FSL`, so the fan is a hard,
+/// persistent actuator): `skin >= SKIN_HARD_LINE_C` or `die >= DIE_HARD_C` -> 100 % (the skin line
+/// winds the integral to the cap so the exit eases down; the die line freezes it, as its peak is
+/// brief); a missing skin reading -> `duty_max` (more air is the safe direction). The integral is
+/// clamped to `[0, (duty_max - duty_min)*100]` (anti-wind-up: it can never demand past the cap).
+/// A dead band holds the duty against the 1-degree quantisation wobble at the target (measured
+/// 0<->5 % chatter), and the integral acts only OUTSIDE it -- so the loop walks the duty up until
+/// the skin reaches the band and then HOLDS, never fighting the dead band. `ki = 0` reproduces the
+/// pre-hotfix pure P law exactly (the rollback).
 #[must_use]
-pub fn fan_duty(skin_c: Option<i32>, die_c: Option<i32>, prev_duty: u8, cfg: &FanDutyCfg) -> u8 {
-    if die_c.is_some_and(|d| d >= DIE_HARD_C) || skin_c.is_some_and(|s| s >= SKIN_HARD_LINE_C) {
-        return 100;
-    }
-    let Some(skin) = skin_c else {
-        return cfg.duty_max;
-    };
+pub fn fan_duty(
+    skin_c: Option<i32>,
+    die_c: Option<i32>,
+    prev_duty: u8,
+    integral_centi: i32,
+    cfg: &FanDutyCfg,
+) -> FanOutput {
     let lo = cfg.duty_min;
     let hi = cfg.duty_max.max(cfg.duty_min);
+    let cap = i32::from(hi.saturating_sub(lo)) * 100;
+    if skin_c.is_some_and(|s| s >= SKIN_HARD_LINE_C) {
+        // Forced maximum airflow. Wind the integral to the CAP, not freeze it: the value held when
+        // the skin first crossed the line is the low one accumulated on the way up, and resuming
+        // the PI from it snaps the fan back down, the skin re-trips, and the loop limit-cycles
+        // (0 <-> 100 % on this steep plant). Starting from the cap instead eases the fan down as
+        // the skin falls, so the loop settles.
+        return FanOutput {
+            duty: 100,
+            integral_centi: cap,
+        };
+    }
+    if die_c.is_some_and(|d| d >= DIE_HARD_C) {
+        // The die falls fast (tau 2-8 s), so the forced peak is brief: FREEZE the integral here
+        // (winding it up would over-cool for minutes after a spike).
+        return FanOutput {
+            duty: 100,
+            integral_centi,
+        };
+    }
+    let Some(skin) = skin_c else {
+        return FanOutput {
+            duty: cfg.duty_max,
+            integral_centi,
+        };
+    };
     // The error is the WORST of the slow (skin, comfort) and the fast (die, load-following)
     // constraints -- a short burst raises the fan on the die before the skin has moved.
     let skin_err = skin - cfg.target_c;
     let die_err = die_c.map_or(0, |d| (d - cfg.die_target_c) / cfg.die_scale.max(1));
     let err = skin_err.max(die_err);
     // Hold inside the dead band: a ±deadband around the target stops the duty chattering on the
-    // 1-degree quantisation of the skin reading (measured: 0<->5 % at ~43/h on the CF-SV1).
+    // 1-degree quantisation of the skin reading (measured: 0<->5 % at ~43/h on the CF-SV1). This is
+    // also the pre-hotfix P law's behaviour, so `ki = 0` reproduces it exactly. Letting the integral
+    // act here instead would fight this hold and swing the duty.
     if err.abs() <= cfg.deadband_c {
-        return prev_duty.clamp(lo, hi);
+        return FanOutput {
+            duty: prev_duty.clamp(lo, hi),
+            integral_centi,
+        };
     }
-    let want = i32::from(lo) + cfg.kp_pct_c * err;
-    let want = want.clamp(i32::from(lo), i32::from(hi));
+    // Outside the band the integral accumulates (bounded per tick, clamped to the cap =
+    // anti-wind-up). It is the slow term that walks the duty up until the skin reaches the band, so
+    // the loop settles ON the target rather than the ~3 C high a pure P parks (`Kp*|b| <= 1`). With
+    // `ki = 0` the increment is zero -> exactly the pre-hotfix P law.
+    let step = cfg.ki_centi_pct_c * err.clamp(-INTEGRAL_ERR_CLAMP_C, INTEGRAL_ERR_CLAMP_C);
+    let integral_centi = integral_centi.saturating_add(step).clamp(0, cap);
+    let want = i32::from(lo) * 100 + cfg.kp_pct_c * err * 100 + integral_centi;
+    let want = (want / 100).clamp(i32::from(lo), i32::from(hi));
     let rate = i32::from(cfg.rate_pct);
-    let step = (want - i32::from(prev_duty)).clamp(-rate, rate);
-    let next = i32::from(prev_duty) + step;
-    next.clamp(i32::from(lo), i32::from(hi)) as u8
+    let delta = (want - i32::from(prev_duty)).clamp(-rate, rate);
+    let next = (i32::from(prev_duty) + delta).clamp(i32::from(lo), i32::from(hi));
+    FanOutput {
+        duty: next as u8,
+        integral_centi,
+    }
 }
 
 /// §12.1-7: the battery caps the envelope at this many watts (the tier's 10/15/20 W becomes
@@ -873,16 +953,18 @@ mod tier_tests {
         assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // clamped into [floor, ceiling]
     }
 
-    // §12.1-4: the PL skin role is a hard backstop, not a controller (the fan is the skin's
-    // actuator). Below the line the VR/die decision passes through; at or above it the cap drops
-    // to the floor; no reading also passes through (the VR/die envelope is the fail-safe).
+    // §12.1-4 (hotfix v2.0.1): the PL skin role is a BOUNDED backstop, not a controller (the fan
+    // is the skin's actuator). Below the line the VR/die decision passes through; at or above it
+    // the cap steps down by a bounded 3 W, never straight to the floor; no reading also passes
+    // through (the VR/die envelope is the fail-safe).
     #[test]
-    fn the_pl_skin_backstop_only_drops_at_the_line() {
+    fn the_pl_skin_backstop_only_steps_at_the_line() {
         assert_eq!(pl_skin_backstop(12, Some(41), 3), 12);
-        assert_eq!(pl_skin_backstop(12, Some(42), 3), 3);
-        assert_eq!(pl_skin_backstop(12, Some(43), 3), 3);
+        assert_eq!(pl_skin_backstop(12, Some(42), 3), 12); // 42 no longer trips (was the cliff)
+        assert_eq!(pl_skin_backstop(12, Some(43), 3), 9); // at the fan's 100 % point: -3 W
         assert_eq!(pl_skin_backstop(12, None, 3), 12);
-        assert_eq!(pl_skin_backstop(3, Some(42), 3), 3);
+        assert_eq!(pl_skin_backstop(5, Some(43), 3), 3); // stays above the floor
+        assert_eq!(pl_skin_backstop(3, Some(43), 3), 3); // already at the floor: held
     }
 
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.
@@ -969,7 +1051,8 @@ mod tier_tests {
         );
     }
 
-    // Stage 2: the continuous fan duty -- P control with a safety override + a slew limit.
+    // Stage 2 (hotfix v2.0.1): the continuous fan duty -- a PI law with a safety override + a slew
+    // limit. `ki = 0` is the pure P law (the rollback); the integral is exercised separately.
     #[test]
     fn the_fan_duty_is_proportional_and_fails_hot() {
         let cfg = FanDutyCfg {
@@ -981,32 +1064,136 @@ mod tier_tests {
             rate_pct: 5,
             die_target_c: 85,
             die_scale: 5,
+            ki_centi_pct_c: 0,
         };
         // On target -> the idle floor.
-        assert_eq!(fan_duty(Some(35), Some(60), 20, &cfg), 20);
+        assert_eq!(fan_duty(Some(35), Some(60), 20, 0, &cfg).duty, 20);
         // 5 C over target -> +20 demand, rate-limited from 20 -> 25, then 30.
-        assert_eq!(fan_duty(Some(40), Some(60), 20, &cfg), 25);
-        assert_eq!(fan_duty(Some(40), Some(60), 25, &cfg), 30);
+        assert_eq!(fan_duty(Some(40), Some(60), 20, 0, &cfg).duty, 25);
+        assert_eq!(fan_duty(Some(40), Some(60), 25, 0, &cfg).duty, 30);
         // Hard safety -> 100 %, whatever the comfort demand (skin at the 43 C hard line).
-        assert_eq!(fan_duty(Some(43), Some(60), 30, &cfg), 100);
-        assert_eq!(fan_duty(Some(35), Some(92), 30, &cfg), 100);
+        assert_eq!(fan_duty(Some(43), Some(60), 30, 0, &cfg).duty, 100);
+        assert_eq!(fan_duty(Some(35), Some(92), 30, 0, &cfg).duty, 100);
+        // The skin hard line WINDS the integral to the cap (die freezes it), so the exit from a
+        // forced peak eases the fan down instead of limit-cycling.
+        assert_eq!(
+            fan_duty(Some(43), Some(60), 30, 0, &cfg).integral_centi,
+            6000
+        );
+        assert_eq!(
+            fan_duty(Some(35), Some(92), 30, 123, &cfg).integral_centi,
+            123
+        );
         // Missing skin -> duty_max (more air is the safe direction).
-        assert_eq!(fan_duty(None, Some(60), 30, &cfg), 80);
+        assert_eq!(fan_duty(None, Some(60), 30, 0, &cfg).duty, 80);
         // Below target -> demand the floor, slewed.
-        assert_eq!(fan_duty(Some(25), Some(60), 40, &cfg), 35);
+        assert_eq!(fan_duty(Some(25), Some(60), 40, 0, &cfg).duty, 35);
         // The FAST die term raises the fan before the skin does: die 95 pulls (95-85)/5=2 C of
         // equivalent error even while the skin is on target.
-        assert!(fan_duty(Some(35), Some(95), 20, &cfg) > 20);
+        assert!(fan_duty(Some(35), Some(95), 20, 0, &cfg).duty > 20);
         // A dead band holds the duty against the 1-degree quantisation wobble at the target.
         let db = FanDutyCfg {
             deadband_c: 1,
             ..cfg
         };
-        assert_eq!(fan_duty(Some(36), Some(60), 25, &db), 25);
-        assert_eq!(fan_duty(Some(34), Some(60), 25, &db), 25);
+        assert_eq!(fan_duty(Some(36), Some(60), 25, 0, &db).duty, 25);
+        assert_eq!(fan_duty(Some(34), Some(60), 25, 0, &db).duty, 25);
         // ...but a real error still moves it, and the safety override still wins.
-        assert_eq!(fan_duty(Some(40), Some(60), 25, &db), 30);
-        assert_eq!(fan_duty(Some(43), Some(60), 25, &db), 100);
+        assert_eq!(fan_duty(Some(40), Some(60), 25, 0, &db).duty, 30);
+        assert_eq!(fan_duty(Some(43), Some(60), 25, 0, &db).duty, 100);
+    }
+
+    // Hotfix v2.0.1 (§7.3): the integral drives the steady-state error to zero. Simulate the
+    // measured plant (skin falls ~0.17 C per duty-%) anchored so duty 0 sits at 42 C: the pure P
+    // law parks the skin above 39 C, the PI law settles it inside the dead band of the 38 C
+    // target. This is the exact regression the hotfix fixes, so `ki = 0` must fail the PI half.
+    #[test]
+    fn the_fan_integral_drives_the_steady_state_error_to_zero() {
+        let a = 42.0_f64;
+        let b = -0.17_f64;
+        let base = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 38,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 0,
+        };
+        let run = |ki: i32| {
+            let cfg = FanDutyCfg {
+                ki_centi_pct_c: ki,
+                ..base
+            };
+            let mut duty = 0u8;
+            let mut integ = 0i32;
+            let mut tail: Vec<i32> = Vec::new();
+            for i in 0..240 {
+                let skin = (a + b * f64::from(duty)).round() as i32;
+                let out = fan_duty(Some(skin), Some(60), duty, integ, &cfg);
+                duty = out.duty;
+                integ = out.integral_centi;
+                if i >= 220 {
+                    tail.push(skin);
+                }
+            }
+            tail
+        };
+        let p_tail = run(0);
+        let pi_tail = run(20);
+        let p_mean = f64::from(p_tail.iter().sum::<i32>()) / p_tail.len() as f64;
+        let pi_mean = f64::from(pi_tail.iter().sum::<i32>()) / pi_tail.len() as f64;
+        let pi_swing = pi_tail.iter().max().unwrap() - pi_tail.iter().min().unwrap();
+        assert!(
+            (p_mean - 38.0).abs() > 1.0,
+            "the pure P law parks the skin outside the dead band (the bug): {p_mean}"
+        );
+        assert!(
+            (pi_mean - 38.0).abs() <= 1.0,
+            "the integral settles the skin inside the target's dead band: {pi_mean}"
+        );
+        assert!(pi_swing <= 1, "the settled loop must not swing: {pi_swing}");
+    }
+
+    #[test]
+    fn the_fan_integral_does_not_wind_up_and_releases_at_idle() {
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 60,
+            target_c: 38,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 50,
+        };
+        // A long over-temperature never demands past the cap (anti-wind-up).
+        let mut duty = 0u8;
+        let mut integ = 0i32;
+        for _ in 0..500 {
+            let out = fan_duty(Some(42), Some(60), duty, integ, &cfg);
+            duty = out.duty;
+            integ = out.integral_centi;
+        }
+        assert_eq!(duty, 60, "the integral is clamped to the duty cap");
+        assert!(
+            integ <= 60 * 100,
+            "anti-wind-up bounds the integral: {integ}"
+        );
+        // Idle: skin below the target unwinds the integral and releases to duty 0.
+        for _ in 0..500 {
+            let out = fan_duty(Some(33), Some(60), duty, integ, &cfg);
+            duty = out.duty;
+            integ = out.integral_centi;
+        }
+        assert_eq!(
+            duty, 0,
+            "at/below target the fan releases (idle stays quiet)"
+        );
+        assert_eq!(integ, 0, "the integral unwinds to zero at idle");
     }
 
     #[test]

@@ -143,6 +143,29 @@ fn pl_reassert_is_tunable_and_guarded() {
     );
 }
 
+/// Hotfix v2.0.1: the continuous-fan integral gain is tunable, defaults to 0 (pure P = the
+/// rollback), and a negative gain is rejected (it would drive the fan the wrong way).
+#[test]
+fn fan_ki_centi_pct_c_is_tunable_defaults_off_and_guarded() {
+    assert_eq!(
+        GovernorConfig::default().fan_ki_centi_pct_c,
+        0,
+        "the integral is off by default (pure P = the pre-hotfix behaviour)"
+    );
+    let cfg = parse("[governor]\nfan_ki_centi_pct_c = 20\n");
+    assert_eq!(cfg.fan_ki_centi_pct_c, 20);
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    let cfg = parse("[governor]\nfan_ki_centi_pct_c = -5\n");
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("fan_ki_centi_pct_c")),
+        "a negative integral gain must be rejected"
+    );
+}
+
 fn parse(text: &str) -> GovernorConfig {
     // Exercise the real load path via a temp file, so comments/formatting are
     // handled exactly as in production. Unique name: tests run in parallel.

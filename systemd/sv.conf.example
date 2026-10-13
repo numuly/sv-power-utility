@@ -50,10 +50,10 @@ socket = /run/sv/control.sock
 # skin_gate_c = 45
 
 # NOTE 2026-10-12: the per-tier skin targets are 36/38/40 and the hard line 43 (was 46); the
-# shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6 and
-# fan_duty_min = 0 (duty 0 RELEASES the fan to the 0x79 curve, so it stops at idle). The fan is a
-# single GLOBAL scalar: the tiers differ in the PL envelope (10/15/20) + OS mode, NOT the fan
-# (SKIN-THERMAL: 拍板不做 per-tier 风扇).
+# shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6,
+# fan_ki_centi_pct_c = 20 and fan_duty_min = 0 (duty 0 RELEASES the fan to the 0x79 curve, so it
+# stops at idle). The fan is a single GLOBAL scalar: the tiers differ in the PL envelope (10/15/20)
+# + OS mode, NOT the fan (SKIN-THERMAL: 拍板不做 per-tier 风扇).
 
 # Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). The window is anchored
 # at the hard line and extends DOWNWARD only, so its width is always this. It MUST exceed the
@@ -89,6 +89,10 @@ socket = /run/sv/control.sock
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # fan_kp_pct_c = 4       # duty-% per degree C of skin error
+# fan_ki_centi_pct_c = 0 # integral gain (hotfix v2.0.1), hundredths of a duty-% per C per 5 s tick.
+#                        # 0 = pure P (which holds a ~3 C steady-state error high of the target);
+#                        # the shipped /etc/sv.conf sets 20, which parks the skin on the target.
+#                        # A negative value is a startup error.
 # fan_rate_pct = 5       # max slew, duty-% per tick
 # fan_duty_min = 0       # 0 = release to the curve at/below target
 # fan_duty_max = 100

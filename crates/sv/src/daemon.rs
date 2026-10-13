@@ -64,6 +64,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     pl_env_w: Option<u8>,
     /// The continuous fan's current duty in percent (`fan_continuous` mode).
     fan_duty: u8,
+    /// The continuous fan PI controller's integral term, in hundredths of a duty-percent. Owned
+    /// here so `fan_duty` stays a pure function; reset with `fan_duty` on release.
+    fan_integral: i32,
     /// Whether the EC skin readings may be trusted this tick, and why they may not
     /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
     skin_trust: sv_core::SkinTrust,
@@ -130,6 +133,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             pl_current,
             pl_env_w: None,
             fan_duty: 0,
+            fan_integral: 0,
             skin_trust: sv_core::SkinTrust::new(),
             last_pl_step: None,
             pending_resume: false,
@@ -422,9 +426,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 rate_pct: self.config.fan_rate_pct,
                 die_target_c: self.config.fan_die_target_c,
                 die_scale: self.config.fan_die_scale,
+                ki_centi_pct_c: self.config.fan_ki_centi_pct_c,
             };
             let skin = skin_control;
-            let mut duty = sv_core::fan_duty(skin, Some(t), self.fan_duty, &cfg);
+            let out = sv_core::fan_duty(skin, Some(t), self.fan_duty, self.fan_integral, &cfg);
+            self.fan_integral = out.integral_centi;
+            let mut duty = out.duty;
             // One-way only BRIEFLY: while the skin is untrusted the fan is driven by the
             // die-based estimate, which is trustworthy evidence, so it must not be pinned at the
             // peak for the whole recovery window (2026-10-11: a false trip pinned 100% for five
@@ -746,6 +753,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.journal.warn(warning);
         }
         self.fan_duty = 0;
+        self.fan_integral = 0;
         let pl = self.hw.clear_power_limits();
         for warning in &pl.warnings {
             self.journal.warn(warning);
