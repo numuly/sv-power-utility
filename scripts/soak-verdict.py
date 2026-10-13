@@ -155,10 +155,13 @@ def main() -> int:
     for unit in UNITS:
         check(f"{unit} active in every sample",
               all(r["units"].get(unit) == "active" for r in rows))
-    check("python executor inactive in every sample",
-          all(r["units"].get("panafanpwrd-ppd.service") == "inactive" for r in rows))
-    check("python executor DISABLED in every sample",
-          all(r["enabled"].get("panafanpwrd-ppd.service") in ("disabled", "masked") for r in rows))
+    # v2.0.0 retired the Python executor outright (the unit is REMOVED, not masked):
+    # `is-active` still reports `inactive`, but `is-enabled` now reports `not-found`. Absent is
+    # the same assurance as masked -- there is no second EC writer -- so accept it explicitly.
+    check("python executor inactive (or absent) in every sample",
+          all(r["units"].get("panafanpwrd-ppd.service") in ("inactive", "not-found", "", None) for r in rows))
+    check("python executor DISABLED (or absent) in every sample",
+          all(r["enabled"].get("panafanpwrd-ppd.service") in ("disabled", "masked", "not-found", "", None) for r in rows))
     check("live + authoritative in every sample",
           all(r.get("mode") == "live" and r.get("authoritative") is True for r in rows))
     # TASKS §7-0c: a window that crosses a boot -- or an `sv` restart -- is a DIFFERENT soak.
