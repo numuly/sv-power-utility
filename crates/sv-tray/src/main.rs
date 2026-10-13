@@ -22,7 +22,7 @@
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,6 +148,33 @@ mod tests {
         assert_eq!(tier_index("performance"), 2);
         assert_eq!(tier_index(""), 1, "no intent means balanced");
         assert_eq!(text_for("zh_CN").control_mode, ZH.control_mode);
+    }
+
+    #[test]
+    fn a_live_instance_refuses_a_second_claim_and_releases_on_exit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sv-tray-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("sv-tray.lock");
+
+        assert!(
+            claim_single_instance(&token),
+            "the first claim wins the token"
+        );
+        assert!(
+            !claim_single_instance(&token),
+            "a live holder refuses a second claim"
+        );
+        // The holder exiting unlinks its socket; the token is then reclaimable, so a crash never
+        // wedges the tray permanently.
+        std::fs::remove_file(&token).unwrap();
+        assert!(
+            claim_single_instance(&token),
+            "a released token is reclaimable"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -488,6 +515,43 @@ impl ksni::Tray for Tray {
     }
 }
 
+/// The per-user runtime directory (or the temp dir when `XDG_RUNTIME_DIR` is unset), where the
+/// single-instance token lives.
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Claim the single-instance token at `path` by binding a unix socket there. `bind` is atomic, so
+/// of two racing starts exactly one wins; the loser gets `false` and the caller exits 0 -- no
+/// second tray icon and no error. A STALE socket left by a crash (bind fails, nothing listening)
+/// is reclaimed, so a crash never wedges the tray. The token is best-effort: any other error still
+/// returns `true` (never refuse to run just because the token could not be created). The bound
+/// listener is leaked so the socket stays owned for the whole process lifetime.
+fn claim_single_instance(path: &Path) -> bool {
+    match UnixListener::bind(path) {
+        Ok(listener) => {
+            std::mem::forget(listener);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if UnixStream::connect(path).is_ok() {
+                return false;
+            }
+            let _ = std::fs::remove_file(path);
+            match UnixListener::bind(path) {
+                Ok(listener) => {
+                    std::mem::forget(listener);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => true,
+    }
+}
+
 fn main() {
     if let Some(arg) = std::env::args().nth(1) {
         match arg.as_str() {
@@ -503,6 +567,15 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    let token = runtime_dir().join("sv-tray.lock");
+    if !claim_single_instance(&token) {
+        eprintln!(
+            "sv-tray: already running (single-instance token {} is held); exiting",
+            token.display()
+        );
+        std::process::exit(0);
     }
 
     let socket = socket_of();
