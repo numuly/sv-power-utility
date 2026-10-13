@@ -373,26 +373,21 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
     }
 }
 
-/// Per-tier skin setpoints in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
-/// performance. These are the PL skin-MARGIN setpoints, not comfort targets: [`pl_skin_step`]
-/// backs the power limit off once the skin reaches its setpoint, so every setpoint MUST sit
-/// above the skin the FAN can actually hold under load by at least [`PL_SKIN_DEADBAND_C`].
-/// The fan's P-law has no integral term, so under an 8-thread load it settles the skin at
-/// ~40-41 °C (measured 2026-10-13), NOT at its `fan_target_c` of 38; a setpoint at or below
-/// that working skin makes the margin step down every interval and the cap ratchets to the
-/// floor (the 2026-10-12 36/38/40 values did exactly that for eco/balanced -- SV-TASKS §7.2).
-/// Restored to 42/43/44 on 2026-10-13, just under the 43 °C hard line, so the margin is a
-/// backstop at the comfort ceiling rather than an everyday lever (the fan is the skin's true
-/// actuator; PL only moves it ~4.8 °C, SKIN-THERMAL §10.5).
-pub const SKIN_TARGETS_C: [i32; 3] = [42, 43, 44];
+/// The skin backstop in °C (SKIN-THERMAL §12.1-4). The fan is the skin's actuator and PL moves
+/// the skin only ~4.8 °C, so PL's skin role is a single backstop, not a controller: at or above
+/// this the cap drops to the floor. Set just below the 43 °C hard line (where the fan is already
+/// at 100 %), for the corner where the fan cannot hold the surface (hot ambient, saturated fan).
+pub const SKIN_BACKSTOP_C: i32 = 42;
 
-/// The skin target for a user tier (TASKS T8 / SKIN-THERMAL §12.1-3).
+/// The PL skin backstop ([`SKIN_BACKSTOP_C`]). One comparison, not a controller: below the line
+/// it passes the VR/die envelope's decision through unchanged, at or above it the cap drops to
+/// the floor. A missing skin reading passes through -- the backstop needs no evidence, because
+/// the VR/die envelope is the fail-safe when the skin is unknown.
 #[must_use]
-pub fn skin_target_c(tier: Spp) -> i32 {
-    match tier {
-        Spp::PowerSaver => SKIN_TARGETS_C[0],
-        Spp::Balanced => SKIN_TARGETS_C[1],
-        Spp::Performance => SKIN_TARGETS_C[2],
+pub fn pl_skin_backstop(after_vr: u8, skin_c: Option<i32>, floor_w: u8) -> u8 {
+    match skin_c {
+        Some(s) if s >= SKIN_BACKSTOP_C => floor_w.min(after_vr),
+        _ => after_vr,
     }
 }
 
@@ -415,8 +410,9 @@ pub const DIE_ROOM_C: i32 = 85;
 /// One step of the VR/die-targeted PL envelope loop (SKIN-THERMAL §12.1-4).
 ///
 /// The tier envelope is the CEILING; VR and the die pull it down (the fan cannot move VR, so
-/// PL is the VR/die constraint's only actuator -- §10.5). Room -> the full ceiling; pressure
-/// -> step down; hard -> the floor. A missing reading never RAISES the cap (fail-safe).
+/// PL is the VR/die constraint's only actuator -- §10.5). Step GRADED, never a cliff: room ->
+/// +1 W, pressure -> -1 W, hard -> -3 W (a jump to the floor starves the package and bangs
+/// back). A missing reading never RAISES the cap (fail-safe).
 #[must_use]
 pub fn pl_envelope_step(
     ceiling_w: u8,
@@ -445,55 +441,9 @@ pub fn pl_envelope_step(
     clamp(current_w)
 }
 
-/// The dead band around the tier's skin target for the PL margin term (SKIN-THERMAL §11.3).
-pub const PL_SKIN_DEADBAND_C: i32 = 2;
-
 /// The prudential CONTINUOUS power cap in watts (SKIN-THERMAL §9.3): the tier envelope above it
 /// is granted as short-term headroom only, because the VRM's long-term stress cannot be measured.
 pub const PL_CONTINUOUS_CEILING_W: u8 = 15;
-
-/// The tier envelope and skin target the PL margin term works inside (SKIN-THERMAL §11.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlSkinCfg {
-    /// The tier's skin target in °C.
-    pub target_c: i32,
-    /// Hold inside this band around the target (the skin is slow; a tight band chases noise).
-    pub deadband_c: i32,
-    /// The tier envelope's ceiling in watts.
-    pub ceiling_w: u8,
-    /// The executor's safe envelope floor in watts.
-    pub floor_w: u8,
-}
-
-/// The skin-margin term on top of the VR/die envelope (SKIN-THERMAL §11.3, STAPM-style).
-///
-/// Inside the tier envelope the skin gates how high the cap may run: a comfortable skin lets it
-/// step up (so the VR/die room rule stops being the only brake), a skin at or above its target
-/// steps it down. Safety first: a pressured VR/die is never raised through, and a missing -- or
-/// rejected (untrusted) -- skin contributes nothing, so the cap is never raised on no evidence.
-#[must_use]
-pub fn pl_skin_step(
-    prev_w: u8,
-    skin_c: Option<i32>,
-    vr_c: Option<i32>,
-    die_c: Option<i32>,
-    cfg: &PlSkinCfg,
-) -> u8 {
-    let floor = cfg.floor_w.min(cfg.ceiling_w);
-    let clamp = |w: u8| w.max(floor).min(cfg.ceiling_w);
-    let Some(skin) = skin_c else {
-        return clamp(prev_w);
-    };
-    if skin >= cfg.target_c {
-        return clamp(prev_w.saturating_sub(1));
-    }
-    let pressured =
-        vr_c.is_some_and(|v| v >= VR_PRESSURE_C) || die_c.is_some_and(|d| d >= DIE_PRESSURE_C);
-    if !pressured && skin <= cfg.target_c - cfg.deadband_c {
-        return clamp(prev_w.saturating_add(1));
-    }
-    clamp(prev_w)
-}
 
 /// Continuous-fan control parameters (SKIN-THERMAL §12 Stage 2; 0x77 / `_FSL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -679,11 +629,11 @@ pub struct SkinInputs {
     pub now: BootTime,
 }
 
-/// The single priority-ordered skin decision -- ONE rule for one actuator (risk R9). Returns
-/// the curve to want and the (possibly updated) continuous-cold start.
+/// The single skin decision -- ONE rule for one actuator (risk R9). Returns the curve to want
+/// and the (always-`None`) continuous-cold start.
 ///
-/// Priority: **die reflex** > **window high (cool)** > **window low (quiet after the dwell)** >
-/// **hold**. A missing skin reading fails SAFE: unknown wants cool, never quiet (risk R4).
+/// Two SAFETY branches remain: a hot package (`die >= die_reflex`) or a missing skin reading
+/// pins `Cool`; otherwise the RELEASE state is `Quiet` (2026-10-12 closeout-4; see the body).
 #[must_use]
 pub fn skin_desired(
     _window: SkinWindow,
@@ -915,14 +865,6 @@ mod tier_tests {
         assert!(Spp::parse("").is_err());
     }
 
-    // T8: the skin target is the tier's, per SKIN-THERMAL §12.1-3.
-    #[test]
-    fn skin_targets_follow_the_tier() {
-        assert_eq!(skin_target_c(Spp::PowerSaver), 42);
-        assert_eq!(skin_target_c(Spp::Balanced), 43);
-        assert_eq!(skin_target_c(Spp::Performance), 44);
-    }
-
     // T8 §12.1-4: the per-tier PL envelope is where the VR/die constraint gets an actuator.
     #[test]
     fn the_pl_envelope_follows_the_tier() {
@@ -943,50 +885,16 @@ mod tier_tests {
         assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // clamped into [floor, ceiling]
     }
 
+    // §12.1-4: the PL skin role is a hard backstop, not a controller (the fan is the skin's
+    // actuator). Below the line the VR/die decision passes through; at or above it the cap drops
+    // to the floor; no reading also passes through (the VR/die envelope is the fail-safe).
     #[test]
-    fn the_pl_skin_margin_gates_the_cap_inside_the_envelope() {
-        let c = PlSkinCfg {
-            target_c: 41,
-            deadband_c: 2,
-            ceiling_w: 15,
-            floor_w: 3,
-        };
-        // A comfortable skin steps the cap up while VR/die are not pressured.
-        assert_eq!(pl_skin_step(10, Some(30), Some(45), Some(70), &c), 11);
-        // A skin at or above its target steps it down.
-        assert_eq!(pl_skin_step(10, Some(41), Some(45), Some(70), &c), 9);
-        // Dead band: hold.
-        assert_eq!(pl_skin_step(10, Some(40), Some(45), Some(70), &c), 10);
-        // VR pressure blocks the raise.
-        assert_eq!(pl_skin_step(10, Some(30), Some(50), Some(70), &c), 10);
-        // No skin: never raise a cap on no evidence.
-        assert_eq!(pl_skin_step(10, None, Some(45), Some(70), &c), 10);
-        // Clamped inside [floor, ceiling].
-        assert_eq!(pl_skin_step(15, Some(30), Some(45), Some(70), &c), 15);
-        assert_eq!(pl_skin_step(3, Some(41), Some(45), Some(70), &c), 3);
-    }
-
-    /// SV-TASKS §7.2 regression: the PL skin margin must NOT keep lowering the cap at the skin
-    /// the FAN actually holds under load. The fan's P-law has no integral, so an 8-thread load
-    /// settles the skin at ~40-41 °C (measured), well above its `fan_target_c` of 38 -- a
-    /// setpoint at or below that makes the two actuators fight and the cap ratchet to the
-    /// floor. The old 36/38/40 setpoints sit below 41 and fail this; 42/43/44 pass.
-    #[test]
-    fn the_pl_skin_margin_does_not_collapse_at_the_fan_working_point() {
-        const FAN_WORKING_SKIN_C: i32 = 41; // the skin the fan holds under an 8-thread load
-        for tier in [Spp::PowerSaver, Spp::Balanced, Spp::Performance] {
-            let cfg = PlSkinCfg {
-                target_c: skin_target_c(tier),
-                deadband_c: PL_SKIN_DEADBAND_C,
-                ceiling_w: 15,
-                floor_w: 3,
-            };
-            let next = pl_skin_step(10, Some(FAN_WORKING_SKIN_C), Some(45), Some(70), &cfg);
-            assert!(
-                next >= 10,
-                "{tier:?}: at the fan's working skin ({FAN_WORKING_SKIN_C} C) the cap fell 10 -> {next}"
-            );
-        }
+    fn the_pl_skin_backstop_only_drops_at_the_line() {
+        assert_eq!(pl_skin_backstop(12, Some(41), 3), 12);
+        assert_eq!(pl_skin_backstop(12, Some(42), 3), 3);
+        assert_eq!(pl_skin_backstop(12, Some(43), 3), 3);
+        assert_eq!(pl_skin_backstop(12, None, 3), 12);
+        assert_eq!(pl_skin_backstop(3, Some(42), 3), 3);
     }
 
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.

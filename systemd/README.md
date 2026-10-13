@@ -49,7 +49,7 @@ canary 回滚
 `SV_SENTINEL_ROLLBACK_MARGIN_C` / `SV_SENTINEL_BASELINE_C` /
 `SV_SENTINEL_FALLBACK`。
 
-## M4 执行层（草稿，**不要启用**）
+## EC 执行层（`sv-hw.service`）
 
-`sv-hw.service` 是 M4 的可选单元骨架。未经真机 `systemd-analyze security`
-收敛与 M4 决策前，请勿安装/启用。
+`sv-hw.service` 是**唯一 EC 写者**（fd 降权到 `CapEff=0`）。`deploy.sh` 会安装并**启用**它
+（连同 `sv.service`），所以它是正式运行单元，不是骨架。

@@ -12,8 +12,6 @@ use sv_core::{Params, PowerLimits};
 use std::path::{Path, PathBuf};
 pub use sv_core::Ini;
 
-/// Default config path (shared with the upstream executor).
-pub const DEFAULT_CONFIG: &str = "/etc/panafanpwrd.conf";
 /// Default control socket.
 pub const DEFAULT_SOCKET: &str = "/run/sv/control.sock";
 

@@ -37,7 +37,10 @@ set_epp() {
 }
 
 mode="$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || echo)"
-[ -n "$mode" ] || mode=sv
+# An absent/unreadable mode file means the governor is DORMANT (its default is `system`,
+# config.rs), so the OS lever must default to `system` too -- otherwise sv-epp seizes EPP/turbo
+# while nothing is governing (SV-TASKS §7.3 audit).
+[ -n "$mode" ] || mode=system
 
 if [ "$mode" = system ]; then
   [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ] && exit 0 # already handed back

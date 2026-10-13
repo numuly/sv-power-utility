@@ -1,12 +1,12 @@
 //! sv-tray — the SV Power Utility tray icon.
 //!
-//! A **policy client** (UI-DESIGN §6.4): it READS status/state from the executor's socket to
+//! A **policy client** (docs/archive/UI-DESIGN.md §6.4): it READS status/state from the executor's socket to
 //! display them, and its only WRITE is the governor's intent file. It never sends the executor
 //! a command, so it cannot become a second strategy source -- and it never touches
 //! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
-//! mailbox would be a second one (UI-DESIGN §0, hard constraint 1).
+//! mailbox would be a second one (docs/archive/UI-DESIGN.md §0, hard constraint 1).
 //!
-//! Degraded path (UI-DESIGN §6.4): a desktop with no StatusNotifierItem host cannot show a
+//! Degraded path (docs/archive/UI-DESIGN.md §6.4): a desktop with no StatusNotifierItem host cannot show a
 //! tray at all. The tray menu is the whole UI (TASKS T7): there is no separate panel window,
 //! so no second binary and no GUI toolkit dependency.
 

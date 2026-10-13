@@ -411,16 +411,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 let current = self.pl_env_w.unwrap_or(ceiling);
                 // 3 W is the executor's safe envelope floor.
                 let after_vr = sv_core::pl_envelope_step(ceiling, current, vr, Some(t), 3);
-                // §11.3: the skin gates how high PL may run INSIDE the tier envelope. A skin we
-                // rejected contributes nothing -- never raise a cap on evidence we reject.
+                // §12.1-4: the fan is the skin's actuator, so PL's skin role is a single hard
+                // backstop at the line, not a controller. A rejected (untrusted) skin passes
+                // through -- the VR/die envelope is the fail-safe there.
                 let pl_skin = if envelope { None } else { skin_control };
-                let skin_cfg = sv_core::PlSkinCfg {
-                    target_c: sv_core::skin_target_c(self.intent),
-                    deadband_c: sv_core::PL_SKIN_DEADBAND_C,
-                    ceiling_w: ceiling,
-                    floor_w: 3,
-                };
-                let next = sv_core::pl_skin_step(after_vr, pl_skin, vr, Some(t), &skin_cfg);
+                let next = sv_core::pl_skin_backstop(after_vr, pl_skin, 3);
                 if next != current {
                     // §10④: report the APPLIED limits, not the internal envelope value.
                     let applied = self.applied_limits(next);
@@ -772,6 +767,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// `clear-power-limits` (a SEPL re-derive restores the firmware table). `fan_duty` is reset
     /// so the closed loop re-asserts the fan on resume.
     fn release_to_system(&mut self) {
+        if self.config.dry_run {
+            self.journal
+                .event("[dry-run] would release the fan and the PL, and hand EPP back to PPD");
+            return;
+        }
         let fan = self.hw.set_fan_speed(0);
         for warning in &fan.warnings {
             self.journal.warn(warning);

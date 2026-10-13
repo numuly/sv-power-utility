@@ -206,7 +206,7 @@ impl Spp {
         }
     }
 
-    /// The Panasonic-official display name (UI-DESIGN §6.6): the tier's user-facing label.
+    /// The Panasonic-official display name (docs/archive/UI-DESIGN.md §6.6): the tier's user-facing label.
     ///
     /// The wire/intent token stays the stable PPD-compatible kebab ([`Self::name`]); the
     /// *display* is the official trio, so the tray, the CLI and the docs speak one vocabulary.
@@ -219,8 +219,9 @@ impl Spp {
         }
     }
 
-    /// Parse a tier name from the wire (the same kebab-case [`Self::name`] emits), accepting
-    /// the Panasonic-official names as aliases (UI-DESIGN §6.6) so `sv intent` takes either.
+    /// Parse a tier name from the wire: the kebab-case [`Self::name`] verbs OR the
+    /// Panasonic-official display names [`Self::official_name`] emits (docs/archive/UI-DESIGN.md §6.6),
+    /// so `sv intent` takes either and a label pasted from the tray is not rejected.
     ///
     /// The user's three tiers are the SPP vocabulary, so a tier chosen in the tray and a
     /// profile reported by PPD speak one language (TASKS T3).
@@ -229,9 +230,11 @@ impl Spp {
     /// Returns the offending string when it is not one of the known tiers.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
-            "performance" | "best-performance" => Ok(Self::Performance),
-            "balanced" => Ok(Self::Balanced),
-            "power-saver" | "best-power-efficiency" => Ok(Self::PowerSaver),
+            "performance" | "best-performance" | "Best performance" => Ok(Self::Performance),
+            "balanced" | "Balanced" => Ok(Self::Balanced),
+            "power-saver" | "best-power-efficiency" | "Best power efficiency" => {
+                Ok(Self::PowerSaver)
+            }
             other => Err(format!(
                 "unknown intent {other:?} (expected power-saver, balanced or performance, \
                  or the official names best-power-efficiency / best-performance)"

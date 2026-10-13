@@ -199,7 +199,16 @@ impl Config {
 fn load_ini(path: &Path) -> Ini {
     match std::fs::read_to_string(path) {
         Ok(text) => Ini::parse(&text),
-        Err(_) => Ini::default(),
+        // Not-found is the normal "use defaults" case. Any OTHER error (a present-but-unreadable
+        // file) must not silently drop `run_as` and leave the executor as root (SV-TASKS §7.3).
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ini::default(),
+        Err(err) => {
+            eprintln!(
+                "sv-hw: cannot read {}: {err} -- using defaults (this may drop run_as!)",
+                path.display()
+            );
+            Ini::default()
+        }
     }
 }
 

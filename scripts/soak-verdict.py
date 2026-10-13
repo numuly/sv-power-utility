@@ -108,6 +108,13 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return _self_test()
+    if not args.since:
+        print(
+            "soak-verdict: no window declared (--since is required); refusing to verdict the "
+            "whole file, which can PASS on stale data",
+            file=sys.stderr,
+        )
+        return 2
     all_rows, malformed = load_rows(Path(args.jsonl))
     if malformed:
         print(f"{malformed} malformed line(s) skipped", file=sys.stderr)
@@ -131,9 +138,11 @@ def main() -> int:
     check("every sample reached the executor",
           all(r.get("reachable") for r in rows),
           f"{sum(1 for r in rows if r.get('reachable'))}/{len(rows)}")
+    jerr = [r for r in rows if "journal_errors" in r]
     check(
         "no journal errors",
-        all(str(r.get("journal_errors")) == "0" for r in rows),
+        bool(jerr) and all(str(r["journal_errors"]) == "0" for r in jerr),
+        f"{len(jerr)}/{len(rows)} rows measured",
     )
     # TASKS §10.2: a skin-trust false trip is safe (the fan just blows more) and leaves no
     # journal error, so it must be counted explicitly or a window can PASS while carrying one.
@@ -163,11 +172,13 @@ def main() -> int:
         f"{len(distinct_boots)} boot id(s) across {len(boots)} rows"
         + ("" if all(boots) else f"; {sum(1 for b in boots if not b)} row(s) lack a boot id"),
     )
-    starts = {r.get("sv_start") for r in rows if r.get("sv_start")}
+    starts = [r.get("sv_start") for r in rows]
+    distinct_starts = {s for s in starts if s}
     check(
         "sv did not restart across the window",
-        len(starts) == 1,
-        f"{len(starts)} sv start time(s): {sorted(starts)}",
+        len(distinct_starts) == 1 and all(starts),
+        f"{len(distinct_starts)} sv start time(s) across {len(starts)} rows"
+        + ("" if all(starts) else f"; {sum(1 for s in starts if not s)} row(s) lack sv_start"),
     )
 
     claims = {r.get("claim") for r in rows}

@@ -25,6 +25,18 @@ if systemctl is-enabled sv-sentinel.timer >/dev/null 2>&1 \
 fi
 rm -rf /run/sv-sentinel
 
+# The Rust executor is a SECOND EC writer: leaving it running after the Python governor is
+# restored puts two writers on the same mailbox (the condition DESIGN §1.2-7 forbids), and
+# sv-epp.timer keeps writing EPP/turbo. Stop both before handing back (SV-TASKS §7.3 audit).
+if systemctl is-enabled sv-hw.service >/dev/null 2>&1 \
+   || systemctl is-active sv-hw.service >/dev/null 2>&1; then
+  echo "stopping the Rust executor (second EC writer) before restoring Python governor"
+  systemctl disable --now sv-hw.service 2>/dev/null || true
+fi
+systemctl disable --now sv-epp.timer 2>/dev/null || true
+rm -f /etc/udev/rules.d/64-sv-epp-power.rules
+udevadm control --reload-rules 2>/dev/null || true
+
 restore() {
   local dest="$1" rel="$2"
   local src="$BACKUP$dest"

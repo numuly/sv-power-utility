@@ -38,8 +38,8 @@ def socket_of() -> str:
     try:
         found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
     except OSError:
-        return ""
-    return found[-1] if found else ""
+        return "/run/sv/control.sock"
+    return found[-1] if found else "/run/sv/control.sock"
 
 
 def ask(path: str, payload: str, timeout: float = 10.0) -> dict:

@@ -145,6 +145,10 @@ udevadm control --reload-rules 2>/dev/null || true
 install -m 0755 "$ROOT/scripts/soak-sample.py" /usr/local/bin/sv-soak-sample
 install -m 0755 "$ROOT/scripts/soak-verdict.py" /usr/local/bin/sv-soak-verdict
 install -m 0755 "$ROOT/scripts/soak-drive.py" /usr/local/bin/sv-soak-drive
+# The sampler UNITS were never installed before, so a fresh deploy had no 5-min sampler at all
+# (SV-TASKS §7.3 audit).
+install -m 0644 "$ROOT/systemd/sv-soak.service" /etc/systemd/system/sv-soak.service
+install -m 0644 "$ROOT/systemd/sv-soak.timer" /etc/systemd/system/sv-soak.timer
 
 # 4d) Soak-window verdict watch. Installed but NOT enabled here: it is armed only when the
 #     operator DECLARES a 24h window (set the timer's OnCalendar + /etc/sv-soak-window.conf).
@@ -174,8 +178,12 @@ fi
 # installed binary (a redeploy used to leave the old sv-hw running).
 systemctl restart sv-hw.service
 systemctl restart sv.service
+# Enable, not just restart: a fresh install left the v2 units dead after the first reboot
+# (SV-TASKS §7.3 audit). The soak sampler is part of the v2 stack too.
+systemctl enable sv-hw.service sv.service
 systemctl enable --now sv-sentinel.timer
 systemctl enable --now sv-epp.timer
+systemctl enable --now sv-soak.timer
 sleep 1
 systemctl --no-pager --lines=8 status sv.service || true
 systemctl --no-pager status sv-sentinel.timer 2>/dev/null | head -4 || true

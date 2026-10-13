@@ -123,8 +123,6 @@ class Stacks:
         if not seen:
             lines.append(f"socket = {sock}")
         CONF.write_text("\n".join(lines) + "\n")
-        if not seen:
-            raise RuntimeError("no socket line to rewrite")
 
     def arrange(self, stack: str) -> None:
         """Make exactly one writer exist, of the requested stack."""

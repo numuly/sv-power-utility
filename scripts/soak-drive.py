@@ -39,7 +39,7 @@ UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer"]
 CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool|auto|override:\d+)$")
 HARD_LINE_C = 46.0
 TIERS = ["power-saver", "balanced", "performance"]
-INTENT = Path("/run/sv-sentinel/intent")
+INTENT = Path("/var/lib/sv/tier")
 
 
 def log(msg: str) -> None:

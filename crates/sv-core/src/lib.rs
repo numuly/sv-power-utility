@@ -23,12 +23,12 @@ pub mod skin_trust;
 pub use core::num::NonZeroU16;
 pub use governor::{
     ambient_quiet_bias, applied_pl_limits, battery_envelope, due_bootstrap, effective_tier,
-    fan_duty, pl_envelope_step, pl_loop_ceiling, pl_skin_step, plan_action, reassert_period,
-    skin_desired, skin_target_c, Bootstrap, BootstrapDisposition, FanDutyCfg, Governor, Ledger,
-    Params, PlSkinCfg, SkinInputs, SkinWindow, BATTERY_PL_CAP_W, DEFAULT_AMBIENT_GAIN_PCT,
-    DEFAULT_AMBIENT_REF_C, DEFAULT_SKIN_BAND_C, DIE_HARD_C, DIE_PRESSURE_C, DIE_REFLEX_C,
-    DIE_ROOM_C, PL_CONTINUOUS_CEILING_W, PL_SKIN_DEADBAND_C, SKIN_HARD_LINE_C, SKIN_TARGETS_C,
-    VR_HARD_C, VR_PRESSURE_C, VR_ROOM_C,
+    fan_duty, pl_envelope_step, pl_loop_ceiling, pl_skin_backstop, plan_action, reassert_period,
+    skin_desired, Bootstrap, BootstrapDisposition, FanDutyCfg, Governor, Ledger, Params,
+    SkinInputs, SkinWindow, BATTERY_PL_CAP_W, DEFAULT_AMBIENT_GAIN_PCT, DEFAULT_AMBIENT_REF_C,
+    DEFAULT_SKIN_BAND_C, DIE_HARD_C, DIE_PRESSURE_C, DIE_REFLEX_C, DIE_ROOM_C,
+    PL_CONTINUOUS_CEILING_W, SKIN_BACKSTOP_C, SKIN_HARD_LINE_C, VR_HARD_C, VR_PRESSURE_C,
+    VR_ROOM_C,
 };
 pub use ini::Ini;
 pub use model::{

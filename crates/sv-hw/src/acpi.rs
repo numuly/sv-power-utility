@@ -147,11 +147,14 @@ impl ProcAcpi {
 /// # Errors
 /// Fails when the user is unknown or the kernel refuses the change.
 pub fn drop_privileges(name: &str) -> Result<(), String> {
-    use nix::unistd::{setgid, setuid, Gid, Uid, User};
+    use nix::unistd::{setgid, setgroups, setuid, Gid, Uid, User};
 
     let user = User::from_name(name)
         .map_err(|e| format!("cannot look up user {name:?}: {e}"))?
         .ok_or_else(|| format!("user {name:?} does not exist"))?;
+    // Drop the caller's SUPPLEMENTARY groups first: setgid/setuid alone leave root's groups in
+    // place, an incomplete de-privilege (SV-TASKS §7.3 audit).
+    setgroups(&[user.gid]).map_err(|e| format!("setgroups: {e}"))?;
     setgid(Gid::from_raw(user.gid.as_raw())).map_err(|e| format!("setgid: {e}"))?;
     setuid(Uid::from_raw(user.uid.as_raw())).map_err(|e| format!("setuid: {e}"))?;
     Ok(())

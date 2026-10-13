@@ -299,7 +299,7 @@ pub struct HwStatus {
 
 > **`status.limits`（`pl1`/`pl2`）同属写入提示，不是 EC 真值。** 它是执行器**最后一次**
 > `set-power-limits` 的声明；固件在 `WAK`/`SEFM`/`SEPL` 时会重推导 `0xCA/0xCB`，而执行器的声明**不会**
-> 随之更新（所以 `pl1=3` 与实测 ~26 W 能同时出现，`BENCHMARK §7`）。治理器的兜底是 `docs/OWNERSHIP.md`
+> 随之更新（所以 `pl1=3` 与实测 ~26 W 能同时出现，`docs/archive/BENCHMARK.md §7`）。治理器的兜底是 `docs/OWNERSHIP.md`
 > §2.4 的 **CEFM/EPLE 漂移检测 → 当拍重断言**，把外部写者的 clobber 窗压到 **≤1 tick**；`pl_reassert`
 > 心跳（默认 60 s）是次级兜底。
 

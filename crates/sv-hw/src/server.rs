@@ -240,7 +240,12 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 self.claim = claim;
             }
             if let Request::SetPowerLimits { pl1, pl2 } = request {
-                self.applied_limits = sv_core::PowerLimits::new(pl1, pl2).ok();
+                // Only adopt a VALID pair: a refused (out-of-envelope) request must not clear
+                // the applied cap, or the status reports `limits:null` while the EC still holds
+                // the previous one (claim != truth; HISTORY §31).
+                if let Ok(limits) = sv_core::PowerLimits::new(pl1, pl2) {
+                    self.applied_limits = Some(limits);
+                }
             }
             // The curve the executor keeps pinned must follow the one it last wrote. A
             // later mode change / reset / resume re-asserts `ctx.desired_curve`, so if this
@@ -762,6 +767,28 @@ mod tests {
         let mut fresh = server(Mode::Live, &[]);
         fresh.handle_line(r#"{"command":"set-power-limits","pl1":99,"pl2":99}"#);
         assert!(limits_of(&mut fresh).is_null(), "a refusal is not a limit");
+    }
+
+    /// SV-TASKS §7.3 audit: a REFUSED `set-power-limits` must not clear a previously applied cap.
+    /// The refusal leaves `execution.failed` empty, so the pre-fix bookkeeping ran
+    /// `PowerLimits::new(99,99).ok() == None` and reported `limits:null` while the EC still held
+    /// the old cap (claim != truth). The test above used a FRESH server, which hid this.
+    #[test]
+    fn a_refused_power_limit_does_not_clear_the_previous_cap() {
+        let mut s = server(Mode::Live, &[]);
+        let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["limits"].clone()
+        };
+        s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
+        assert_eq!(limits_of(&mut s)["pl1"], 6);
+        s.handle_line(r#"{"command":"set-power-limits","pl1":99,"pl2":99}"#);
+        assert_eq!(
+            limits_of(&mut s)["pl1"],
+            6,
+            "a refusal must not clear the applied cap"
+        );
     }
 
     /// In shadow nothing reaches the EC, so nothing may be reported as in force.
