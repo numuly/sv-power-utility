@@ -279,6 +279,14 @@ pub enum Reply {
         /// an unprivileged UI cannot read it at all. A rate needs two samples and a time
         /// delta, which a long-lived process has and a one-shot client does not.
         power_watts: Option<f64>,
+        /// The tier whose OS lever (EPP/turbo) is actually in force after the power-state rule
+        /// (SV-TASKS §7.2): the user's tier on AC, but `power-saver` on battery, where the OS
+        /// lever is forced to `no_turbo=1` + `epp=power` whatever the tier file says.
+        ///
+        /// Distinct from the tier FILE, which always keeps the user's choice -- this is what a
+        /// UI should show so it does not display `performance` while EPP is forced to `power`.
+        /// `None` when the tier cannot be read (truth-or-unknown, never a guess).
+        effective_tier: Option<String>,
     },
     /// A name -> description table (power modes, fan profiles).
     Table {

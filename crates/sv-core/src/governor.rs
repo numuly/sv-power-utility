@@ -589,6 +589,20 @@ pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
     }
 }
 
+/// The tier whose OS lever (EPP + turbo) is actually in force after the power-state rule
+/// (SV-TASKS §7.2). On battery the machine takes the power-saver personality
+/// (`no_turbo=1` + `epp=power`) whatever the user's tier says, so a status or tray that
+/// reported the raw tier while EPP was forced to `power` would be lying. The tier FILE is
+/// left untouched; this is the value to DISPLAY.
+#[must_use]
+pub const fn effective_tier(tier: Spp, on_battery: bool) -> Spp {
+    if on_battery {
+        Spp::PowerSaver
+    } else {
+        tier
+    }
+}
+
 /// The ISO 13732-1 long-contact (8 h, metal) hard line for a surface (SKIN-THERMAL §12.1-2), in
 /// °C. Lowered 46 -> 43 on 2026-10-12 (§7.3): under a saturated fan the skin still reached 47,
 /// so the only remaining lever is to stop pulling power earlier (see the per-tier targets).
@@ -952,6 +966,17 @@ mod tier_tests {
         assert_eq!(battery_envelope(perf, false), perf);
         let eco = PowerLimits::clamped(8);
         assert_eq!(battery_envelope(eco, true), eco);
+    }
+
+    // §7.2: the DISPLAYED tier collapses to power-saver on battery (the OS lever forces
+    // `power` there), while the user's tier is untouched on AC.
+    #[test]
+    fn the_effective_tier_is_power_saver_on_battery() {
+        assert_eq!(effective_tier(Spp::Performance, true), Spp::PowerSaver);
+        assert_eq!(effective_tier(Spp::Balanced, true), Spp::PowerSaver);
+        assert_eq!(effective_tier(Spp::PowerSaver, true), Spp::PowerSaver);
+        assert_eq!(effective_tier(Spp::Performance, false), Spp::Performance);
+        assert_eq!(effective_tier(Spp::Balanced, false), Spp::Balanced);
     }
 
     // §10①/④: the loop's ceiling and the applied limits must agree with the battery cap, so a

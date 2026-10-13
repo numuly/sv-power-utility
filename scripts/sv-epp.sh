@@ -4,8 +4,12 @@
 # sysfs nodes, so this tiny root oneshot (driven by sv-epp.timer) is the ONE place that does.
 #
 # Ownership follows /var/lib/sv/mode:
-#   * `sv`     -- sv OWNS EPP: enforce the tier mapping every run (idempotent, so steady state
-#                 writes nothing; if PPD changes it, sv re-asserts).
+#   * `sv`     -- sv OWNS EPP: enforce the mapping every run (idempotent, so steady state
+#                 writes nothing; if PPD changes it, sv re-asserts). The mapping is
+#                 POWER-AWARE (SV-TASKS §7.2): on battery the machine takes the power-saver
+#                 personality (no_turbo=1 + epp=power) whatever tier is on file, so a
+#                 perf/balanced tier never runs flat out against the 10 W battery cap; the
+#                 tier FILE is left untouched, so plugging back in restores the user's tier.
 #   * `system` -- hand EPP back to PPD: set the neutral ONCE on the transition and then never
 #                 touch it again, so a later PPD profile change is not fought.
 set -u
@@ -13,6 +17,7 @@ set -u
 MODE_FILE="${SV_MODE_FILE:-/var/lib/sv/mode}"
 INTENT_FILE="${SV_INTENT_FILE:-/var/lib/sv/tier}"
 STATE_FILE="${SV_EPP_STATE:-/run/sv-sentinel/epp-state}"
+AC_FILE="${SV_AC_FILE:-/sys/class/power_supply/AC/online}"
 NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
 
 setv() {
@@ -42,9 +47,24 @@ if [ "$mode" = system ]; then
   exit 0
 fi
 
-# mode=sv: sv owns EPP -- enforce the tier mapping. Clearing the state lets a later switch
+# mode=sv: sv owns EPP -- enforce the mapping. Clearing the state lets a later switch
 # back to `system` hand back again.
 rm -f "$STATE_FILE" 2>/dev/null || true
+
+# Power-state awareness (SV-TASKS §7.2). On battery the machine takes the power-saver
+# personality whatever the tier file says; an unreadable AC node is treated as AC (the safe
+# default, matching the governor's on_battery()). The tier file itself is never rewritten.
+ac=1
+if [ -r "$AC_FILE" ]; then
+  ac="$(tr -d '[:space:]' < "$AC_FILE" 2>/dev/null || echo 1)"
+  [ -n "$ac" ] || ac=1
+fi
+
+if [ "$ac" = 0 ]; then
+  set_epp 1 power
+  exit 0
+fi
+
 case "$(tr -d '[:space:]' < "$INTENT_FILE" 2>/dev/null || echo)" in
   power-saver|best-power-efficiency) set_epp 1 power ;;
   performance|best-performance)       set_epp 0 performance ;;

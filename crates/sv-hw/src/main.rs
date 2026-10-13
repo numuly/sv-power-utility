@@ -199,7 +199,11 @@ fn main() -> ExitCode {
     journal_event_startup(&journal, mode, &socket, &acpi_path, log.as_deref());
 
     let mut server = Server::new(acpi, Context::default(), mode, journal)
-        .with_profile_config(config::load_profile_config(&profile_config_path));
+        .with_profile_config(config::load_profile_config(&profile_config_path))
+        .with_power_state(sv_hw::server::PowerState {
+            tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
+            power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
+        });
     if let Some(file) = rapl {
         server = server.with_rapl(file);
     }
@@ -246,14 +250,13 @@ fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<sv_hw::ppd::PpdView, Str
     #[cfg(feature = "ppd")]
     {
         use std::time::Duration;
-        let source = sv_hw::ppd::ZbusProfileSource::connect()?;
         let view = sv_hw::ppd::PpdView::default();
         // The thread is detached on purpose: its lifetime is controlled by `stop`, which
         // the server loop also watches, so there is nothing to join at this level.
         let _ = sv_hw::ppd::observe(
             view.clone(),
             Box::new(sv_hw::ppd::ZbusProfileSource::connect()?),
-            Box::new(source),
+            Box::new(sv_hw::ppd::ZbusProfileWatcher::connect()?),
             Duration::from_secs(30),
             Arc::clone(stop),
         );

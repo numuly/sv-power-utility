@@ -16,6 +16,7 @@
 #   /etc/sv.conf                            (only if absent)
 #   /usr/local/lib/sv/sv-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/sv-sentinel.{service,timer}
+#   /etc/udev/rules.d/64-sv-epp-power.rules (power-state -> sv-epp.service)
 #   /etc/tmpfiles.d/sv-sentinel.conf        (heartbeat dir)
 #   (retired) /usr/local/bin/panafanpwrd-{state,pl}-patch and the ppd drop-in -- removed (A8)
 #
@@ -67,6 +68,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
   rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
   rm -f /usr/local/bin/sv
+  rm -f /etc/udev/rules.d/64-sv-epp-power.rules
+  udevadm control --reload-rules 2>/dev/null || true
   systemctl daemon-reload || true
   echo "uninstalled sv v2 (sentinel disabled, Python governor restored, binary removed)"
   exit 0
@@ -129,6 +132,12 @@ systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
 install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
 install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
 install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
+
+# 4b-2) Power-state trigger (SV-TASKS section 7.2, "method B"): a udev rule re-runs the EPP
+#       applier the instant the AC adapter changes state, so a plug/unplug switches the OS
+#       lever in well under the 30 s timer period. Additive: the timer stays the backstop.
+install -m 0644 "$ROOT/systemd/64-sv-epp-power.rules" /etc/udev/rules.d/64-sv-epp-power.rules
+udevadm control --reload-rules 2>/dev/null || true
 
 # 4c) Soak tooling: installed here so a deploy keeps the trio in sync with the source the
 #     timer runs (sv-soak.service -> /usr/local/bin/sv-soak-sample). It was installed by hand

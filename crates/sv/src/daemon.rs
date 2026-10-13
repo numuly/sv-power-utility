@@ -78,6 +78,10 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     intent: Spp,
     /// The raw text last read from the intent file, so an unchanged file is not re-decided.
     intent_raw: Option<String>,
+    /// The effective tier last journalled (SV-TASKS §7.2): `intent` on AC, but power-saver on
+    /// battery, where the OS lever is forced to `power`. Only for the journal -- the policy
+    /// itself reads `intent`.
+    last_effective: Option<Spp>,
     /// The control mode (TASKS A), read from `config.mode_file` each tick.
     mode: Mode,
     /// The raw text last read from the mode file, so an unchanged file is not re-read.
@@ -135,6 +139,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             last_fp: None,
             intent: Spp::Balanced,
             intent_raw: None,
+            last_effective: None,
             mode: Mode::default(),
             mode_raw: None,
             dormant: false,
@@ -189,6 +194,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             // own curve/limit choice.
             self.refresh_intent();
             self.refresh_mode();
+            self.note_effective_tier();
 
             // Liveness beacon for the external sentinel (§11.3(a)): touch it
             // every tick so a stale file means this process is hung, not merely
@@ -806,6 +812,28 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             // An empty file is "no intent", not a typo: keep the current tier silently.
             Err(_) if raw.is_empty() => {}
             Err(err) => self.journal.warn(&err),
+        }
+    }
+
+    /// Journal the effective tier (SV-TASKS §7.2): the tier whose OS lever (EPP/turbo) is
+    /// actually in force. On AC it is the user's tier; on battery the OS lever is forced to
+    /// `no_turbo=1` + `epp=power`, so the effective tier is power-saver. Journalled on
+    /// transitions only, so the log tells the truth on a plug/unplug without repeating every
+    /// tick. Display/journal only -- the policy itself still reads `self.intent`.
+    fn note_effective_tier(&mut self) {
+        let effective = sv_core::effective_tier(self.intent, self.on_battery());
+        if self.last_effective == Some(effective) {
+            return;
+        }
+        self.last_effective = Some(effective);
+        if effective != self.intent {
+            self.journal.event(&format!(
+                "effective tier: {effective} (user {} -- on battery; the OS lever is forced to \
+                 the power-saver personality)",
+                self.intent
+            ));
+        } else {
+            self.journal.event(&format!("effective tier: {effective}"));
         }
     }
 

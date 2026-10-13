@@ -21,6 +21,43 @@ use sv_ipc::{Reply, Request};
 /// server refuses and closes that connection rather than guessing.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// Where the user's tier intent lives (TASKS T3), by default.
+pub const DEFAULT_TIER_FILE: &str = "/var/lib/sv/tier";
+/// The power-supply class dir, by default.
+pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
+
+/// The two reads behind the DISPLAY-only `effective_tier` status field (SV-TASKS §7.2). Kept as
+/// injected paths so a test points them at a temp dir (hermetic) and the real binary points them
+/// at the machine; `Server::new` leaves it unset, and the field then reports `null`
+/// (truth-or-unknown, never a guess).
+#[derive(Clone, Debug)]
+pub struct PowerState {
+    /// The user's tier file (e.g. `/var/lib/sv/tier`).
+    pub tier_file: std::path::PathBuf,
+    /// The power-supply class dir (e.g. `/sys/class/power_supply`).
+    pub power_supply_dir: std::path::PathBuf,
+}
+
+/// Whether the AC adapter reports `online == 0` in `dir` (i.e. the machine is on battery).
+/// Best-effort, matching the governor's `on_battery`: an unreadable dir is treated as AC (the
+/// safe default, so the cap is not applied on unknown state).
+fn ac_off(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("AC") {
+            continue;
+        }
+        if let Ok(value) = std::fs::read_to_string(entry.path().join("online")) {
+            if value.trim() == "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Where the server records what it decided (and, in shadow, what it skipped).
 ///
 /// This is the shadow phase's audit trail: without it there is nothing to compare
@@ -124,6 +161,9 @@ pub struct Server<A: Acpi, J: Journal> {
     /// safety precondition (a profile with no `fan_profile` lets firmware REFM overwrite
     /// `0x79` on a switch), not merely a fingerprint.
     profile_config: std::collections::BTreeMap<String, sv_ipc::typed::ProfileFanConfig>,
+    /// The injected reads for the DISPLAY-only `effective_tier` field (SV-TASKS §7.2). `None`
+    /// (the default) makes the field `null`; the real binary attaches the machine's paths.
+    power_state: Option<PowerState>,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -134,6 +174,13 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         map: std::collections::BTreeMap<String, sv_ipc::typed::ProfileFanConfig>,
     ) -> Self {
         self.profile_config = map;
+        self
+    }
+
+    /// Attach the paths behind the DISPLAY-only `effective_tier` field (SV-TASKS §7.2).
+    #[must_use]
+    pub fn with_power_state(mut self, state: PowerState) -> Self {
+        self.power_state = Some(state);
         self
     }
 }
@@ -154,6 +201,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             last_watts: None,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
+            power_state: None,
         }
     }
 
@@ -271,6 +319,22 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         self.last_watts
     }
 
+    /// The tier whose OS lever is actually in force, for DISPLAY only (SV-TASKS §7.2): the
+    /// user's intent file on AC, but the power-saver personality on battery (where the OS lever
+    /// is forced to `no_turbo=1` + `epp=power`). The intent FILE is never rewritten here.
+    /// `None` when the paths are not attached, or the intent is missing/unparseable --
+    /// truth-or-unknown, not a guess.
+    fn effective_tier(&self) -> Option<String> {
+        let paths = self.power_state.as_ref()?;
+        let raw = std::fs::read_to_string(&paths.tier_file).ok()?;
+        let tier = sv_core::Spp::parse(raw.trim()).ok()?;
+        Some(
+            sv_core::effective_tier(tier, ac_off(&paths.power_supply_dir))
+                .name()
+                .to_owned(),
+        )
+    }
+
     fn reply_for(&mut self, planned: &ReplyPlan, execution: &Execution) -> Reply {
         match planned {
             ReplyPlan::Fixed(Reply::Ack) => {
@@ -336,6 +400,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // directly, so a UI needs this one to say what is in force.
                 power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
                 power_watts: self.sample_watts(),
+                effective_tier: self.effective_tier(),
             },
             ReplyPlan::Read(ReadKind::State) => {
                 if let Some((expr, err)) = execution.failed.first() {
@@ -583,12 +648,50 @@ mod tests {
         let mut s = server(Mode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null}"#
         );
         let mut live = server(Mode::Live, &[]);
         assert!(live
             .handle_line(r#"{"command":"status"}"#)
             .contains(r#""authoritative":true"#));
+    }
+
+    /// SV-TASKS §7.2: the status shows the tier the OS lever is effectively following -- the
+    /// user's intent on AC, but power-saver on battery (where EPP is forced to `power`), so a UI
+    /// never displays `performance` while the machine is capped. Hermetic: both reads are
+    /// injected from a temp dir, so the host's real power state cannot affect the assertion.
+    #[test]
+    fn status_reports_the_effective_tier_from_the_power_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-effective-tier-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let power_supply = dir.join("power_supply");
+        std::fs::create_dir_all(power_supply.join("AC")).unwrap();
+        std::fs::write(dir.join("tier"), "performance\n").unwrap();
+        let paths = PowerState {
+            tier_file: dir.join("tier"),
+            power_supply_dir: power_supply.clone(),
+        };
+        let tier_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["effective_tier"].clone()
+        };
+
+        std::fs::write(power_supply.join("AC").join("online"), "1\n").unwrap();
+        let mut on_ac = server(Mode::Live, &[]).with_power_state(paths.clone());
+        assert_eq!(tier_of(&mut on_ac), serde_json::json!("performance"));
+
+        std::fs::write(power_supply.join("AC").join("online"), "0\n").unwrap();
+        let mut on_battery = server(Mode::Live, &[]).with_power_state(paths);
+        assert_eq!(tier_of(&mut on_battery), serde_json::json!("power-saver"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A client can apply a mode directly, and then PPD's own value no longer describes what

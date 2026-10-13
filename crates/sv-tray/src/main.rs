@@ -44,6 +44,8 @@ struct Text {
     control_mode: &'static str,
     power: &'static str,
     tier: &'static str,
+    /// Prefix for the effective tier when it differs from the user's choice (SV-TASKS §7.2).
+    effective: &'static str,
     max_temp: &'static str,
     pl_cap: &'static str,
     firmware_default: &'static str,
@@ -62,6 +64,7 @@ const EN: Text = Text {
     control_mode: "Control mode",
     power: "power",
     tier: "tier",
+    effective: "effective",
     max_temp: "max temp",
     pl_cap: "PL cap",
     firmware_default: "firmware default",
@@ -80,6 +83,7 @@ const ZH: Text = Text {
     control_mode: "控制方式",
     power: "电源",
     tier: "档位",
+    effective: "实际",
     max_temp: "最高温",
     pl_cap: "功耗上限",
     firmware_default: "固件默认",
@@ -146,6 +150,9 @@ struct View {
     spp: String,
     /// The user tier in force, read from the intent file (TASKS T3).
     intent: String,
+    /// The tier the OS lever is actually following (SV-TASKS §7.2), read from the status:
+    /// the same as `intent` on AC, but `power-saver` on battery. Empty when unreported.
+    effective_tier: String,
     /// The control mode in force, read from the mode file (TASKS A): `system` or `sv`.
     control_mode: String,
     t_max: Option<f64>,
@@ -155,6 +162,22 @@ struct View {
 }
 
 impl View {
+    /// The tier line to show: the user's choice, plus the effective tier when they differ
+    /// (SV-TASKS §7.2). On battery the tier file still says e.g. `performance` while the OS
+    /// lever is forced to `power-saver`, so showing only the choice would be a lie.
+    fn tier_line(&self, t: &Text) -> String {
+        let chosen = if self.intent.is_empty() {
+            "balanced"
+        } else {
+            &self.intent
+        };
+        if self.effective_tier.is_empty() || self.effective_tier == chosen {
+            chosen.to_owned()
+        } else {
+            format!("{chosen} ({}: {})", t.effective, self.effective_tier)
+        }
+    }
+
     fn control(&self, t: &Text) -> String {
         if !self.reachable {
             return t.unreachable.to_owned();
@@ -272,6 +295,7 @@ fn read_view(socket: &Path) -> View {
                     u8::try_from(limits["pl2"].as_u64()?).ok()?,
                 ))
             });
+            view.effective_tier = status["effective_tier"].as_str().unwrap_or("").to_owned();
             view.reachable = true;
         }
         Err(err) => {
@@ -368,11 +392,7 @@ impl ksni::Tray for Tray {
                 t.power,
                 view.spp,
                 t.tier,
-                if view.intent.is_empty() {
-                    "balanced"
-                } else {
-                    &view.intent
-                },
+                view.tier_line(&t),
                 t.max_temp,
                 view.t_max
                     .map_or_else(|| "-".to_owned(), |x| format!("{x:.1} C")),
@@ -439,19 +459,7 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             // The three tiers are POLICY PRESETS (TASKS T3): each writes the intent the
             // governor reads, so the tray never becomes a second strategy source.
-            item(
-                format!(
-                    "{}: {}",
-                    t.tier,
-                    if view.intent.is_empty() {
-                        "balanced"
-                    } else {
-                        &view.intent
-                    }
-                ),
-                false,
-                |_| {},
-            ),
+            item(format!("{}: {}", t.tier, view.tier_line(&t)), false, |_| {}),
             RadioGroup {
                 selected: tier_index(&view.intent),
                 select: Box::new(|tray: &mut Tray, i: usize| tray.set_tier(TIERS[i])),

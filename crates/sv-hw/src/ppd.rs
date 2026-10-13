@@ -136,39 +136,68 @@ impl ProfileSource for ZbusProfileSource {
     }
 }
 
+/// The real subscription: a `PropertiesChanged` stream on the system bus.
+///
+/// A blocking `SignalStream::next()` cannot be handed a timeout, so this runs a
+/// **feeder thread** that owns the stream and forwards each parsed profile over a
+/// channel; [`next_change`](ProfileWatcher::next_change) then waits on that channel with
+/// a real `recv_timeout`. The timeout has to be the channel's -- otherwise the "wait at
+/// most `timeout`" contract of [`ProfileWatcher`] is a lie (the stream iterator's
+/// `next()` blocks indefinitely, which is exactly the defect this replaced).
 #[cfg(feature = "ppd")]
-impl ProfileWatcher for ZbusProfileSource {
+#[derive(Debug)]
+pub struct ZbusProfileWatcher {
+    rx: std::sync::mpsc::Receiver<Profile>,
+}
+
+#[cfg(feature = "ppd")]
+impl ZbusProfileWatcher {
+    /// # Errors
+    /// Fails when the system bus is unreachable or the signal cannot be subscribed.
+    pub fn connect() -> Result<Self, String> {
+        let conn = zbus::blocking::Connection::system().map_err(|e| format!("system bus: {e}"))?;
+        let proxy = zbus::blocking::Proxy::new(&conn, PPD_BUS_NAME, PPD_PATH, PPD_INTERFACE)
+            .map_err(|e| format!("proxy for {PPD_BUS_NAME}: {e}"))?;
+        let signals = proxy
+            .receive_signal("PropertiesChanged")
+            .map_err(|e| format!("subscribe PropertiesChanged: {e}"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A detached feeder: it ends when the signal stream ends or the receiver is gone.
+        std::thread::spawn(move || {
+            for message in signals {
+                let body = message.body();
+                let Ok((interface, changed)) = body.deserialize::<(
+                    String,
+                    std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                )>() else {
+                    continue;
+                };
+                if interface != PPD_INTERFACE {
+                    continue;
+                }
+                let Some(value) = changed.get(PPD_PROPERTY) else {
+                    continue;
+                };
+                let Ok(raw) = String::try_from(value.clone()) else {
+                    continue;
+                };
+                if let Ok(profile) = Profile::parse(&raw) {
+                    if tx.send(profile).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self { rx })
+    }
+}
+
+#[cfg(feature = "ppd")]
+impl ProfileWatcher for ZbusProfileWatcher {
     fn next_change(&mut self, timeout: std::time::Duration) -> Option<Profile> {
-        let proxy =
-            zbus::blocking::Proxy::new(&self.conn, PPD_BUS_NAME, PPD_PATH, PPD_INTERFACE).ok()?;
-        // A deadline rather than an indefinite block, so `stop` is still noticed. The
-        // iterator itself has no timeout, so the wait is bounded by the caller's loop and
-        // this returns `None` when the connection has nothing to give.
-        let mut signals = proxy.receive_signal("PropertiesChanged").ok()?;
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            let message = signals.next()?;
-            let body = message.body();
-            let Ok((interface, changed)) = body.deserialize::<(
-                String,
-                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-            )>() else {
-                continue;
-            };
-            if interface != PPD_INTERFACE {
-                continue;
-            }
-            let Some(value) = changed.get(PPD_PROPERTY) else {
-                continue;
-            };
-            let Ok(raw) = String::try_from(value.clone()) else {
-                continue;
-            };
-            if let Ok(profile) = Profile::parse(&raw) {
-                return Some(profile);
-            }
-        }
-        None
+        // A genuine timeout: this returns within `timeout` even when no signal ever
+        // arrives, which is what lets the observer's periodic re-read run.
+        self.rx.recv_timeout(timeout).ok()
     }
 }
 
@@ -219,50 +248,67 @@ impl PpdView {
 
 /// Follow `source` until `stop`, recording what it reads.
 ///
-/// **Subscribing, not polling** (debt D5 closed, `ROADMAP §22`): it seeds from the current
-/// property, then waits on [`ProfileWatcher::next_change`]. The Python backend subscribes
-/// too, so the two sides now use the same mechanism instead of merely similar behaviour.
+/// **Truth is the re-read, not the signal.** The property is re-read on a fixed `period`
+/// cadence no matter what the subscription does; the subscription only lowers latency.
+/// Two independent rules keep the reported profile honest:
+///
+/// * the re-read loop is the authority, so a `PropertiesChanged` that lands in the gap
+///   between two short-lived signal streams (which is never signalled) is corrected within
+///   one period -- the "claim≠truth" half T2 did not cover (HISTORY §31.1);
+/// * the subscription runs on its **own** thread, so a watcher that blocks -- or a timeout it
+///   does not honour -- can never stall the re-read (the defect this replaced: `next_change`
+///   was called from the read loop, and the zbus stream's `next()` blocked forever, so the
+///   profile in force on a battery switch was never re-read and `status` lied indefinitely).
+///
+/// A failed read clears the last good profile and records the reason ([`PpdView`]), so the
+/// status stays truth-or-unknown instead of reporting a stale claim.
 #[must_use]
 pub fn observe(
     view: PpdView,
     source: Box<dyn ProfileSource>,
     watcher: Box<dyn ProfileWatcher>,
-    timeout: std::time::Duration,
+    period: std::time::Duration,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut watcher = watcher;
-        // Seed from the current value: a subscription only reports *changes*, and the
-        // profile in force when we start is not a change.
-        match source.active_profile() {
-            Ok(profile) => view.set_intent(intent_for(profile)),
-            Err(err) => view.set_error(&err),
-        }
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            match watcher.next_change(timeout) {
-                Some(profile) => {
+        // The subscription: LOW LATENCY only, on its OWN thread so a blocking watcher (or a
+        // signal gap) cannot stall the re-read below. It ends when `stop` is set or when the
+        // thread's watcher would block forever and the process exits.
+        {
+            let view = view.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            let mut watcher = watcher;
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    // A watcher that honours its contract returns within `period`; one that
+                    // returns early just spins here, harmlessly isolated from the re-read.
+                    let Some(profile) = watcher.next_change(period) else {
+                        continue;
+                    };
                     let intent = intent_for(profile);
                     if view.intent() != Some(intent) {
                         view.set_intent(intent);
                     }
                 }
-                None => {
-                    // On every timeout, RE-READ the property: `next_change` builds a fresh
-                    // signal stream per call, so a change landing in the gap between two
-                    // streams is never signalled -- and the code never re-read, so `status`
-                    // reported a stale profile forever (a battery switch during a gap; that is
-                    // HISTORY §31.1's claim-vs-truth, in the half T2 did not cover). The
-                    // subscription only lowers latency; the re-read is what makes it TRUTH.
-                    match source.active_profile() {
-                        Ok(profile) => {
-                            let intent = intent_for(profile);
-                            if view.intent() != Some(intent) {
-                                view.set_intent(intent);
-                            }
-                        }
-                        Err(err) => view.set_error(&err),
+            });
+        }
+        // The truth: re-read unconditionally every `period`, waking early when `stop` is set.
+        loop {
+            match source.active_profile() {
+                Ok(profile) => {
+                    let intent = intent_for(profile);
+                    if view.intent() != Some(intent) {
+                        view.set_intent(intent);
                     }
                 }
+                Err(err) => view.set_error(&err),
+            }
+            let deadline = std::time::Instant::now() + period;
+            while std::time::Instant::now() < deadline {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(period.min(std::time::Duration::from_millis(50)));
             }
         }
     })
@@ -481,6 +527,70 @@ mod tests {
             view.intent().map(|i| i.profile),
             Some(Profile::PowerSaver),
             "a missed signal must be corrected by the per-timeout re-read"
+        );
+    }
+
+    /// The `timeout` contract of [`ProfileWatcher`] must be load-bearing: a watcher that
+    /// blocks (ignoring its timeout) must NOT stall the periodic re-read. This is the
+    /// defect that made `ppd` lie on battery -- `next_change` blocked forever inside the
+    /// read loop, so a change landing in the signal gap was never re-read.
+    ///
+    /// Fails on the pre-fix code: there the read loop *was* `next_change`, so the seed
+    /// (Balanced) would be the last value it could ever record.
+    #[test]
+    fn a_blocking_watcher_does_not_stall_the_periodic_re_read() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// First read (the seed) is Balanced; every later read is PowerSaver.
+        struct FlipSource(Arc<AtomicUsize>);
+        impl ProfileSource for FlipSource {
+            fn active_profile(&self) -> Result<Profile, String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Profile::Balanced)
+                } else {
+                    Ok(Profile::PowerSaver)
+                }
+            }
+        }
+
+        /// Ignores its timeout entirely and blocks until released -- the historical bug.
+        struct BlockingWatcher(Arc<AtomicBool>);
+        impl ProfileWatcher for BlockingWatcher {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+                while !self.0.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                None
+            }
+        }
+
+        let view = PpdView::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let handle = observe(
+            view.clone(),
+            Box::new(FlipSource(Arc::new(AtomicUsize::new(0)))),
+            Box::new(BlockingWatcher(Arc::clone(&release))),
+            std::time::Duration::from_millis(10),
+            Arc::clone(&stop),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut converged = false;
+        while std::time::Instant::now() < deadline {
+            if view.intent().map(|i| i.profile) == Some(Profile::PowerSaver) {
+                converged = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Unblock the stuck watcher and stop the observer before judging.
+        release.store(true, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("observer thread");
+        assert!(
+            converged,
+            "a watcher that blocks must not stall the periodic re-read of the property"
         );
     }
 
