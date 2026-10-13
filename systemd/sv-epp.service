@@ -4,3 +4,13 @@ Description=SV EPP/turbo applier (the tier's OS lever; SKIN-THERMAL section 12.1
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/sv/sv-epp.sh
+# Minimal sandbox (§7.1 #25). ProtectSystem=strict makes /usr,/etc,/boot read-only but keeps
+# /sys writable -- and /sys is exactly where EPP and no_turbo live. Sysfs writes need DAC, not
+# capabilities, so the capability set is emptied.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

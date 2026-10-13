@@ -531,6 +531,7 @@ version = "2.0.0"
 dependencies = [
  "ksni",
  "serde_json",
+ "sv-core",
 ]
 
 [[package]]

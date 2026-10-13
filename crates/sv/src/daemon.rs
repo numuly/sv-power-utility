@@ -276,26 +276,29 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // change from the last tick means an external writer (platform_profile/PPD) or a wake
         // moved the policy layer. Pin CEFM=0 and force a reconcile the SAME tick, bounding that
         // writer's masking window to <= 1 interval (not <= pl_reassert's 60 s).
-        let firmware = (
-            telemetry.aml.get("CEFM").cloned(),
-            telemetry.aml.get("EPLE").cloned(),
-        );
-        let first_tick = self.last_firmware.is_none();
-        let firmware_drift = self
-            .last_firmware
+        // A failed `state` read leaves the AML map unknown (§7.1 #1): treat it as UNKNOWN,
+        // never as "moved", so a transient read error cannot force a spurious re-pin.
+        let firmware = telemetry
+            .aml
             .as_ref()
-            .is_some_and(|prev| *prev != firmware);
-        if firmware_drift {
-            self.journal.event(&format!(
-                "firmware policy moved (CEFM={:?} EPLE={:?}); re-pinning and reconciling",
-                firmware.0, firmware.1
-            ));
+            .map(|aml| (aml.get("CEFM").cloned(), aml.get("EPLE").cloned()));
+        let mut pin_now = false;
+        let mut firmware_drift = false;
+        if let Some(cur) = firmware {
+            firmware_drift = self.last_firmware.as_ref().is_some_and(|prev| *prev != cur);
+            if firmware_drift {
+                self.journal.event(&format!(
+                    "firmware policy moved (CEFM={:?} EPLE={:?}); re-pinning and reconciling",
+                    cur.0, cur.1
+                ));
+            }
+            // Pin on the first KNOWN tick and on any drift. Only a DRIFT forces the reconcile:
+            // at startup the cold-boot bootstrap already re-applies the curve, and a forced
+            // re-assert there would double the write in a steady state.
+            pin_now = self.last_firmware.is_none() || firmware_drift;
+            self.last_firmware = Some(cur);
         }
-        self.last_firmware = Some(firmware);
-        // Pin the durable curve on the first tick and on any drift. Only a DRIFT forces the
-        // reconcile: at startup the cold-boot bootstrap already re-applies the curve, and a
-        // forced re-assert there would double the write in a steady state.
-        if first_tick || firmware_drift {
+        if pin_now {
             self.pin_durable_curve();
         }
         let skin_sample = sv_core::SkinSample {
@@ -329,50 +332,25 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         };
 
         let prev = self.gov.ledger.desired;
-        // Skin-first: ONE priority-ordered rule for the one 1-bit actuator (risks R1/R4/R9)
-        // -- die reflex > window high (cool) > window low (quiet after the dwell) > hold.
-        // The band comes from the fan's measured swing, so the loop does not limit-cycle;
-        // a missing skin reading fails SAFE to cool, never to quiet.
-        let hard = self
-            .gov
-            .params
-            .skin_gate_c
-            .unwrap_or(sv_core::SKIN_HARD_LINE_C);
-        // The window extends DOWNWARD from the hard line only, so its width is always the
-        // swing-derived band -- a 1-bit actuator cannot hold a tight per-tier band.
-        let quiet_bias = sv_core::ambient_quiet_bias(
-            self.ambient_c(),
-            self.gov.params.ambient_ref_c,
-            self.gov.params.ambient_gain_pct,
-        );
-        let window = sv_core::SkinWindow::fixed(self.gov.params.skin_band_c, hard, quiet_bias);
+        // Skin-first: TWO safety branches, else release to QUIET (2026-10-12 closeout-4). The
+        // hysteresis window and the cold dwell were retired with the cold timer (§7.1 #14), so
+        // they are neither computed nor passed any more.
         // §10②: decide on the TRUST-VALIDATED skin, not the raw sensor reading.
         let skin = skin_control;
         let inputs = sv_core::SkinInputs {
             skin_c: skin,
             die_c: Some(t),
-            prev,
-            cold_since: self.gov.ledger.cold_since,
-            now,
         };
-        let (want_raw, cold) = sv_core::skin_desired(
-            window,
-            inputs,
-            self.gov.params.quiet_hold,
-            self.gov.params.die_reflex_c,
-        );
+        let want_raw = sv_core::skin_desired(inputs, self.gov.params.die_reflex_c);
         // While the skin is untrusted we cannot confirm the surface is cool, so the curve
         // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
         let want = if envelope { Curve::Cool } else { want_raw };
         if want != prev {
             self.journal.event(&format!(
-                "skin-first: skin={skin:?}C die={t}C trusted={trusted} window={}-{}: \
-                     {prev} -> {want}",
-                window.low, window.high
+                "skin-first: skin={skin:?}C die={t}C trusted={trusted}: {prev} -> {want}"
             ));
         }
         self.gov.ledger.desired = want;
-        self.gov.ledger.cold_since = cold;
         let value = telemetry.status;
 
         let fp = status_fingerprint(&value);
@@ -655,14 +633,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         sv_core::pl_loop_ceiling(self.intent.pl_envelope_w(), self.on_battery())
     }
 
-    /// The ambient/chassis temperature, if configured (risk R6/R8). Best-effort: an unreadable
-    /// or unparseable file leaves the target unbiased -- a missing input must not invent one.
-    fn ambient_c(&self) -> Option<i32> {
-        let path = self.config.ambient_sysfs.as_ref()?;
-        let milli: f64 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
-        Some((milli / 1000.0).round() as i32)
-    }
-
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
     ///
     /// Best-effort: unreadable sysfs is treated as AC so the cap is not applied on unknown
@@ -708,16 +678,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// config the operator got wrong) cannot become a 5 s retry storm. A refusal
     /// is journalled but never fatal — the worst case is the firmware's own
     /// limit, which is where we started from.
-    fn reassert_pl(&mut self, limits: PowerLimits, now: sv_core::BootTime) -> bool {
+    fn reassert_pl(&mut self, limits: PowerLimits, now: sv_core::BootTime) {
         self.last_pl_send = Some(now);
         if self.config.dry_run {
-            return true;
+            return;
         }
         let outcome = self.hw.set_power_limits(limits);
         for warning in &outcome.warnings {
             self.journal.warn(warning);
         }
-        outcome.ok
     }
 
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path

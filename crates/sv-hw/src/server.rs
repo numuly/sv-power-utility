@@ -21,6 +21,12 @@ use sv_ipc::{Reply, Request};
 /// server refuses and closes that connection rather than guessing.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// How long the accept loop sleeps between non-blocking polls when no client is waiting
+/// (§7.1 #23②). Bounds how quickly `stop` is honoured.
+const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Per-connection read timeout: one stalled client cannot wedge the executor forever (§7.1 #23②).
+const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Where the user's tier intent lives (TASKS T3), by default.
 pub const DEFAULT_TIER_FILE: &str = "/var/lib/sv/tier";
 /// The power-supply class dir, by default.
@@ -99,7 +105,11 @@ impl Journal for FileJournal {
             // `&File` implements `Write`, so a shared borrow is enough here.
             Some(file) => {
                 let mut sink = file;
-                let _ = sink.write_all(line.as_bytes());
+                // A swallowed journal write defeats the audit trail (§7.1 #23③): name the
+                // failure on stderr rather than dropping it silently.
+                if let Err(err) = sink.write_all(line.as_bytes()) {
+                    eprintln!("sv-hw: journal write failed: {err}");
+                }
             }
             None => {
                 eprint!("{line}");
@@ -164,6 +174,9 @@ pub struct Server<A: Acpi, J: Journal> {
     /// The injected reads for the DISPLAY-only `effective_tier` field (SV-TASKS §7.2). `None`
     /// (the default) makes the field `null`; the real binary attaches the machine's paths.
     power_state: Option<PowerState>,
+    /// Set when the last handled line leaves the connection unrecoverable (framing lost on an
+    /// oversized line), so the accept loop closes instead of sniffing the reply text (§7.1 #23①).
+    close_after_reply: bool,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -202,6 +215,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
+            close_after_reply: false,
         }
     }
 
@@ -217,9 +231,14 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// Never panics and never disconnects on bad input: a malformed request is a
     /// refusal, which is a reply like any other.
     pub fn handle_line(&mut self, line: &str) -> String {
+        // Reset first: only the oversized-line branch marks the connection unrecoverable.
+        self.close_after_reply = false;
         if line.len() > MAX_LINE {
             let note = format!("request line too long ({} > {MAX_LINE} bytes)", line.len());
             self.journal.event(&note);
+            // Framing is unrecoverable: the rest of the oversized line is still unread, so the
+            // caller must close rather than sniff the reply for "too long" (§7.1 #23①).
+            self.close_after_reply = true;
             return encode(&Reply::Refused { note });
         }
         let request: Request = match serde_json::from_str(line) {
@@ -431,15 +450,20 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         listener: &UnixListener,
         stop: &Arc<AtomicBool>,
     ) -> std::io::Result<()> {
-        for stream in listener.incoming() {
-            if stop.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            match stream {
-                Ok(stream) => {
+        // Non-blocking accept so `stop` is honoured within a poll interval instead of only
+        // after the next connection (§7.1 #23②). `listener.incoming()` blocked forever.
+        listener.set_nonblocking(true)?;
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    let _ = stream.set_read_timeout(Some(CONN_TIMEOUT));
                     if let Err(err) = self.handle_connection(stream) {
                         self.journal.event(&format!("connection error: {err}"));
                     }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(ACCEPT_POLL);
                 }
                 Err(err) => self.journal.event(&format!("accept error: {err}")),
             }
@@ -460,12 +484,13 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 continue;
             }
             let reply = self.handle_line(line.trim_end());
+            let close = self.close_after_reply;
             stream.write_all(reply.as_bytes())?;
             stream.write_all(b"\n")?;
             stream.flush()?;
-            if reply.contains("too long") {
-                // Framing is unrecoverable on this connection: the rest of the
-                // oversized line is still unread.
+            if close {
+                // Framing is unrecoverable on this connection: the rest of the oversized
+                // line is still unread.
                 return Ok(());
             }
         }
@@ -1003,7 +1028,33 @@ mod tests {
         let huge = "x".repeat(MAX_LINE + 1);
         let reply = s.handle_line(&huge);
         assert!(reply.contains("too long"), "{reply}");
+        assert!(
+            s.close_after_reply,
+            "an oversized line must mark the connection for close (§7.1 #23①)"
+        );
         assert!(s.acpi.calls.is_empty());
+    }
+
+    #[test]
+    fn a_normal_line_does_not_close_the_connection() {
+        let mut s = server(Mode::Shadow, &[]);
+        let _ = s.handle_line(r#"{"command":"status"}"#);
+        assert!(!s.close_after_reply);
+    }
+
+    #[test]
+    fn serve_returns_promptly_when_stop_is_already_set() {
+        // §7.1 #23②: the accept loop must honour `stop` without waiting for a connection
+        // (the old `listener.incoming()` blocked forever).
+        let dir = std::env::temp_dir().join(format!("sv-hw-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("s.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let mut s = server(Mode::Shadow, &[]);
+        let stop = Arc::new(AtomicBool::new(true));
+        s.serve(&listener, &stop).expect("serve should stop");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

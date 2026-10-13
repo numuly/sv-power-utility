@@ -64,10 +64,11 @@ impl Default for Config {
             log: None,
             mode: Mode::Shadow,
             ppd: false,
-            // The other-executor guard (Python migration) is retired: with only sv-hw left
-            // there is no second writer, so the default is unset. Set it (or --other-socket)
-            // only while migrating.
-            other_executor_socket: PathBuf::new(),
+            // The single-writer guard (§7.1 #2) defaults to the LEGACY executor socket, so
+            // live mode always checks it at startup. A leftover/foreign writer there touches
+            // the same mailbox, so the default must not be "off". Override with
+            // `other_executor_socket` or `--other-socket`.
+            other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
             socket_group: "panafanpwr".to_owned(),
             run_as: None,
             warnings: Vec::new(),
@@ -312,6 +313,17 @@ mod tests {
         assert_eq!(c.socket, PathBuf::from("/run/sv/control.sock"));
         assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn the_single_writer_guard_defaults_to_the_legacy_socket() {
+        // §7.1 #2: the guard must be ON by default, so live mode checks the legacy socket.
+        let c = cfg("");
+        assert_eq!(
+            c.other_executor_socket,
+            PathBuf::from("/run/panafanpwr.sock"),
+            "the single-writer guard must default to the legacy socket, not empty"
+        );
     }
 
     #[test]

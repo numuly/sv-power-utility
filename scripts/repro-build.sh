@@ -33,8 +33,10 @@ if [ "$ONCE" -eq 0 ]; then
   sha1="$(sha256sum target/release/sv | awk '{print $1}')"
   echo "== build 2 (independent clean of the sv crate)"
   cargo clean -p sv --release >/dev/null 2>&1 || true
-  build > /tmp/opencode/repro-build2.txt
-  sha2="$(awk '{print $1}' /tmp/opencode/repro-build2.txt)"
+  out2="$(mktemp)"
+  build > "$out2"
+  sha2="$(awk '{print $1}' "$out2")"
+  rm -f "$out2"
   if [ "$sha1" = "$sha2" ]; then
     echo "REPRODUCIBLE: $sha1"
   else

@@ -53,3 +53,23 @@ canary 回滚
 
 `sv-hw.service` 是**唯一 EC 写者**（fd 降权到 `CapEff=0`）。`deploy.sh` 会安装并**启用**它
 （连同 `sv.service`），所以它是正式运行单元，不是骨架。
+
+## EPP / 电源触发 / soak 工具（`deploy.sh` 安装）
+
+| 文件 | 安装路径 |
+|---|---|
+| `sv-hw.service` | `/etc/systemd/system/sv-hw.service` |
+| `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在） |
+| `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}` |
+| `../scripts/sv-epp.sh` | `/usr/local/lib/sv/sv-epp.sh` (755) |
+| `64-sv-epp-power.rules` | `/etc/udev/rules.d/64-sv-epp-power.rules` |
+| `sv-soak.service` / `sv-soak.timer` | `/etc/systemd/system/sv-soak.{service,timer}` |
+| `../scripts/soak-sample.py` | `/usr/local/bin/sv-soak-sample` (755) |
+| `../scripts/soak-verdict.py` | `/usr/local/bin/sv-soak-verdict` (755) |
+| `../scripts/soak-drive.py` | `/usr/local/bin/sv-soak-drive` (755) |
+| `sv-soak-window-verdict.{service,timer}` | `/etc/systemd/system/`（安装但**不启用**；开窗时才 arm） |
+| `sv-soak-window.conf.example` | `/etc/sv-soak-window.conf`（若不存在） |
+
+`deploy.sh` 会 `enable --now` `sv-epp.timer` 与 `sv-soak.timer`；
+`sv-soak-window-verdict.timer` 保持 inert（`OnCalendar=2038`，无开放窗），仅当操作者声明
+一个 24h 窗口时才配置并启用。

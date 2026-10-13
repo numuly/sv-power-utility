@@ -12,3 +12,13 @@ ExecStart=/usr/local/lib/sv/sv-sentinel.sh
 Environment=SV_SENTINEL_HEARTBEAT=/run/sv-sentinel/heartbeat
 # The sentinel only reads sysfs, calls `sv fan-profile cool` and systemctl;
 # it does not need privileges beyond controlling sv.service.
+# Minimal sandbox (§7.1 #25): /sys stays readable, /proc (incl. /proc/acpi/call, which the
+# fail-safe writes) stays writable under ProtectSystem=strict, and the empty capability set
+# leaves DAC-root access intact for the systemctl calls.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

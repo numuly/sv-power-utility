@@ -18,9 +18,6 @@ use sv_core::{Curve, PowerLimits, Spp};
 pub const EC_PATH: &str = r"\_SB.PC00.LPCB.EC0";
 /// The fan-speed override path; `0` releases the curve.
 pub const FSL_PATH: &str = r"\_SB.PC00.LPCB.EC0.TFN1._FSL";
-/// The DMI product name this platform is measured on.
-pub const PLATFORM_ID: &str = "CFSV1-2";
-
 /// The EC mailbox command byte for the data ("bank Y") space.
 pub const FAN_REG_CMD: u8 = 0xB5;
 /// The fan-curve register.

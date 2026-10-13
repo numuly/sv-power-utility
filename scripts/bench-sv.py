@@ -137,7 +137,20 @@ def kill_load(pids):
         p.wait()
 
 
+def sv_hw_active() -> bool:
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", "sv-hw.service"]).returncode == 0
+    except OSError:
+        return False
+
+
 def cmd_apply(a):
+    # This path writes /proc/acpi/call directly, i.e. a SECOND EC writer beside sv-hw
+    # (DESIGN §1.2-7: exactly one serialized writer). Refuse while the executor is up
+    # (audit #6); stop sv-hw first, or drive the executor socket instead.
+    if sv_hw_active():
+        sys.exit("refusing: sv-hw.service is active (the single EC writer); "
+                 "run `systemctl stop sv-hw.service` first, or use the executor socket")
     if a.what == "eco":
         acpi(f"{EC}.SEFM 1"); acpi(f"{EC}.SEPL 1")
     elif a.what == "perf":

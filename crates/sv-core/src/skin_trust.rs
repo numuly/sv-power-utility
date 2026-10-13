@@ -140,8 +140,9 @@ pub fn skin_hi_c(die_c: i32, power_w: Option<f64>) -> i32 {
 }
 
 /// The lowest surface reading still consistent with `die`; below it the skin vote fails.
-#[must_use]
-pub fn skin_lo_c(die_c: i32, power_w: Option<f64>) -> i32 {
+/// Test-only: no production path reads it (§7.1 #15).
+#[cfg(test)]
+fn skin_lo_c(die_c: i32, power_w: Option<f64>) -> i32 {
     let p = power_w.unwrap_or(DELTA_HI[0].0);
     (f64::from(die_c) - delta_hi_c(p)).round() as i32
 }

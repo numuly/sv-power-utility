@@ -64,7 +64,7 @@ fn ack(actions: Vec<AcpiAction>) -> Plan {
 /// The curve's name in the wire vocabulary (`observe::parse_observed` parses `auto:quiet`
 /// and `auto:cool`).
 #[must_use]
-pub fn curve_name(curve: Curve) -> &'static str {
+fn curve_name(curve: Curve) -> &'static str {
     match curve {
         Curve::Quiet => "quiet",
         Curve::Cool => "cool",

@@ -29,7 +29,7 @@ OPTIONS:
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
     --shadow        decide and read, never write
     --live          perform the planned writes
-    --other-socket  refuse to start in live mode while this socket still answers (default: unset)
+    --other-socket  refuse to start in live mode while this socket still answers (default: /run/panafanpwr.sock)
     --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
     -h, --help      this text
 
@@ -97,6 +97,17 @@ fn main() -> ExitCode {
     // does not implement must be able to see that it is not in effect.
     for warning in &cfg.warnings {
         eprintln!("sv-hw: warning: {warning}");
+    }
+    // §7.1 #3: `--live` with no `run_as` would silently run the EC writer AS ROOT. Refuse
+    // rather than quietly keep privileges; the deployed unit sets `run_as` in sv-hw.conf.
+    if cfg.mode == Mode::Live && cfg.run_as.is_none() {
+        eprintln!(
+            "sv-hw: refusing to start --live without `run_as`: set `run_as` in {} so the \
+             serving process drops privileges (silently running the EC writer as root is \
+             what DESIGN §13.4 forbids)",
+            config_path.display()
+        );
+        return ExitCode::from(2);
     }
     let (socket, acpi_path, log, mode, ppd, other_socket) = (
         cfg.socket,
@@ -173,6 +184,21 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // Open the journal and read the profile map NOW, while still privileged: the drop below
+    // is permanent, and a root-only log/profile path could not otherwise be read (§7.1 #20).
+    let journal = match &log {
+        Some(path) => match FileJournal::to_file(path) {
+            Ok(journal) => journal,
+            Err(err) => {
+                eprintln!("sv-hw: cannot open {}: {err}", path.display());
+                let _ = std::fs::remove_file(&socket);
+                return ExitCode::from(1);
+            }
+        },
+        None => FileJournal::to_stderr(),
+    };
+    let profile_config = config::load_profile_config(&profile_config_path);
+
     // Everything needing privilege is done: the EC mailbox is open and the control socket
     // is published (bind + chmod inside the runtime directory, which a dropped process
     // could no longer do). Drop now, so the process that actually SERVES is not root.
@@ -185,21 +211,10 @@ fn main() -> ExitCode {
         eprintln!("sv-hw: dropped privileges to {user}");
     }
 
-    let journal = match &log {
-        Some(path) => match FileJournal::to_file(path) {
-            Ok(journal) => journal,
-            Err(err) => {
-                eprintln!("sv-hw: cannot open {}: {err}", path.display());
-                let _ = std::fs::remove_file(&socket);
-                return ExitCode::from(1);
-            }
-        },
-        None => FileJournal::to_stderr(),
-    };
     journal_event_startup(&journal, mode, &socket, &acpi_path, log.as_deref());
 
     let mut server = Server::new(acpi, Context::default(), mode, journal)
-        .with_profile_config(config::load_profile_config(&profile_config_path))
+        .with_profile_config(profile_config)
         .with_power_state(sv_hw::server::PowerState {
             tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),

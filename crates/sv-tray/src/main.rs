@@ -193,12 +193,12 @@ impl View {
 }
 
 fn socket_of() -> PathBuf {
+    // Use the shared INI parser (sv_core::Ini) so the [section] structure is honoured, not a
+    // section-blind "any line starting with socket" scan that could pick up a stray key (§7.1 #19).
     let found = std::fs::read_to_string(CONF).ok().and_then(|text| {
-        text.lines()
-            .filter_map(|line| line.trim().strip_prefix("socket"))
-            .filter_map(|rest| rest.trim().strip_prefix('='))
-            .map(|value| value.trim().to_owned())
-            .next_back()
+        sv_core::Ini::parse(&text)
+            .get("governor", "socket")
+            .map(str::to_owned)
     });
     PathBuf::from(found.unwrap_or_else(|| "/run/sv/control.sock".to_owned()))
 }

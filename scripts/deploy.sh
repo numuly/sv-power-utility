@@ -43,11 +43,15 @@ require_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }; }
 
 save() {
   local from="$1" to="$BACKUP$1"
-  if [ -e "$from" ] && [ ! -e "$to" ]; then
-    mkdir -p "$(dirname "$to")"
-    cp -a "$from" "$to"
-    echo "saved $from -> $to"
+  [ -e "$from" ] || return 0
+  mkdir -p "$(dirname "$to")"
+  # Unconditional snapshot (audit #4): the old first-wins guard left a stale image on a
+  # second deploy. Rotate the previous snapshot aside first so the original is never lost.
+  if [ -e "$to" ]; then
+    cp -a "$to" "$to.$(date +%Y%m%d-%H%M%S).bak"
   fi
+  cp -a "$from" "$to"
+  echo "saved $from -> $to"
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -67,7 +71,18 @@ if [ "$UNINSTALL" -eq 1 ]; then
   # `--revert` call -- the scripts are gone, and there is no patched executor to restore.
   rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
   rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
-  rm -f /usr/local/bin/sv
+  # The Rust executor, EPP applier and soak trio are part of the v2 stack too (audit #4):
+  # leaving any enabled keeps a second EC writer / EPP writer on the box after uninstall.
+  systemctl disable --now sv-hw.service sv-epp.timer sv-soak.timer 2>/dev/null || true
+  rm -f /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray \
+        /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
+  rm -f /usr/local/lib/sv/sv-epp.sh
+  rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
+        /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-soak.service \
+        /etc/systemd/system/sv-soak.timer \
+        /etc/systemd/system/sv-soak-window-verdict.service \
+        /etc/systemd/system/sv-soak-window-verdict.timer
+  rm -f /etc/sv-hw.conf /etc/sv-soak-window.conf
   rm -f /etc/udev/rules.d/64-sv-epp-power.rules
   udevadm control --reload-rules 2>/dev/null || true
   systemctl daemon-reload || true
@@ -124,7 +139,9 @@ install -m 0644 "$ROOT/systemd/sv-sentinel.timer" /etc/systemd/system/sv-sentine
 install -m 0644 "$ROOT/systemd/sv-sentinel.tmpfiles.conf" /etc/tmpfiles.d/sv-sentinel.conf
 install -D -m 0644 "$ROOT/systemd/sv-sentinel.service.d/40-fallback.conf" \
   /etc/systemd/system/sv-sentinel.service.d/40-fallback.conf
-systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
+if [ "$DRY" -eq 0 ]; then
+  systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
+fi
 
 # 4b) EPP/turbo applier (SKIN-THERMAL section 12.1-6): the unprivileged governor cannot write
 #     the intel_pstate nodes, so this small root oneshot does -- on a timer, reading the same
@@ -137,7 +154,10 @@ install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
 #       applier the instant the AC adapter changes state, so a plug/unplug switches the OS
 #       lever in well under the 30 s timer period. Additive: the timer stays the backstop.
 install -m 0644 "$ROOT/systemd/64-sv-epp-power.rules" /etc/udev/rules.d/64-sv-epp-power.rules
-udevadm control --reload-rules 2>/dev/null || true
+# `systemd-tmpfiles` + `udevadm` are the side effects a --dry-run must NOT trigger (audit #4).
+if [ "$DRY" -eq 0 ]; then
+  udevadm control --reload-rules 2>/dev/null || true
+fi
 
 # 4c) Soak tooling: installed here so a deploy keeps the trio in sync with the source the
 #     timer runs (sv-soak.service -> /usr/local/bin/sv-soak-sample). It was installed by hand

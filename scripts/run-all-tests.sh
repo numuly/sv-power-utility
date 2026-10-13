@@ -3,12 +3,14 @@
 #   1. Rust tests (all features) with warnings denied
 #   2. Optional: clippy -D warnings and rustfmt --check, when installed
 #   3. offline --locked build
-#   4. Ported Python suites (unchanged, importing the deployed sv.py)
+#   4. Ported Python suites (oracle sanity; parameterized + required, §7.1 #5)
 #   5. Platform-table drift check against upstream
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PY_ORACLE="${PY_ORACLE:-/usr/local/bin/sv.py}"
+# The legacy Python oracle (the pre-migration governor, kept as the rollback reference).
+PY_ORACLE_DIR="${PY_ORACLE_DIR:-/root/sv-backup}"
+PY_ORACLE_GOV="${PY_ORACLE_GOV:-$PY_ORACLE_DIR/deployed/usr/local/bin/nagi.py}"
 
 # Deny rustc warnings for the whole gate. (The offline toolchain ships without
 # clippy/rustfmt; those are run below only if present.)
@@ -40,17 +42,28 @@ else
   echo "== rustfmt: NOT INSTALLED, SKIPPED (apt install rustfmt; then it is a hard gate)"
 fi
 
-if [ -f "$PY_ORACLE" ]; then
-  echo "== ported Python suites (oracle sanity)"
-  for t in test_fan_gov test_bootstrap test_preconditions test_robustness test_loop_integration; do
-    src="/root/sv-backup/$t.py"
-    [ -f "$src" ] || { echo "skip $t (not found)"; continue; }
-    echo "-- $t"
-    python3 "$src"
-  done
-else
-  echo "note: $PY_ORACLE absent; skipping Python oracle suites"
+# 4) Legacy Python oracle suites (§7.1 #5). Parameterized and REQUIRED: the old code
+#    hard-coded the dir and silently printed PASS whenever the oracle was absent
+#    (fallback-as-success). The suites import the governor by its pre-rename name, so the
+#    gate resolves it from the snapshot; a missing dir, governor or suite is a hard FAIL.
+if [ ! -d "$PY_ORACLE_DIR" ]; then
+  echo "FAIL: oracle dir missing: $PY_ORACLE_DIR (set PY_ORACLE_DIR)" >&2
+  exit 1
 fi
+if [ ! -f "$PY_ORACLE_GOV" ]; then
+  echo "FAIL: oracle governor missing: $PY_ORACLE_GOV (set PY_ORACLE_GOV)" >&2
+  exit 1
+fi
+echo "== ported Python suites (oracle $PY_ORACLE_GOV)"
+for t in test_fan_gov test_bootstrap test_preconditions test_robustness test_loop_integration; do
+  src="$PY_ORACLE_DIR/$t.py"
+  [ -f "$src" ] || { echo "FAIL: oracle suite missing: $src" >&2; exit 1; }
+  tmp="$(mktemp)"
+  sed "s#/usr/local/bin/nagi.py#$PY_ORACLE_GOV#g" "$src" > "$tmp"
+  echo "-- $t"
+  python3 "$tmp" || { echo "FAIL: oracle suite $t" >&2; exit 1; }
+  rm -f "$tmp"
+done
 
 # §7.1: a malformed line in the soak evidence must not crash the verdict (it is skipped and
 # counted). Regression for ec/evidence/soak.jsonl:418 (a NUL-prefixed row).

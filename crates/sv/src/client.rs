@@ -41,9 +41,11 @@ pub struct Telemetry {
     pub skin2: Option<i32>,
     /// EC VR (SEN4).
     pub vr_c: Option<i32>,
-    /// The EC0 AML state variables (`CEFM`/`EPLE`/`PEN1`/`PEN2`) from the same `state` reply.
-    /// The governor tracks `CEFM`/`EPLE` to detect a firmware re-derivation (OWNERSHIP.md §2.4).
-    pub aml: std::collections::BTreeMap<String, String>,
+    /// The EC0 AML state variables (`CEFM`/`EPLE`/`PEN1`/`PEN2`) from the same `state` reply,
+    /// or `None` when that `state` read FAILED. The governor tracks `CEFM`/`EPLE` to detect a
+    /// firmware re-derivation (OWNERSHIP.md §2.4); `None` means "unknown", never "moved"
+    /// (§7.1 #1).
+    pub aml: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// What the governor needs from the hardware side. Implemented by the real
@@ -325,11 +327,8 @@ impl<T: Transport> Client<T> {
             _ => return None,
         };
         let (temps, aml) = match self.send(Request::State) {
-            Some(Reply::State { state }) => (state.temperatures_c, state.aml),
-            _ => (
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
-            ),
+            Some(Reply::State { state }) => (state.temperatures_c, Some(state.aml)),
+            _ => (std::collections::BTreeMap::new(), None),
         };
         let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
         Some(Telemetry {

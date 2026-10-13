@@ -49,8 +49,9 @@ impl Mode {
 pub struct Execution {
     /// Every read action paired with its result, in plan order.
     pub readings: Vec<(AcpiAction, Result<String, AcpiError>)>,
-    /// Rendered payloads that were actually sent AND succeeded (reads always; writes only
-    /// live). A write that failed is not here: it is in `failed`.
+    /// Rendered payloads that were actually SENT, in plan order: every read (whether or not it
+    /// succeeded -- a failed read is still recorded in `readings`) and every live write that
+    /// succeeded. A write that FAILED is not here: it is in `failed`.
     pub executed: Vec<String>,
     /// Rendered payloads that were planned but NOT sent, because of the mode.
     pub skipped: Vec<String>,
@@ -62,22 +63,7 @@ pub struct Execution {
     pub failed: Vec<(String, AcpiError)>,
 }
 
-impl Execution {
-    /// The first EC-scope read that failed, if any.
-    ///
-    /// Root-scope flags are excluded: they degrade to "unavailable" instead of
-    /// failing the request, mirroring the deployed Python executor.
-    #[must_use]
-    pub fn read_failure(&self) -> Option<&AcpiError> {
-        self.readings
-            .iter()
-            .find_map(|(action, r)| match (action, r) {
-                (AcpiAction::RootRead(_), _) => None,
-                (_, Err(e)) => Some(e),
-                _ => None,
-            })
-    }
-}
+impl Execution {}
 
 /// Decide-and-act.
 ///
@@ -262,7 +248,12 @@ mod tests {
         acpi.fail = true;
         let p = plan(&Request::State, &Context::default());
         let ex = run(&mut acpi, &p, Mode::Shadow);
-        assert!(ex.read_failure().is_some());
+        assert!(
+            ex.readings
+                .iter()
+                .any(|(a, r)| !matches!(a, AcpiAction::RootRead(_)) && r.is_err()),
+            "the failed EC read must be visible in `readings`"
+        );
         // C8: every refused register reads as `None` for that sensor, but the state is still
         // returned (not a `Refused`), so the governor keeps whatever else it could read.
         let failed = state_from_readings(&ex.readings);

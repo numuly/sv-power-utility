@@ -67,11 +67,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     let mut heartbeat: Option<PathBuf> = None;
     let mut idx = 0;
     let mut subcommand: Option<String> = None;
+    let mut extra: Vec<String> = Vec::new();
     while idx < args.len() {
-        let arg = &args[idx];
+        let arg = args[idx].clone();
         match arg.as_str() {
             "daemon" | "run" => {
                 subcommand = None;
+                extra.clear();
                 idx += 1;
             }
             "--config" => {
@@ -116,19 +118,29 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
                 println!("sv {}", env!("CARGO_PKG_VERSION"));
                 return Ok(ExitCode::SUCCESS);
             }
+            // Daemon options are recognised ANYWHERE (§7.1 #18), so `sv status --socket X`
+            // works. After the subcommand, a flag that is not a daemon option belongs to the
+            // subcommand (e.g. `pl --reset`); before one it is a typo.
             other if other.starts_with('-') => {
-                anyhow::bail!("unknown option {other:?}\n\n{USAGE}");
+                if subcommand.is_none() {
+                    anyhow::bail!("unknown option {other:?}\n\n{USAGE}");
+                }
+                extra.push(other.to_owned());
+                idx += 1;
             }
             other => {
-                subcommand = Some(other.to_owned());
+                if subcommand.is_none() {
+                    subcommand = Some(other.to_owned());
+                } else {
+                    extra.push(other.to_owned());
+                }
                 idx += 1;
-                break;
             }
         }
     }
 
     if let Some(cmd) = subcommand {
-        let extra = &args[idx..];
+        let extra = extra.as_slice();
         if cmd == "intent" {
             return intent_cmd(extra, &config);
         }

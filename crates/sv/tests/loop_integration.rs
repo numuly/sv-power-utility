@@ -91,6 +91,11 @@ struct State {
     skin_c: Option<i32>,
     /// The AML state the fake `state` reply reports (`CEFM`/`EPLE`), for drift tests (§7.5).
     aml: BTreeMap<String, String>,
+    /// When true the fake `state` read FAILS (telemetry reports an unknown AML map), so a
+    /// test can prove a read failure is not mistaken for a firmware move (§7.1 #1).
+    state_read_fails: bool,
+    /// How many times the fake executor was asked to pin the durable curve (§7.1 #1).
+    pin_calls: usize,
 }
 
 impl State {
@@ -214,11 +219,16 @@ impl HwClient for FakeHw {
             skin1: state.skin_c,
             skin2: state.skin_c,
             vr_c: None,
-            aml: state.aml.clone(),
+            aml: if state.state_read_fails {
+                None
+            } else {
+                Some(state.aml.clone())
+            },
         })
     }
 
     fn pin_durable_curve(&self) -> ApplyOutcome {
+        self.0.lock().unwrap().pin_calls += 1;
         ApplyOutcome {
             ok: true,
             warnings: Vec::new(),
@@ -275,6 +285,8 @@ fn setup(
         pl_last: 0,
         skin_c: None,
         aml: BTreeMap::new(),
+        state_read_fails: false,
+        pin_calls: 0,
     }));
     let mut params = Params {
         interval,
@@ -368,6 +380,21 @@ fn a_firmware_policy_drift_is_caught_and_reconciled() {
     assert!(
         !applies(&state).is_empty(),
         "the drift must force a re-assert"
+    );
+}
+
+/// §7.1 #1: a FAILED `state` read must be "unknown", not an empty ("moved") AML map. If it
+/// were treated as moved, every transient read error would re-pin the durable curve and
+/// reconcile. Fails if telemetry collapses a read failure back to an empty map.
+#[test]
+fn a_failed_state_read_is_unknown_not_a_firmware_move() {
+    let s = setup(vec![35], BTreeMap::new(), 40, None, None);
+    s.state.lock().unwrap().state_read_fails = true;
+    let (state, log) = drive(s);
+    assert_eq!(
+        state.lock().unwrap().pin_calls,
+        0,
+        "a failed state read must not pin the durable curve: {log}"
     );
 }
 

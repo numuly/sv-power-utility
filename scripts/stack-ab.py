@@ -34,6 +34,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,7 +100,7 @@ class Stacks:
         # is exactly what the first run of this instrument did, leaving a legacy governor
         # that could not talk to sv-hw. Same class of mistake as deploy.sh's save(),
         # which skips an existing target and so never snapshots the binary it overwrites.
-        self.new_bin = Path("/tmp/stack-ab-new-sv")
+        self.new_bin = Path(tempfile.mkdtemp(prefix="stack-ab-")) / "sv"
         shutil.copy2("/usr/local/bin/sv", self.new_bin)
         self.old_bin = pre_e1_binary()
         self.installed = None

@@ -43,6 +43,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,7 +52,10 @@ ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "scripts" / "bench-sv.py"
 OUTDIR = ROOT / "tests" / "bench"
 CONF = Path("/etc/sv.conf")
-BAK = Path("/tmp/sv.conf.bench-ab.bak")
+# Private per-run temp dir under $TMPDIR (audit #27): a fixed /tmp path is guessable, and
+# this script runs as root, so a predictable name is a symlink target.
+TMP = Path(tempfile.mkdtemp(prefix="bench-ab-"))
+BAK = TMP / "sv.conf.bak"
 GOVERNOR = "sv.service"
 def _configured_socket() -> str:
     """The socket the governor is actually pointed at.
@@ -221,7 +225,7 @@ def main() -> int:
     # bench-sv writes its own raw records here; the ARCHIVE below carries the
     # enriched ones (arm/rep/fan claim/loop moves), because the archive is the
     # evidence and evidence without its audit fields is not evidence.
-    raw = Path("/tmp/bench-ab-raw.jsonl")
+    raw = TMP / "raw.jsonl"
     raw.unlink(missing_ok=True)
     schedule = [arms[i % len(arms)] for i in range(len(arms) * args.reps)]
 

@@ -3,4 +3,7 @@
 # period (SV-TASKS section 7.2, "method B"). ATTR{online} exists only on the AC adapter,
 # so this fires on AC plug/unplug and not on battery capacity changes. The timer stays the
 # backstop; the rule only lowers the latency.
-ACTION=="change", SUBSYSTEM=="power_supply", ATTR{online}=="[01]", RUN+="/usr/bin/systemctl --no-block start sv-epp.service"
+#
+# TAG+="systemd" + ENV{SYSTEMD_WANTS} replaces the deprecated `RUN+="systemctl ..."` form
+# (§7.1 #24): tagging the device lets systemd start the unit itself.
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{online}=="[01]", TAG+="systemd", ENV{SYSTEMD_WANTS}="sv-epp.service"
