@@ -50,6 +50,49 @@ def suspends_since(since: str) -> int:
     return out.count("PM: suspend entry")
 
 
+def load_rows(path: Path) -> tuple[list[dict], int]:
+    """Parse the JSONL row by row, tolerating a malformed line.
+
+    A sampler appends one line per sample and a single corrupted line (a NUL prefix, a partial
+    write) must not take the whole verdict down: it is SKIPPED and COUNTED so the verdict is
+    still computed and the omission is visible rather than silent. Coverage is unchanged -- a
+    skipped line is simply not a sample.
+    """
+    rows: list[dict] = []
+    malformed = 0
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            malformed += 1
+    return rows, malformed
+
+
+def _self_test() -> int:
+    """Regression: a malformed line is skipped (counted), never crashes the verdict.
+
+    The real trigger is ec/evidence/soak.jsonl:418 -- 99 NUL bytes in front of a valid JSON
+    object, which `.strip()` cannot repair (the NULs are interior to the line).
+    """
+    import tempfile
+
+    good = {"at": "2026-01-01T00:00:00+00:00", "reachable": True}
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        fh.write(json.dumps(good) + "\n")
+        fh.write("\x00" * 99 + json.dumps(good) + "\n")
+        fh.write(json.dumps({"at": "2026-01-01T00:05:00+00:00", "reachable": True}) + "\n")
+        path = Path(fh.name)
+    try:
+        rows, malformed = load_rows(path)
+    finally:
+        path.unlink()
+    ok = len(rows) == 2 and malformed == 1
+    print(f"soak-verdict self-test: {'PASS' if ok else 'FAIL'} (rows={len(rows)} malformed={malformed})")
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--jsonl", default=str(EVID / "soak.jsonl"))
@@ -61,8 +104,13 @@ def main() -> int:
         default=MIN_HOURS,
         help="minimum window length in hours (default 24; lower it for an event-driven soak)",
     )
+    ap.add_argument("--self-test", action="store_true", help="run the malformed-line regression")
     args = ap.parse_args()
-    all_rows = [json.loads(l) for l in Path(args.jsonl).read_text().splitlines() if l.strip()]
+    if args.self_test:
+        return _self_test()
+    all_rows, malformed = load_rows(Path(args.jsonl))
+    if malformed:
+        print(f"{malformed} malformed line(s) skipped", file=sys.stderr)
     rows = all_rows
     if args.since:
         rows = [r for r in rows if r["at"] >= args.since]
@@ -148,7 +196,7 @@ def main() -> int:
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
     print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"
-          f"  (of {len(all_rows)} rows in the file)")
+          f"  (of {len(all_rows)} rows in the file, {malformed} malformed skipped)")
     print(f"coverage {len(rows) / (span_h * 12) * 100:.0f}% of a 5-min schedule "
           f"(gaps = suspends; largest {max(intervals):.0f} min)")
     print(f"claims: {sorted(claims)}   t_max: mean {statistics.mean(temps):.1f} / max {max(temps):.1f}")

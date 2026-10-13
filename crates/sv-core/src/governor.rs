@@ -373,10 +373,18 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
     }
 }
 
-/// Per-tier skin targets in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
-/// performance. Lowered 2026-10-12 (§7.3): the long-contact comfort ceiling is ~38 °C, so
-/// even the hottest tier keeps the surface below the ISO 13732-1 long-contact line.
-pub const SKIN_TARGETS_C: [i32; 3] = [36, 38, 40];
+/// Per-tier skin setpoints in °C (SKIN-THERMAL §12.1-3), indexed power-saver / balanced /
+/// performance. These are the PL skin-MARGIN setpoints, not comfort targets: [`pl_skin_step`]
+/// backs the power limit off once the skin reaches its setpoint, so every setpoint MUST sit
+/// above the skin the FAN can actually hold under load by at least [`PL_SKIN_DEADBAND_C`].
+/// The fan's P-law has no integral term, so under an 8-thread load it settles the skin at
+/// ~40-41 °C (measured 2026-10-13), NOT at its `fan_target_c` of 38; a setpoint at or below
+/// that working skin makes the margin step down every interval and the cap ratchets to the
+/// floor (the 2026-10-12 36/38/40 values did exactly that for eco/balanced -- SV-TASKS §7.2).
+/// Restored to 42/43/44 on 2026-10-13, just under the 43 °C hard line, so the margin is a
+/// backstop at the comfort ceiling rather than an everyday lever (the fan is the skin's true
+/// actuator; PL only moves it ~4.8 °C, SKIN-THERMAL §10.5).
+pub const SKIN_TARGETS_C: [i32; 3] = [42, 43, 44];
 
 /// The skin target for a user tier (TASKS T8 / SKIN-THERMAL §12.1-3).
 #[must_use]
@@ -910,9 +918,9 @@ mod tier_tests {
     // T8: the skin target is the tier's, per SKIN-THERMAL §12.1-3.
     #[test]
     fn skin_targets_follow_the_tier() {
-        assert_eq!(skin_target_c(Spp::PowerSaver), 36);
-        assert_eq!(skin_target_c(Spp::Balanced), 38);
-        assert_eq!(skin_target_c(Spp::Performance), 40);
+        assert_eq!(skin_target_c(Spp::PowerSaver), 42);
+        assert_eq!(skin_target_c(Spp::Balanced), 43);
+        assert_eq!(skin_target_c(Spp::Performance), 44);
     }
 
     // T8 §12.1-4: the per-tier PL envelope is where the VR/die constraint gets an actuator.
@@ -956,6 +964,29 @@ mod tier_tests {
         // Clamped inside [floor, ceiling].
         assert_eq!(pl_skin_step(15, Some(30), Some(45), Some(70), &c), 15);
         assert_eq!(pl_skin_step(3, Some(41), Some(45), Some(70), &c), 3);
+    }
+
+    /// SV-TASKS §7.2 regression: the PL skin margin must NOT keep lowering the cap at the skin
+    /// the FAN actually holds under load. The fan's P-law has no integral, so an 8-thread load
+    /// settles the skin at ~40-41 °C (measured), well above its `fan_target_c` of 38 -- a
+    /// setpoint at or below that makes the two actuators fight and the cap ratchet to the
+    /// floor. The old 36/38/40 setpoints sit below 41 and fail this; 42/43/44 pass.
+    #[test]
+    fn the_pl_skin_margin_does_not_collapse_at_the_fan_working_point() {
+        const FAN_WORKING_SKIN_C: i32 = 41; // the skin the fan holds under an 8-thread load
+        for tier in [Spp::PowerSaver, Spp::Balanced, Spp::Performance] {
+            let cfg = PlSkinCfg {
+                target_c: skin_target_c(tier),
+                deadband_c: PL_SKIN_DEADBAND_C,
+                ceiling_w: 15,
+                floor_w: 3,
+            };
+            let next = pl_skin_step(10, Some(FAN_WORKING_SKIN_C), Some(45), Some(70), &cfg);
+            assert!(
+                next >= 10,
+                "{tier:?}: at the fan's working skin ({FAN_WORKING_SKIN_C} C) the cap fell 10 -> {next}"
+            );
+        }
     }
 
     // T8 §12.1-7: on battery the envelope is capped at 10 W; on AC it is untouched.

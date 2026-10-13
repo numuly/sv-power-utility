@@ -52,5 +52,10 @@ else
   echo "note: $PY_ORACLE absent; skipping Python oracle suites"
 fi
 
+# §7.1: a malformed line in the soak evidence must not crash the verdict (it is skipped and
+# counted). Regression for ec/evidence/soak.jsonl:418 (a NUL-prefixed row).
+echo "== soak-verdict self-test (malformed-line tolerance)"
+python3 "$ROOT/scripts/soak-verdict.py" --self-test
+
 lint_status="clippy=$([ "$CLIPPY_RAN" = 1 ] && echo ran || echo skipped), rustfmt=$([ "$FMT_RAN" = 1 ] && echo ran || echo skipped)"
 echo "ALL GATES PASSED (lint: $lint_status)"
