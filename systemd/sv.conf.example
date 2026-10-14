@@ -99,6 +99,13 @@ fan_target_c = 34
 #                        # 0 = pure P (which holds a ~3 C steady-state error high of the target);
 #                        # the shipped /etc/sv.conf sets 20, which parks the skin on the target.
 #                        # A negative value is a startup error.
+# Cold-side release bleed (v2.0.6): hundredths of a duty-% bled off per 5 s tick while the skin is
+# BELOW fan_target_c, so an already-cool skin walks the duty to 0 and releases the fan (duty 0 =
+# release back to the 0x79 curve). Without it the dead band HOLDS on BOTH sides and the running fan
+# cools the skin into the band, so the duty froze (measured: target 34, 14-20 % held for 600 s).
+# 500 = 5 duty-%/tick = the loop's own slew limit, so a release from any duty finishes in <=100 s.
+# 0 = the old both-sides HOLD (the exact rollback).
+fan_release_bleed_centi_pct = 500
 # fan_rate_pct = 5       # max slew, duty-% per tick
 # fan_duty_min = 0       # 0 = release to the curve at/below target
 # fan_duty_max = 100

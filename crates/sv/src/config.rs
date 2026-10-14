@@ -123,6 +123,12 @@ pub struct GovernorConfig {
     /// (hotfix v2.0.1; SKIN-THERMAL §12). Drives the pure P law's steady-state error to zero so
     /// the skin settles on `fan_target_c`. `0` = pure P (the pre-hotfix behaviour, the rollback).
     pub fan_ki_centi_pct_c: i32,
+    /// Cold-side release bleed (v2.0.6; SKIN-THERMAL §12): hundredths of a duty-percent bled off
+    /// per tick while the skin is BELOW `fan_target_c`. The dead band otherwise HOLDS the duty on
+    /// both sides, and because the running fan cools the skin into the band the loop self-locked
+    /// (target 34: duty held at 14-20 % for 600 s with the skin at 32.55 °C). `0` = the old
+    /// both-sides HOLD, i.e. the exact rollback.
+    pub fan_release_bleed_centi_pct: u16,
     pub fan_rate_pct: u8,
     /// The fan controller's skin target in °C.
     pub fan_target_c: i32,
@@ -158,6 +164,7 @@ impl Default for GovernorConfig {
             fan_duty_max: 100,
             fan_kp_pct_c: 4,
             fan_ki_centi_pct_c: 0,
+            fan_release_bleed_centi_pct: 0,
             fan_rate_pct: 5,
             fan_target_c: 41,
             fan_deadband_c: 1,
@@ -279,6 +286,12 @@ impl GovernorConfig {
             &ini,
             "fan_ki_centi_pct_c",
             cfg.fan_ki_centi_pct_c,
+            &mut warnings,
+        );
+        cfg.fan_release_bleed_centi_pct = get_u16(
+            &ini,
+            "fan_release_bleed_centi_pct",
+            cfg.fan_release_bleed_centi_pct,
             &mut warnings,
         );
         cfg.fan_rate_pct = get_u8(&ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
@@ -454,6 +467,22 @@ fn get_u8(ini: &Ini, key: &str, default: u8, warnings: &mut Vec<String>) -> u8 {
             Err(_) => {
                 warnings.push(format!(
                     "[governor] {key}={raw:?} is not an integer 0-255; keeping {default}"
+                ));
+                default
+            }
+        },
+    }
+}
+
+/// Read an optional unsigned integer up to 65535, keeping `default` and warning on a typo.
+fn get_u16(ini: &Ini, key: &str, default: u16, warnings: &mut Vec<String>) -> u16 {
+    match ini.get("governor", key) {
+        None => default,
+        Some(raw) => match raw.trim().parse::<u16>() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!(
+                    "[governor] {key}={raw:?} is not an integer 0-65535; keeping {default}"
                 ));
                 default
             }

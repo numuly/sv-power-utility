@@ -334,6 +334,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         } else {
             skin_sample.skin_max()
         };
+        // v2.0.6: the CONTINUOUS FAN takes the RAW skin. The rounded integer above stays for the
+        // curve decision and the journal, but handing the rounded value to `fan_duty` put its
+        // release edge at `target - 1.5` and self-locked the loop (target 34: skin pinned at
+        // 32.55 C -> rounds to 33 -> error -1 -> inside the dead band -> the duty froze at 14-20 %
+        // for 600 s and never released).
+        let skin_for_fan = if envelope {
+            Some(sv_core::skin_hi_c(t, power_w) as f32)
+        } else {
+            telemetry.skin_raw_c
+        };
 
         let prev = self.gov.ledger.desired;
         // Skin-first: TWO safety branches, else release to QUIET (2026-10-12 closeout-4). The
@@ -427,8 +437,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 die_target_c: self.config.fan_die_target_c,
                 die_scale: self.config.fan_die_scale,
                 ki_centi_pct_c: self.config.fan_ki_centi_pct_c,
+                release_bleed_centi_pct: self.config.fan_release_bleed_centi_pct,
             };
-            let skin = skin_control;
+            let skin = skin_for_fan;
             let out = sv_core::fan_duty(skin, Some(t), self.fan_duty, self.fan_integral, &cfg);
             self.fan_integral = out.integral_centi;
             let mut duty = out.duty;

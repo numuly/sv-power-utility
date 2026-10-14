@@ -483,6 +483,17 @@ pub struct FanDutyCfg {
     /// order slower than the skin's `tau`) so it never fights the dead band or the slew limit. `0`
     /// disables it = pure P = the pre-hotfix behaviour (the instant rollback).
     pub ki_centi_pct_c: i32,
+    /// Cold-side release bleed (v2.0.6), in hundredths of a duty-percent per tick.
+    ///
+    /// With the dead band holding the duty on BOTH sides of the target, a cold error inside the
+    /// band could never move the duty -- and the running fan cools the skin INTO the band, so the
+    /// loop self-locked (measured at target 34: skin pinned at 32.55 °C, raw error -1.45 °C, duty
+    /// held at 14-20 % for 600 s, never releasing). This bleeds the duty monotonically toward
+    /// `duty_min` while the error is NEGATIVE (the skin is already at/below the target) and unwinds
+    /// the integral with it; at `duty_min` the governor writes duty 0, which releases `_FSL` back to
+    /// the 0x79 curve. The HOT side (`err >= 0`) still HOLDS exactly as before, so the 43/h chatter
+    /// the dead band was added for cannot come back. `0` = the old both-sides HOLD (exact rollback).
+    pub release_bleed_centi_pct: u16,
 }
 
 /// Bound on the per-tick error fed to the integral, in °C ([`fan_duty`]): a large transient must
@@ -518,7 +529,7 @@ pub struct FanOutput {
 /// pre-hotfix pure P law exactly (the rollback).
 #[must_use]
 pub fn fan_duty(
-    skin_c: Option<i32>,
+    skin_c: Option<f32>,
     die_c: Option<i32>,
     prev_duty: u8,
     integral_centi: i32,
@@ -527,7 +538,7 @@ pub fn fan_duty(
     let lo = cfg.duty_min;
     let hi = cfg.duty_max.max(cfg.duty_min);
     let cap = i32::from(hi.saturating_sub(lo)) * 100;
-    if skin_c.is_some_and(|s| s >= SKIN_HARD_LINE_C) {
+    if skin_c.is_some_and(|s| s >= SKIN_HARD_LINE_C as f32) {
         // Forced maximum airflow. Wind the integral to the CAP, not freeze it: the value held when
         // the skin first crossed the line is the low one accumulated on the way up, and resuming
         // the PI from it snaps the fan back down, the skin re-trips, and the loop limit-cycles
@@ -553,15 +564,30 @@ pub fn fan_duty(
         };
     };
     // The error is the WORST of the slow (skin, comfort) and the fast (die, load-following)
-    // constraints -- a short burst raises the fan on the die before the skin has moved.
-    let skin_err = skin - cfg.target_c;
-    let die_err = die_c.map_or(0, |d| (d - cfg.die_target_c) / cfg.die_scale.max(1));
-    let err = skin_err.max(die_err);
-    // Hold inside the dead band: a ±deadband around the target stops the duty chattering on the
-    // 1-degree quantisation of the skin reading (measured: 0<->5 % at ~43/h on the CF-SV1). This is
-    // also the pre-hotfix P law's behaviour, so `ki = 0` reproduces it exactly. Letting the integral
-    // act here instead would fight this hold and swing the duty.
-    if err.abs() <= cfg.deadband_c {
+    // constraints -- a short burst raises the fan on the die before the skin has moved. Worked in
+    // hundredths of a degree so the RAW skin keeps its sub-degree resolution (v2.0.6: rounding it
+    // to whole degrees put the release edge at target-1.5 and self-locked the loop).
+    let skin_err_centi = ((skin - cfg.target_c as f32) * 100.0).round() as i32;
+    let die_err_centi = die_c.map_or(0, |d| (d - cfg.die_target_c) * 100 / cfg.die_scale.max(1));
+    let err = skin_err_centi.max(die_err_centi);
+    let deadband_centi = cfg.deadband_c * 100;
+    // In-band. HOT side (`err >= 0`): HOLD prev_duty and freeze the integral -- exactly the old
+    // behaviour, which is what killed the 43/h wobble at the target. COLD side (`err < 0`): the
+    // skin is already at/below the target, so holding the duty self-locks (the running fan cools
+    // the skin INTO the band and the frozen duty never falls). Bleed monotonically toward the floor
+    // instead; the HOT side re-captures as soon as the skin comes back up, so no latch is needed.
+    if err.abs() <= deadband_centi {
+        if err < 0 && cfg.release_bleed_centi_pct > 0 {
+            let step_centi = i32::from(cfg.release_bleed_centi_pct);
+            let duty_step = (step_centi + 99) / 100;
+            let next =
+                (i32::from(prev_duty) - duty_step.max(1)).clamp(i32::from(lo), i32::from(hi));
+            let integral_centi = (integral_centi - step_centi).clamp(0, cap);
+            return FanOutput {
+                duty: next as u8,
+                integral_centi,
+            };
+        }
         return FanOutput {
             duty: prev_duty.clamp(lo, hi),
             integral_centi,
@@ -571,9 +597,11 @@ pub fn fan_duty(
     // anti-wind-up). It is the slow term that walks the duty up until the skin reaches the band, so
     // the loop settles ON the target rather than the ~3 C high a pure P parks (`Kp*|b| <= 1`). With
     // `ki = 0` the increment is zero -> exactly the pre-hotfix P law.
-    let step = cfg.ki_centi_pct_c * err.clamp(-INTEGRAL_ERR_CLAMP_C, INTEGRAL_ERR_CLAMP_C);
+    let step = cfg.ki_centi_pct_c
+        * err.clamp(-INTEGRAL_ERR_CLAMP_C * 100, INTEGRAL_ERR_CLAMP_C * 100)
+        / 100;
     let integral_centi = integral_centi.saturating_add(step).clamp(0, cap);
-    let want = i32::from(lo) * 100 + cfg.kp_pct_c * err * 100 + integral_centi;
+    let want = i32::from(lo) * 100 + cfg.kp_pct_c * err + integral_centi;
     let want = (want / 100).clamp(i32::from(lo), i32::from(hi));
     let rate = i32::from(cfg.rate_pct);
     let delta = (want - i32::from(prev_duty)).clamp(-rate, rate);
@@ -1065,42 +1093,43 @@ mod tier_tests {
             die_target_c: 85,
             die_scale: 5,
             ki_centi_pct_c: 0,
+            release_bleed_centi_pct: 0,
         };
         // On target -> the idle floor.
-        assert_eq!(fan_duty(Some(35), Some(60), 20, 0, &cfg).duty, 20);
+        assert_eq!(fan_duty(Some(35.0), Some(60), 20, 0, &cfg).duty, 20);
         // 5 C over target -> +20 demand, rate-limited from 20 -> 25, then 30.
-        assert_eq!(fan_duty(Some(40), Some(60), 20, 0, &cfg).duty, 25);
-        assert_eq!(fan_duty(Some(40), Some(60), 25, 0, &cfg).duty, 30);
+        assert_eq!(fan_duty(Some(40.0), Some(60), 20, 0, &cfg).duty, 25);
+        assert_eq!(fan_duty(Some(40.0), Some(60), 25, 0, &cfg).duty, 30);
         // Hard safety -> 100 %, whatever the comfort demand (skin at the 43 C hard line).
-        assert_eq!(fan_duty(Some(43), Some(60), 30, 0, &cfg).duty, 100);
-        assert_eq!(fan_duty(Some(35), Some(92), 30, 0, &cfg).duty, 100);
+        assert_eq!(fan_duty(Some(43.0), Some(60), 30, 0, &cfg).duty, 100);
+        assert_eq!(fan_duty(Some(35.0), Some(92), 30, 0, &cfg).duty, 100);
         // The skin hard line WINDS the integral to the cap (die freezes it), so the exit from a
         // forced peak eases the fan down instead of limit-cycling.
         assert_eq!(
-            fan_duty(Some(43), Some(60), 30, 0, &cfg).integral_centi,
+            fan_duty(Some(43.0), Some(60), 30, 0, &cfg).integral_centi,
             6000
         );
         assert_eq!(
-            fan_duty(Some(35), Some(92), 30, 123, &cfg).integral_centi,
+            fan_duty(Some(35.0), Some(92), 30, 123, &cfg).integral_centi,
             123
         );
         // Missing skin -> duty_max (more air is the safe direction).
         assert_eq!(fan_duty(None, Some(60), 30, 0, &cfg).duty, 80);
         // Below target -> demand the floor, slewed.
-        assert_eq!(fan_duty(Some(25), Some(60), 40, 0, &cfg).duty, 35);
+        assert_eq!(fan_duty(Some(25.0), Some(60), 40, 0, &cfg).duty, 35);
         // The FAST die term raises the fan before the skin does: die 95 pulls (95-85)/5=2 C of
         // equivalent error even while the skin is on target.
-        assert!(fan_duty(Some(35), Some(95), 20, 0, &cfg).duty > 20);
+        assert!(fan_duty(Some(35.0), Some(95), 20, 0, &cfg).duty > 20);
         // A dead band holds the duty against the 1-degree quantisation wobble at the target.
         let db = FanDutyCfg {
             deadband_c: 1,
             ..cfg
         };
-        assert_eq!(fan_duty(Some(36), Some(60), 25, 0, &db).duty, 25);
-        assert_eq!(fan_duty(Some(34), Some(60), 25, 0, &db).duty, 25);
+        assert_eq!(fan_duty(Some(36.0), Some(60), 25, 0, &db).duty, 25);
+        assert_eq!(fan_duty(Some(34.0), Some(60), 25, 0, &db).duty, 25);
         // ...but a real error still moves it, and the safety override still wins.
-        assert_eq!(fan_duty(Some(40), Some(60), 25, 0, &db).duty, 30);
-        assert_eq!(fan_duty(Some(43), Some(60), 25, 0, &db).duty, 100);
+        assert_eq!(fan_duty(Some(40.0), Some(60), 25, 0, &db).duty, 30);
+        assert_eq!(fan_duty(Some(43.0), Some(60), 25, 0, &db).duty, 100);
     }
 
     // Hotfix v2.0.1 (§7.3): the integral drives the steady-state error to zero. Simulate the
@@ -1121,6 +1150,7 @@ mod tier_tests {
             die_target_c: 88,
             die_scale: 5,
             ki_centi_pct_c: 0,
+            release_bleed_centi_pct: 0,
         };
         let run = |ki: i32| {
             let cfg = FanDutyCfg {
@@ -1132,7 +1162,7 @@ mod tier_tests {
             let mut tail: Vec<i32> = Vec::new();
             for i in 0..240 {
                 let skin = (a + b * f64::from(duty)).round() as i32;
-                let out = fan_duty(Some(skin), Some(60), duty, integ, &cfg);
+                let out = fan_duty(Some(skin as f32), Some(60), duty, integ, &cfg);
                 duty = out.duty;
                 integ = out.integral_centi;
                 if i >= 220 {
@@ -1169,12 +1199,13 @@ mod tier_tests {
             die_target_c: 88,
             die_scale: 5,
             ki_centi_pct_c: 50,
+            release_bleed_centi_pct: 0,
         };
         // A long over-temperature never demands past the cap (anti-wind-up).
         let mut duty = 0u8;
         let mut integ = 0i32;
         for _ in 0..500 {
-            let out = fan_duty(Some(42), Some(60), duty, integ, &cfg);
+            let out = fan_duty(Some(42.0), Some(60), duty, integ, &cfg);
             duty = out.duty;
             integ = out.integral_centi;
         }
@@ -1185,7 +1216,7 @@ mod tier_tests {
         );
         // Idle: skin below the target unwinds the integral and releases to duty 0.
         for _ in 0..500 {
-            let out = fan_duty(Some(33), Some(60), duty, integ, &cfg);
+            let out = fan_duty(Some(33.0), Some(60), duty, integ, &cfg);
             duty = out.duty;
             integ = out.integral_centi;
         }
@@ -1194,6 +1225,119 @@ mod tier_tests {
             "at/below target the fan releases (idle stays quiet)"
         );
         assert_eq!(integ, 0, "the integral unwinds to zero at idle");
+    }
+
+    // v2.0.6 (§7.1): a skin already BELOW the target must release the fan. The dead band held the
+    // duty on BOTH sides, and because the running fan cools the skin INTO the band the loop
+    // self-locked (measured: target 34, skin pinned at 32.55 C, raw error -1.45 C, duty held at
+    // 14-20 % for 600 s and never released). The cold-side bleed walks the duty to the floor. The
+    // `bleed = 0` arm is the self-proving half: it IS the old law and must not release.
+    #[test]
+    fn a_cold_in_band_skin_bleeds_the_fan_to_release() {
+        let base = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 34,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            release_bleed_centi_pct: 0,
+        };
+        let ticks_to_release = |bleed: u16, skin: f32| {
+            let cfg = FanDutyCfg {
+                release_bleed_centi_pct: bleed,
+                ..base
+            };
+            let (mut duty, mut integ) = (60u8, 3000i32);
+            for tick in 1..=240 {
+                let out = fan_duty(Some(skin), Some(50), duty, integ, &cfg);
+                duty = out.duty;
+                integ = out.integral_centi;
+                if duty == 0 {
+                    return Some(tick);
+                }
+            }
+            None
+        };
+        // 33.5 C is 0.5 C below the target -- inside the dead band, the exact spot that locked.
+        assert_eq!(
+            ticks_to_release(0, 33.5),
+            None,
+            "the OLD law (bleed = 0) must NOT release: this is the self-proving half of the test"
+        );
+        let ticks = ticks_to_release(500, 33.5).expect("the cold-side bleed must reach duty 0");
+        assert!(
+            ticks * 5 <= 120,
+            "the release must complete within 120 s (5 s ticks), took {ticks} ticks"
+        );
+    }
+
+    // v2.0.6 (§7.1, 2 and 3 of the case list): the HOT side is untouched. In-band and at/above the
+    // target the duty must still HOLD (that hold is what killed the measured 43/h wobble) and the
+    // fan must never release while the skin is warm.
+    #[test]
+    fn a_hot_in_band_skin_still_holds_and_never_releases() {
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 34,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            release_bleed_centi_pct: 500,
+        };
+        // 34.5 C is 0.5 C ABOVE the target: in band, hot side -> HOLD, forever, whatever the state.
+        for prev in [1u8, 25, 60, 100] {
+            let (mut duty, mut integ) = (prev, 3000i32);
+            for _ in 0..200 {
+                let out = fan_duty(Some(34.5), Some(50), duty, integ, &cfg);
+                assert_eq!(
+                    out.duty, prev,
+                    "the hot side of the band must hold {prev} %"
+                );
+                duty = out.duty;
+                integ = out.integral_centi;
+            }
+            assert_ne!(duty, 0, "a warm skin must never release");
+        }
+        // A genuinely hot skin raises the duty (the bleed must not swallow the P term).
+        let out = fan_duty(Some(40.0), Some(50), 20, 0, &cfg);
+        assert!(
+            out.duty > 20,
+            "5 C over target must still raise the fan: {}",
+            out.duty
+        );
+    }
+
+    // v2.0.6 (§7.1, 4): with the new term at 0 and `ki = 0` the law is EXACTLY the pre-hotfix pure
+    // P law -- the documented rollback.
+    #[test]
+    fn ki_zero_without_the_bleed_is_exactly_pure_p() {
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 34,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 0,
+            release_bleed_centi_pct: 0,
+        };
+        // 6 C over target -> want 36 %, rate-limited from 20 -> 25.
+        assert_eq!(fan_duty(Some(40.0), Some(50), 20, 0, &cfg).duty, 25);
+        // Inside the band the pure P law holds, on both sides (no bleed configured).
+        assert_eq!(fan_duty(Some(34.5), Some(50), 20, 3000, &cfg).duty, 20);
+        assert_eq!(fan_duty(Some(33.5), Some(50), 20, 3000, &cfg).duty, 20);
+        // Below the band the P term demands the floor, still slewed.
+        assert_eq!(fan_duty(Some(25.0), Some(50), 40, 0, &cfg).duty, 35);
     }
 
     #[test]

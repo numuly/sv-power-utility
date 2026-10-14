@@ -224,6 +224,7 @@ impl HwClient for FakeHw {
             power_watts: None,
             skin1: state.skin_c,
             skin2: state.skin_c,
+            skin_raw_c: state.skin_c.map(|c| c as f32),
             vr_c: None,
             aml: if state.state_read_fails {
                 None
