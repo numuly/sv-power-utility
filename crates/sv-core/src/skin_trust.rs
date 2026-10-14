@@ -162,16 +162,23 @@ pub struct SkinSample {
     pub power_w: Option<f64>,
 }
 
+/// The hottest of two optional readings; `None` only when both are absent. The ONE home of the
+/// max-of-two-sensors rule, shared by the rounded curve vote ([`SkinSample::skin_max`]) and the
+/// raw fan input (`Telemetry::skin_raw_c`), so the two can never disagree on the tie / `None` cases.
+#[must_use]
+pub fn hottest<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if y > x { y } else { x }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 impl SkinSample {
     /// The hottest skin reading, or `None` when neither sensor answered.
     #[must_use]
     pub fn skin_max(&self) -> Option<i32> {
-        match (self.skin1, self.skin2) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        hottest(self.skin1, self.skin2)
     }
 }
 

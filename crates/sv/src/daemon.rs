@@ -326,23 +326,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
         let envelope = self.config.skin_trust && !trusted;
-        // The skin the actuators may use: the measured max when trusted, else the conservative
-        // die-based estimate (L1). §10②: the CURVE must read this VALIDATED value, never the raw
-        // reading -- a stuck-low sensor must not be able to release the fan to the eco curve.
-        let skin_control = if envelope {
-            Some(sv_core::skin_hi_c(t, power_w))
-        } else {
-            skin_sample.skin_max()
-        };
-        // v2.0.6: the CONTINUOUS FAN takes the RAW skin. The rounded integer above stays for the
-        // curve decision and the journal, but handing the rounded value to `fan_duty` put its
-        // release edge at `target - 1.5` and self-locked the loop (target 34: skin pinned at
-        // 32.55 C -> rounds to 33 -> error -1 -> inside the dead band -> the duty froze at 14-20 %
-        // for 600 s and never released).
-        let skin_for_fan = if envelope {
-            Some(sv_core::skin_hi_c(t, power_w) as f32)
-        } else {
-            telemetry.skin_raw_c
+        // When the skin is untrusted, the curve AND the fan both fall back to the SAME
+        // conservative die-based estimate (L1) -- computed once so the two can never drift apart.
+        let envelope_skin = envelope.then(|| sv_core::skin_hi_c(t, power_w));
+        // §10②: the CURVE must read this VALIDATED value, never the raw reading -- a stuck-low
+        // sensor must not be able to release the fan to the eco curve.
+        let skin_control = envelope_skin.or_else(|| skin_sample.skin_max());
+        // v2.0.6: the continuous FAN takes the RAW skin (sub-degree resolution); the curve above
+        // still reads the validated value. The rounded integer put the fan's release edge at
+        // `target - 1.5` and self-locked the loop -- see `fan_duty` / `fan_release_bleed_centi_pct`.
+        let skin_for_fan = match envelope_skin {
+            Some(hi) => Some(hi as f32),
+            None => telemetry.skin_raw_c,
         };
 
         let prev = self.gov.ledger.desired;

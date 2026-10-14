@@ -40,10 +40,9 @@ pub struct Telemetry {
     /// Second skin sensor (SEN3).
     pub skin2: Option<i32>,
     /// The RAW (unrounded) max of the two skin sensors, °C, for the continuous-fan controller
-    /// (v2.0.6). The rounded integers above stay for the curve decision and the journal; handing
-    /// the ROUNDED value to the fan put its release edge at `target - 1.5` and self-locked the
-    /// loop (measured at target 34: skin pinned at 32.55 °C, raw error -1.45 °C, duty held at
-    /// 14-20 % for 600 s and never released).
+    /// (v2.0.6). The rounded integers above stay for the curve decision and the journal; the fan
+    /// needs the sub-degree resolution because the rounded value put its release edge at
+    /// `target - 1.5` and self-locked the loop (see `[governor] fan_release_bleed_centi_pct`).
     pub skin_raw_c: Option<f32>,
     /// EC VR (SEN4).
     pub vr_c: Option<i32>,
@@ -338,12 +337,7 @@ impl<T: Transport> Client<T> {
         };
         let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
         let get_raw = |key: &str| temps.get(key).copied().flatten().map(|c| c as f32);
-        let skin_pair = (get_raw("skin1"), get_raw("skin2"));
-        let skin_raw_c = match skin_pair {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let skin_raw_c = sv_core::hottest(get_raw("skin1"), get_raw("skin2"));
         Some(Telemetry {
             status,
             power_watts,

@@ -568,6 +568,10 @@ pub fn fan_duty(
     // hundredths of a degree so the RAW skin keeps its sub-degree resolution (v2.0.6: rounding it
     // to whole degrees put the release edge at target-1.5 and self-locked the loop).
     let skin_err_centi = ((skin - cfg.target_c as f32) * 100.0).round() as i32;
+    // The die term is quantised the same centi way. At the shipped die_target_c=88 / die_scale=5
+    // its maximum BELOW the 92 hard line is 80 centi -- inside the 100-centi dead band -- so it
+    // never moves the duty on its own; its real job is to hold `err` at/above 0 (blocking a
+    // cold-side bleed) while the die is genuinely hot but the skin has not caught up yet.
     let die_err_centi = die_c.map_or(0, |d| (d - cfg.die_target_c) * 100 / cfg.die_scale.max(1));
     let err = skin_err_centi.max(die_err_centi);
     let deadband_centi = cfg.deadband_c * 100;
@@ -1338,6 +1342,54 @@ mod tier_tests {
         assert_eq!(fan_duty(Some(33.5), Some(50), 20, 3000, &cfg).duty, 20);
         // Below the band the P term demands the floor, still slewed.
         assert_eq!(fan_duty(Some(25.0), Some(50), 40, 0, &cfg).duty, 35);
+    }
+
+    // v2.0.6 (§7.1): the centi die term stays INSIDE the dead band below the hard line, so it never
+    // moves the duty alone -- its role is to hold the cold-side bleed while the die is hot. A skin
+    // at 33.5 C bleeds at a cold die; at die 90 C the die term lifts `err` back into the band and
+    // the duty HOLDS.
+    #[test]
+    fn the_die_term_blocks_a_cold_bleed_while_the_die_is_hot() {
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 34,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            release_bleed_centi_pct: 500,
+        };
+        // Cold die: 33.5 C is 0.5 C below target -> in-band cold -> bleed one step (40 -> 35).
+        assert_eq!(fan_duty(Some(33.5), Some(50), 40, 1000, &cfg).duty, 35);
+        // Same skin, die 90 C (inside [88, 92)): die term = (90-88)*100/5 = 40 centi lifts err to
+        // +40, back inside the band on the HOT side -> HOLD, no release.
+        assert_eq!(fan_duty(Some(33.5), Some(90), 40, 1000, &cfg).duty, 40);
+        // The die hard line itself still forces 100 %.
+        assert_eq!(fan_duty(Some(33.5), Some(92), 40, 1000, &cfg).duty, 100);
+    }
+
+    // v2.0.6 (§7.1/§7.2): the skin hard line compares the RAW reading, so it fires at exactly
+    // 43.0 C -- not at the rounded 43 (i.e. raw 42.5) as it did while the fan took a rounded int.
+    #[test]
+    fn the_skin_hard_line_fires_at_raw_43() {
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 34,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            release_bleed_centi_pct: 500,
+        };
+        assert_eq!(fan_duty(Some(43.0), Some(50), 30, 0, &cfg).duty, 100);
+        // 42.9 C is below the line: a normal P step, NOT the forced 100 % (35 % here).
+        assert_eq!(fan_duty(Some(42.9), Some(50), 30, 0, &cfg).duty, 35);
     }
 
     #[test]
