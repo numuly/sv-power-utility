@@ -50,7 +50,10 @@ socket = /run/sv/control.sock
 # skin_gate_c = 45
 
 # NOTE 2026-10-12: the per-tier skin targets are 36/38/40 and the hard line 43 (was 46); the
-# shipped /etc/sv.conf sets skin_gate_c = 42, fan_target_c = 38, fan_kp_pct_c = 6,
+# NOTE 2026-10-14 (v2.0.4): the shipped fan target is 34 (was 38) after the falsifiable A/B -- a
+# lower target engages the fan before the heat piles up (4t/8t die peaks -5/-8 C, VR -2.4/-4.7 C),
+# at the cost of more idle/cooling duty. The shipped /etc/sv.conf sets skin_gate_c = 42,
+# fan_target_c = 34, fan_kp_pct_c = 6,
 # fan_ki_centi_pct_c = 20 and fan_duty_min = 0 (duty 0 RELEASES the fan to the 0x79 curve, so it
 # stops at idle). The fan is a single GLOBAL scalar: the tiers differ in the PL envelope (10/15/20)
 # + OS mode, NOT the fan (SKIN-THERMAL: 拍板不做 per-tier 风扇).
@@ -85,7 +88,10 @@ socket = /run/sv/control.sock
 # the EC's policy and the EC HOLDS _FSL if the writer dies (measured), so the sentinel and
 # ExecStopPost must release it -- they do, via `fan-profile cool`.
 # fan_continuous = true
-# fan_target_c = 41       # a SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it
+# The shipped target (v2.0.4). Active (not commented) so a fresh /etc/sv.conf carries it; it
+# matters only when the continuous fan is on, which the shipped /etc/sv.conf enables.
+# A SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it.
+fan_target_c = 34
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # fan_kp_pct_c = 4       # duty-% per degree C of skin error
