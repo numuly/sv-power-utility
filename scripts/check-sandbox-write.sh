@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Runtime sandbox write-permission regression (SV-TASKS §7.2, v2.0.3).
+#
+# Static `systemd-analyze verify` passed while an EMPTY CapabilityBoundingSet silently EACCES'd
+# every state write sv-sentinel.service and sv-epp.service make into /run/sv-sentinel (owned
+# sv:panafanpwr 0775, no other-write) -- so the sustained-overheat trip could never fire. This
+# test does what a static check cannot: it REPLAYS each unit's real sandbox through `systemd-run`
+# and asserts the sandbox can still create a file in the directory the unit actually writes.
+#
+# Self-proving: set the unit's `CapabilityBoundingSet=` empty (the v2.0.3 bug) and it FAILS.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SYSTEMD_DIR="$ROOT/systemd"
+TMPFILES="$SYSTEMD_DIR/sv-sentinel.tmpfiles.conf"
+
+# unit : a throwaway probe file inside the unit's real state directory.
+CASES=(
+  "sv-sentinel.service:/run/sv-sentinel/.sandbox-probe-sentinel"
+  "sv-epp.service:/run/sv-sentinel/.sandbox-probe-epp"
+)
+# The sandbox properties that decide whether the write can land (the same set the units set).
+SANDBOX_KEYS=(
+  CapabilityBoundingSet ProtectSystem ProtectHome NoNewPrivileges
+  ProtectKernelModules ProtectControlGroups RestrictAddressFamilies
+)
+
+[ "$(id -u)" -eq 0 ] || { echo "FAIL: must run as root (systemd-run --system)" >&2; exit 1; }
+command -v systemd-run >/dev/null 2>&1 || { echo "FAIL: systemd-run not available" >&2; exit 1; }
+
+# Make the shared state dir match its declared tmpfiles perms (sv:panafanpwr 0775) so the probe
+# runs against the real directory, not one this test happened to create as root.
+if [ -f "$TMPFILES" ]; then
+  systemd-tmpfiles --create "$TMPFILES" >/dev/null 2>&1 || true
+fi
+
+fail=0
+for case in "${CASES[@]}"; do
+  unit="${case%%:*}"; probe="${case#*:}"
+  props=()
+  for key in "${SANDBOX_KEYS[@]}"; do
+    present=0; value=""
+    for f in "$SYSTEMD_DIR/$unit" "$SYSTEMD_DIR/$unit.d"/*.conf; do
+      [ -f "$f" ] || continue
+      if grep -qE "^$key=" "$f"; then
+        present=1
+        value="$(grep -E "^$key=" "$f" | tail -1)"
+        value="${value#*=}"
+      fi
+    done
+    # A present-but-empty value (e.g. `CapabilityBoundingSet=`) is carried through AS EMPTY --
+    # dropping it here would let systemd-run default to the full capability set and hide the bug.
+    if [ "$present" -eq 1 ]; then props+=(--property="$key=$value"); fi
+  done
+
+  if [ "${#props[@]}" -eq 0 ]; then
+    echo "FAIL: $unit declares no sandbox properties to replay" >&2
+    fail=1
+    continue
+  fi
+
+  out="$(systemd-run --wait --pipe --collect --quiet \
+        --unit="sv-sandbox-probe-$$-${unit%%.service}" \
+        "${props[@]}" \
+        /bin/sh -c "rm -f '$probe' 2>/dev/null; if echo t > '$probe'; then echo WRITE_OK; else echo WRITE_FAIL; fi" \
+        2>&1 || true)"
+  rm -f "$probe" 2>/dev/null || true
+
+  if printf '%s' "$out" | grep -q WRITE_OK; then
+    echo "PASS: $unit sandbox can write $probe"
+  else
+    echo "FAIL: $unit sandbox CANNOT write $probe" >&2
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    fail=1
+  fi
+done
+
+if [ "$fail" -ne 0 ]; then
+  echo "SANDBOX WRITE CHECK FAILED" >&2
+  exit 1
+fi
+echo "SANDBOX WRITE CHECK OK"

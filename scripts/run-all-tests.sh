@@ -70,5 +70,11 @@ done
 echo "== soak-verdict self-test (malformed-line tolerance)"
 python3 "$ROOT/scripts/soak-verdict.py" --self-test
 
+# §7.2: replay each protected unit's REAL sandbox and prove it can still write its state dir.
+# A static `systemd-analyze verify` passed while the empty CapabilityBoundingSet was silently
+# breaking those writes, so this check exists precisely because it is NOT static.
+echo "== sandbox runtime write check (§7.2)"
+"$ROOT/scripts/check-sandbox-write.sh"
+
 lint_status="clippy=$([ "$CLIPPY_RAN" = 1 ] && echo ran || echo skipped), rustfmt=$([ "$FMT_RAN" = 1 ] && echo ran || echo skipped)"
 echo "ALL GATES PASSED (lint: $lint_status)"

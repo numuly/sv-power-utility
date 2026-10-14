@@ -384,7 +384,10 @@ pub enum Push { Event(crate::model::Event) }
 ACPI 写路径与 D-Bus 所需调用；`ProtectSystem=strict`（它只把 `/usr`/`/boot`/`/etc`
 挂只读，**`/proc` 本就豁免**，故 `/proc/acpi/call` 仍可写、无需 `ReadWritePaths`；
 实测该文件是 `0660 root:root`，root 以属主写即可，**不需要 `CAP_DAC_OVERRIDE`**，
-因此 `CapabilityBoundingSet=` 可置空）；`ProtectHome`、`PrivateTmp`、
+故其 `CapabilityBoundingSet=` 可置空——**但这只在目标为 root 拥有时成立**：任何要写
+**非 root 拥有**目录的单元（如 `sv-sentinel.service` / `sv-epp.service` 写 `/run/sv-sentinel`，
+属主 `sv:panafanpwr` 0775、other 无写位）必须显式保留 `CAP_DAC_OVERRIDE`，否则 uid 0 也写不进去
+（v2.0.3 回归；由 `scripts/check-sandbox-write.sh` 的运行时写探针在门禁里守住））；`ProtectHome`、`PrivateTmp`、
 `RestrictAddressFamilies=AF_UNIX`（system bus 是 UNIX socket，D-Bus 用不到 AF_INET）、
 `NoNewPrivileges`、`SystemCallFilter`。注意 `ProtectKernelTunables=yes` 只影响
 `/proc/sys`，不影响 `/proc/acpi`。

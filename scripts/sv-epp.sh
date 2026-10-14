@@ -28,6 +28,22 @@ setv() {
     logger -t sv-epp -- "WARN: cannot write $f=$want"
 }
 
+# The state file is the applier's memory of what it last set. A silent failure here would let a
+# later `system` transition skip the hand-back (or re-enforce needlessly), so it must be VISIBLE:
+# log an ERROR and exit non-zero rather than swallow it with `2>/dev/null || true` (v2.0.3).
+state_write() {
+  printf '%s' "$1" > "$STATE_FILE" || {
+    logger -t sv-epp -- "ERROR: cannot write state file $STATE_FILE"
+    return 1
+  }
+}
+state_clear() {
+  rm -f "$STATE_FILE" || {
+    logger -t sv-epp -- "ERROR: cannot remove state file $STATE_FILE"
+    return 1
+  }
+}
+
 set_epp() {
   setv "$NO_TURBO" "$1"
   local p
@@ -45,14 +61,14 @@ mode="$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || echo)"
 if [ "$mode" = system ]; then
   [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ] && exit 0 # already handed back
   set_epp 1 balance_performance
-  printf 'system' > "$STATE_FILE" 2>/dev/null || true
+  state_write system || exit 1
   logger -t sv-epp -- "mode=system: EPP handed back to PPD (neutral once)"
   exit 0
 fi
 
 # mode=sv: sv owns EPP -- enforce the mapping. Clearing the state lets a later switch
 # back to `system` hand back again.
-rm -f "$STATE_FILE" 2>/dev/null || true
+state_clear || exit 1
 
 # Power-state awareness (SV-TASKS §7.2). On battery the machine takes the power-saver
 # personality whatever the tier file says; an unreadable AC node is treated as AC (the safe

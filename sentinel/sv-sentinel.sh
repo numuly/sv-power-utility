@@ -63,12 +63,21 @@ if [ "$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || printf 'system')" != sv 
   exit 0
 fi
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
 STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
 RUN_STAMP="$STATE_DIR/last_run"
 
 log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
+
+# The streak / last_run / last_trip files ARE the watchdog's memory: if a write fails it can no
+# longer count toward a trip or latch a cooldown, so it must not read as a healthy tick. Every
+# failure is logged AND reflected in the unit's exit code (v2.0.3: an empty CapabilityBoundingSet
+# made every one of these writes fail EACCES, and the sustained-overheat trip never fired).
+STATE_FAIL=0
+state_write() {
+  printf '%s' "$2" > "$1" || { log "ERROR: cannot write $1 -- the sentinel cannot count or latch"; STATE_FAIL=1; }
+}
 
 # The SAME temperature sources the governor uses (coretemp + TCPU), so the two
 # never disagree about "how hot is it" (F4). Falls back to nothing if absent.
@@ -160,7 +169,7 @@ trip() {
       log "ERROR: cannot reach /proc/acpi/call -- the fan may stay seized"
     fi
   fi
-  date +%s > "$STAMP_FILE"
+  state_write "$STAMP_FILE" "$(date +%s)"
 }
 
 # Checks ----------------------------------------------------------------------
@@ -168,14 +177,14 @@ trip() {
 temp="$(hotest_temp)"
 if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then
   streak=$(( $(cat "$STREAK_FILE" 2>/dev/null || echo 0) + 1 ))
-  echo "$streak" > "$STREAK_FILE"
+  state_write "$STREAK_FILE" "$streak"
   log "hot: ${temp}C >= ${CEIL_C}C (streak $streak/$STREAK_REQUIRED)"
   if [ "$streak" -ge "$STREAK_REQUIRED" ]; then
     trip "sustained ${temp}C >= ${CEIL_C}C"
-    echo 0 > "$STREAK_FILE"
+    state_write "$STREAK_FILE" 0
   fi
 else
-  echo 0 > "$STREAK_FILE"
+  state_write "$STREAK_FILE" 0
 fi
 
 # Governor liveness. Log recency is NOT a liveness signal: a healthy governor
@@ -226,7 +235,7 @@ if [ "$now_boot" -gt 0 ]; then
     resumed=1
     log "note: $((now_boot - prev_run))s since last run (> ${GRACE_SECS}s): suspend/starve, skipping heartbeat check this round"
   fi
-  echo "$now_boot" > "$RUN_STAMP"
+  state_write "$RUN_STAMP" "$now_boot"
 fi
 
 if [ -f "$HEARTBEAT_FILE" ] && [ "$UNIT_STATE" != "failed" ] && [ "$UNIT_STATE" != "inactive" ] && [ "$resumed" -eq 0 ]; then
@@ -252,4 +261,4 @@ if [ -n "$MARGIN_C" ] && [ -n "$BASELINE_C" ] && [ -n "$temp" ]; then
   fi
 fi
 
-exit 0
+exit "$STATE_FAIL"
