@@ -1,0 +1,123 @@
+# AGENTS.md — sv v2
+
+给 AI 编码代理（OpenCode / Claude Code / Codex / Cursor…）的操作手册：只写「动手之前必须知道的事」。
+Rust 语法和通用最佳实践不在这里——编译器和 clippy 管那些。
+
+## 这是什么
+
+温度驱动的风扇 quiet/cool 治理器，跑在 Panasonic CF-SV1 上。非特权治理器 `sv` 通过强类型 IPC
+（`/run/sv/control.sock`）驱动特权执行层 `sv-hw`，`sv-hw` 是**唯一的 EC 写者**。M1–M4 已上线，
+Python `panafanpwrd` 已退役但仍可秒级回滚。
+
+**这是真机上的硬件控制器**：写错寄存器会让机器过热或风扇失控。默认假设你的改动会跑到真机上。
+
+## 构建与门禁
+
+唯一验收门禁，不要自创一套：
+
+```sh
+sudo scripts/run-all-tests.sh
+```
+
+它依次执行：`cargo test --offline --locked --all-features` → offline locked build →
+`cargo clippy --all-features --all-targets -- -D warnings` → `cargo fmt --all -- --check` →
+5 套移植的 Python oracle 套件 → `soak-verdict.py --self-test` → `check-sandbox-write.sh`。
+最后一行必须是 `ALL GATES PASSED`。
+
+- 所有 cargo 调用一律 `--offline --locked --all-features`。**没有网络**，`cargo add` 不可能成功。
+- 门禁整体要 **root**：最后的沙箱检查用 `systemd-run --system` 回放单元沙箱。没有 root 时
+  分步跑，并在汇报里说清楚哪一步没跑。
+- 门禁失败就报失败。不许跳过、注释掉、把 FAIL 改 PASS、或归咎于「环境」。
+  `run-all-tests.sh` 本身刻意不谎报（缺工具会打印 `SKIPPED`）。
+- 缺 `PY_ORACLE_DIR`（默认 `/root/sv-backup`）时门禁硬 FAIL：说明缺哪一套，
+  **不要新建目录或套件去凑**。
+- 工具链锁在 `rust-toolchain.toml`（1.93.1）。本机 rustc 来自 Ubuntu 包而非 rustup，
+  clippy/rustfmt 是配套 apt 包；换机器前先确认版本。
+- 复现构建 / 校验和：`scripts/repro-build.sh`。
+
+快速回路（改完一处不必每次跑全量）：
+
+```sh
+cargo test  --offline --locked --all-features -p sv-core
+cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
+```
+
+## 仓库地图
+
+| crate | 职责 | 能碰硬件吗 |
+|---|---|---|
+| `sv-core` | 纯领域模型 + 状态机；无 I/O、无时钟、无 socket | 否，纯函数、可离线重放 |
+| `sv-ipc` | 协议类型：强类型控制协议 + 观测词表 | 否 |
+| `sv` | 非特权治理器 + CLI | 只读 sysfs |
+| `sv-hw` | 特权执行层，唯一 EC 写者 | **是，只有它** |
+| `sv-tray` | 托盘（ksni）：只读状态 + 写意图文件 | 否，且**不得**给执行层发命令 |
+
+## 硬约束（EC 契约，动手前读 DESIGN.md §1.2）
+
+1. **`0x79`（固件曲线）只写不可读。** 不存在「写完回读校验」的方案；`status.fan` 只是最后一条命令的回显。
+2. **`_FSL(0x77) != 0` 时 EC 忽略 `0x79` 写入**，所以写曲线前必须先 `fan-speed 0` 释放。
+3. **REFM/SEFM 换档会用该档固件默认覆盖 `0x79`**，因此周期性重写是补偿手段，不是冗余。
+4. **EC 冷启动早期**的 `0x79` 写入会返回成功却被 EC 自己的 init 覆盖（需开机后补写）。
+5. **不要重开「PID 直调 `0x77` 做动态转速」**：历史上因此产生竞态，已回退。
+6. **fail-safe 方向永远是更凉**：基线 cool；任何组件崩溃后机器不能比 cool 更热。
+7. **硬件访问必须串行**：一次 apply 序列（`fan-speed 0` → `EC88`）在同一调用内同步完成，
+   序列内**不 `.await`、不交出 `Ec` 所有权**（`Ec` 按值独占在 executor 线程）。
+
+推论（代码层的红线）：
+
+- `Observed::{Quiet,Cool}` 是 **claim 不是 fact**；不要新增任何「确证 EC 状态」的 API。
+- **心跳重写不可删**：事件只是提前触发，主机制是心跳。
+- `claim == desired` 只抑制本轮立即写，绝不抑制心跳；`Unknown` 一律触发写。
+- 计时用 `CLOCK_BOOTTIME`（现读 `/proc/uptime`），**不要**换 `std::Instant`（挂起不走）。
+
+## 写代码的规矩
+
+- **不引入 `unsafe`**。lib crate 已有 `#![forbid(unsafe_code)]`，二进制入口没有，更靠自觉。
+- **新依赖等于事故**：离线 registry 没有就编不过，有也得回答「为什么非它不可」。要加先问。
+- **不开 async runtime**：执行层是「少量线程 + channel」；`zbus` 只在 `ppd` feature 下、用 blocking API。
+- **clippy 四条在门禁里等价于 deny**（`-D warnings`）：`unwrap_used`、`expect_used`、
+  `redundant_clone`、`manual_let_else`。测试模块已 `allow`，别把业务逻辑写进测试绕过。
+- **测试放对地方**：纯逻辑 → `sv-core` 内测；协议线形/未知字段拒绝 → `sv-ipc` 内测；
+  客户端顺序 → `crates/sv/tests/`；契约 → `crates/sv-hw/tests/contract.rs`。修 bug 先写能失败的用例。
+- 代码注释用英文、文档用中文（现状），同一文件保持一致。
+- lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
+- workspace 版本 2.0.0、edition 2021、MSRV 1.85；不要顺手升 edition。
+
+## 真机部署（危险区）
+
+- **默认只读**。观察行为用 `sv --dry-run` / `sv-hw --shadow`，或写单元测试离线重放。
+- 部署只有两条路：`sudo scripts/deploy.sh --build`（先加 `--dry-run`）、`sudo scripts/rollback.sh`。
+- **未经用户明确同意**，不要执行 deploy / rollback / `systemctl restart sv*`，
+  也不要真的发 `fan-profile` / `fan-speed` / `pl` 这类写命令。
+- **不要为了让程序跑起来去放宽 `systemd/sv.service.d/10-hardening.conf` 的沙箱**
+  （空 `CapabilityBoundingSet`、`ProtectSystem=strict` 都是刻意的）。验证沙箱写权限的唯一授权方式是
+  `scripts/check-sandbox-write.sh`。
+- 没在真机验证过的事，说「测试通过」，不要说「线上没问题」。
+
+## 文档与真相来源
+
+- 优先级：**代码 > README 的运行时状态表 > DESIGN.md**。DESIGN.md 是设计史（含已删除类型的描述），
+  冲突时以代码为准；§7.0 清理说明了哪些类型已不存在。
+- **已知悬空引用**：README 与 `sv-tray` 引用了 `docs/OWNERSHIP.md`、`docs/archive/UI-DESIGN.md`，
+  但仓库里**没有 `docs/` 目录**。不要假装它们存在，也不要自己造一份冒充原文件。
+- **§12-D 的待拍板项**（fork 形态、配置来源、命名、CLI 兼容）不许自行决定，要决定就问用户。
+
+## 提交信息
+
+```
+<scope>: <小写祈使句，说清做了什么，必要时 and 连接第二件> [§x.y]
+
+为什么这么改；证据（测试名 / 日志行 / 实测数据）。
+Gate: scripts/run-all-tests.sh -> ALL GATES PASSED (clippy=ran, rustfmt=ran)
+部署状态：Deployed == built, sv.service restarted -> mode=live（没部署就别写这句）
+```
+
+`scope` 取值：`core` `ipc` `sv` `hw` `tray` `systemd` `docs` `lint` `all`。
+不提交 `target/`、`tests/shadow/`；不手工编辑 `Cargo.lock`。
+
+## 不要做的事
+
+- 不要顺手重构、顺手升依赖、顺手改无关文件：一次提交一件事。
+- 不要为了实现功能去改协议形状；先看 `sv-ipc` 现有类型能不能表达。
+- 不要在没有失败用例的情况下「修复」并发或时序问题。
+- 不要用 `#[ignore]` 把不稳的用例藏起来让门禁变绿。
