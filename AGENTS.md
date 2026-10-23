@@ -81,7 +81,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
   客户端顺序 → `crates/sv/tests/`；契约 → `crates/sv-hw/tests/contract.rs`。修 bug 先写能失败的用例。
 - 代码注释用英文、文档用中文（现状），同一文件保持一致。
 - lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
-- workspace 版本 2.0.0、edition 2021、MSRV 1.85；不要顺手升 edition。
+- edition 2021、MSRV 1.85（见 `Cargo.toml`），不要顺手升。
 
 ## 真机部署（危险区）
 
@@ -89,9 +89,15 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 - 部署只有两条路：`sudo scripts/deploy.sh --build`（先加 `--dry-run`）、`sudo scripts/rollback.sh`。
 - **未经用户明确同意**，不要执行 deploy / rollback / `systemctl restart sv*`，
   也不要真的发 `fan-profile` / `fan-speed` / `pl` 这类写命令。
-- **不要为了让程序跑起来去放宽 `systemd/sv.service.d/10-hardening.conf` 的沙箱**
-  （空 `CapabilityBoundingSet`、`ProtectSystem=strict` 都是刻意的）。验证沙箱写权限的唯一授权方式是
-  `scripts/check-sandbox-write.sh`。
+- **手动回滚时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust 治理器的
+  心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。`rollback.sh` 已处理，手敲命令不会。
+- **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（7 例）**：路径、内容（BOOTTIME 秒）、
+  写入节奏任何一样变了对不上，都是静默故障——哨兵不会报错，只会在某天误杀或失效。
+- **沙箱不是「只许放宽」**：`check-sandbox-write.sh` 存在的理由就是「收紧也会坏」。
+  写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:panafanpwr` 0775）
+  必须保留 `CAP_DAC_OVERRIDE`，不要照抄 `sv-hw` 的空 `CapabilityBoundingSet`。
+- 不要给 `sv.service` 重新加 `After=`/`Wants=` 指向某个具体执行器：那会让
+  `systemctl restart sv.service` 把 Python 执行器复活，变成两个 EC 写者（§1.2-7）。
 - 没在真机验证过的事，说「测试通过」，不要说「线上没问题」。
 
 ## 文档与真相来源
@@ -100,6 +106,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
   冲突时以代码为准；§7.0 清理说明了哪些类型已不存在。
 - **已知悬空引用**：README 与 `sv-tray` 引用了 `docs/OWNERSHIP.md`、`docs/archive/UI-DESIGN.md`，
   但仓库里**没有 `docs/` 目录**。不要假装它们存在，也不要自己造一份冒充原文件。
+- `tests/bench/*.jsonl`、`tests/shadow-summary.jsonl` 是验收证据，不要删改或重新生成覆盖。
 - **§12-D 的待拍板项**（fork 形态、配置来源、命名、CLI 兼容）不许自行决定，要决定就问用户。
 
 ## 提交信息
