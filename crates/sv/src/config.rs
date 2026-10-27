@@ -26,7 +26,7 @@ pub const DEFAULT_GOVERNOR_CONFIG: &str = "/etc/sv.conf";
 /// Default location of the user-tier intent file (TASKS T3).
 ///
 /// The governor reads the tier here and the panel writes it; the directory is group
-/// (`panafanpwr`)-writable so the unprivileged panel can express an intent without a
+/// (`sv-ctl`)-writable so the unprivileged panel can express an intent without a
 /// second channel to the executor.
 pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 

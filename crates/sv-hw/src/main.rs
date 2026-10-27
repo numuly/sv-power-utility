@@ -33,7 +33,7 @@ USAGE:
 OPTIONS:
     --socket PATH   unix socket to serve (default /run/sv/control.sock)
     --config PATH   read [daemon] from here (default /etc/sv-hw.conf)
-    --profile-config PATH  read the profile -> fan_profile map from here (default /etc/panafanpwrd.conf)
+    --profile-config PATH  read the profile -> fan_profile map from here (default /etc/sv-profiles.conf)
     --log PATH      append the decision journal here (default: stderr)
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
     --shadow        decide and read, never write
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     let mut config_path = PathBuf::from(config::DEFAULT_PATH);
     // The profile -> fan-profile map lives where the operator already keeps it; it is read
     // read-only (never written: see ROADMAP §15.5 defect 7).
-    let mut profile_config_path = PathBuf::from("/etc/panafanpwrd.conf");
+    let mut profile_config_path = PathBuf::from("/etc/sv-profiles.conf");
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

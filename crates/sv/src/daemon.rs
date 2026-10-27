@@ -839,7 +839,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                     "these power profiles have no fan_profile: {} — on a switch REFM overwrites \
                      EC 0x79 with the firmware default. The governor still re-asserts on the next \
                      profile change (state goes back to 'auto'), but set fan_profile on ALL \
-                     profiles in /etc/panafanpwrd.conf to keep the baseline pinned.",
+                     profiles in /etc/sv-profiles.conf to keep the baseline pinned.",
                     missing.join(", ")
                 ));
             }

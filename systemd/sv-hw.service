@@ -34,10 +34,10 @@ RuntimeDirectoryMode=0750
 # Minimal sandbox (verify with `systemd-analyze security`).
 User=root
 # Group= is what lets the control socket be born in the right group WITHOUT a capability:
-# the socket inherits this process's gid, and the governor (user sv, group panafanpwr)
+# the socket inherits this process's gid, and the governor (user sv, group sv-ctl)
 # needs group access to reach it. Granting CAP_CHOWN instead would widen the TCB for a
 # one-time chown — and an empty CapabilityBoundingSet is worth keeping.
-Group=panafanpwr
+Group=sv-ctl
 ProtectSystem=strict
 # An EC READ is a WRITE to this mailbox: the command is written to /proc/acpi/call and the
 # result read back. Under ProtectSystem=strict that write fails with EROFS, so every read

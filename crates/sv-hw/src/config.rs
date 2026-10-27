@@ -5,7 +5,7 @@
 //! three config surfaces cannot drift into three dialects.
 //!
 //! **Unknown keys are reported, not ignored.** `sv-hw` is meant to be able to read the
-//! deployed `/etc/panafanpwrd.conf` as a drop-in, and that file carries options this
+//! deployed `/etc/sv-profiles.conf` as a drop-in, and that file carries options this
 //! slice does not implement yet (`platform_id_override`, `experimental`, `report_*`, the
 //! `[platform.*]` sections …). Refusing them would make drop-in impossible; silently
 //! dropping them would let an operator believe they are in effect. Naming them in
@@ -69,7 +69,7 @@ impl Default for Config {
             // the same mailbox, so the default must not be "off". Override with
             // `other_executor_socket` or `--other-socket`.
             other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
-            socket_group: "panafanpwr".to_owned(),
+            socket_group: "sv-ctl".to_owned(),
             run_as: None,
             warnings: Vec::new(),
         }

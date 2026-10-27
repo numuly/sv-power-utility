@@ -171,8 +171,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
 4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request`/`FanSpeed`
    无条件编译（`m4` feature 门控已移除）。
-5. 配置默认独立 `/etc/sv.conf`（§12-D3 备选），不改上游 `panafanpwrd.conf`；
-   两者可共存，`--config` 可切回共享文件。
+5. 配置默认独立 `/etc/sv.conf`（§12-D3 备选）；执行器从 `/etc/sv-profiles.conf`
+   读三档映射（沿用上游 `panafanpwrd.conf` 格式，2026-10-27 改名），`--config` 可切回共享文件。
 6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀
    （`override:0x10` / `override:1e2` / `override:+5` / `override:abc`）Python 归
    `manual`（让位），Rust 归 `Unknown`（接管）。真实 daemon 只发十进制

@@ -12,7 +12,7 @@
 
 - `ExecStart=/usr/local/bin/sv --config /etc/sv.conf`
 - `ExecStopPost=-/usr/local/bin/sv fan-profile cool`（fail-safe 拉回 cool）
-- 非特权用户 `sv`、组 `panafanpwr`（拥有控制 socket），沿用原加固项。
+- 非特权用户 `sv`、组 `sv-ctl`（拥有控制 socket），沿用原加固项。
 
 ## 热哨兵（独立看门狗，§11.3(a)）
 

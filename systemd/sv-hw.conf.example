@@ -5,6 +5,10 @@
 
 [daemon]
 
+# The control socket's group: the governor (user sv) and the human user reach the
+# socket through this group. Defaults to sv-ctl; shown here so a rename is one file.
+socket_group = sv-ctl
+
 # The unprivileged user sv-hw drops to once the EC mailbox is open and the control socket
 # is published. WITHOUT THIS sv-hw STAYS ROOT (Uid 0), which throws away the entire point
 # of opening the fd first and de-privileging (DESIGN §13.4) -- so treat it as required.

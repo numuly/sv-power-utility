@@ -3,7 +3,7 @@
 #
 # Static `systemd-analyze verify` passed while an EMPTY CapabilityBoundingSet silently EACCES'd
 # every state write sv-sentinel.service and sv-epp.service make into /run/sv-sentinel (owned
-# sv:panafanpwr 0775, no other-write) -- so the sustained-overheat trip could never fire. This
+# sv:sv-ctl 0775, no other-write) -- so the sustained-overheat trip could never fire. This
 # test does what a static check cannot: it REPLAYS each unit's real sandbox through `systemd-run`
 # and asserts the sandbox can still create a file in the directory the unit actually writes.
 #
@@ -28,7 +28,7 @@ SANDBOX_KEYS=(
 [ "$(id -u)" -eq 0 ] || { echo "FAIL: must run as root (systemd-run --system)" >&2; exit 1; }
 command -v systemd-run >/dev/null 2>&1 || { echo "FAIL: systemd-run not available" >&2; exit 1; }
 
-# Make the shared state dir match its declared tmpfiles perms (sv:panafanpwr 0775) so the probe
+# Make the shared state dir match its declared tmpfiles perms (sv:sv-ctl 0775) so the probe
 # runs against the real directory, not one this test happened to create as root.
 if [ -f "$TMPFILES" ]; then
   systemd-tmpfiles --create "$TMPFILES" >/dev/null 2>&1 || true

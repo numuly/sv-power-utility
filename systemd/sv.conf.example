@@ -1,12 +1,10 @@
 # sv governor tunables (DESIGN.md §4.6).
 #
-# Default is to keep reading /etc/panafanpwrd.conf, where an [governor] section
-# can live beside the executor's [platform.*] sections. Point the daemon at THIS
-# file with `sv --config /etc/sv.conf` if you prefer to decouple the
-# unprivileged governor's parameters from the root daemon's config; the shipped
-# sv.service does exactly that.
+# The shipped sv.service points the governor at THIS file with `--config`, so its
+# tunables are decoupled from the executor's. The three-profile safety baseline
+# (`fan_profile = cool`) lives in /etc/sv-profiles.conf, which `sv-hw` reads.
 #
-# The /etc/panafanpwrd.conf safety baseline (all three profiles pinning
+# The /etc/sv-profiles.conf safety baseline (all three profiles pinning
 # fan_profile = cool) lives in the executor's file and is NOT duplicated here.
 
 [governor]

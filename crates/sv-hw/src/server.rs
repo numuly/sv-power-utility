@@ -606,8 +606,8 @@ mod tests {
 
     #[test]
     fn resolves_a_gid_from_the_group_file_format() {
-        let etc = "root:x:0:\ndaemon:x:1:\npanafanpwr:x:986:\nsv:x:987:\n";
-        assert_eq!(parse_gid(etc, "panafanpwr"), Some(986));
+        let etc = "root:x:0:\ndaemon:x:1:\nsv-ctl:x:986:\nsv:x:987:\n";
+        assert_eq!(parse_gid(etc, "sv-ctl"), Some(986));
         assert_eq!(parse_gid(etc, "sv"), Some(987));
         assert_eq!(parse_gid(etc, "absent"), None);
         // Defensive: a malformed or truncated line is skipped, never guessed at.

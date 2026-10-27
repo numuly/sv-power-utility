@@ -94,7 +94,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 - **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（7 例）**：路径、内容（BOOTTIME 秒）、
   写入节奏任何一样变了对不上，都是静默故障——哨兵不会报错，只会在某天误杀或失效。
 - **沙箱不是「只许放宽」**：`check-sandbox-write.sh` 存在的理由就是「收紧也会坏」。
-  写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:panafanpwr` 0775）
+  写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:sv-ctl` 0775）
   必须保留 `CAP_DAC_OVERRIDE`，不要照抄 `sv-hw` 的空 `CapabilityBoundingSet`。
 - 不要给 `sv.service` 重新加 `After=`/`Wants=` 指向某个具体执行器：那会让
   `systemctl restart sv.service` 把 Python 执行器复活，变成两个 EC 写者（§1.2-7）。
