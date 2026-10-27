@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # sv thermal sentinel (DESIGN.md §11.3(a), §4.10 layer 6).
 #
-# An independent, minimal, always-on watchdog that does exactly two things when
-# the machine is too hot for too long, or the governor has gone silent:
-#   1. force the firmware curve back to `cool`,
-#   2. stop the (Rust) governor so it cannot counteract that.
+# An independent, minimal, always-on watchdog. It:
+#   * forces the firmware curve back to `cool` and stops the governor when the
+#     machine is too hot for too long, or the governor has gone silent;
+#   * starts the executor again when the governor is alive but the executor is
+#     not (a dead writer is a SILENT failure: the governor just retries and
+#     nothing can write the EC).
 #
 # It is deliberately NOT part of the governor or the executor, and contains no
 # policy — its attack surface is ~zero. Run it from a systemd timer:
@@ -30,6 +32,10 @@ BASELINE_C="${SV_SENTINEL_BASELINE_C:-}"
 STATE_DIR="${SV_SENTINEL_STATE:-/run/sv-sentinel}"
 GOVERNOR_UNIT="${SV_SENTINEL_GOVERNOR_UNIT:-sv.service}"
 FALLBACK_UNIT="${SV_SENTINEL_FALLBACK:-}"
+# The executor is the only EC writer. A healthy governor with a dead executor just
+# logs "daemon unreachable" and retries forever; this check restarts the writer.
+EXECUTOR_UNIT="${SV_SENTINEL_EXECUTOR_UNIT:-sv-hw.service}"
+EXECUTOR_COOLDOWN_SECS="${SV_SENTINEL_EXECUTOR_COOLDOWN_SECS:-60}"
 # The executor's control socket. The sentinel needs it to force cool, and after a
 # fallback start it must WAIT for it: `systemctl start` returns before the executor
 # has bound its socket, so a cool write issued immediately would silently miss.
@@ -67,6 +73,7 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
 RUN_STAMP="$STATE_DIR/last_run"
+EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
 
 log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 
@@ -133,6 +140,15 @@ trip_allowed() {
     return 1
   fi
   return 0
+}
+
+# Rate limit for the executor restart, independent of the thermal trip cooldown.
+executor_start_allowed() {
+  local now last
+  now=$(date +%s)
+  last=$(cat "$EXECUTOR_STAMP" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0;; esac
+  [ "$last" -eq 0 ] || [ $((now - last)) -ge "$EXECUTOR_COOLDOWN_SECS" ]
 }
 
 trip() {
@@ -209,6 +225,34 @@ if command -v systemctl >/dev/null 2>&1; then
       # window only if the machine is also warm; a stopped governor is itself
       # fail-safe (ExecStopPost pins cool). Only trip if it was expected up.
       log "note: $GOVERNOR_UNIT is $UNIT_STATE (not tripping; fail-safe baseline holds)"
+      ;;
+  esac
+fi
+
+# Executor liveness (2026-10-27). A live governor with a dead executor is a SILENT
+# failure: the governor keeps logging "daemon unreachable" and retrying, while
+# nothing writes the EC. Start the executor (the only EC writer) so the governor
+# can reconnect and re-assert. Never stop the governor or force cool here -- the
+# trip path above already owns thermal emergencies, and a just-started executor
+# must not race with a forced-cool write.
+if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
+  EXEC_STATE=$(systemctl is-active "$EXECUTOR_UNIT" 2>/dev/null || true)
+  case "$EXEC_STATE" in
+    active|activating|deactivating|"")
+      : # running, starting, stopping, or no systemctl -- do nothing
+      ;;
+    *)
+      if executor_start_allowed; then
+        log "executor $EXECUTOR_UNIT is $EXEC_STATE; starting it (the governor cannot write the EC)"
+        if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
+          log "executor $EXECUTOR_UNIT started"
+        else
+          log "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
+        fi
+        state_write "$EXECUTOR_STAMP" "$(date +%s)"
+      else
+        log "executor $EXECUTOR_UNIT is $EXEC_STATE; start cooldown active"
+      fi
       ;;
   esac
 fi

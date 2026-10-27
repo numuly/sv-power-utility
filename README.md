@@ -149,8 +149,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   **挂起安全**：BOOTTIME 本身**包含**挂起时间，所以哨兵额外用「自己上次运行至今」
   判断是否刚 resume/被饿死（`GRACE_SECS`，默认 90s，须 < `STALE_SECS`），
   命中则本轮跳过心跳检查——否则长挂起唤醒后会误杀治理器。
-  回归守卫见 `sentinel/drill.sh`（**7 例**：过热 / failed / hung-alive / healthy /
-  心跳新鲜 / **resume 宽限** / **冷却抑制**）。
+  回归守卫见 `sentinel/drill.sh`（**9 例**：过热 / failed / hung-alive / healthy /
+  心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** / **拉起冷却**）。
 
 ## 设计要点的运行时状态（避免高估）
 

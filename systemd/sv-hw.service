@@ -9,6 +9,12 @@
 Description=Panasonic EC executor (sv-hw, privileged, minimal)
 After=dbus.socket
 Requires=dbus.socket
+# Do NOT add After=power-profiles-daemon.service here. PPD is ordered AFTER
+# multi-user.target, while this unit is BEFORE multi-user.target (it is
+# WantedBy=multi-user.target). That is a boot ordering cycle: systemd deletes
+# this unit's start job and the executor silently never runs (measured
+# 2026-10-27). The PPD observer's first-call timeout is self-healing; live with
+# it rather than adding ordering. See sv-sentinel: it restarts a dead executor.
 
 [Service]
 Type=simple

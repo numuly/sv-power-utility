@@ -8,7 +8,10 @@
 #   3. healthy governor        -> must do NOTHING (false-positive regression)
 #   4. hung-but-alive (stale heartbeat) -> must force cool + stop
 #   5. fresh heartbeat         -> must do NOTHING
-#   6. cooldown                -> a second trip within COOLDOWN is suppressed
+#   6. resume grace            -> must do NOTHING
+#   7. cooldown                -> a second trip within COOLDOWN is suppressed
+#   8. executor dead           -> must start it, not trip
+#   9. executor cooldown       -> second start suppressed
 set -euo pipefail
 
 SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
@@ -19,15 +22,26 @@ cat > "$BIN/sv" <<'EOF'
 #!/usr/bin/env bash
 echo "sv $*" >> "$DRILL_LOG"
 EOF
+# Keep the sentinel's own log() out of the production journal during a drill.
+cat > "$BIN/logger" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "${DRILL_SENTINEL_LOG:-/dev/null}"
+EOF
 cat > "$BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 # `systemctl is-active <unit>` answers per the case; start/stop are recorded.
-if [ "$1" = "is-active" ]; then echo "${DRILL_UNIT_STATE:-active}"; exit 0; fi
+if [ "$1" = "is-active" ]; then
+  case "$2" in
+    "${DRILL_EXEC_UNIT:-sv-hw.service}") echo "${DRILL_EXEC_STATE:-active}"; exit 0;;
+    *) echo "${DRILL_UNIT_STATE:-active}"; exit 0;;
+  esac
+fi
 echo "systemctl $*" >> "$DRILL_LOG"
 EOF
 chmod +x "$BIN"/*
 
 export DRILL_LOG="$SB/drill.log"
+export DRILL_SENTINEL_LOG="$SB/sentinel.log"
 
 run_case() {
   local name="$1"; shift
@@ -57,7 +71,11 @@ run_case "healthy" SV_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=active
 
 # 4. Hung-but-alive: unit active, heartbeat CONTENT (boottime) is old, and the
 #    sentinel itself has been running normally (fresh last_run).
-printf '%s' "$((now_boot - 3600))" > "$SB/state/heartbeat"
+#    Keep the stale value non-negative: a negative number is stripped to its
+#    digits by the sentinel and can look like a FUTURE boottime (caught 2026-10-27
+#    when the machine had been up for less than an hour).
+if [ "$now_boot" -gt 3600 ]; then stale_hb=$((now_boot - 3600)); else stale_hb=1; fi
+printf '%s' "$stale_hb" > "$SB/state/heartbeat"
 run_case "hung-alive" \
   SV_SENTINEL_CEIL_C=999 \
   SV_SENTINEL_STALE_SECS=60 \
@@ -74,8 +92,10 @@ run_case "heartbeat-fresh" \
 
 # 6. Resume grace: heartbeat looks stale (old content) AND the sentinel itself
 #    was not scheduled for a long time -> must NOT trip (this is the suspend fix).
-printf '%s' "$((now_boot - 3600))" > "$SB/state/heartbeat"
-printf '%s' "$((now_boot - 7200))" > "$SB/state/last_run"
+if [ "$now_boot" -gt 3600 ]; then stale_hb=$((now_boot - 3600)); else stale_hb=1; fi
+if [ "$now_boot" -gt 600 ]; then old_run=$((now_boot - 600)); else old_run=1; fi
+printf '%s' "$stale_hb" > "$SB/state/heartbeat"
+printf '%s' "$old_run" > "$SB/state/last_run"
 echo "== case: resume-grace (must not trip)"
 : > "$DRILL_LOG"
 env SV_SENTINEL_STATE="$SB/state" \
@@ -100,6 +120,35 @@ for i in 1 2; do
 done
 n=$(wc -l < "$DRILL_LOG")
 echo "   actions recorded: $n (expected 2: one trip only)"
+sed 's/^/     /' "$DRILL_LOG" || true
+
+echo
+echo "== case: executor-dead (must start the executor, not trip)"
+: > "$DRILL_LOG"
+rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" "$SB/state/executor_last_start"
+printf '%s' "$now_boot" > "$SB/state/heartbeat"
+env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+sed 's/^/     /' "$DRILL_LOG" || true
+
+echo "== case: executor-dead-cooldown (must not start again)"
+: > "$DRILL_LOG"
+env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
 sed 's/^/     /' "$DRILL_LOG" || true
 
 echo

@@ -91,8 +91,12 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
   也不要真的发 `fan-profile` / `fan-speed` / `pl` 这类写命令。
 - **手动回滚时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust 治理器的
   心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。`rollback.sh` 已处理，手敲命令不会。
-- **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（7 例）**：路径、内容（BOOTTIME 秒）、
+- **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（9 例）**：路径、内容（BOOTTIME 秒）、
   写入节奏任何一样变了对不上，都是静默故障——哨兵不会报错，只会在某天误杀或失效。
+- **哨兵会拉起执行器**：`mode=sv` 且 `sv-hw` 不是 active 时，哨兵会（默认 60s 冷却）
+  `systemctl start sv-hw`；停执行器维护前先停 `sv-sentinel.timer` 或切 `mode=system`。
+- **不要给 `sv-hw.service` 加 `After=power-profiles-daemon.service`**：PPD 在 multi-user
+  之后、本单元在它之前，会形成开机排序环，systemd 会删掉启动任务（2026-10-27 实测）。
 - **沙箱不是「只许放宽」**：`check-sandbox-write.sh` 存在的理由就是「收紧也会坏」。
   写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:sv-ctl` 0775）
   必须保留 `CAP_DAC_OVERRIDE`，不要照抄 `sv-hw` 的空 `CapabilityBoundingSet`。

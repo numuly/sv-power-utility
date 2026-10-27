@@ -45,14 +45,26 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sv-sentinel.timer
 `SV_SENTINEL_CEIL_C`（默认 90）、`SV_SENTINEL_STREAK`（3）、
 `SV_SENTINEL_STALE_SECS`（默认 150，须 < 治理器 `RestartMaxDelaySec=300`）、
 `SV_SENTINEL_COOLDOWN_SECS`（默认 300）、`SV_SENTINEL_GRACE_SECS`（默认 90）、
+`SV_SENTINEL_EXECUTOR_UNIT`（默认 `sv-hw.service`；留空关闭执行器检查）、
+`SV_SENTINEL_EXECUTOR_COOLDOWN_SECS`（默认 60）、
 canary 回滚
 `SV_SENTINEL_ROLLBACK_MARGIN_C` / `SV_SENTINEL_BASELINE_C` /
 `SV_SENTINEL_FALLBACK`。
+
+**执行器存活（2026-10-27）**：`mode=sv` 且治理器 active 时，如果 `sv-hw.service` 不是
+active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 秒冷却）。这补的是
+“开机排序环把执行器启动任务删掉、治理器却还在跑”的静默故障；维护停执行器前，请先停
+`sv-sentinel.timer` 或把 mode 切到 `system`，否则哨兵会在 2 分钟内把它拉起来。
 
 ## EC 执行层（`sv-hw.service`）
 
 `sv-hw.service` 是**唯一 EC 写者**（fd 降权到 `CapEff=0`）。`deploy.sh` 会安装并**启用**它
 （连同 `sv.service`），所以它是正式运行单元，不是骨架。
+
+> ⚠️ **不要**给 `sv-hw.service` 加 `After=power-profiles-daemon.service`。PPD 在
+> `multi-user.target` **之后**，本单元在它**之前**（`WantedBy=multi-user.target`），
+> 会形成开机排序环；systemd 会删掉 `sv-hw` 的启动任务，执行器静默不启动
+> （2026-10-27 实测）。PPD 首次查询的 25 秒超时会自愈，不要用排序去“修”。
 
 ## EPP / 电源触发 / soak 工具（`deploy.sh` 安装）
 
