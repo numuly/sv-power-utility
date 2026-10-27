@@ -17,7 +17,9 @@ ExecStartPre=-/sbin/modprobe acpi_call
 # --ppd           : follow power-profiles-daemon
 # --config        : the file carrying `run_as`; WITHOUT it sv-hw stays root (Uid 0),
 #                   which throws away the fd-first de-privileging (DESIGN §13.4)
-ExecStart=/usr/local/bin/sv-hw --live --ppd --config /etc/sv-hw.conf --socket /run/sv/control.sock
+# --profile-config: the three-profile safety map; explicit so swapping in an older
+#                   binary cannot silently fall back to the retired panafanpwrd path.
+ExecStart=/usr/local/bin/sv-hw --live --ppd --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
 # Hand the curve back on stop, through whatever executor is up. Best effort: during a
 # rollback the Python unit is not up yet, hence the '-' prefix.
 ExecStopPost=-/usr/local/bin/sv fan-profile cool

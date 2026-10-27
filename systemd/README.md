@@ -60,6 +60,7 @@ canary 回滚
 |---|---|
 | `sv-hw.service` | `/etc/systemd/system/sv-hw.service` |
 | `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在） |
+| `sv-profiles.conf.example` | `/etc/sv-profiles.conf`（若不存在；三档 `fan_profile=cool` 基线） |
 | `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}` |
 | `../scripts/sv-epp.sh` | `/usr/local/lib/sv/sv-epp.sh` (755) |
 | `64-sv-epp-power.rules` | `/etc/udev/rules.d/64-sv-epp-power.rules` |

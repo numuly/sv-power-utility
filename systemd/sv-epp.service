@@ -6,7 +6,7 @@ Type=oneshot
 ExecStart=/usr/local/lib/sv/sv-epp.sh
 # Minimal sandbox (§7.1 #25). ProtectSystem=strict makes /usr,/etc,/boot read-only but keeps
 # /sys writable -- and /sys is exactly where EPP and no_turbo live. Writing a file root OWNS
-# needs no capability, but /run/sv-sentinel/epp-state does not: the dir is sv:panafanpwr 0775
+# needs no capability, but /run/sv-sentinel/epp-state does not: the dir is sv:sv-ctl 0775
 # with no other-write, so uid 0 needs CAP_DAC_OVERRIDE (v2.0.3: an EMPTY set stripped it and the
 # state write failed silently).
 NoNewPrivileges=yes

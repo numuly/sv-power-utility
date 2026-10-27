@@ -244,7 +244,7 @@ fn intent_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
 ///
 /// The intent file may be owned by root (the soak driver maintains it), so an in-place write
 /// needs write permission the desktop user does not have -- the trap that made the tray
-/// buttons dead. The DIRECTORY is group-writable (panafanpwr), so writing our own temp file
+/// buttons dead. The DIRECTORY is group-writable (sv-ctl), so writing our own temp file
 /// there and renaming over the target needs only directory write, and the rename is atomic
 /// for the governor reading it.
 fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {

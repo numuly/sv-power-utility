@@ -270,7 +270,7 @@ fn read_intent() -> String {
 /// **Write-then-rename**, not in place: the intent file may be owned by root (the soak driver
 /// maintains it), and an in-place write then needs write permission on THAT FILE, which the
 /// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
-/// group-writable (panafanpwr), so creating our own temp file there and renaming over the
+/// group-writable (sv-ctl), so creating our own temp file there and renaming over the
 /// target needs only directory write, and the rename is atomic for the governor reading it.
 fn set_intent(tier: &str) {
     if let Err(err) = write_intent(std::path::Path::new(INTENT), tier) {

@@ -1,0 +1,20 @@
+# Three-profile safety baseline, read by `sv-hw` via
+#   --profile-config /etc/sv-profiles.conf
+#
+# Every system power profile MUST pin a `fan_profile`. Otherwise a REFM/SEFM
+# switch can overwrite EC 0x79 with the firmware default until the next
+# re-assert. Keep the baseline at `cool`: if sv dies, the machine must not run
+# hotter than cool.
+#
+# deploy.sh installs this template only when the file is absent. The full
+# upstream `panafanpwrd.conf` dialect is also accepted here (unknown keys are
+# warned about, never silently dropped).
+
+[platform.CFSV1-2.profile.performance]
+fan_profile = cool
+
+[platform.CFSV1-2.profile.balanced]
+fan_profile = cool
+
+[platform.CFSV1-2.profile.power-saver]
+fan_profile = cool

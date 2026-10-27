@@ -14,6 +14,8 @@
 #   /etc/systemd/system/sv.service          (replaced; original saved)
 #   /etc/systemd/system/sv.service.d/*.conf (replaced; originals saved)
 #   /etc/sv.conf                            (only if absent)
+#   /etc/sv-hw.conf                         (only if absent)
+#   /etc/sv-profiles.conf                   (only if absent; three-profile safety map)
 #   /usr/local/lib/sv/sv-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/sv-sentinel.{service,timer}
 #   /etc/udev/rules.d/64-sv-epp-power.rules (power-state -> sv-epp.service)
@@ -130,6 +132,13 @@ fi
 if [ ! -e /etc/sv-hw.conf ]; then
   install -m 0644 "$ROOT/systemd/sv-hw.conf.example" /etc/sv-hw.conf
   echo "installed /etc/sv-hw.conf (run_as drops the executor's privileges)"
+fi
+
+# 3c) Three-profile safety baseline. `sv-hw` reads it (--profile-config); without
+#     it the governor only warns and a REFM switch can unpin EC 0x79.
+if [ ! -e /etc/sv-profiles.conf ]; then
+  install -m 0644 "$ROOT/systemd/sv-profiles.conf.example" /etc/sv-profiles.conf
+  echo "installed /etc/sv-profiles.conf (three-profile fan_profile=cool baseline)"
 fi
 
 # 4) Thermal sentinel (script + units + heartbeat dir), installed AND enabled.
