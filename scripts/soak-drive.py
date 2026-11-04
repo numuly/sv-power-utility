@@ -154,35 +154,48 @@ def main() -> int:
     end = time.time() + args.hours * 3600
     i = 0
     failures = 0
-    with jsonl.open("a") as out:
-        while time.time() < end:
-            kind = events[i % len(events)]
-            detail = ""
-            if kind == "intent":
-                detail = do_intent()
-            elif kind == "load":
-                detail = do_load(args.load_secs)
-            elif kind == "resume":
-                detail = do_resume(30)
-            row = health(sock)
-            row["kind"] = "event"
-            row["event"] = kind
-            row["detail"] = detail
-            if not row.get("ok"):
-                failures += 1
-                log(f"!! {kind} -> NOT OK: {row}")
-            else:
-                log(f"{kind} {detail} -> ok (claim={row.get('claim')} t_max={row.get('t_max_c')})")
-            out.write(json.dumps(row) + "\n")
-            out.flush()
-            i += 1
-            remaining = end - time.time()
-            if remaining <= 0:
-                break
-            time.sleep(min(args.event_interval, max(1.0, remaining)))
+    # The driver overrides the user's tier. Remember the previous value and restore it even if
+    # the run is interrupted -- a killed drive used to leave the tier permanently changed.
+    try:
+        original_intent = INTENT.read_text()
+    except OSError:
+        original_intent = None
+
+    try:
+        with jsonl.open("a") as out:
+            while time.time() < end:
+                kind = events[i % len(events)]
+                detail = ""
+                if kind == "intent":
+                    detail = do_intent()
+                elif kind == "load":
+                    detail = do_load(args.load_secs)
+                elif kind == "resume":
+                    detail = do_resume(30)
+                row = health(sock)
+                row["kind"] = "event"
+                row["event"] = kind
+                row["detail"] = detail
+                if not row.get("ok"):
+                    failures += 1
+                    log(f"!! {kind} -> NOT OK: {row}")
+                else:
+                    log(f"{kind} {detail} -> ok (claim={row.get('claim')} t_max={row.get('t_max_c')})")
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+                i += 1
+                remaining = end - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(args.event_interval, max(1.0, remaining)))
+    finally:
+        if original_intent is None:
+            INTENT.unlink(missing_ok=True)
+        else:
+            INTENT.write_text(original_intent)
+        log(f"restored intent={original_intent.strip() if original_intent else '<absent>'}")
+
     log(f"soak-drive done: {i} event(s), {failures} failure(s)")
-    INTENT.write_text("balanced\n")
-    log("restored intent=balanced")
     return 1 if failures else 0
 
 

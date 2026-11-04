@@ -196,24 +196,40 @@ def main() -> int:
           f"{sorted(claims)}")
 
     temps = [r["t_max_c"] for r in rows if r.get("t_max_c") is not None]
-    check("thermal band sane (max < 60 C)", bool(temps) and max(temps) < 60,
-          f"mean {statistics.mean(temps):.1f} max {max(temps):.1f}")
+    # Compute the stats BEFORE the f-string: its arguments are evaluated eagerly, so an empty
+    # window used to crash the verdict with a traceback instead of printing FAIL.
+    t_mean = statistics.mean(temps) if temps else None
+    t_peak = max(temps) if temps else None
+    check("thermal band sane (max < 60 C)", t_peak is not None and t_peak < 60,
+          f"mean {t_mean:.1f} max {t_peak:.1f}" if temps else "no temperature samples")
 
     intervals = [
         (datetime.fromisoformat(rows[i + 1]["at"]) - datetime.fromisoformat(rows[i]["at"])).total_seconds() / 60
         for i in range(len(rows) - 1)
     ]
     big = [g for g in intervals if g > 6]
-    suspends = suspends_since(first.replace("T", " ")[:16])
+    # `first` is a UTC timestamp (the sampler writes +00:00) and journalctl --since interprets
+    # its argument as LOCAL time, so passing it raw shifted the window by the UTC offset (CST:
+    # 8 h) and counted suspends from before the soak -- masking real sampling gaps.
+    try:
+        first_local = datetime.fromisoformat(first).astimezone()
+        since_arg = first_local.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        since_arg = first.replace("T", " ")[:19]
+    suspends = suspends_since(since_arg)
     check("every sampling gap is accounted for by a suspend",
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
     print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"
           f"  (of {len(all_rows)} rows in the file, {malformed} malformed skipped)")
-    print(f"coverage {len(rows) / (span_h * 12) * 100:.0f}% of a 5-min schedule "
-          f"(gaps = suspends; largest {max(intervals):.0f} min)")
-    print(f"claims: {sorted(claims)}   t_max: mean {statistics.mean(temps):.1f} / max {max(temps):.1f}")
+    # A single-sample window has no intervals and a zero span; print it rather than dividing by 0.
+    largest_gap = max(intervals) if intervals else 0.0
+    coverage = (len(rows) / (span_h * 12) * 100) if span_h > 0 else 0.0
+    print(f"coverage {coverage:.0f}% of a 5-min schedule "
+          f"(gaps = suspends; largest {largest_gap:.0f} min)")
+    print(f"claims: {sorted(claims)}   t_max: "
+          + (f"mean {t_mean:.1f} / max {t_peak:.1f}" if temps else "no samples"))
     print()
     for label, ok, detail in checks:
         print(f"  {'PASS' if ok else 'FAIL'}  {label}{'  -- ' + detail if detail else ''}")

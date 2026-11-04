@@ -13,6 +13,31 @@ AUTHORITATIVE="${SV_AUTHORITATIVE:-/root/sv-backup/deployed}"
 require_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }; }
 require_root
 
+# Preflight (2026-11-05). This script used to stop the sentinel and the Rust executor, "restore"
+# nothing (the snapshot has no sv.py), restart sv.service on the still-Rust binary and print
+# "rolled back to the Python governor" -- leaving the box with no working governor at all.
+# Check the snapshot is actually restorable BEFORE touching anything.
+pick_src() {
+  local rel="$1" cand
+  for cand in "$BACKUP/$rel" "$AUTHORITATIVE/$rel"; do
+    [ -f "$cand" ] && { printf '%s' "$cand"; return 0; }
+  done
+  return 1
+}
+if ! PY_SRC="$(pick_src usr/local/bin/sv.py)"; then
+  echo "ERROR: no Python governor snapshot (usr/local/bin/sv.py) in" >&2
+  echo "       $BACKUP or $AUTHORITATIVE" >&2
+  echo "Refusing to roll back: nothing was changed. Restore the snapshot first, or" >&2
+  echo "reinstall the Python governor, then re-run." >&2
+  exit 1
+fi
+if ! UNIT_SRC="$(pick_src etc/systemd/system/sv.service)"; then
+  echo "ERROR: no Python-era sv.service snapshot in $BACKUP or $AUTHORITATIVE." >&2
+  echo "Refusing to roll back: nothing was changed." >&2
+  exit 1
+fi
+echo "rollback sources: governor=$PY_SRC unit=$UNIT_SRC"
+
 # The thermal sentinel only makes sense for the Rust governor (it is the only
 # one that writes the heartbeat). Leaving it armed after rollback would, once
 # the heartbeat goes stale, force `fan-profile cool` and stop the freshly
@@ -34,6 +59,9 @@ if systemctl is-enabled sv-hw.service >/dev/null 2>&1 \
   systemctl disable --now sv-hw.service 2>/dev/null || true
 fi
 systemctl disable --now sv-epp.timer 2>/dev/null || true
+# The soak sampler is enabled by deploy.sh; leaving it on after a rollback keeps appending
+# `reachable:false` rows for a governor it no longer understands.
+systemctl disable --now sv-soak.timer 2>/dev/null || true
 rm -f /etc/udev/rules.d/64-sv-epp-power.rules
 udevadm control --reload-rules 2>/dev/null || true
 
@@ -69,4 +97,11 @@ systemctl daemon-reload
 systemctl restart sv.service
 sleep 1
 systemctl --no-pager --lines=6 status sv.service || true
+# Do not claim success we cannot see: the restored unit's ExecStart must exist and the service
+# must actually be up.
+if ! systemctl is-active --quiet sv.service; then
+  echo "ERROR: the rollback installed the Python-era unit but sv.service is NOT running." >&2
+  echo "       The fan is ungoverned; sv-hw/sv-sentinel stay disabled. journalctl -u sv.service" >&2
+  exit 1
+fi
 echo "rolled back to the Python governor."
