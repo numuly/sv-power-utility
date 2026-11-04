@@ -67,6 +67,13 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     /// The continuous fan PI controller's integral term, in hundredths of a duty-percent. Owned
     /// here so `fan_duty` stays a pure function; reset with `fan_duty` on release.
     fan_integral: i32,
+    /// True when the fan's `_FSL` ownership is UNKNOWN: at process start, after an executor
+    /// reconnect, and on re-entering `sv` mode. The EC keeps `_FSL` across an executor restart
+    /// while the executor's claim resets to `auto` (server.rs), so "fan_duty == 0" does NOT
+    /// mean "released" -- a duty-0 tick must then send one explicit release.
+    /// Measured consequence without this: `systemctl restart sv-hw` left the fan spinning at
+    /// the old duty forever, because the fresh governor believed it had already released.
+    fan_release_pending: bool,
     /// Whether the EC skin readings may be trusted this tick, and why they may not
     /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
     skin_trust: sv_core::SkinTrust,
@@ -134,6 +141,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             pl_env_w: None,
             fan_duty: 0,
             fan_integral: 0,
+            // A fresh process cannot know whether the EC still holds `_FSL` from a previous
+            // executor's lifetime; start by assuming it does and release on the first duty-0 tick.
+            fan_release_pending: true,
             skin_trust: sv_core::SkinTrust::new(),
             last_pl_step: None,
             pending_resume: false,
@@ -249,6 +259,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.dormant = false;
             // A resume is a re-entry to the loop: re-run the protocol self-check and rebind
             // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
+            // `_FSL` is likewise unknowable after the release/absence window, so force one.
+            self.fan_release_pending = true;
             self.checked = false;
             self.gov.ledger.bootstrap.reset(now);
             self.journal.event("mode=sv: resuming the closed loop");
@@ -265,6 +277,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         if self.daemon_down {
             self.journal.event("daemon reachable again");
             self.daemon_down = false;
+            // The executor restarted: its claim is back to bare `auto`, but the EC registers
+            // (including `_FSL`) survived. Our recorded duty is no longer evidence of anything,
+            // so force one release on the next duty-0 tick.
+            self.fan_release_pending = true;
             self.checked = false; // re-run self-check after reconnect
                                   // Erratum B6: a reconnect means the executor (and thus the EC
                                   // lifecycle) restarted, so rebind the cold-boot schedule.
@@ -435,6 +451,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 release_bleed_centi_pct: self.config.fan_release_bleed_centi_pct,
             };
             let skin = skin_for_fan;
+            // Keep the previous integral so a write the EC REJECTS does not advance the loop's
+            // state as if it had landed (see the outcome check below).
+            let prev_integral = self.fan_integral;
             let out = sv_core::fan_duty(skin, Some(t), self.fan_duty, self.fan_integral, &cfg);
             self.fan_integral = out.integral_centi;
             let mut duty = out.duty;
@@ -466,10 +485,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             // Releasing (duty==0): write at most ONCE. A per-tick `set-fan-speed 0` would flip
             // the executor's claim to `override:0` (parsed as Unknown), and the governor would
             // then reconcile -- rewriting the curve -- every tick, i.e. permanent EC churn.
+            let force_release = duty == 0 && self.fan_release_pending;
             let needs_write = if duty > 0 {
                 duty != self.fan_duty || applied
             } else {
-                self.fan_duty != 0
+                self.fan_duty != 0 || force_release
             };
             if needs_write {
                 // Shadow mode must cover the fan too: an ungated write here would seize `_FSL`
@@ -479,17 +499,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                         "[dry-run] would set fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
                         self.fan_duty
                     ));
+                    self.fan_duty = duty;
+                    self.fan_release_pending = false;
                 } else {
                     let outcome = self.hw.set_fan_speed(duty);
                     for warning in &outcome.warnings {
                         self.journal.warn(warning);
                     }
-                    self.journal.event(&format!(
-                        "fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
-                        self.fan_duty
-                    ));
+                    if outcome.ok {
+                        self.journal.event(&format!(
+                            "fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
+                            self.fan_duty
+                        ));
+                        self.fan_duty = duty;
+                        self.fan_release_pending = false;
+                    } else {
+                        // A refused write must NOT be recorded as applied: the loop would then
+                        // hold that duty as its baseline, compute the same value next tick, and
+                        // never retry -- a fan stuck at the previous duty (or released to 0)
+                        // while the journal claims it moved. Keep the last CONFIRMED duty and
+                        // roll the integral back so the next tick recomputes and retries.
+                        self.journal.warn(&format!(
+                            "fan duty write {}% -> {duty}% was REFUSED; keeping {prev}% and retrying next tick",
+                            self.fan_duty,
+                            prev = self.fan_duty
+                        ));
+                        self.fan_integral = prev_integral;
+                    }
                 }
-                self.fan_duty = duty;
             }
         }
 
@@ -758,8 +795,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         for warning in &fan.warnings {
             self.journal.warn(warning);
         }
-        self.fan_duty = 0;
-        self.fan_integral = 0;
+        if fan.ok {
+            self.fan_duty = 0;
+            self.fan_integral = 0;
+            self.fan_release_pending = false;
+        } else {
+            // The release did NOT land: keep what we believe the EC holds (so re-entering `sv`
+            // mode releases it) instead of recording a free fan that is still overridden.
+            self.journal.warn(
+                "fan release was REFUSED; the EC may still hold _FSL -- will retry on re-entry",
+            );
+            self.fan_release_pending = true;
+        }
         let pl = self.hw.clear_power_limits();
         for warning in &pl.warnings {
             self.journal.warn(warning);
