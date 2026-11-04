@@ -9,7 +9,7 @@
 use crate::acpi::Acpi;
 use crate::executor::{run, state_from_readings, Execution, Mode};
 use crate::planner::{plan, Context, ReadKind, ReplyPlan};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -476,7 +476,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         let mut line = String::new();
         loop {
             line.clear();
-            let read = reader.read_line(&mut line)?;
+            // Cap the READ, not just the line: read_line() allocates whatever the peer sends
+            // before handle_line() can reject it, so a client that never sends '\n' could grow
+            // this String without bound and OOM the only EC writer (an abort leaves `_FSL`
+            // held). MAX_LINE+1 is enough to detect and refuse an oversized line.
+            let read = Read::take(&mut reader, MAX_LINE as u64 + 1).read_line(&mut line)?;
             if read == 0 {
                 return Ok(()); // client closed
             }
