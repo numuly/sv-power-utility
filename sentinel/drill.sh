@@ -2,7 +2,11 @@
 # Isolated sentinel drill (does NOT touch production sv.service).
 #
 # Sandbox stubs `sv` and `systemctl` so the sentinel's fail-safe actions are
-# recorded, never executed against the real unit. Cases:
+# recorded, never executed against the real unit. Every case ASSERTS and the
+# script exits non-zero on any mismatch: the previous version only printed
+# "(expected N)" and always exited 0, so it could not regress anything.
+#
+# Cases:
 #   1. over-temperature        -> must force cool + stop
 #   2. governor failed         -> must force cool + stop
 #   3. healthy governor        -> must do NOTHING (false-positive regression)
@@ -10,19 +14,27 @@
 #   5. fresh heartbeat         -> must do NOTHING
 #   6. resume grace            -> must do NOTHING
 #   7. cooldown                -> a second trip within COOLDOWN is suppressed
-#   8. executor dead           -> must start it, not trip
+#   8. executor dead           -> must reset-failed + start it, not trip
 #   9. executor cooldown       -> second start suppressed
 #  10. executor crash loop     -> activating/auto-restart counts as dead (2026-11-04)
 #  11. crash loop + no acpi_call -> the journal must NAME the missing module
+#  12. trip + live executor + refused cool -> must NOT write _FSL directly (two-writer race)
+#  13. torn streak file        -> must not abort the watchdog (counts as 0)
 set -euo pipefail
 
 SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
 BIN="$SB/bin"
 mkdir -p "$BIN" "$SB/state"
 
+FAILS=0
+fail() { printf '   FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
+ok() { printf '   ok: %s\n' "$*"; }
+
 cat > "$BIN/sv" <<'EOF'
 #!/usr/bin/env bash
 echo "sv $*" >> "$DRILL_LOG"
+[ -n "${DRILL_SV_FAIL:-}" ] && exit 1
+exit 0
 EOF
 # Keep the sentinel's own log() out of the production journal during a drill.
 cat > "$BIN/logger" <<'EOF'
@@ -50,32 +62,66 @@ chmod +x "$BIN"/*
 
 export DRILL_LOG="$SB/drill.log"
 export DRILL_SENTINEL_LOG="$SB/sentinel.log"
+# Pin the control mode. The sentinel exits immediately unless the mode file says `sv`, so on a
+# host left in `system` mode every case used to "pass" with zero actions.
+export SV_MODE_FILE="$SB/mode"
+printf 'sv\n' > "$SB/mode"
+
+reset_case() {
+  : > "$DRILL_LOG"
+  : > "$DRILL_SENTINEL_LOG"
+  rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
+        "$SB/state/executor_last_start" "$SB/state/executor_state"
+}
+
+expect_actions() {
+  local want="$1" label="$2" got
+  got=$(wc -l < "$DRILL_LOG")
+  if [ "$got" -eq "$want" ]; then
+    ok "$got action(s): $label"
+  else
+    fail "$label: expected $want action(s), got $got"
+    sed 's/^/     /' "$DRILL_LOG" || true
+  fi
+}
+
+expect_log() {
+  if grep -q -- "$1" "$DRILL_SENTINEL_LOG"; then
+    ok "log says: $2"
+  else
+    fail "log missing '$2'"
+    sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
+  fi
+}
 
 run_case() {
   local name="$1"; shift
-  : > "$DRILL_LOG"
-  rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run"   # no bleed between cases
+  reset_case
   echo "== case: $name"
-  env "$@" \
-    SV_SENTINEL_STATE="$SB/state" \
-    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
-    SV_BIN="$BIN/sv" \
-    PATH="$BIN:$PATH" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-  local n
-  n=$(wc -l < "$DRILL_LOG")
-  echo "   actions recorded: $n"
-  sed 's/^/     /' "$DRILL_LOG" || true
+  if ! env "$@" \
+      SV_SENTINEL_STATE="$SB/state" \
+      SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+      SV_BIN="$BIN/sv" \
+      PATH="$BIN:$PATH" \
+      bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    fail "sentinel exited non-zero"
+  fi
 }
 
 now_boot=$(awk '{print int($1)}' /proc/uptime)
 
 # 1. Over-temperature: real sysfs trips with ceiling 0.
 run_case "over-temperature" SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active
+expect_actions 2 "force cool + stop the governor"
+expect_log "forced cool via" "trip went through sv"
+
 # 2. Governor failed (unit state drives the liveness check).
 run_case "governor-failed" SV_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=failed
+expect_actions 2 "force cool + stop the governor"
+
 # 3. Healthy governor, cool machine -> no action (regression guard).
 run_case "healthy" SV_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=active
+expect_actions 0 "no action"
 
 # 4. Hung-but-alive: unit active, heartbeat CONTENT (boottime) is old, and the
 #    sentinel itself has been running normally (fresh last_run).
@@ -89,6 +135,8 @@ run_case "hung-alive" \
   SV_SENTINEL_STALE_SECS=60 \
   SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
   DRILL_UNIT_STATE=active
+expect_actions 2 "force cool + stop the governor"
+expect_log "heartbeat" "stale heartbeat named as the cause"
 
 # 5. Fresh heartbeat -> must NOT trip (the counterpart guard).
 printf '%s' "$now_boot" > "$SB/state/heartbeat"
@@ -97,6 +145,7 @@ run_case "heartbeat-fresh" \
   SV_SENTINEL_STALE_SECS=60 \
   SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
   DRILL_UNIT_STATE=active
+expect_actions 0 "no action"
 
 # 6. Resume grace: heartbeat looks stale (old content) AND the sentinel itself
 #    was not scheduled for a long time -> must NOT trip (this is the suspend fix).
@@ -106,73 +155,70 @@ printf '%s' "$stale_hb" > "$SB/state/heartbeat"
 printf '%s' "$old_run" > "$SB/state/last_run"
 echo "== case: resume-grace (must not trip)"
 : > "$DRILL_LOG"
-env SV_SENTINEL_STATE="$SB/state" \
+if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_CEIL_C=999 SV_SENTINEL_STALE_SECS=60 SV_SENTINEL_GRACE_SECS=90 \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
-sed 's/^/     /' "$DRILL_LOG" || true
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 0 "no action (grace)"
 
 # 7. Cooldown: over-temperature twice in a row without clearing state -> one trip.
 echo "== case: cooldown (second run suppressed)"
 : > "$DRILL_LOG"
 rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run"
-for i in 1 2; do
-  env SV_SENTINEL_STATE="$SB/state" \
+for _ in 1 2; do
+  if ! env SV_SENTINEL_STATE="$SB/state" \
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 SV_SENTINEL_COOLDOWN_SECS=300 \
       SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-      bash /root/sv1/sv/sentinel/sv-sentinel.sh
+      bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    fail "sentinel exited non-zero"
+  fi
 done
-n=$(wc -l < "$DRILL_LOG")
-echo "   actions recorded: $n (expected 2: one trip only)"
-sed 's/^/     /' "$DRILL_LOG" || true
+expect_actions 2 "exactly one trip across two rounds"
 
-echo
 echo "== case: executor-dead (must start the executor, not trip)"
-: > "$DRILL_LOG"
-rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" "$SB/state/executor_last_start"
+reset_case
 printf '%s' "$now_boot" > "$SB/state/heartbeat"
-env SV_SENTINEL_STATE="$SB/state" \
+if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
     SV_SENTINEL_CEIL_C=999 \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
-sed 's/^/     /' "$DRILL_LOG" || true
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 2 "reset-failed + start the executor"
 # A start-limit-hit unit rejects a bare start, so reset-failed must come FIRST.
 if [ "$(head -1 "$DRILL_LOG")" = "systemctl reset-failed drill-executor.service" ]; then
-  echo "   reset-failed before start: yes"
+  ok "reset-failed before start"
 else
-  echo "   reset-failed before start: NO (FAIL)"
+  fail "reset-failed did not come before start"
 fi
 
 echo "== case: executor-dead-cooldown (must not start again)"
 : > "$DRILL_LOG"
-env SV_SENTINEL_STATE="$SB/state" \
+if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
     SV_SENTINEL_CEIL_C=999 \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
-sed 's/^/     /' "$DRILL_LOG" || true
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 0 "no second start inside the cooldown"
 
-echo
 echo "== case: executor-crash-loop (activating/auto-restart must count as DEAD, 2026-11-04)"
-: > "$DRILL_LOG"
-: > "$DRILL_SENTINEL_LOG"
-rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
-      "$SB/state/executor_last_start" "$SB/state/executor_state"
+reset_case
 printf '%s' "$now_boot" > "$SB/state/heartbeat"
-env SV_SENTINEL_STATE="$SB/state" \
+if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
     SV_SENTINEL_CEIL_C=999 \
@@ -180,16 +226,17 @@ env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
-sed 's/^/     /' "$DRILL_LOG" || true
-sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 2 "reset-failed + start the executor"
+expect_log "activating/auto-restart" "the crash loop is named"
 
 echo "== case: executor-crash-loop + missing /proc/acpi/call (must name the cause)"
 : > "$DRILL_LOG"
 : > "$DRILL_SENTINEL_LOG"
 rm -f "$SB/state/executor_last_start" "$SB/state/executor_state"
-env SV_SENTINEL_STATE="$SB/state" \
+if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
     SV_SENTINEL_CEIL_C=999 \
@@ -198,12 +245,46 @@ env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
-sed 's/^/     /' "$DRILL_LOG" || true
-grep -q "acpi_call is not loaded" "$DRILL_SENTINEL_LOG" \
-  && echo "   cause named: yes" || echo "   cause named: NO (FAIL)"
-sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 2 "reset-failed + start the executor"
+expect_log "acpi_call is not loaded" "the missing module is named"
+
+echo "== case: trip with the executor ALIVE and a refused cool write (no direct _FSL write)"
+reset_case
+rm -f "$SB/state/streak"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active DRILL_EXEC_UNIT="drill-executor.service" \
+    DRILL_SV_FAIL=1 \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 2 "stop + the refused cool attempt (no fallback configured)"
+expect_log "NOT writing _FSL directly" "the second writer is refused"
+
+echo "== case: torn streak file (a corrupt counter must not abort the watchdog)"
+reset_case
+printf 'garbage' > "$SB/state/streak"
+if env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=2 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+  ok "survived a corrupt streak file"
+else
+  fail "aborted on a corrupt streak file"
+fi
+expect_log "hot: .*streak 1/2" "the corrupt counter was reset to 0 and incremented"
 
 echo
-echo "sandbox: $SB"
+if [ "$FAILS" -ne 0 ]; then
+  echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
+  exit 1
+fi
+echo "SENTINEL DRILL OK (13 cases); sandbox: $SB"

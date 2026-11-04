@@ -42,6 +42,11 @@ else
   echo "== rustfmt: NOT INSTALLED, SKIPPED (apt install rustfmt; then it is a hard gate)"
 fi
 
+# §11.3(a): the sentinel's own regression drill. Isolated (stubbed sv/systemctl), 13 cases, and
+# it now ASSERTS each one -- it used to only print "(expected N)" and always exit 0.
+echo "== sentinel drill (isolated, 13 cases)"
+"$ROOT/sentinel/drill.sh"
+
 # 4) Legacy Python oracle suites (§7.1 #5). Parameterized and REQUIRED: the old code
 #    hard-coded the dir and silently printed PASS whenever the oracle was absent
 #    (fallback-as-success). The suites import the governor by its pre-rename name, so the
