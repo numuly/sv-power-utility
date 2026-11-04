@@ -12,6 +12,8 @@
 #   7. cooldown                -> a second trip within COOLDOWN is suppressed
 #   8. executor dead           -> must start it, not trip
 #   9. executor cooldown       -> second start suppressed
+#  10. executor crash loop     -> activating/auto-restart counts as dead (2026-11-04)
+#  11. crash loop + no acpi_call -> the journal must NAME the missing module
 set -euo pipefail
 
 SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
@@ -30,6 +32,12 @@ EOF
 cat > "$BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 # `systemctl is-active <unit>` answers per the case; start/stop are recorded.
+# `systemctl show -p SubState --value <unit>` answers DRILL_EXEC_SUB, so the drill can
+# reproduce a crash loop (activating/auto-restart) instead of a real start.
+if [ "$1" = "show" ]; then
+  echo "${DRILL_EXEC_SUB:-dead}"
+  exit 0
+fi
 if [ "$1" = "is-active" ]; then
   case "$2" in
     "${DRILL_EXEC_UNIT:-sv-hw.service}") echo "${DRILL_EXEC_STATE:-active}"; exit 0;;
@@ -150,6 +158,46 @@ env SV_SENTINEL_STATE="$SB/state" \
     bash /root/sv1/sv/sentinel/sv-sentinel.sh
 echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 0)"
 sed 's/^/     /' "$DRILL_LOG" || true
+
+echo
+echo "== case: executor-crash-loop (activating/auto-restart must count as DEAD, 2026-11-04)"
+: > "$DRILL_LOG"
+: > "$DRILL_SENTINEL_LOG"
+rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
+      "$SB/state/executor_last_start" "$SB/state/executor_state"
+printf '%s' "$now_boot" > "$SB/state/heartbeat"
+env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
+    DRILL_EXEC_UNIT="drill-executor.service" \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+sed 's/^/     /' "$DRILL_LOG" || true
+sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
+
+echo "== case: executor-crash-loop + missing /proc/acpi/call (must name the cause)"
+: > "$DRILL_LOG"
+: > "$DRILL_SENTINEL_LOG"
+rm -f "$SB/state/executor_last_start" "$SB/state/executor_state"
+env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_ACPI_PROC="$SB/does-not-exist" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
+    DRILL_EXEC_UNIT="drill-executor.service" \
+    bash /root/sv1/sv/sentinel/sv-sentinel.sh
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+sed 's/^/     /' "$DRILL_LOG" || true
+grep -q "acpi_call is not loaded" "$DRILL_SENTINEL_LOG" \
+  && echo "   cause named: yes" || echo "   cause named: NO (FAIL)"
+sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
 
 echo
 echo "sandbox: $SB"

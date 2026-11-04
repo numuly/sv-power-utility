@@ -31,6 +31,7 @@ sv-v2/
 │   ├── deploy.sh / rollback.sh        # 上线 / 秒级回滚
 │   ├── repro-build.sh                 # 复现构建 + 校验和
 │   ├── soak-*.py / sv-epp.sh          # soak 采样/判读/驱动 + EPP 应用
+│   ├── sv-acpi-guard.sh               # acpi_call 缺失时本地修复（升级事故自愈）
 │   └── run-all-tests.sh               # 全部验收门禁
 ├── sentinel/sv-sentinel.sh            # 独立热哨兵（§11.3(a)）
 ├── systemd/                           # 单元 + drop-in + 定时器
@@ -149,8 +150,13 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   **挂起安全**：BOOTTIME 本身**包含**挂起时间，所以哨兵额外用「自己上次运行至今」
   判断是否刚 resume/被饿死（`GRACE_SECS`，默认 90s，须 < `STALE_SECS`），
   命中则本轮跳过心跳检查——否则长挂起唤醒后会误杀治理器。
-  回归守卫见 `sentinel/drill.sh`（**9 例**：过热 / failed / hung-alive / healthy /
-  心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** / **拉起冷却**）。
+  回归守卫见 `sentinel/drill.sh`（**11 例**：过热 / failed / hung-alive / healthy /
+  心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** / **拉起冷却** /
+  **执行器 crash loop（`activating/auto-restart` 算死）** / **缺 `acpi_call` 时点名原因**）。
+- 执行器 `sv-hw` 硬绑定 `/proc/acpi/call`，模块不在时 systemd 直接 `226/NAMESPACE`。
+  2026-11-04 的 F44→F45 升级把 dkms 源码删了，`sv-hw` 因此重启 4291 次且无人发现；
+  现在由 `sv-acpi-guard.service`（排在 `sv-hw` 之前，模块已在则跳过）用本地缓存的
+  `acpi_call-dkms` 包重建并加载，哨兵也会在 crash loop 时点名「acpi_call 没加载」。
 
 ## 设计要点的运行时状态（避免高估）
 
@@ -162,6 +168,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 | `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
 | `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
 | `sv-hw` | 已部署的唯一 EC 写者 |
+| `sv-acpi-guard.service` | **已部署**：`/proc/acpi/call` 缺失时用 `/var/lib/sv/packages/acpi_call-dkms.rpm` 重建模块（2026-11-04 升级事故的自愈） |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
 

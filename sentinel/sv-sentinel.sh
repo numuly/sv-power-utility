@@ -74,6 +74,11 @@ STREAK_FILE="$STATE_DIR/streak"
 STAMP_FILE="$STATE_DIR/last_trip"
 RUN_STAMP="$STATE_DIR/last_run"
 EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
+# Last executor state signature, so a crash loop does not re-log the same line every tick.
+EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
+# The module's mailbox. Only read to NAME the cause when the executor crash-loops; the
+# sentinel never writes it (that stays sv-hw's job).
+ACPI_PROC="${SV_SENTINEL_ACPI_PROC:-/proc/acpi/call}"
 
 log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 
@@ -229,32 +234,57 @@ if command -v systemctl >/dev/null 2>&1; then
   esac
 fi
 
-# Executor liveness (2026-10-27). A live governor with a dead executor is a SILENT
-# failure: the governor keeps logging "daemon unreachable" and retrying, while
-# nothing writes the EC. Start the executor (the only EC writer) so the governor
-# can reconnect and re-assert. Never stop the governor or force cool here -- the
+# Executor liveness (2026-10-27, hardened 2026-11-04). A live governor with a dead
+# executor is a SILENT failure: the governor keeps logging "daemon unreachable" and
+# retrying, while nothing writes the EC. Start the executor (the only EC writer) so the
+# governor can reconnect and re-assert. Never stop the governor or force cool here -- the
 # trip path above already owns thermal emergencies, and a just-started executor
 # must not race with a forced-cool write.
+#
+# `is-active` alone is NOT enough. A unit with Restart=on-failure that keeps dying reports
+# `activating` (SubState=auto-restart) for the ENTIRE life of the loop, and this check used
+# to read that as "starting". On 2026-11-04 sv-hw restart-looped 4291 times because
+# /proc/acpi/call was missing (the F44->F45 upgrade deleted the dkms source, so acpi_call
+# was never built) and the watchdog stayed silent for six hours. auto-restart now counts as
+# dead, and the missing-module case gets its own ERROR line naming the cause.
 if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
   EXEC_STATE=$(systemctl is-active "$EXECUTOR_UNIT" 2>/dev/null || true)
+  EXEC_SUB=$(systemctl show -p SubState --value "$EXECUTOR_UNIT" 2>/dev/null || true)
+  EXEC_SIG="$EXEC_STATE/${EXEC_SUB:-?}"
+  EXEC_DEAD=0
   case "$EXEC_STATE" in
-    active|activating|deactivating|"")
-      : # running, starting, stopping, or no systemctl -- do nothing
+    active|deactivating|"")
+      : # running, stopping, or no systemctl -- do nothing
+      ;;
+    activating)
+      # A genuine start is SubState=start/start-pre/start-post; auto-restart is a crash loop.
+      if [ "$EXEC_SUB" = "auto-restart" ]; then EXEC_DEAD=1; fi
       ;;
     *)
-      if executor_start_allowed; then
-        log "executor $EXECUTOR_UNIT is $EXEC_STATE; starting it (the governor cannot write the EC)"
-        if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
-          log "executor $EXECUTOR_UNIT started"
-        else
-          log "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
-        fi
-        state_write "$EXECUTOR_STAMP" "$(date +%s)"
-      else
-        log "executor $EXECUTOR_UNIT is $EXEC_STATE; start cooldown active"
-      fi
+      EXEC_DEAD=1 # failed / inactive
       ;;
   esac
+  if [ "$EXEC_DEAD" -eq 1 ]; then
+    if [ "$EXEC_SUB" = "auto-restart" ] && [ ! -e "$ACPI_PROC" ]; then
+      log "ERROR: $EXECUTOR_UNIT is crash-looping and $ACPI_PROC is missing -- acpi_call is not loaded (dkms broken? run sv-acpi-guard.service, then restart $EXECUTOR_UNIT)"
+    fi
+    if executor_start_allowed; then
+      log "executor $EXECUTOR_UNIT is $EXEC_SIG; starting it (the governor cannot write the EC)"
+      if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
+        log "executor $EXECUTOR_UNIT started"
+      else
+        log "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
+      fi
+      state_write "$EXECUTOR_STAMP" "$(date +%s)"
+    else
+      # Cooldown: log once per distinct state instead of every 30 s tick. A sustained crash
+      # loop used to fill the journal with nothing but "start cooldown active".
+      if [ "$(cat "$EXECUTOR_SIG_FILE" 2>/dev/null || true)" != "$EXEC_SIG" ]; then
+        log "executor $EXECUTOR_UNIT is $EXEC_SIG; start cooldown active"
+      fi
+    fi
+    state_write "$EXECUTOR_SIG_FILE" "$EXEC_SIG"
+  fi
 fi
 
 # Heartbeat file written by `sv --heartbeat PATH` every tick. Its CONTENT is

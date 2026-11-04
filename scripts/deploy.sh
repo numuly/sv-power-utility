@@ -18,6 +18,8 @@
 #   /etc/sv-profiles.conf                   (only if absent; three-profile safety map)
 #   /usr/local/lib/sv/sv-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/sv-sentinel.{service,timer}
+#   /usr/local/lib/sv/sv-acpi-guard.sh     (acpi_call repair; ordered Before=sv-hw)
+#   /etc/systemd/system/sv-acpi-guard.service
 #   /etc/udev/rules.d/64-sv-epp-power.rules (power-state -> sv-epp.service)
 #   /etc/tmpfiles.d/sv-sentinel.conf        (heartbeat dir)
 #   (retired) /usr/local/bin/panafanpwrd-{state,pl}-patch and the ppd drop-in -- removed (A8)
@@ -79,6 +81,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray \
         /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
   rm -f /usr/local/lib/sv/sv-epp.sh
+  rm -f /usr/local/lib/sv/sv-acpi-guard.sh
+  rm -f /etc/systemd/system/sv-acpi-guard.service
   rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
         /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-soak.service \
         /etc/systemd/system/sv-soak.timer \
@@ -116,6 +120,12 @@ install -m 0755 "$ROOT/target/release/sv-tray" /usr/local/bin/sv-tray
 save /etc/systemd/system/sv.service
 install -m 0644 "$ROOT/systemd/sv.service" /etc/systemd/system/sv.service
 install -m 0644 "$ROOT/systemd/sv-hw.service" /etc/systemd/system/sv-hw.service
+# 2a) acpi_call repair unit. sv-hw binds /proc/acpi/call, so a missing module is a 226/NAMESPACE
+#     crash loop (2026-11-04: 4291 restarts, killed only by hand). The guard is ordered before
+#     sv-hw and repairs the dkms source from the cached package, with no network.
+save /etc/systemd/system/sv-acpi-guard.service
+install -m 0644 "$ROOT/systemd/sv-acpi-guard.service" /etc/systemd/system/sv-acpi-guard.service
+install -D -m 0755 "$ROOT/scripts/sv-acpi-guard.sh" /usr/local/lib/sv/sv-acpi-guard.sh
 for conf in "$ROOT"/systemd/sv.service.d/*.conf; do
   save "/etc/systemd/system/sv.service.d/$(basename "$conf")"
   install -D -m 0644 "$conf" "/etc/systemd/system/sv.service.d/$(basename "$conf")"

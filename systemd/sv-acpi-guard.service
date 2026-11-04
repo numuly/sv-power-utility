@@ -1,0 +1,45 @@
+# sv-acpi-guard -- make sure /proc/acpi/call exists before the EC executor starts.
+#
+# WHY (measured 2026-11-04): the COPR acpi_call-dkms package's %postuninstall runs
+# `rm -rfv /usr/src/acpi_call-1.2.2`. Upgrading the package (F44 -> F45) therefore
+# deleted the source tree the NEW package had just installed, dkms could not build for
+# the new kernel, /proc/acpi/call vanished, and sv-hw restart-looped 4291 times in
+# systemd's mount-namespace step (226/NAMESPACE) -- silently, for six hours.
+#
+# This unit is ordered BEFORE sv-hw and is skipped entirely when the module is already
+# loaded (ConditionPathExists), so a healthy boot pays nothing. See
+# scripts/sv-acpi-guard.sh for the repair itself (local, no network).
+[Unit]
+Description=Ensure acpi_call is loaded (/proc/acpi/call) before the EC executor
+Documentation=file:/root/sv1/sv/DESIGN.md
+Before=sv-hw.service
+After=dkms.service
+ConditionPathExists=!/proc/acpi/call
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/sv/sv-acpi-guard.sh
+# A cold rebuild (dkms + depmod + the module's own post-transaction dracut call) is slow on
+# this box; the normal path is a single stat() and returns in milliseconds.
+TimeoutStartSec=300
+
+# The repair must write exactly these paths and nothing else:
+#   /usr/src            -- restore the source tree the package's %postun deleted
+#   /var/lib/dkms       -- dkms build tree
+#   /lib/modules + /usr/lib/modules -- where the built module is installed (same tree)
+#   /etc/modules-load.d -- the boot-time loader config the package's %preun deleted
+#   /boot               -- the dracut call dkms runs after installing (best effort)
+# ProtectKernelModules is deliberately NOT set: this unit's whole job is modprobe.
+ProtectSystem=strict
+ReadWritePaths=/usr/src /var/lib/dkms /lib/modules /usr/lib/modules /etc/modules-load.d /boot
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+# @system-service does NOT include the module syscalls (init_module/finit_module); without
+# this line modprobe fails with EPERM and the guard silently cannot do its job.
+SystemCallFilter=@system-service @module
+SystemCallErrorNumber=EPERM

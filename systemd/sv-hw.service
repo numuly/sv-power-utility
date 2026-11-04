@@ -9,6 +9,14 @@
 Description=Panasonic EC executor (sv-hw, privileged, minimal)
 After=dbus.socket
 Requires=dbus.socket
+# The acpi_call module must be loaded BEFORE this unit: it hard-binds /proc/acpi/call
+# (ReadWritePaths below), and systemd aborts the whole start with 226/NAMESPACE when that
+# path is absent -- a bare namespace failure that says nothing about the real cause.
+# 2026-11-04: the F44->F45 upgrade deleted the dkms source via the package's %postun, the
+# module was never built, and this unit restart-looped 4291 times. sv-acpi-guard repairs
+# that (and is a one-stat no-op when the module is already loaded).
+Wants=sv-acpi-guard.service
+After=sv-acpi-guard.service
 # Do NOT add After=power-profiles-daemon.service here. PPD is ordered AFTER
 # multi-user.target, while this unit is BEFORE multi-user.target (it is
 # WantedBy=multi-user.target). That is a boot ordering cycle: systemd deletes

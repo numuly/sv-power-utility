@@ -18,10 +18,16 @@ TMPFILES="$SYSTEMD_DIR/sv-sentinel.tmpfiles.conf"
 CASES=(
   "sv-sentinel.service:/run/sv-sentinel/.sandbox-probe-sentinel"
   "sv-epp.service:/run/sv-sentinel/.sandbox-probe-epp"
+  # 2026-11-04: the acpi_call guard writes the restored source tree; under
+  # ProtectSystem=strict that write only lands because of its ReadWritePaths.
+  "sv-acpi-guard.service:/usr/src/.sandbox-probe-guard"
 )
 # The sandbox properties that decide whether the write can land (the same set the units set).
+# ReadWritePaths belongs here: the acpi_call guard (2026-11-04) is exactly a unit that MUST
+# punch a hole through ProtectSystem=strict to restore /usr/src, so replaying strict without
+# its ReadWritePaths would "fail" a unit that works.
 SANDBOX_KEYS=(
-  CapabilityBoundingSet ProtectSystem ProtectHome NoNewPrivileges
+  CapabilityBoundingSet ProtectSystem ProtectHome ReadWritePaths NoNewPrivileges
   ProtectKernelModules ProtectControlGroups RestrictAddressFamilies
 )
 
