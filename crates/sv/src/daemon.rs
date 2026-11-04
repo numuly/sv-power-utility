@@ -164,12 +164,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         self.journal.event(&format!(
-            "start: desired={} HIGH={} LOW={} RESET_BAND={} QUIET_HOLD={}s interval={}s bootstrap={:?} pl={}",
+            "start: desired={} low={} interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
             self.gov.ledger.desired,
-            self.gov.params.high,
             self.gov.params.low,
-            self.gov.params.reset_band,
-            self.gov.params.quiet_hold,
             self.gov.params.interval,
             self.gov.params.bootstrap_at,
             self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),

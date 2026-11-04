@@ -62,9 +62,20 @@ fn unparseable_value_warns_and_keeps_default() {
         "typo keeps the default"
     );
     assert_eq!(cfg.params.interval, Params::default().interval);
-    assert_eq!(cfg.warnings.len(), 2, "{:?}", cfg.warnings);
-    assert!(cfg.warnings[0].contains("high"));
-    assert!(cfg.warnings[1].contains("interval"));
+    // Two parse warnings (one per bad value) plus the retirement notes for `high`.
+    let parse_warnings: Vec<&String> = cfg
+        .warnings
+        .iter()
+        .filter(|w| !w.contains("retired"))
+        .collect();
+    assert_eq!(parse_warnings.len(), 2, "{:?}", cfg.warnings);
+    assert!(parse_warnings[0].contains("high"));
+    assert!(parse_warnings[1].contains("interval"));
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("high is retired")),
+        "{:?}",
+        cfg.warnings
+    );
 }
 
 #[test]
@@ -196,6 +207,42 @@ fn uppercase_keys_are_accepted() {
     assert_eq!(cfg.params.high, 60);
     assert_eq!(cfg.params.low, 45);
     assert_eq!(cfg.params.reset_band, 5);
+    // HIGH/RESET_BAND are retired: still accepted, but the operator is told they do nothing.
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("high is retired")),
+        "{:?}",
+        cfg.warnings
+    );
+    assert!(
+        cfg.warnings
+            .iter()
+            .any(|w| w.contains("reset_band is retired")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+#[test]
+fn retired_knobs_warn_and_live_ones_do_not() {
+    let cfg = parse(
+        "[governor]\nskin_gate_c = 42\nskin_band_c = 14\nambient_sysfs = /x\nambient_gain_pct = 50\n",
+    );
+    for key in [
+        "skin_gate_c",
+        "skin_band_c",
+        "ambient_sysfs",
+        "ambient_gain_pct",
+    ] {
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains("retired")),
+            "{key}: {:?}",
+            cfg.warnings
+        );
+    }
+    // `low` still selects the re-assert period, so it must stay silent.
+    let cfg = parse("[governor]\nlow = 41\n");
     assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
 }
 

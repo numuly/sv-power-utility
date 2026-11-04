@@ -9,13 +9,11 @@
 
 [governor]
 
-# Temperature thresholds (whole °C), ported from the deployed sv.py.
-high = 50           # >= this goes to cool immediately
-low = 40            # <= this starts/continues the cold timer
-reset_band = 3      # only >= low+reset_band breaks the cold timer (noise guard)
-
-# Sustained-cold window before relaxing to quiet.
-quiet_hold = 180
+# Temperature thresholds (whole °C). `low` is the ONLY one still live: it selects the
+# re-assert period while the curve is cool. `high`, `reset_band` and `quiet_hold` were retired
+# with the cold timer (2026-10-12): they are still parsed for compatibility but have NO effect,
+# and the governor logs a warning at startup when it sees one.
+low = 40
 
 # Sampling period.
 interval = 5
@@ -40,38 +38,10 @@ socket = /run/sv/control.sock
 # turns the tier into its own curve/limit decision. The tray never writes the executor.
 # intent_file = /var/lib/sv/tier
 
-# Skin safety gate in degrees C (TASKS T8 / SKIN-THERMAL §12.1-2). OFF unless set: at or above
-# this skin temperature the governor never rests on the eco (`quiet`) curve, whatever the
-# package-temperature policy wants (measured: `quiet` ran 12.9 C hotter than `cool` at 20 W,
-# putting the skin at 48.2 C -- over the 46 C IEC hard line). Set just below 46 once the plant
-# has been measured; unset to disable.
-# skin_gate_c = 45
-
-# NOTE 2026-10-12: the per-tier skin targets are 36/38/40 and the hard line 43 (was 46); the
-# NOTE 2026-10-14 (v2.0.4): the shipped fan target is 34 (was 38) after the falsifiable A/B -- a
-# lower target engages the fan before the heat piles up (4t/8t die peaks -5/-8 C, VR -2.4/-4.7 C),
-# at the cost of more idle/cooling duty. The shipped /etc/sv.conf sets skin_gate_c = 42,
-# fan_target_c = 34, fan_kp_pct_c = 6,
-# fan_ki_centi_pct_c = 20 and fan_duty_min = 0 (duty 0 RELEASES the fan to the 0x79 curve, so it
-# stops at idle). The fan is a single GLOBAL scalar: the tiers differ in the PL envelope (10/15/20)
-# + OS mode, NOT the fan (SKIN-THERMAL: 拍板不做 per-tier 风扇).
-
-# Skin hysteresis band in degrees C (TASKS T8, redesigned 2026-10-09). The window is anchored
-# at the hard line and extends DOWNWARD only, so its width is always this. It MUST exceed the
-# fan's quiet<->cool skin swing (measured +6.1 C at 5 W up to ~13 C at 20 W) or the 1-bit
-# actuator limit-cycles; a per-tier target cannot hold a tight band.
-# skin_band_c = 14
-
-# Die reflex in degrees C: at or above this package temperature the curve is pinned cool,
-# whatever the skin says.
-# die_reflex_c = 92
-
-# Ambient input (risk R6/R8): bias the tier's skin target by the environment, so the same
-# tier behaves comparably hot and cold. `ambient_gain_pct = 0` (the default) disables it.
-# The ACPI thermal zone (`acpitz`) is the usual chassis/ambient proxy, e.g.:
-# ambient_sysfs = /sys/class/thermal/thermal_zone0/temp
-# ambient_gain_pct = 50
-# ambient_ref_c = 35
+# RETIRED (2026-10-12, closeout-4): `skin_gate_c`, `skin_band_c` and the `ambient_*` bias
+# belonged to the old 1-bit quiet/cool hysteresis, which the continuous fan replaced. They are
+# still parsed so an existing /etc/sv.conf loads, but NOTHING reads them -- the governor warns at
+# startup. The hot side is now owned by the fan loop (fan_target_c + the die reflex below).
 
 # Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 15 /
 # perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it
