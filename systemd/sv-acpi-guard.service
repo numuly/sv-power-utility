@@ -14,7 +14,10 @@ Description=Ensure acpi_call is loaded (/proc/acpi/call) before the EC executor
 Documentation=file:/root/sv1/sv/DESIGN.md
 Before=sv-hw.service
 After=dkms.service
-ConditionPathExists=!/proc/acpi/call
+# NO ConditionPathExists here (2026-11-05): it made the "module is loaded but the package's
+# %preun deleted /etc/modules-load.d/acpi_call.conf" repair unreachable -- the unit would only
+# ever run when the module was ALREADY gone, i.e. after the next reboot failed. The script
+# itself exits in one stat() when everything is healthy, so running it every boot costs nothing.
 
 [Service]
 Type=oneshot
@@ -29,9 +32,11 @@ TimeoutStartSec=300
 #   /lib/modules + /usr/lib/modules -- where the built module is installed (same tree)
 #   /etc/modules-load.d -- the boot-time loader config the package's %preun deleted
 #   /boot               -- the dracut call dkms runs after installing (best effort)
+# The `-` prefixes are load-bearing: a missing path (dkms not installed, /var/lib/dkms never
+# used) must not make systemd fail the unit's namespace setup before the script can report why.
 # ProtectKernelModules is deliberately NOT set: this unit's whole job is modprobe.
 ProtectSystem=strict
-ReadWritePaths=/usr/src /var/lib/dkms /lib/modules /usr/lib/modules /etc/modules-load.d /boot
+ReadWritePaths=-/usr/src -/var/lib/dkms -/lib/modules -/usr/lib/modules -/etc/modules-load.d -/boot
 ProtectHome=yes
 PrivateTmp=yes
 # Measured 2026-11-05: under this unit dkms transitions initrc_t -> rpm_t/kmod_t and SELinux

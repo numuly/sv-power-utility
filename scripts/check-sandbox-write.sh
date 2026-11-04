@@ -85,4 +85,31 @@ if [ "$fail" -ne 0 ]; then
   echo "SANDBOX WRITE CHECK FAILED" >&2
   exit 1
 fi
+
+# sv-hw cannot be probed by writing: /proc/acpi/call is the EC mailbox, and a stray write from a
+# test would interleave with the live executor's write-then-read (AGENTS §1.2-7). Assert the two
+# load-bearing properties instead:
+#   * the mailbox hole exists WITH the `-` prefix -- a bare ReadWritePaths entry makes systemd
+#     bind-mount the path, so a missing module aborts the start with 226/NAMESPACE before
+#     ExecStart ever runs (2026-11-04: 4291 restarts);
+#   * ProtectKernelTunables is why the hole is needed (it makes /proc read-only; /proc is
+#     exempt from ProtectSystem=strict, so the hole is NOT about that).
+if grep -qE '^ReadWritePaths=-/proc/acpi/call$' "$SYSTEMD_DIR/sv-hw.service"; then
+  echo "PASS: sv-hw.service exposes /proc/acpi/call with the tolerant '-' prefix"
+else
+  echo "FAIL: sv-hw.service must set ReadWritePaths=-/proc/acpi/call (the '-': a missing" >&2
+  echo "      module must be a runtime error, not a 226/NAMESPACE start failure)" >&2
+  fail=1
+fi
+if grep -qE '^ProtectKernelTunables=yes$' "$SYSTEMD_DIR/sv-hw.service"; then
+  echo "PASS: sv-hw.service keeps ProtectKernelTunables=yes (the reason the hole exists)"
+else
+  echo "FAIL: sv-hw.service lost ProtectKernelTunables=yes -- re-verify the EC write path" >&2
+  fail=1
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "SANDBOX WRITE CHECK FAILED" >&2
+  exit 1
+fi
 echo "SANDBOX WRITE CHECK OK"

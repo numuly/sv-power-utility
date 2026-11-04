@@ -4,6 +4,9 @@ Description=SV EPP/turbo applier timer
 [Timer]
 OnBootSec=20s
 OnUnitActiveSec=30s
+# The default accuracy is 1 min, which stretched the documented 30 s applier cadence to
+# 31-90 s (measured). The udev power-change rule still fires immediately; this is the backstop.
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target

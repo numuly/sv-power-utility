@@ -103,6 +103,11 @@ if [ "$BUILD" -eq 1 ]; then
 fi
 
 [ -x "$ROOT/target/release/sv" ] || { echo "no binary; pass --build" >&2; exit 1; }
+# Check every binary BEFORE installing the first one: a missing sv-hw/sv-tray used to abort the
+# deploy half-way through (`set -e`), leaving new governor + old executor on disk.
+for bin in sv sv-hw sv-tray; do
+  [ -x "$ROOT/target/release/$bin" ] || { echo "missing $bin; pass --build" >&2; exit 1; }
+done
 
 require_root
 mkdir -p "$BACKUP"
@@ -215,17 +220,44 @@ fi
 
 # Restart the executor FIRST, then the governor, so the governor reconnects to the freshly
 # installed binary (a redeploy used to leave the old sv-hw running).
-systemctl restart sv-hw.service
-systemctl restart sv.service
+#
+# A failed start must NOT abort the script (`set -e` used to stop here): the units below still
+# have to be ENABLED, otherwise one bad start leaves the whole stack disabled after the next
+# boot. Record the failure and report it at the end.
+restart_ok=1
+if ! systemctl restart sv-hw.service; then
+  restart_ok=0
+  echo "ERROR: sv-hw.service failed to start (the EC is not being written); see journalctl -u sv-hw.service" >&2
+fi
+if ! systemctl restart sv.service; then
+  restart_ok=0
+  echo "ERROR: sv.service failed to start; see journalctl -u sv.service" >&2
+fi
 # Enable, not just restart: a fresh install left the v2 units dead after the first reboot
 # (SV-TASKS §7.3 audit). The soak sampler is part of the v2 stack too.
 systemctl enable sv-hw.service sv.service
-systemctl enable --now sv-sentinel.timer
-systemctl enable --now sv-epp.timer
-systemctl enable --now sv-soak.timer
+systemctl enable --now sv-sentinel.timer || restart_ok=0
+systemctl enable --now sv-epp.timer || restart_ok=0
+systemctl enable --now sv-soak.timer || restart_ok=0
 sleep 1
 systemctl --no-pager --lines=8 status sv.service || true
 systemctl --no-pager status sv-sentinel.timer 2>/dev/null | head -4 || true
+
+# A "successful deploy" that leaves the governor dormant is a trap: every unit is active but
+# nothing governs, because /var/lib/sv/mode decides and its default is `system`.
+ctrl_mode="$(tr -d '[:space:]' < /var/lib/sv/mode 2>/dev/null || true)"
+if [ "$ctrl_mode" != "sv" ]; then
+  echo
+  echo "NOTE: control mode is '${ctrl_mode:-<missing>}' -> the governor is DORMANT and the"
+  echo "      sentinel is disarmed. Enable the closed loop with: sudo sv mode sv"
+fi
+
+if [ "$restart_ok" -eq 0 ]; then
+  echo
+  echo "DEPLOY FAILED: at least one unit did not start (files are installed)." >&2
+  echo "Fix the cause above and re-run, or roll back with: $ROOT/scripts/rollback.sh" >&2
+  exit 1
+fi
 
 echo
 echo "roll back with: $ROOT/scripts/rollback.sh"

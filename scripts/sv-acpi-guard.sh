@@ -43,7 +43,13 @@ SRC="/usr/src/${MODULE}-${INSTALLED_VER}"
 
 # Already good: only make sure the boot-time load config survives the package's %preun.
 if [ -e "$PROC" ]; then
-  [ -e "$CONF" ] || printf '%s\n' "$MODULE" > "$CONF" 2>/dev/null || true
+  if [ ! -e "$CONF" ]; then
+    if printf '%s\n' "$MODULE" > "$CONF" 2>/dev/null; then
+      log "restored $CONF (module already loaded, but the package deleted the loader config)"
+    else
+      log "WARN: $MODULE is loaded but $CONF is missing and could not be written"
+    fi
+  fi
   exit 0
 fi
 

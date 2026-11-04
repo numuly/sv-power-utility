@@ -52,8 +52,8 @@ RestartSec=5
 
 # The socket lives in a service-owned runtime directory so ProtectSystem=strict can stay
 # on: under strict, /run is read-only, and RuntimeDirectory is the sanctioned way to get
-# a writable path. (The socket itself is created 0600 by the executor; the governor, the
-# CLI and the sentinel all run as root and can reach it.)
+# a writable path. (The socket is created 0660 root:sv-ctl by the executor; the governor
+# runs as user sv in group sv-ctl, and the CLI/sentinel run as root.)
 RuntimeDirectory=sv
 RuntimeDirectoryMode=0750
 
@@ -66,11 +66,18 @@ User=root
 Group=sv-ctl
 ProtectSystem=strict
 # An EC READ is a WRITE to this mailbox: the command is written to /proc/acpi/call and the
-# result read back. Under ProtectSystem=strict that write fails with EROFS, so every read
-# (temperatures, `state`) fails while register writes appear to succeed — which is exactly
-# how this was found on the machine. ReadWritePaths is the narrow fix: re-open one path
-# instead of relaxing the whole sandbox.
-ReadWritePaths=/proc/acpi/call
+# result read back. ProtectKernelTunables=yes (NOT ProtectSystem: /proc is exempt from strict)
+# makes /proc read-only, so the mailbox needs a hole -- without it every read (temperatures,
+# `state`) fails with EROFS while register writes appear to succeed, which is how this was
+# found on the machine.
+#
+# The `-` prefix is load-bearing (measured 2026-11-04/05): a ReadWritePaths entry WITHOUT it
+# makes systemd bind-mount the path while setting up the namespace, so when acpi_call is not
+# loaded the unit dies with `Failed to set up mount namespacing: /proc/acpi/call`
+# (226/NAMESPACE) BEFORE ExecStart ever runs -- an opaque restart loop that says nothing about
+# the real cause. With `-`, a missing mailbox is ignored and the binary itself reports
+# "/proc/acpi/call not found -- is the acpi_call module loaded?".
+ReadWritePaths=-/proc/acpi/call
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
