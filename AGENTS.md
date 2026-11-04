@@ -91,7 +91,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
   也不要真的发 `fan-profile` / `fan-speed` / `pl` 这类写命令。
 - **手动回滚时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust 治理器的
   心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。`rollback.sh` 已处理，手敲命令不会。
-- **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（9 例）**：路径、内容（BOOTTIME 秒）、
+- **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（13 例，逐条断言）**：路径、内容（BOOTTIME 秒）、
   写入节奏任何一样变了对不上，都是静默故障——哨兵不会报错，只会在某天误杀或失效。
 - **哨兵会拉起执行器**：`mode=sv` 且 `sv-hw` 不是 active 时，哨兵会（默认 60s 冷却）
   `systemctl start sv-hw`；停执行器维护前先停 `sv-sentinel.timer` 或切 `mode=system`。

@@ -1,6 +1,6 @@
 [Unit]
 Description=SV soak window verdict (declared window -> PASS/FAIL)
-Documentation=file:/root/sv1/docs/SKIN-THERMAL.md
+Documentation=file:/root/sv1/sv/DESIGN.md
 After=sv.service
 
 [Service]

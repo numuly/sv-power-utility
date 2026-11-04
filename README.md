@@ -131,7 +131,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 | B4 `last_write_ok` 只是提示 | `Ledger::record_write`，从不据此判定 EC 状态 |
 | B5 结构性串行化 | 执行层仍为上游单线程 actor；治理器只读 sysfs |
 | B6 冷启动绑定 EC 生命周期 | `Bootstrap::reset` 于 `EcInitialized`/重连时重绑 |
-| B7 共享温度样本 | `scripts/shadow-soak.sh` 单次采样喂两实现 |
+| B7 共享温度样本 | 影子脚手架已随 Python oracle 退役删除；现由 `sv --dry-run` 用同一 tick 的样本决策 |
 | T1 `CLOCK_BOOTTIME` | `clock.rs` 读 `/proc/uptime`（安全 Rust，不用 `Instant`/`libc`） |
 
 ## 安全 / fail-safe
@@ -150,9 +150,10 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   **挂起安全**：BOOTTIME 本身**包含**挂起时间，所以哨兵额外用「自己上次运行至今」
   判断是否刚 resume/被饿死（`GRACE_SECS`，默认 90s，须 < `STALE_SECS`），
   命中则本轮跳过心跳检查——否则长挂起唤醒后会误杀治理器。
-  回归守卫见 `sentinel/drill.sh`（**11 例**：过热 / failed / hung-alive / healthy /
-  心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** / **拉起冷却** /
-  **执行器 crash loop（`activating/auto-restart` 算死）** / **缺 `acpi_call` 时点名原因**）。
+  回归守卫见 `sentinel/drill.sh`（**13 例，逐条断言，失败退出非零**：过热 / failed /
+  hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** /
+  **拉起冷却** / **执行器 crash loop（`activating/auto-restart` 算死）** /
+  **缺 `acpi_call` 时点名原因** / **执行器活着时拒绝直写 `_FSL`** / **streak 损坏不崩**）。
 - 执行器 `sv-hw` 硬绑定 `/proc/acpi/call`，模块不在时 systemd 直接 `226/NAMESPACE`。
   2026-11-04 的 F44→F45 升级把 dkms 源码删了，`sv-hw` 因此重启 4291 次且无人发现；
   现在由 `sv-acpi-guard.service`（排在 `sv-hw` 之前，模块已在则跳过）用本地缓存的

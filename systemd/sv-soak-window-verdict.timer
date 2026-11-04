@@ -1,6 +1,6 @@
 [Unit]
 Description=Run the SV soak window verdict 24h after the window opened
-Documentation=file:/root/sv1/docs/SKIN-THERMAL.md
+Documentation=file:/root/sv1/sv/DESIGN.md
 
 [Timer]
 # INERT by default. When you DECLARE a 24h window, set this to the window's end (open + 24h + a

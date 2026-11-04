@@ -37,6 +37,19 @@ journalctl -u sv.service -f
 Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 `systemctl restart sv.service` 前先恢复单元）。
 
+**部署后最容易踩的坑：单元全 active，但什么都没在治理。** 控制模式由
+`/var/lib/sv/mode` 决定，缺省是 `system`（治理器休眠、不写 EC、哨兵也不武装）。
+`deploy.sh` 不会替你切换（这是安全默认），它会在结束时提示；确认并打开：
+
+```sh
+sv mode          # 打印当前模式；要看到 sv
+sudo sv mode sv  # 切到闭环控制（哨兵随之武装）
+```
+
+回滚到 Python 治理器时同理：`rollback.sh` 现在会先检查快照里是否真有
+`/usr/local/bin/sv.py` 和 Python 时代的 `sv.service`，缺任何一个就**直接拒绝、什么都不改**，
+不会再出现"打印已回滚、实际没有治理器"的状态。
+
 ## Phase 4 — 清理
 
 停用并删除旧 ppd drop-in（§11 R7）。执行层就是 `sv-hw`（唯一 EC 写者）。
@@ -72,9 +85,10 @@ Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 > 只对写心跳的 Rust 治理器有意义，否则回滚后约 `STALE_SECS` 会误杀恢复的 Python
 > 治理器。
 > 三条触发路径均实测：
-> - 隔离演练（`sentinel/drill.sh`，stub `sv`/`systemctl`）**7 例**：过热 / failed /
->   hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** —— 全过，
->   **不碰生产服务**；
+> - 隔离演练（`sentinel/drill.sh`，stub `sv`/`systemctl`）**13 例且逐条断言、失败退出非零**：
+>   过热 / failed / hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** /
+>   **执行器死了去拉起** / **拉起冷却** / **crash loop 算死** / **缺 acpi_call 点名** /
+>   **执行器活着时拒绝直写 `_FSL`** / **streak 文件损坏不崩** —— 全过，**不碰生产服务**；
 > - 真实 hung-alive：`SIGSTOP` + 做旧心跳 → `TRIP: ... stopping sv.service`；
 > - **真实长挂起（203s > STALE_SECS=150）**：`rtcwake -m mem -s 200` → 哨兵日志
 >   `note: 224s since last run (> 90s): suspend/starve, skipping heartbeat check this round`
