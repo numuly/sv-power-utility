@@ -164,9 +164,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         self.journal.event(&format!(
-            "start: desired={} low={} interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
+            "start: desired={} low={} gate={} interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
             self.gov.ledger.desired,
             self.gov.params.low,
+            self.gov
+                .params
+                .skin_gate_c
+                .map_or("off".to_owned(), |g| format!("{g}C")),
             self.gov.params.interval,
             self.gov.params.bootstrap_at,
             self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
@@ -363,7 +367,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             skin_c: skin,
             die_c: Some(t),
         };
-        let want_raw = sv_core::skin_desired(inputs, self.gov.params.die_reflex_c);
+        let want_raw = sv_core::skin_desired(
+            inputs,
+            self.gov.params.die_reflex_c,
+            self.gov.params.skin_gate_c,
+        );
         // While the skin is untrusted we cannot confirm the surface is cool, so the curve
         // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
         let want = if envelope { Curve::Cool } else { want_raw };

@@ -279,16 +279,15 @@ impl GovernorConfig {
                 )),
             }
         }
-        // Retired knobs (2026-11-05). The temperature hysteresis and the skin gate/band/ambient
-        // bias were retired with the cold timer and the continuous-fan redesign; the keys are
-        // still PARSED (so an existing /etc/sv.conf keeps loading) but NOTHING reads them. Say
-        // so -- the live config sets `skin_gate_c = 42` and tuning it changes nothing. `low` is
-        // deliberately absent: it still selects the re-assert period.
+        // Retired knobs (2026-11-05). The temperature hysteresis and the skin band/ambient bias
+        // were retired with the cold timer and the continuous-fan redesign; the keys are still
+        // PARSED (so an existing /etc/sv.conf keeps loading) but NOTHING reads them. Say so.
+        // `low` (re-assert period) and `skin_gate_c` (the revived skin red line) are NOT in this
+        // list -- both are live.
         for key in [
             "high",
             "reset_band",
             "quiet_hold",
-            "skin_gate_c",
             "skin_band_c",
             "ambient_gain_pct",
             "ambient_ref_c",
@@ -296,8 +295,8 @@ impl GovernorConfig {
         ] {
             if ini.get("governor", key).is_some() {
                 warnings.push(format!(
-                    "[governor] {key} is retired and has no effect (hysteresis and the skin \
-                     gate/band/ambient bias were removed; the continuous fan owns the hot side)"
+                    "[governor] {key} is retired and has no effect (the hysteresis and the \
+                     skin band/ambient bias were removed; the continuous fan owns the hot side)"
                 ));
             }
         }

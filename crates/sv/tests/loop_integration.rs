@@ -646,12 +646,14 @@ fn s6_missing_sensor_skips_then_recovers() {
 // T8: the skin safety gate
 // ---------------------------------------------------------------------------
 
-/// 2026-10-12 closeout-4: a hot skin is the CONTINUOUS FAN's job, not the curve's. The curve
-/// stays quiet (the EC's eco curve is no longer the hot-side protection); the fan's own rule pins
-/// 100 % at the 43 C hard line, covered by `the_fan_duty_is_proportional_and_fails_hot` in
-/// sv-core. This test pins the curve half of that split.
+/// 2026-11-05: the skin red line (`skin_gate_c`, default 45 C). The previous rule let a hot
+/// skin stay on the eco curve because "the continuous fan owns the hot side" -- true for THIS
+/// machine's config, false for the default and rollback configs, which have no fan loop. The
+/// measured cost of the gap: `quiet` ran 12.9 C hotter than `cool` at 20 W (skin 48.2 C, past
+/// the 46 C hard line). A skin at/above the gate now pins the cooling curve; with the
+/// continuous fan the fan loop runs too and masks the curve while `_FSL` is held.
 #[test]
-fn a_hot_skin_is_the_continuous_fans_job_not_the_curves() {
+fn a_hot_skin_pins_the_cooling_curve() {
     let setup = setup(vec![35], BTreeMap::new(), 80, None, None);
     setup.state.lock().unwrap().skin_c = Some(48);
     let (state, log) = drive(setup);
@@ -660,8 +662,8 @@ fn a_hot_skin_is_the_continuous_fans_job_not_the_curves() {
         "the governor still writes the curve"
     );
     assert!(
-        applies(&state).iter().all(|c| *c == Curve::Quiet),
-        "a hot skin no longer pins the cooling curve (the fan owns the hot side): {:?}",
+        applies(&state).iter().all(|c| *c == Curve::Cool),
+        "a skin above the red line must pin the cooling curve: {:?}",
         applies(&state)
     );
     assert!(!log.contains("FATAL"), "{log}");

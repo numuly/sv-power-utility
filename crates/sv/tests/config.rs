@@ -224,15 +224,8 @@ fn uppercase_keys_are_accepted() {
 
 #[test]
 fn retired_knobs_warn_and_live_ones_do_not() {
-    let cfg = parse(
-        "[governor]\nskin_gate_c = 42\nskin_band_c = 14\nambient_sysfs = /x\nambient_gain_pct = 50\n",
-    );
-    for key in [
-        "skin_gate_c",
-        "skin_band_c",
-        "ambient_sysfs",
-        "ambient_gain_pct",
-    ] {
+    let cfg = parse("[governor]\nskin_band_c = 14\nambient_sysfs = /x\nambient_gain_pct = 50\n");
+    for key in ["skin_band_c", "ambient_sysfs", "ambient_gain_pct"] {
         assert!(
             cfg.warnings
                 .iter()
@@ -241,9 +234,15 @@ fn retired_knobs_warn_and_live_ones_do_not() {
             cfg.warnings
         );
     }
-    // `low` still selects the re-assert period, so it must stay silent.
-    let cfg = parse("[governor]\nlow = 41\n");
+    // `low` still selects the re-assert period and `skin_gate_c` is the live red line: neither
+    // may be reported as retired.
+    let cfg = parse("[governor]\nlow = 41\nskin_gate_c = 42\n");
     assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    assert_eq!(cfg.params.skin_gate_c, Some(42));
+
+    // The default red line is ON (45 C) so a fresh config is safe without editing anything.
+    let cfg = parse("[governor]\ninterval = 5\n");
+    assert_eq!(cfg.params.skin_gate_c, Some(45));
 }
 
 #[test]

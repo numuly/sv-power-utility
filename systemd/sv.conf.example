@@ -38,10 +38,18 @@ socket = /run/sv/control.sock
 # turns the tier into its own curve/limit decision. The tray never writes the executor.
 # intent_file = /var/lib/sv/tier
 
-# RETIRED (2026-10-12, closeout-4): `skin_gate_c`, `skin_band_c` and the `ambient_*` bias
-# belonged to the old 1-bit quiet/cool hysteresis, which the continuous fan replaced. They are
-# still parsed so an existing /etc/sv.conf loads, but NOTHING reads them -- the governor warns at
-# startup. The hot side is now owned by the fan loop (fan_target_c + the die reflex below).
+# Skin red line in °C (TASKS T8 / SKIN-THERMAL §12.1-2, revived 2026-11-05): at or above this
+# VALIDATED skin temperature the curve is pinned to `cool`. This is the hot branch the
+# curve-only configuration otherwise lacks -- `quiet` measured 12.9 C hotter than `cool` at
+# 20 W, putting the skin at 48.2 C, past the 46 C hard line. 45 sits just under that line and
+# well above the idle skin (28.6-32.5 C), so it never churns the fan at idle. With the
+# continuous fan the loop also owns the hot side; this is the fail-safe for the default and
+# rollback configs. `skin_gate_c =` (empty) disables the red line.
+skin_gate_c = 45
+
+# RETIRED (2026-10-12, closeout-4): `skin_band_c` and the `ambient_*` bias belonged to the old
+# 1-bit quiet/cool hysteresis. They are still parsed so an existing /etc/sv.conf loads, but
+# NOTHING reads them -- the governor warns at startup.
 
 # Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 15 /
 # perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it

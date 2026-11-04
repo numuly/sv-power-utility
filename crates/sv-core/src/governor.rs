@@ -45,8 +45,8 @@ pub struct Params {
     /// Skin safety gate in °C (TASKS T8 / SKIN-THERMAL §12.1-2): at or above this skin
     /// temperature the governor must never rest on `quiet`, whatever the package-temperature
     /// policy wants. `quiet` was measured 12.9 °C hotter than `cool` at 20 W (§6.4), which
-    /// put the skin at 48.23 °C -- past the 46 °C hard line. `None` (the default) leaves the
-    /// gate off, so the ported behaviour is unchanged until an operator opts in.
+    /// put the skin at 48.23 °C -- past the 46 °C hard line. Defaults to
+    /// [`DEFAULT_SKIN_GATE_C`] (45 °C); `None` turns the red line off.
     pub skin_gate_c: Option<i32>,
     /// Skin hysteresis band in °C ([`DEFAULT_SKIN_BAND_C`]): MUST exceed the fan's quiet<->cool
     /// skin swing or the 1-bit actuator limit-cycles.
@@ -67,6 +67,13 @@ pub const DEFAULT_LOW: i32 = 40;
 /// See [`DEFAULT_HIGH`].
 pub const DEFAULT_RESET_BAND: i32 = 3;
 
+/// Skin red line in °C: at or above this validated skin temperature the curve pins `Cool`.
+///
+/// 45 sits just under the 46 °C IEC hard line (SKIN-THERMAL §12.1-2) and well above the
+/// measured idle skin (28.6-32.5 °C), so it never churns the fan at idle. It is the fail-safe
+/// for the curve-only configuration; with the continuous fan the loop owns the hot side.
+pub const DEFAULT_SKIN_GATE_C: i32 = 45;
+
 impl Default for Params {
     fn default() -> Self {
         Self {
@@ -81,7 +88,7 @@ impl Default for Params {
             bootstrap_at: vec![45, 180],
             pl_reassert: 60,
             pl_step_interval: 20,
-            skin_gate_c: None,
+            skin_gate_c: Some(DEFAULT_SKIN_GATE_C),
             skin_band_c: DEFAULT_SKIN_BAND_C,
             die_reflex_c: DIE_REFLEX_C,
             ambient_ref_c: DEFAULT_AMBIENT_REF_C,
@@ -737,12 +744,12 @@ pub struct SkinInputs {
 
 /// The single skin decision -- ONE rule for one actuator (risk R9). Returns the curve to want.
 ///
-/// Two SAFETY branches remain: a hot package (`die >= die_reflex`) or a missing skin reading
-/// pins `Cool`; otherwise the RELEASE state is `Quiet` (2026-10-12 closeout-4; see the body).
-/// The hysteresis window and the cold dwell were retired with the cold timer, so neither is a
-/// parameter any more (§7.1 #14).
+/// Three SAFETY branches: a hot package (`die >= die_reflex`), a missing skin reading, or a
+/// skin at/above the optional red line (`skin_gate_c`) all pin `Cool`; otherwise the RELEASE
+/// state is `Quiet` (2026-10-12 closeout-4; see the body). The hysteresis window and the cold
+/// dwell were retired with the cold timer, so neither is a parameter any more (§7.1 #14).
 #[must_use]
-pub fn skin_desired(i: SkinInputs, die_reflex_c: i32) -> Curve {
+pub fn skin_desired(i: SkinInputs, die_reflex_c: i32, skin_gate_c: Option<i32>) -> Curve {
     // Safety first (unchanged): a hot package or a missing skin still pins the cooling curve.
     if i.die_c.is_some_and(|d| d >= die_reflex_c) {
         return Curve::Cool;
@@ -750,13 +757,22 @@ pub fn skin_desired(i: SkinInputs, die_reflex_c: i32) -> Curve {
     if i.skin_c.is_none() {
         return Curve::Cool;
     }
+    // The skin red line (2026-11-05, revived from TASKS T8). Without it the CURVE-ONLY
+    // configuration has NO hot branch at all -- it sat on the eco curve until the die reflex
+    // at 92 C, while `quiet` was measured 12.9 C hotter than `cool` at 20 W (skin 48.2 C, past
+    // the 46 C hard line). With the continuous fan the loop already owns the hot side, so this
+    // is the fail-safe for the default and rollback configurations.
+    if let (Some(gate), Some(skin)) = (skin_gate_c, i.skin_c) {
+        if skin >= gate {
+            return Curve::Cool;
+        }
+    }
     // The RELEASE state is QUIET (2026-10-12, closeout-4). The old
     // `skin >= window.high -> Cool` branch ran the EC's cooling curve whenever the skin sat
     // inside `[window.low, window.high]` -- and the idle skin (29-32.5 C) does sit inside
-    // `[28, 42]`, so `desired` was stuck at `cool` and the fan never stopped. The hot side now
-    // belongs to the continuous fan (target 38 C + the 43 C hard line), so a released curve has
-    // no reason to be cool. No fragile `skin <= N` threshold may come back (the idle skin drifts
-    // 28.6-32.5 C with room temperature and this machine has no ambient sensor).
+    // `[28, 42]`, so `desired` was stuck at `cool` and the fan never stopped. No fragile
+    // `skin <= N` threshold may come back (the idle skin drifts 28.6-32.5 C with room
+    // temperature and this machine has no ambient sensor).
     Curve::Quiet
 }
 
@@ -1051,6 +1067,7 @@ mod tier_tests {
                     die_c: die,
                 },
                 92,
+                None,
             )
         }
 
@@ -1058,12 +1075,43 @@ mod tier_tests {
         assert_eq!(call(Some(35), Some(95)), Curve::Cool);
         // A missing skin reading -> cool (fail safe), never quiet.
         assert_eq!(call(None, Some(40)), Curve::Cool);
-        // A HOT skin no longer pins `cool`: the continuous fan owns the hot side.
+        // Without a red line a hot skin stays quiet: the continuous fan owns the hot side.
         assert_eq!(call(Some(46), Some(40)), Curve::Quiet);
         // A comfortable (idle-band) skin -> quiet.
         assert_eq!(call(Some(30), Some(40)), Curve::Quiet);
         // Just below the die reflex, any skin -> quiet (no window, no dwell decides).
         assert_eq!(call(Some(40), Some(91)), Curve::Quiet);
+    }
+
+    // 2026-11-05: the skin red line is the curve-only configuration's hot branch (the default
+    // and rollback config have no continuous fan, so without it nothing cools until die 92 C).
+    #[test]
+    fn the_skin_red_line_pins_cool_at_or_above_the_gate() {
+        fn call(skin: Option<i32>, die: Option<i32>, gate: Option<i32>) -> Curve {
+            skin_desired(
+                SkinInputs {
+                    skin_c: skin,
+                    die_c: die,
+                },
+                92,
+                gate,
+            )
+        }
+
+        // At and above the line -> cool, below it -> quiet.
+        assert_eq!(call(Some(45), Some(40), Some(45)), Curve::Cool);
+        assert_eq!(call(Some(46), Some(40), Some(45)), Curve::Cool);
+        assert_eq!(call(Some(44), Some(40), Some(45)), Curve::Quiet);
+        // The default red line is on and would catch the measured 48.2 C case.
+        assert_eq!(
+            call(Some(48), Some(40), Some(DEFAULT_SKIN_GATE_C)),
+            Curve::Cool
+        );
+        // Off when unset (explicit opt-out), and the idle band is never caught.
+        assert_eq!(call(Some(48), Some(40), None), Curve::Quiet);
+        assert_eq!(call(Some(31), Some(40), Some(45)), Curve::Quiet);
+        // A missing skin still fails safe even with no gate.
+        assert_eq!(call(None, Some(40), None), Curve::Cool);
     }
 
     // The window must never exceed the hard line, whatever the tier target.
