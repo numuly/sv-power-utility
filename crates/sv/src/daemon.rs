@@ -758,8 +758,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Read the control mode from the mode file (TASKS A).
     ///
     /// Best-effort and idempotent like `refresh_intent`. A missing or empty file, or text that
-    /// is not `system`/`sv`, means `sv` -- a fresh machine keeps the closed loop. The mode is
-    /// only journalled when it CHANGES, so a steady file costs nothing.
+    /// is not `system`/`sv`, means the DEFAULT mode -- `system` (see `impl Default for Mode`):
+    /// a fresh machine stays dormant until the operator asks for the closed loop, and
+    /// `deploy.sh` warns when it finds that state. The mode is only journalled when it CHANGES,
+    /// so a steady file costs nothing.
     fn refresh_mode(&mut self) {
         let raw = std::fs::read_to_string(&self.config.mode_file)
             .map(|text| text.trim().to_owned())
