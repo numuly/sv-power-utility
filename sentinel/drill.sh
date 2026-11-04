@@ -143,8 +143,14 @@ env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
     bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
 sed 's/^/     /' "$DRILL_LOG" || true
+# A start-limit-hit unit rejects a bare start, so reset-failed must come FIRST.
+if [ "$(head -1 "$DRILL_LOG")" = "systemctl reset-failed drill-executor.service" ]; then
+  echo "   reset-failed before start: yes"
+else
+  echo "   reset-failed before start: NO (FAIL)"
+fi
 
 echo "== case: executor-dead-cooldown (must not start again)"
 : > "$DRILL_LOG"
@@ -175,7 +181,7 @@ env SV_SENTINEL_STATE="$SB/state" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
     bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
 sed 's/^/     /' "$DRILL_LOG" || true
 sed 's/^/     sentinel: /' "$DRILL_SENTINEL_LOG" || true
 
@@ -193,7 +199,7 @@ env SV_SENTINEL_STATE="$SB/state" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
     bash /root/sv1/sv/sentinel/sv-sentinel.sh
-echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 1: start the executor)"
+echo "   actions recorded: $(wc -l < "$DRILL_LOG") (expected 2: reset-failed + start)"
 sed 's/^/     /' "$DRILL_LOG" || true
 grep -q "acpi_call is not loaded" "$DRILL_SENTINEL_LOG" \
   && echo "   cause named: yes" || echo "   cause named: NO (FAIL)"

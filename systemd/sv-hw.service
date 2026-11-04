@@ -17,6 +17,16 @@ Requires=dbus.socket
 # that (and is a one-stat no-op when the module is already loaded).
 Wants=sv-acpi-guard.service
 After=sv-acpi-guard.service
+
+# Restart hygiene (2026-11-04). Without a start limit, a unit that can NEVER start
+# (missing /proc/acpi/call) restart-loops forever and never reaches `failed`: sv-hw did
+# exactly that 4291 times in six hours while every monitor read `activating` as healthy.
+# 3 tries in 60 s rides out a one-off failure (RestartSec=5) and still lands in `failed`
+# fast. sv-sentinel then retries on its own 60 s cooldown, calling reset-failed first --
+# a bare `start` is rejected with "start request repeated too quickly" after a
+# start-limit hit (measured 2026-11-05).
+StartLimitIntervalSec=60
+StartLimitBurst=3
 # Do NOT add After=power-profiles-daemon.service here. PPD is ordered AFTER
 # multi-user.target, while this unit is BEFORE multi-user.target (it is
 # WantedBy=multi-user.target). That is a boot ordering cycle: systemd deletes

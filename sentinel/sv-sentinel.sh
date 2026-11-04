@@ -270,6 +270,10 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
     fi
     if executor_start_allowed; then
       log "executor $EXECUTOR_UNIT is $EXEC_SIG; starting it (the governor cannot write the EC)"
+      # sv-hw now limits its own restarts (StartLimitBurst), so a crash loop parks the unit
+      # in `failed`. systemd rejects a bare `start` then ("start request repeated too
+      # quickly") -- reset-failed is the documented remedy and a no-op on a healthy unit.
+      systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
       if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
         log "executor $EXECUTOR_UNIT started"
       else

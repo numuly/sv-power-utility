@@ -34,6 +34,10 @@ ProtectSystem=strict
 ReadWritePaths=/usr/src /var/lib/dkms /lib/modules /usr/lib/modules /etc/modules-load.d /boot
 ProtectHome=yes
 PrivateTmp=yes
+# Measured 2026-11-05: under this unit dkms transitions initrc_t -> rpm_t/kmod_t and SELinux
+# logs `denied { nnp_transition }` for each one. The repair still completes (the denial only
+# governs the flag's propagation), so these AVCs are noise, not a failure -- do not "fix" them
+# by dropping this line without re-running the restore drill.
 NoNewPrivileges=yes
 ProtectControlGroups=yes
 ProtectKernelLogs=yes

@@ -27,13 +27,19 @@
 set -uo pipefail
 
 MODULE=acpi_call
-VERSION=1.2.2
-SRC="/usr/src/${MODULE}-${VERSION}"
+PKG="${MODULE}-dkms"
 CACHED_RPM="${SV_ACPI_CACHED_RPM:-/var/lib/sv/packages/acpi_call-dkms.rpm}"
 PROC="${SV_ACPI_PROC:-/proc/acpi/call}"
 CONF="/etc/modules-load.d/${MODULE}.conf"
 
 log() { logger -t sv-acpi-guard -- "$*" 2>/dev/null; echo "sv-acpi-guard: $*" >&2; }
+
+# The version is the INSTALLED package's, never a constant: after an acpi_call-dkms upgrade a
+# hard-coded 1.2.2 path would build the wrong module against an rpm database that says
+# otherwise. The cached package is only used when it carries the same version.
+INSTALLED_VER=$(rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || true)
+[ -n "$INSTALLED_VER" ] || INSTALLED_VER="${SV_ACPI_VERSION:-1.2.2}"
+SRC="/usr/src/${MODULE}-${INSTALLED_VER}"
 
 # Already good: only make sure the boot-time load config survives the package's %preun.
 if [ -e "$PROC" ]; then
@@ -43,14 +49,21 @@ fi
 
 log "WARN: $PROC is missing -- the $MODULE module is not loaded"
 
-# dkms cannot build without its source tree. Restore it from the local package copy.
+# dkms cannot build without its source tree. Restore it from the local package copy, but only
+# if that copy is the version the rpm database has installed.
 if [ ! -d "$SRC" ]; then
+  CACHED_VER=""
   if [ -f "$CACHED_RPM" ]; then
+    CACHED_VER=$(rpm -qp --qf '%{VERSION}' "$CACHED_RPM" 2>/dev/null || true)
+  fi
+  if [ -n "$CACHED_VER" ] && [ "$CACHED_VER" = "$INSTALLED_VER" ]; then
     log "restoring $SRC from $CACHED_RPM"
     rpm2cpio "$CACHED_RPM" | cpio -idm -D / >/dev/null 2>&1 \
       || log "ERROR: could not extract $CACHED_RPM"
+  elif [ -n "$CACHED_VER" ]; then
+    log "ERROR: $SRC is missing and the cache holds $CACHED_VER (installed: $INSTALLED_VER) -- refresh $CACHED_RPM or reinstall $PKG"
   else
-    log "ERROR: $SRC is missing and no cached package at $CACHED_RPM (reinstall $MODULE-dkms)"
+    log "ERROR: $SRC is missing and no cached package at $CACHED_RPM (reinstall $PKG)"
   fi
 fi
 
@@ -59,8 +72,8 @@ fi
 if [ -d "$SRC" ]; then
   if ! DKMS_OUT=$(dkms autoinstall -k "$(uname -r)" 2>&1); then
     log "ERROR: dkms autoinstall failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
-    DKMS_OUT=$(dkms install "$MODULE/$VERSION" -k "$(uname -r)" 2>&1) \
-      || log "ERROR: dkms install $MODULE/$VERSION failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
+    DKMS_OUT=$(dkms install "$MODULE/$INSTALLED_VER" -k "$(uname -r)" 2>&1) \
+      || log "ERROR: dkms install $MODULE/$INSTALLED_VER failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
   fi
 fi
 
