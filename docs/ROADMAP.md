@@ -1,0 +1,307 @@
+# SV — 路线与现状（索引，2026-10-13 重整）
+
+## 冻结声明（v2.0.0，2026-10-13）
+
+**状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
+
+**诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
+
+**已知边界（冻结即接受）**：
+- RPM / 噪声**不可观测**（`_FST` 只回设定值）。
+- **充电阈值 80% 无可及接口**。
+- `balanced` EPP **不可分**（`balance_*` 与 `performance` 在高功率下不可区分）。
+- **2 条有意降级**：`#18` 直写调试子命令未门控（它们是 `ExecStopPost`/sentinel fail-safe/标定工具的承重路径）；`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`（profile 映射在 `[platform.*]`，不在 `sv-hw.conf`）。
+- **3 条非阻塞遗留**：`status.limits` 电池态 claim（固件压 ~7W，非缺陷）；启动 durable 曲线钉 `CEFM=0`(cool)，唤醒 ≤1 tick 纠回（`OWNERSHIP §2.1`）。
+
+**原则**：**以后只修回归、不加功能**；任何新功能 = **重开项目**（新任务书）。
+
+**冻结点**：`sv` @ `3ea82c1`、`sv1` @ `v2.0.0` tag（= 本条声明的提交）。退役的 `panafanpwrd-*` 占位单元已删除；退役二进制/脚本 `/usr/local/bin/panafanpwr*` 保留（retired, not deleted）。
+
+### 热修 v2.0.1（2026-10-13）
+
+**现状（用户实测）**：负载不重却发烫、只降功率不吹风——8 线程 AC 下 `skin≈41 ℃`、风扇 `duty 18 %`、PL 被砸到 `3–5 W`（`ec/evidence/hotfix-repro-20261013T100323Z.jsonl`）。
+
+**修法（两处回归，非新功能）**：
+1. **风扇加慢积分**（`sv-core::fan_duty`）：纯 P 环的稳态误差（`Kp·|b|≤1` 推不动误差到 0，标定早已记 `skin 稳在 41.5–41.9`）→ 加**只带外积分**（带内 hold = 旧 P 律），`fan_ki_centi_pct_c`（默认 0 = 纯 P 回滚）；皮肤硬线分支把积分 wound 到 cap（防极限环）。
+2. **PL 皮肤背板去悬崖**（`pl_skin_backstop`）：`skin≥42 一步掉地板` → **有界下压 −3 W** 且背板提到 **43**（与风扇 100 % 同点）。
+
+**证据（`SV-TASKS §7.1–7.4`）**：标定 `b = −0.165 ℃/duty-%`（`fan-kp-2026-10-13.jsonl`）；带载验收（AC、8 线程、新版本）`ec/evidence/hotfix-accept-20261013T111559Z.jsonl`：稳态 `skin 39.05 ℃`（旧 41.3）、`duty 26 %`（旧 18 %）、`PL 7 W`（旧落 3–5 W 地板）、20 min 零摆、空闲 `cur_state=0`。
+
+**未达标（如实）**：§6 判据①的 `duty 40–50 %` 目标未达——本机 8 线程 AC 负载被 VR 限到 ~8 W，植物只需 ~26–32 % duty 即达 skin 39（performance 档臂 32 %：`hotfix-accept-20261013T114046Z.jsonl`）；该目标源自 §7.1 的开环 `PL=20` 条件，闭环下不可达（VR 把 PL 拉到 ~8 W）。其余判据②–⑤ PASS。
+
+**新冻结点**：`sv` @ `637cc20`、`sv1` @ 本条提交（annotated tag `v2.0.1`）。
+
+### 收尾轮 v2.0.2（2026-10-13）
+
+**两件（小步）**：
+1. **`sv-tray` 单实例**（真 bug）：连点图标曾出多图标/多进程（ksni 每实例注册唯一 SNI 名、宿主不去重）。改用**启动即抢的 unix-socket 令牌**（`$XDG_RUNTIME_DIR/sv-tray.lock`：`bind` 原子；抢不到→打印一句+`exit 0`；陈旧 socket→回收）。选它而非 flock（rustc 1.93 但 workspace MSRV 1.85，std 文件锁 1.89 会触发 `clippy::incompatible_msrv`）或 D-Bus 名（zbus blocking 需 async-io，本 lock 只有 tokio）。**真机验证**：第二个 `sv-tray` `exit 0`（"already running … token held"）、第一个存活、杀后可重起。
+2. **重载闭环验证**：v2.0.1 只验了轻载（busy-loop 被 VR 限到 ~8 W）。用 `stress-ng --cpu 8 --cpu-method matrixprod`（AC、perf 档）测：
+   - 闭环臂（shipped，VR 把 PL 限到 ~10 W）：稳态 **duty 50 %、skin 39.05 ℃、die 55 ℃、零摆**。
+   - 放开 PL 臂（临时 `pl_watts=15`）：**die 57–60 ℃、duty 84–100 %、skin 35–38 ℃、零摆**——风扇在真热下跟得上。**无需调参**。
+   - 说明：闭环下 CPU 被 VR 限到 ~10 W，故 die 无法"明显高于 55"——这是设计（VR 是 PL 的约束）而非缺陷。
+
+**证据**：`ec/evidence/hotfix-heavy-{20261013T123018Z,20261013T124354Z,20261013T130048Z}.jsonl`（闭环臂 / 放开臂 / 冒烟）。
+**冒烟**：≥ 20 min（深空闲 `cur_state=0` → perf 档重载 → 释放回 `cur_state=0`），journal **0 条** `warn:`/`FATAL`/`skin trust lost`。
+**新冻结点**：`sv` @ `4cc4812`、`sv1` @ 本条提交（annotated tag `v2.0.2`）。
+
+**复核验收（复核人，2026-10-13）** —— 冻结由**独立复核**在机器上复验通过：
+- `sv` HEAD `3ea82c1`、`sv1` HEAD `60bbd27`，**两仓干净**；`v2.0.0`（annotated）**剥开指向**同一提交。
+- 部署 `sv/sv-hw/sv-tray` sha256 **== `target/release`**；`sv-hw` `CapEff=0`、`NRestarts=0`；`sv status` = `live`；soak 窗 **inert**（无开放窗）。
+- **门禁在冻结提交上复跑 = `ALL GATES PASSED`（`GATE_RC=0`）**。
+- §7.1 针对性检查**现场证据**（journal）：重启（`bootstrap@45s: forcing desired=quiet`）、`rtcwake` 挂起恢复（`gap 98s > 30s (suspend/resume?)`，单 boot、心跳未冻 0）、8 线程带载（`pl_skin_backstop` **仅 `skin=42` 触发**，`skin<43`、`die<92`）。
+- **已知残留（接受）**：`ec/scripts/stack-ab.py` 仍引用已删的 `panafanpwrd-*`（退役 A/B 对比工具，冻结后不再运行）；室温偏高时待机 `cur_state≈6`（皮肤 >38℃ 的比例闭环，皮肤回落即释放，**非缺陷**）。
+- 本次复验**无改动**：以上为记录，非新提交。
+
+### 回归修复轮 v2.0.3（2026-10-14）
+
+**两件（安全回归修复 + 运行时回归测试）**：
+
+1. **沙箱回归修复**（审计 #25 / 提交 `3e5889c` 引入）：`sv-sentinel.service` 与 `sv-epp.service` 的**空 `CapabilityBoundingSet=`** 会剥掉 `CAP_DAC_OVERRIDE`；而两者要写状态文件的目录 `/run/sv-sentinel` 属主是 `sv:panafanpwr`（`0775`，other 无写位）——**非 root 拥有**，于是 uid 0 也写不进去：
+   - `sv-sentinel` 每 tick 报 `Permission denied`（`streak` 恒读回 0 → **持续过热 trip 永不触发**）；
+   - `sv-epp` 把失败 `2>/dev/null` 吞掉（`epp-state` 从未生成）。
+   **修法**：两单元均改为 `CapabilityBoundingSet=CAP_DAC_OVERRIDE`（保留 root 身份以调用 `systemctl` / 写 sysfs，只补回真正缺失的那一个能力）；订正两处把空集当无害的错误注释；`DESIGN.md §4.9` 补上边界「空集只在目标为 root 拥有时成立」。`sv-epp.sh` / `sv-sentinel.sh` **不再吞错**：状态写失败记明确 `ERROR` 且**非零退出**。
+2. **运行时写权限回归测试**（新增 `scripts/check-sandbox-write.sh`，纳入门禁 `run-all-tests.sh`）：解析单元**实际**沙箱属性 → `systemd-run` 复刻并跑写探针 → 断言可写；**自证有效**（把 `CapabilityBoundingSet` 置空即 FAIL）。上一轮正是**静态** `systemd-analyze verify` 通过而 bug 潜伏，故此检查必须**实跑**沙箱。
+
+**证据**：`systemd-run` A/B 复刻单元沙箱 —— 空集 `WRITE_FAIL`（`Permission denied`）、`CAP_DAC_OVERRIDE` `WRITE_OK`；门禁 `run-all-tests.sh` = `ALL GATES PASSED`（clippy/rustfmt 均 ran，含新测试）；`check-sandbox-write.sh` 正跑 `SANDBOX WRITE CHECK OK`、置空能力集即 `FAIL`（自证）；`deploy.sh --build` 后已装单元 `CapabilityBoundingSet=cap_dac_override`、`diff` 与仓库源一致、三二进制 sha256 == `target/release`（`sv=36c94637…`、`sv-hw=b657e3b3…`、`sv-tray=6cf3bfee…`，与 v2.0.2 基线同，Rust 代码未改）；重部署后 `journalctl -u sv-sentinel.service` **0 条 `Permission denied`**、`/run/sv-sentinel/{streak,last_run}` 存在且 mtime 持续推进；沙箱内跑真实 `sv-epp.sh` 生成 `epp-state=system`（`/sys` 覆盖只读，未动实机档位）；冒烟 20.3 min（8 线程 matrixprod 8 min + 待机）journal `warn:`/`FATAL`/`skin trust lost` = **0**、待机 `cur_state=0`。
+**新冻结点**：`sv` @ `aceb378`、`sv1` @ 本条提交（annotated tag `v2.0.3`）。
+
+### 调优轮 v2.0.4（2026-10-14）
+
+**一件事**：`fan_target_c` **38 → 34**（owner 定向重调，非新功能；本轮唯一改动的 tunable；PL/曲线/`skin_gate_c`/tray/哨兵均未动）。
+
+**背景**：日常负载下 die 常 48–60 ℃ 而风扇迟迟不动 → 热积压后一次性猛吹（“先闷后炸”）。机理：闭环以**皮肤**为被控量，皮肤未过 ~38–40 前风扇几乎不动。
+
+**可证伪 A/B**（同一协议：`idle60/2t90/4t90/8t180/cool120`、`stress-ng --cpu N --cpu-method matrixprod`、1 Hz、AC、**交错 38→34→38→34**、每臂强制同一冷起点起跑）：
+
+| 阶段 | 38 die avg/max | 34 die avg/max | 38 VR max | 34 VR max | 38 fan% avg | 34 fan% avg |
+|---|---|---|---|---|---|---|
+| idle | 39.0/44 | 38.8/41 | 40.5 | 38.1 | 0.0 | 19.0 |
+| 2t | 44.6/48 | 44.1/47 | 43.8 | 42.9 | 0.0 | 19.1 |
+| 4t | 54.5/**59** | 51.5/**54** | 49.4 | 47.0 | 0.3 | 27.9 |
+| 8t | 55.0/**60** | 50.5/**52** | 51.2 | 46.5 | 21.8 | 50.3 |
+| cool | 42.7/48 | 38.4/44 | 46.5 | 44.2 | 30.8 | 55.8 |
+
+**噪声 / 可证伪**：同臂两次独立运行在 4t/8t 的**峰值散度 = 0 ℃**（59/59、60/60 vs 54/54、52/52）；均值散度 ≤1.4 ℃（idle 受起跑温度影响可达 5 ℃，故只看峰值与同阶段对比）。差异远超噪声 → **成立**。
+**代价（如实）**：温和待机 duty ~18–20 %（38 时 0 %）、冷却段 56 % vs 31 %；且死区 HOLD（`governor.rs` `|err|≤1 ℃`）使 34 下负载后风扇在 ~18 % 停留 **≥10 min**（`…-t34-idle-release.csv`）。功耗代价可忽略（idle pkg 2.45 vs 2.53 W）。该“带内保持”遗留项（§8）是本轮唯一代价，修它属新功能。
+**证据**：`ec/evidence/fan-target-ab-20261014T041759Z-t{38,34}-r{1..4}.csv`（+ `-t34-idle-recovery.csv`、`-t34-idle-release.csv`）；harness `ec/scripts/fan-target-ab.py`。
+**落地点**：`sv/systemd/sv.conf.example`（激活 `fan_target_c = 34` + NOTE）、`/etc/sv.conf`（38 → 34，已重启核实 `mode=live`）、本文与 `docs/SKIN-THERMAL.md §12`。
+**新冻结点**：`sv` @ `c039853`、`sv1` @ 本条提交（annotated tag `v2.0.4`）。
+
+### 折中轮 v2.0.5（2026-10-14）——“idle 释放”升为一等判据
+
+**背景**：v2.0.4 把 `fan_target_c` 定为 34（负载段峰值改善），但复核发现**负载后 idle 风扇 18–20% 长驻不释放**。本轮把「释放为 0」升为一等判据，比较 `34 / 36`（`38` 参照）。**只动 `fan_target_c`**。
+
+**§7.1 释放判据（读码）**：`crates/sv/src/client.rs` 的 telemetry 把皮肤 `.round() as i32` → 控制器只看到**整摄氏度**；`crates/sv-core/src/governor.rs::fan_duty` 在 `|err| ≤ fan_deadband_c(1)` 时 **HOLD `prev_duty` 并冻结积分**（`err = max(skin_round − fan_target_c, (die−88)/5)`），带外才让积分按 `ki(0.2 duty-%/°C/tick)` 累积、`want = duty_min + kp·err + 积分/100`。⇒ **释放边是 raw skin < `target − 1.5`**（取整 + 死区），而非 `target − 死区`；任务书的计时起点比实际早约 1 ℃。
+
+**ab2 交错 A/B**（协议：`idle60/2t90/4t90/8t180/cool120` + **600 s 释放窗**、`stress-ng --cpu N --matrixprod`、1 Hz、AC、冷起点 = `skin≤35 ∧ die≤45 ∧ fan==0`（**本轮室温偏暖，`skin` 门统一放宽到 ≤36**）；CSV `ec/evidence/fan-target-ab2-20261014T060206Z-t{38,34,36}-r{1..6}.csv` + 两条 35 臂）：
+
+| 目标 | (a) idle 释放 | 4t die/VR max | 8t die/VR max | (b) 比 38 低 ≥3 ℃ |
+|---|---|---|---|---|
+| **38**（参照） | **101 / 81 s → PASS** | 60/50.4 · 59/49.4 | 59/50.9 · 59/— | — |
+| **36** | **247 / 253 s → FAIL** | 58/48.5 | 57/49.9 | −2/−2 **FAIL** |
+| **35** | **322 s → FAIL** | 57/— | 55/— | −2/−3 · −4（临界） |
+| **34** | **600 s 内从未释放 → FAIL（2/2）** | 54/48.0 | 53/47.5 | −6/−6 **PASS** |
+
+**噪声**：同臂两次独立运行在 4t/8t 峰值的散度 ≤1 ℃（38：60/59、59/59），释放时间散度 6–20 s。臂间差 34↔38 = 6 ℃（远超噪声）、36↔38 = 2 ℃（噪声边缘）。
+
+**结论**：**没有候选同时满足 (a)+(b)**。`34` 过 (b) 却**永不释放**；`36` 会释放但 **247/253 s > 120 s**，(b) 也只 −2 ℃；`35` 双输。**释放时间随目标单调变差**（38 101/81 s → 36 247/253 s → 35 322 s → 34 永不），正是 `释放边 = target − 1.5` 的直接后果。
+**机理（双稳自锁）**：皮肤地板随风扇态变化——风扇释放时 ~34.5–35.4 ℃，14–18 % 风扇时降到 ~32.5–33.5 ℃。`34` 于是自锁：运行中的风扇把皮肤压进 `33–35` 保持带 → HOLD 冻结积分 → duty 不降 → 皮肤离不开带内。
+**⇒ 靠调目标解决不了：释放判据本身（取整 + 死区 HOLD + 积分冻结）才是根因，属代码改动 = 新功能，需另开一轮。** 本轮不定案，`fan_target_c` **维持 34**（`/etc/sv.conf` 与 `sv.conf.example` 均 34），由用户裁决去留。
+
+**本轮新增**：`ec/scripts/fan-target-ab.py` 加 `--release-secs` 释放窗 + 冷起点含 `fan==0` + 每臂自动算释放时间；6+2 个 ab2 CSV 入库；修本文「三条控制线」的 `fan_target_c` 旧值漂移。
+
+**如实标注**：① 室温不可测（`INT3400` 恒 20 ℃ 占位），本轮室温偏暖，任务书的冷起点 `skin≤35` 不可达，统一放宽到 `≤36`；② 释放行为对室温敏感（本身就是根因之一）；③ 未开 soak 窗。
+**新冻结点**：`sv` @ `c039853`（本轮未改代码）、`sv1` @ 本条提交（annotated tag `v2.0.5`）。
+
+### 修释放逻辑轮 v2.0.6（2026-10-14）—— 冷侧泄放 + 原始皮肤（**owner 定向的新功能**）
+
+**背景**：v2.0.5 把「idle 释放为 0」升为一等判据，查明根因是**释放判据本身**（皮肤读数取整 + 死区两侧 HOLD + 积分冻结）。owner 据此**定向新增本次功能**：让「皮肤已凉」时 duty 必然、单调走到 0 并释放 `_FSL`。
+
+**改动（两处）**：
+1. **喂原始（未取整）皮肤**：`crates/sv/src/client.rs` 新增 `Telemetry::skin_raw_c`（未取整的 `max(skin1,skin2)`，f32）；`sv-core::fan_duty` 形参改 `skin_c: Option<f32>`、内部按 centi-°C（百分之一度）运算；整数版只留给 journal/曲线。原 `.round() as i32` 把释放边推到 `target−1.5`（自锁根因）。untrusted（envelope）仍走保守的 `skin_hi_c`，不放行原始读数（§10②）。
+2. **冷侧泄放**（`fan_duty` 带内分支）：带内**热侧 `err≥0` 仍 HOLD `prev_duty` 且冻结积分**（保住当初消 43/h 抖动的死区）；带内**冷侧 `err<0`** 按新键 `fan_release_bleed_centi_pct`（单位：百分之一 duty-%/tick；默认 0，shipped 500 = 5 duty-%/tick）把 duty **单调**向 `duty_min` 泄放并同步退积分。duty 到 0 = 释放回 `0x79` 曲线。
+
+**§7.1 判据**：三条不许弄坏逐条核——① 稳态不劣（见下 A/B）；② 安全分支（`skin≥43`/`die≥92 → 100`、读数缺失 → `duty_max`、untrusted → `skin_hi_c`）完整；③ 消抖（带内热侧 HOLD）保真。新增 3 个 sv-core 单测：`a_cold_in_band_skin_bleeds_the_fan_to_release`（含 `bleed=0` **自证**半：旧律必须**不释放**）、`a_hot_in_band_skin_still_holds_and_never_releases`、`ki_zero_without_the_bleed_is_exactly_pure_p`。**自证演示**：临时禁用冷侧泄放 → 释放用例 **FAIL**（`panicked … the cold-side bleed must reach duty 0`），还原 → 绿。
+
+**A/B（5 臂交错 `34:500 → 34:0 → 34:500 → 34:0 → 38:500`；协议同 v2.0.5）**——证据 `ec/evidence/fan-release-fix-20261014T094017Z-*`，数字由 CSV 重算：
+
+| 臂 | 释放窗内首次 `fan=0` | 4t die | 8t die | 8t VR |
+|---|---|---|---|---|
+| 34 新律(500) r1 / r3 | **7 s / 12 s** | 55 / 56 | 53 / 54 | 47.5 / 48.0 |
+| 34 旧律(0) r2 / r4 | **未释放 / 348 s** | 56 / 56 | 54 / 54 | 48.0 / 47.5 |
+| 38 新律(500) r5 | **1 s** | 58 | 60 | 50.9 |
+
+**结论 PASS**：新律必然释放（7/12/1 s ≪ 120 s）、旧律几乎不释放、峰值不劣化（差 ≤1 ℃）。`38` 原样保留为参照臂；未补 38 旧律臂（本轮对照是 34 的 500↔0 配对，足够证伪）。
+
+**门禁**：`sv/scripts/run-all-tests.sh` → `ALL GATES PASSED (lint: clippy=ran, rustfmt=ran)`，`GATE_RC=0`。
+**整改（同轮，代码质量审查后）**：审查复核了两处 v2.0.6 附带的行为影响并逐条收口——① **die 快项的 centi 化在出厂常数下行为中性**（`die_target_c=88`/`die_scale=5` 使其在 92 硬线以下最大值仅 80 centi，恒在 100-centi 死区内，从不单独推动 duty；其真实作用是「die 热而皮肤未跟上」时把 `err` 抬回带内、**阻止冷侧泄放**），新增单测 `the_die_term_blocks_a_cold_bleed_while_the_die_is_hot` 锁定；② **皮肤硬线改按 raw 比较**（`governor.rs` `skin_c >= SKIN_HARD_LINE_C as f32`），恰在 raw 43.0 触发（旧按取整 ≥43 ⇒ raw≥42.5，最多早 0.5 ℃），新增单测 `the_skin_hard_line_fires_at_raw_43` 锁定语义；③ 泄放是**独立速率**（步进 `ceil(bleed/100)` duty-%/tick，**不受** `fan_rate_pct` 约束），且**释放到 0 要求 `fan_duty_min=0`**——已写入 `sv.conf.example`。冗余清理：新增 `sv-core::hottest<T>` 统一「两传感器取最大」（`SkinSample::skin_max` 与 `Telemetry::skin_raw_c` 共用）；`daemon.rs` 的 `skin_hi_c` 只算一次；重复的机理注释收敛。**行为不变**（仅注释/测试/去重），门禁复跑 `ALL GATES PASSED`。
+**回退**：`fan_release_bleed_centi_pct = 0`（配置级，无需重编译）→ 逐位回到 v2.0.5 行为；再叠加 `fan_ki_centi_pct_c = 0` = 热修前纯 P 律。
+**落地点**：`sv/{crates/sv-core/src/governor.rs, crates/sv/src/{client,config,daemon}.rs, systemd/sv.conf.example}`、`/etc/sv.conf`（`bleed=500`，已重启核实 `mode=live`）、本文与 `docs/SKIN-THERMAL.md §12`；harness `ec/scripts/fan-target-ab.py`（`--arms TARGET[:BLEED]` + `--precool-*`）。
+**新冻结点**：`sv` @ 本条提交、`sv1` @ 本条提交（annotated tag `v2.0.6`）。
+
+### v2.0.6 第 8 窗 24 h 判定 = **FAIL (15/16)**（2026-10-15）
+
+**窗口**：`SINCE=2026-10-14T12:31:54+00:00`；判定于 **2026-10-15 20:41:59 CST（= 12:41:59Z）**，`sv-soak-window-verdict.service` exit 1。
+输出 `ec/evidence/soak-window-verdict.log`（已入库）：284 样本、span 24.08 h、coverage 98%、0 suspend、单一 boot、`sv` 未重启；
+**15/16 PASS**，唯一 FAIL = **`no skin-trust false trips`**（284 行中 2 行 `trust_lost=1`）。
+
+**失败项的事实源**：**1 次**皮肤信任丢失，`skin trust lost (skin below the VR envelope)`：
+UTC `10:41:21Z → 10:55:28Z` = CST `18:41:21 → 18:55:28`，**持续 847 s**；期间风扇 67%→100%、PL env 10→20 W、`die` 48–57 ℃；
+同期 `sar -q` `ldavg-1 = 0.51`（负载不高）。这次落在采样行 `10:42:05Z` 与 `10:47:20Z`（采样器 −6 min 回看窗重叠）。
+
+**根因结论（引 `ec/evidence/skin-trust-trip-20261015.md` §7.2）**：**环境性边缘误判，不是皮肤故障**——
+① 触发时皮肤与「实测 die/Δ 包络」完全相容（`Δ=15.6 ℃`，10 W 档实测带 9.4–23.4），② 皮肤在动（33.95↔35.35↔37.25，非卡死），
+③ 负载仅 `ldavg-1 0.51`。根因是 **VR 交叉票的拟合线 `skin ≈ -13.22 + 1.117·vr` 在活体分布上系统性高估皮肤**：
+单侧残差中位数随 `vr` 变负（vr 44–48 **+0.72** / 48–52 **−2.63** / 52–56 **−7.86** / ≥56 **−11.68**），
+而容差 `VR_TOL_C = 6` ⇒ **vr ≳ 52 时模型自身偏差就超过容差**。结构上：闭环风扇把皮肤钳成**被控量**，
+「皮肤 ~ vr」在控制有效时本就不成立，故重新拟合也是自指；τ 与趋势项经历史数据离线验证**均无效**（本次 `vr` 已稳定 47 ℃ ≥4 min，皮肤是稳态贴边不是下降）。
+全历史 24 次 `skin trust lost`：die 包络 13 / VR 包络 6 / 冻结 2 / pair 分歧 2 / 旧名 1。
+
+**处置（§7.3-B：不在本轮改探测器）**：判据 `no skin-trust false trips` **原样保留**、`skin_trust.rs` 不动、不设临时放宽旁路；
+论证与建议列为**待 owner 拍板项**（放宽到「允许 N 次/窗」／按 `skin-trust-trip-20261015.md §7.2 问 3` 的草案把 VR 票降级为互证票并重推 `§9.1(e)` 覆盖矩阵／接受 FAIL）。
+**本次无代码变更** ⇒ `sv` 不动、**tag 不动**（无 `v2.0.7`）。
+**回退**：无代码回退项；窗口级回退 = 清 `/etc/sv-soak-window.conf` 的 `SINCE` + 把 `sv-soak-window-verdict.timer` 的 drop-in `OnCalendar` 置 2038（作废本窗）。
+
+
+## 项目完结（2026-10-15，owner 决定）
+
+**结论**：SV 项目自本条起**完结**。技术终点已达成（非特权 `sv` → 特权 `sv-hw`（uid 992、`CapEff=0`、唯一 EC 写者）→ EC；连续风扇 + 皮肤优先 + 真 PL 闭环 + 皮肤故障分层信任）。
+**完结 ≠ 认证合格**：24 h 认证**没有通过**（唯一失败项是判据缺陷，见第 2 条）。完结后 `sv` **继续作为这台机器的风扇/功耗治理长期运行**，不是停用。
+
+**1. 最终版本**
+- `sv` @ `ba738c2`（annotated tag `v2.0.6`）；`sv1` @ 本条所在的 HEAD；两仓**封版标记** annotated `v2.0.6-final`。
+- 部署 == 构建基线（封版时复核的 `sha256` 前 8 位）：`sv=3fd7877d`、`sv-hw=b657e3b3`、`sv-tray=6cf3bfee`；`sv-soak-verdict=89906f80`、`sv-soak-sample=baf681ca`（后两者 == 仓库 `sv/scripts/`）。
+
+**2. 最终判定（诚实）**
+第 8 窗（`SINCE=2026-10-14T12:31:54+00:00`）24 h 判定 = **FAIL (15/16)**，判定于 **2026-10-15 20:41:59 CST（= `12:41:59Z`）**：
+唯一失败项 `no skin-trust false trips`，单一事件 `skin trust lost (skin below the VR envelope)`，UTC `10:41:21Z`（CST `18:41:21`）持续 **847 s**。
+**原因 = 判据本身有缺陷（VR 交叉票自激），不是机器/皮肤问题**：该票的拟合线 `skin ≈ -13.22 + 1.117·vr` 在活体分布上系统性高估皮肤
+（单侧残差中位数：≤44 **+3.19** / 44–48 **+0.72** / 48–52 **−2.63** / 52–56 **−7.86** / ≥56 **−11.68**），而容差 `VR_TOL_C = 6`
+⇒ vr ≳ 52 时**模型自身偏差就超过容差**；闭环风扇把皮肤钳成被控量，使「皮肤 ~ vr」在设计上不成立（重新拟合亦是自指）。
+取证：`ec/evidence/skin-trust-trip-20261015.md`、`…-journal.txt`、`ec/scripts/skin-trust-trip-tables.py`、`ec/evidence/soak-window-verdict.log`。
+第 9 窗曾声明（`SINCE=2026-10-15T13:21:25+00:00`）后按 owner 明示**作废**（`ec/evidence/soak-window-void-20261015-9.md`）。**现在无开放窗。**
+
+**3. 稳定性（那 24 h 本身就是合格证据）**
+第 8 窗 24 h：`samples 284 / span 24.08 h / coverage 98%`、largest gap 5 min、**0 suspend**、**单一 boot**、**`sv` 未重启**、
+executor 可达 **284/284**、`journal_errors` **0**、五单元全程 active、Python 执行器 `not-found`（单 EC 写者未破）、`live + authoritative` 全程、
+claim 在动、`t_max` mean 36.1 / **max 50.4 ℃**（<60）。**15/16 中所有与「稳定」相关的判据全 PASS。**
+封版时刻复核（`2026-10-15 21:35 CST`）：`sv`/`sv-hw` 自 **`2026-10-14 20:31:03 CST`** 起连续运行未重启（`uptime` 1 day 16 h）；
+`systemctl --failed` 空；近 1 h `sv`+`sv-hw` journal `error|panic|failed|trust lost` = **0**；`mode=live`、`sv-hw` uid 992 / `CapEff=0`；五单元 active+enabled。
+
+**4. 已知缺陷清单（诚实）**
+- **(a) `no skin-trust false trips` 在真机上长期不可达**：全 journal **24 次/6 天**（`10-10:2 / 10-11:6 / 10-12:13 / 10-13:2 / 10-15:1`），分布 **5 类票**
+  （die 包络 13 / VR 包络 6 / 冻结 2 / pair 分歧 2 / 旧名 1）。三选一**留给将来**：放宽到「允许 N 次/窗」；把 VR 票降级为互证票并重推 `SKIN-THERMAL §9.1(e)` 覆盖矩阵；接受 FAIL。
+- **(b) `SKIN-THERMAL §9.1(d)` 自称「9 个故障注入单测」，实际 `skin_trust` 模块共 18 个**；其中 `die=None`、`power=None`、缓慢漂移、EC 全丢（socket 不可达）四族**无同名用例**（前两者的代码路径是「该票被跳过」，EC 全丢属执行器不可达路径）。
+- **(c) 同址共模残留**：skin1/skin2 同址（`SKIN-THERMAL §6.5`），票 3 抓不住「两点一起错」，由 ①②④⑤ 接管。
+- **(d) `SKIN_LATCH_MAX_S = 60` 的有界锁存**；`τ_skin ≈ 137 s` 的「皮肤只是慢」面（L1 覆盖不到）。
+
+**5. 不再做的事**
+不开 soak 窗；不改码；不加功能（沿既有原则「以后只修回归、不加功能」）。参数见 `SV-TASKS §1`（冻结）。
+**`sv-soak.timer` 继续每 5 min 采样**（`ec/evidence/soak.jsonl`，约 0.3 MB/天）——**保留理由**：它是唯一一条跨天温度/风扇轨迹记录（唯一可用的长期趋势证据），而停掉它本身就是一次改动，与本轮「不再改」的纪律冲突。历史证据一律不删。
+
+**6. 如何解封（给未来的自己）**
+**开窗五步**：① 写 `/etc/sv-soak-window.conf` 的 `SV_SOAK_WINDOW_SINCE=<UTC>`（**必须晚于任何 `sv` 重启**且晚于任何改码/部署）→
+② 改 `sv-soak-window-verdict.timer.d/override.conf` 的 `OnCalendar=<open + 24h + 10min>` → ③ `systemctl daemon-reload` →
+④ `systemctl reset-failed sv-soak-window-verdict.service`（若为 failed）→ ⑤ `systemctl restart sv-soak-window-verdict.timer`
+（**耗尽的一次性 timer 必须重启才会重装**，否则 `list-timers` 的 NEXT 仍是 `-`）并留 `ec/evidence/soak-window-open-<日期>.md`。
+**作废**：清 `SINCE` + `OnCalendar` 置 `2038-01-01 00:00:00` + `daemon-reload` + 重启 timer。
+**回退**：`skin_trust=false`（整层皮肤信任）；冷侧泄放 `fan_release_bleed_centi_pct=0`（逐位回 v2.0.5，再叠 `fan_ki_centi_pct_c=0` = 热修前纯 P）。
+
+> **活文档 = 5**：本文（状态 + 索引）、`SKIN-THERMAL.md`（热设计正本）、`OWNERSHIP.md`（EC 所有权协议）、
+> `sv-spec.md`（寄存器契约）、`FINDINGS.md`（EC 逆向实测）。其余（历史 / 基准 / 施工图 / 界面）在 `docs/archive/`。
+> 代码文档：`sv/DESIGN.md`（架构，被代码引用 39×）、`sv/{README,DEPLOYMENT,REPRODUCIBLE}.md`。
+>
+> **状态（2026-10-13）**：技术终点已达成（Rust 治理器 + Rust 执行器 + typed 契约 + 连续风扇 + 皮肤优先）。
+> 当前阶段 = **减法 / 收尾**——不再新增功能；能删就删。
+
+## 系统一句话
+
+CF-SV1（`i5-1145G7`）上「**可观测 + 闭环 + 真 PL + 连续风扇**」的热/功耗治理：
+非特权治理器 `sv` → 特权执行器 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；UI = `sv-tray`（可选）。
+分层 `sv-core`（纯策略，`forbid(unsafe)`，无 I/O）← `sv-ipc` ← `sv`/`sv-hw`/`sv-tray`。
+
+## 三条控制线
+
+1. **风扇 `0x77`（连续 %）** — 皮肤主执行器。`fan_target_c=34`（v2.0.4；v2.0.5 复核未改）、死区 1℃、Kp 6、`duty_min=0`、冷侧泄放 `fan_release_bleed_centi_pct=500`（v2.0.6；皮肤低于目标时单调泄放到 0）；
+   `duty=0`=释放回曲线；`skin≥43 或 die≥92 → 100%`。
+2. **PL `0xCA/0xCB`** — `pl_envelope_step`（VR 47/50/52、die 85/88/92）是**主控**（VR 只能 PL 动）；
+   皮肤只留**一条硬背板** `pl_skin_backstop`（`skin≥42` → 压地板）。天花板 = 档位包络 ∩ 电池(≤10W)。
+3. **曲线 `0x79`** — 释放态恒 `quiet`；档位不驱动曲线。
+
+## 档位（EPP 主导）与电源感知
+
+eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performance`+turbo；PL 包络 10/15/20W。
+电源感知已实现：`sv-epp.sh` 读 `AC/online`（离电强制 eco 性格）+ udev `64-sv-epp-power.rules` 秒切。
+
+## 诚实判据
+
+本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失）→ "超越上游 panafanpwr" 只能以代理指标表达
+（**同温下更低占空比 + 更低稳态功率 + 更短收敛**）；按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**。
+原始 A/B 见 `docs/archive/BENCHMARK.md §10`。任何"实测更安静"的表述都不成立。
+
+## 外部写者所有权
+
+见 `OWNERSHIP.md`：风扇 = 掩蔽（持 `_FSL≠0`）、PL = 串行化（`CEFM`/`EPLE` 漂移 → 同拍重断言）、
+释放态 durable 曲线钉 `CEFM=0`（cool 字节）；**不采纳让位**。
+
+## 纪律（不可违反）
+
+- **改行为的提交必须同一次提交里改对应的活文档** —— 这是文档漂移的根因。
+- **claim≠truth**：读不到报 `unknown`；报的值必须是**实际施加值**；也要防"漏事件"。
+- **单 EC 写者**；**Rust 改 ≠ 已部署**（核 `/usr/local/bin` sha256 vs `target/release`）。
+- 冒烟 ≥20 min；负载瞬态票必须带载复现；**绝不用 `pkill -f`**；标定/基准 **AC + 重载**。
+- **减法优先**：能删就删；删不了才留；留下必须写清"为什么它不能删"。
+
+## 下一步
+
+见任务书 `/root/.opencode/plan/SV-TASKS.md`（**每轮覆盖重写**，不在仓库里）。无开放 feature。
+
+## 遗留（非阻塞）
+
+- `balanced` EPP 不可分（`balance_*` 与 `performance` 在高功率下不可区分）。
+- `status.limits` 电池态 claim（固件把功耗压 ~7 W，非缺陷）。
+- 启动 durable 曲线钉是 `CEFM=0`(cool)，唤醒后 ≤1 tick 被治理器纠回（`OWNERSHIP §2.1`）。
+- ~~**风扇积分的"带内保持"**~~（v2.0.2 观察 → **v2.0.6 已解决**）：原先 FREEZE 积分在死区**两侧**都保持 duty，故负载消退后风扇晚回落、且皮肤已凉也不释放。v2.0.6 的**冷侧泄放**（`fan_release_bleed_centi_pct`，shipped 500）让 skin 低于目标时 duty 单调走到 0 释放；热侧仍 HOLD 保消抖。
+
+## 审计遗留（2026-10-13 §7.3 全量代码检测）— **本轮已清**
+
+> 28 条（中 13 + 低 15）逐条处置完毕：**26 修 + 2 明写不修并降级**（#18 的门控半边、#20 的默认名半边）。
+> 代码在 `sv` @`3e5889c` + `ec` @`本轮 ec 提交`；行为条目均带回归测试（落点见各条）。
+
+**中**
+1. `sv/src/client.rs` `telemetry()` 读失败回退空 map → **修**：`Telemetry::aml` 改 `Option`（`None`=读失败），daemon 只在读到值时判 `CEFM/EPLE` 漂移（测 `a_failed_state_read_is_unknown_not_a_firmware_move`）。
+2. `sv-hw/main.rs` 单写者守卫默认关 → **修**：`other_executor_socket` 默认 `/run/panafanpwr.sock`（测 `the_single_writer_guard_defaults_to_the_legacy_socket`；冒烟现场验假 socket 拒启）。
+3. `sv-hw/main.rs` `--live`+`run_as=None` 静默 root → **修**：明确拒绝启动并指向 `sv-hw.conf`。
+4. `scripts/deploy.sh` 快照/卸载/dry-run → **修**：`save()` 无条件快照（旧值轮转 `.bak-<ts>`）；`--uninstall` 补 `sv-hw`/`sv-epp`/soak/udev/conf；tmpfiles+udev 移入 `--dry-run` 检查内。
+5. `scripts/run-all-tests.sh` oracle 硬编码 + 缺失即 PASS → **修**：`PY_ORACLE_DIR`/`PY_ORACLE_GOV` 参数化，**缺失即 FAIL**，并把 Python 套件按解析出的治理器路径跑起来（原套件 import 的是旧名 `nagi.py`）。
+6. `scripts/bench-sv.py` 直写 EC（第二写者）→ **修**：`apply` 前要求 `sv-hw` 停止，否则拒跑。
+7. `ec/scripts/plant-probe.py` 陈旧 socket/单元 + ACK 键错 → **修**：读 `/etc/sv.conf` 解析 socket、`reply:ack` 判据、`sv.service`。
+8. `ec/scripts/fan_neg_probe.py` 旧名 `nagi` + 不查退出码 → **修**：改 `sv` 并检查 rc + 校验 `cur_state`。
+9. `ec/scripts/trustfix-repro.py` / `wak_reapply_probe.py` 旧名 → **修**：`sv`/`sv-hw`/`sv-sentinel`。
+10. 负载 harness die/AC 护栏 → **修**：`ab-open-closed`/`adversarial-writer`/`fair-ab`/`p3-measure`/`pl_experiment`/`plant-probe`/`skin-probe` 加 die 护栏；`plant-probe`/`skin-probe`/`pl_experiment`/`wak_reapply` 加 AC 护栏。
+11. 孤儿 busy-loop → **修**：`adversarial-writer`/`pl-bind-probe` 改用 `killpg`。
+12. `ec/scripts/pl-park-accept.py` 只读 claim → **修**：与实测 W + MSR PL1 交叉核对后才裁决。
+13. `ec/scripts/ec_bank.py` 批写控制寄存器无回滚 → **修**：默认拒写 `0x77/0x79/0xCA/0xCB`，需 `--allow-control`。
+
+**低**
+14. `sv-core/governor.rs` `skin_desired` `window`/`dwell_s` + `SkinInputs::{prev,cold_since,now}` 死参 → **修**：删（冷计时器退役；daemon 不再算 window，也不再用 `ambient_c`）。
+15. `skin_trust.rs` `skin_lo_c` 仅测试用 → **修**：`#[cfg(test)]`。
+16. `sv/src/clock.rs` `boot_time()` 回退 0 → **修**：保留上次好值（注入 reader seam + 测试）。
+17. `sv/src/daemon.rs` `reassert_pl` 返回值被丢 → **修**：删返回。
+18. `sv/src/main.rs` `pl`/`fan-profile`/`fan-speed` 第二策略源 → **部分修**：daemon 选项改为**可在子命令后解析**；三个直写子命令**保留**（**降级**——它们是 `sv.service`/`sv-hw.service` 的 `ExecStopPost`、sentinel fail-safe 与 `ec/scripts` 标定工具的承重路径，门控会打断 fail-safe；保留为 `--help` 标明的调试口，tray 仍是纯策略客户端）。
+19. `sv-tray` `socket_of()` 手搓 INI → **修**：改用 `sv_core::Ini`（section 感知）。
+20. `sv-hw/main.rs` `--profile-config` 默认 + 打开次序 → **部分修**：journal 与 profile 映射**改在降权前**打开/读取；默认名**不修**（**降级**——profile 映射位于 `/etc/panafanpwrd.conf` 的 `[platform.<id>.profile.<spp>] fan_profile`，而 `sv-hw.conf` 只有 `[daemon]`，改默认名会清空映射、丢 fan-profile 覆盖安全检查）。
+21. `sv-hw/executor.rs` `executed` doc 与实现不符 + `read_failure()` 无生产调用 → **修**：doc 对齐（读也计入）+ 删 `read_failure`。
+22. `sv-hw/planner.rs` `curve_name` 无谓 pub；`platform.rs` `PLATFORM_ID` 未用 → **修**：收为私有 + 删常量。
+23. `sv-hw/server.rs` `too long` 子串嗅探 / `incoming()` 阻塞 / `FileJournal` 吞错 → **修**：结构化 `close_after_reply`、非阻塞 accept + `stop` 轮询（带读超时）、journal 写错记 stderr（各带测试）。
+24. `systemd/64-sv-epp-power.rules` `RUN+ systemctl` → **修**：`TAG+="systemd", ENV{SYSTEMD_WANTS}`。
+25. `sv-epp.service`/`sv-sentinel.service` 无沙箱 → **修**：`NoNewPrivileges`/`ProtectSystem=strict`/`ProtectHome`/`ProtectControlGroups`/`ProtectKernelModules`/`RestrictAddressFamilies=AF_UNIX`/空 `CapabilityBoundingSet`（`systemd-analyze verify` 通过）。
+26. `systemd/README.md` 安装表不全 → **修**：补 `sv-hw`/`sv-epp`/`soak`/udev/`sv-hw.conf`。
+27. `/tmp` 可预测路径 → **修**：`repro-build.sh`/`bench-ab.py`/`stack-ab.py` 改 `mktemp`/`$TMPDIR`。
+28. 测量脚本输入 guard/无界读/窗口不足 → **修**：`die-skin-envelope` 缺输入跳过并报错；`loop-verdict` 尺寸上限 + 位置参数解析；`skin-probe --fast`/`p3-measure --secs<<τ` 拒绝出结论。
+
+## 归档（`docs/archive/`）
+
+`HISTORY.md`（原 §7–§31 证据流水）、`BENCHMARK.md`（A/B 基准）、`CLOSED-LOOP.md`（封装温度闭环 fallback 史）、
+`UI-DESIGN.md`（界面史）、`TASKS.md`（旧任务书）、`capability-matrix.md`、`M4-plan.md`、
+`REVIEW-2026-10-06.md`、`PROPOSAL-upstream-2026-10-06.md` / `upstream-patches/`（上游提案/patch，仅作档案、不发送）。

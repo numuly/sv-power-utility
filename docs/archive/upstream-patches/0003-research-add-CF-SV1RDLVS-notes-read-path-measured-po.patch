@@ -1,0 +1,137 @@
+From e8bbc2782ac0a79ec09779881f53ee7de611f48b Mon Sep 17 00:00:00 2001
+From: numuly <137970054+numuly@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 16:55:23 +0800
+Subject: [PATCH 3/3] research: add CF-SV1RDLVS notes (read path + measured
+ power limits)
+
+Second CF-SV1 unit (BIOS V2.00L23): EC50 temperature sensor map verified
+against SEN1..SEN7 thermal zones; measured DPTF power-limit table values;
+custom PL write semantics (1 W unit, min(PL1,PL2), overwritten by REPL);
+no EC register readback for control registers; no fan RPM.
+---
+ research/CFSV1-2/CF-SV1RDLVS/README.md | 113 +++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+ create mode 100644 research/CFSV1-2/CF-SV1RDLVS/README.md
+
+diff --git a/research/CFSV1-2/CF-SV1RDLVS/README.md b/research/CFSV1-2/CF-SV1RDLVS/README.md
+new file mode 100644
+index 0000000..187d780
+--- /dev/null
++++ b/research/CFSV1-2/CF-SV1RDLVS/README.md
+@@ -0,0 +1,113 @@
++# CF-SV1RDLVS — Research Notes
++
++**Hardware:** Panasonic Let's Note CF-SV1, Intel Tiger Lake-UP3 (i5-1145G7)
++
++This is a second CF-SV1 unit, on a newer BIOS than the original
++`CF-SV1S14KS` notes. It confirms the existing write path and adds a
++**read path** (EC temperature sensors) plus measured power-limit values.
++
++## Hardware identification
++
++| field | value | source |
++|-------|-------|--------|
++| `product_sku` | `CF-SV1RDLVS` | `/sys/class/dmi/id/product_sku` |
++| `product_name` | `CFSV1-2` | `/sys/class/dmi/id/product_name` |
++| BIOS version | `V2.00L23` | `/sys/class/dmi/id/bios_version` |
++
++## Confirmed identical to CF-SV1S14KS
++
++- EC namespace `\_SB.PC00.LPCB.EC0`; fan device `TFN1` (`_HID INTC1044`).
++- `SEFM`/`SEPL`/`SEFD`, `REFM`/`REPL`/`REFD`, `EC88(0xB5, reg, val, extra)`
++  (mailbox in EC RAM `0x04`–`0x07`).
++- Fan profile reg `0x79` (`0x00` cool, `0x05` quiet, `0x02` S0i3);
++  fan speed override reg `0x77` via `TFN1._FSL`; PL regs `0xCA`/`0xCB`.
++- `_FST` package is `[Status, PEN1, 0xFFFFFFFF]` — index 1 holds the
++  setpoint (`PEN1`), index 2 is always `0xFFFFFFFF`; there is no RPM.
++
++## Read path — EC temperature sensors (new)
++
++`EC50(reg)` reads an EC data register and returns deci-Kelvin
++(`C = v/10 - 273.15`); it is `EC44(reg, 0, 0) & 0xFFFF`, where
++`EC44(reg, val, arg2)` = `EC88(0xB5, reg, lo, hi)` followed by a readback of
++`(ret >> 8) & 0xFFFF`. **`EC50` writes 0 to the register first, so it is only
++safe for read-only registers.**
++
++Each result matches the corresponding kernel `thermal_zone*` type's `_TMP`
++(whose AML also calls `EC50`) bit-for-bit:
++
++| sensor | `_STR` (SSDT2) | `EC50` reg | thermal zone | valid on this unit |
++|--------|----------------|-----------|--------------|--------------------|
++| SEN1 | Memory Temperature Sensor | `0x66` | `SEN1` | yes |
++| SEN2 | Skin1 Temperature Sensor | `0x60` | `SEN2` | yes |
++| SEN3 | Skin2 Temperature Sensor | `0x61` | `SEN3` | yes |
++| SEN4 | Vr Temperature Sensor | `0x70` | `SEN4` | yes |
++| SEN5 | Dgpu Temperature Sensor | `0x9D` | — | no (returns `0xFFFF`) |
++| SEN6 | Charger1 Temperature Sensor | `0xA1` | `SEN6` | yes |
++| SEN7 | Charger2 Temperature Sensor | `0xA0` | — | no (returns `0xFFFF`) |
++
++Direct EC RAM reads are also possible: `EC89(reg, default)` reads two EC RAM
++bytes (little endian). `EC34()` = `EC89(0x80, 0x0BD6)` is the temperature the EC
++itself uses for PL1 derating; only `0x88` (SEN1) and `0x94` (SEN2) match the
++`EC50` sensors.
++
++### Correcting "write-only in practice"
++
++The `DESIGN.md` note that reads via `EC88(0xC0, ...)` do not reflect written
++values is correct **for control registers**, but the EC is not write-only:
++`0xC0` is a *different* command/selector space (used for battery info etc.),
++and the `0xB5` bank's temperature registers *are* readable via `EC50`. Control
++registers (`0x77`/`0x79`/`0xCA`/`0xCB`) genuinely have no non-destructive
++readback. Precise statement:
++
++> EC **control** registers (`0x77`, `0x79`, `0xCA`, `0xCB`) are write-only in
++> practice; the only read path, `EC88(0xB5, reg, 0, 0)`, writes 0 first.
++> EC **temperature** registers (`0x60`–`0xA5`) are readable via `EC50(reg)`.
++> `EC88(0xC0, ...)` indexes a separate command space and does not read back
++> the `0xB5` bank.
++
++## Power limits (measured)
++
++`REPL` writes `EC88(0xB5, 0xCA, PL1, EPLT)` and `EC88(0xB5, 0xCB, PL2, 0)`
++from the DPTF table `\_SB.IETM.Pxxx` (`CTOK(x) = x*10 + 2732`). Unit is **1 W**
++(eco table value `P140=10` ⇔ measured package power ≈ 9.97 W). On this unit:
++
++| scenario | PL1 | PL2 | EPLT |
++|----------|-----|-----|------|
++| active + eco | `P140`=10 | `P143`=10 | `CTN2(P142=1)`=10 |
++| ↳ if `EC34() > CTOK(P145=75)` | `P141`=7 | 10 | 10 |
++| S0i1 on battery | `P152`=7 | `P154`=15 | `CTN2(P153)` |
++| S0i3 | `P164`=3 | `P166`=7 | `CTN2(P165)` |
++| perf | `0xFF` | `0xFF` | — |
++
++Writing `0xCA`/`0xCB` directly sets PL1/PL2 (measured 5 W → 4.96 W,
++15 W → 14.95 W; restored by `SEPL(1)` → 9.96 W). `EPLT` did not affect the
++limit. A direct PL write is overwritten by `REPL` (i.e. by `SEPL` or on wake),
++but not by `SEFM`/`SEFD`.
++
++**Status: research only** — direct PL writes are not part of the daemon's
++supported interface; no code change is proposed here without maintainer input.
++
++## Caveats
++
++- Data from a single boot, BIOS `V2.00L23`; cross-check against
++  `CF-SV1S14KS`/`V2.00L14` not yet done.
++- No fan RPM/tach readback (same as `CF-SV1S14KS`).
++- `SSDT5` (Panasonic `\_SB.PTID`, MATBIOS telemetry) references
++  `ECRD`/`ECWT`/`ECMD`/`CFSP`/`PENV`/`TSR1-5` etc. that are **not defined in any
++  loaded ACPI table** on this unit — `acpi_call` returns `AE_NOT_FOUND`. That
++  telemetry (platform/brick power, fan duty/speed) is not reachable from Linux.
++
++## Reproducing
++
++The dump/probe scripts live in the sibling unit directory `../CF-SV1S14KS/`.
++
++```sh
++../CF-SV1S14KS/dump-acpi.sh          # dump + decompile tables to ./acpi-tables/
++../CF-SV1S14KS/probe.sh sensors      # EC50 temperature sensors (deci-Kelvin)
++../CF-SV1S14KS/probe.sh limits       # DPTF power-limit table
++../CF-SV1S14KS/probe.sh read 0x66    # one EC50 register
++../CF-SV1S14KS/probe.sh state        # AML state vars + \S0IX/\PWRS
++
++# EC50 == the kernel thermal zone _TMP for each sensor:
++grep -n 'EC50' acpi-tables/SSDT2.dsl
++```
+-- 
+2.53.0
+

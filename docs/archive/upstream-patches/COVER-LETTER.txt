@@ -1,0 +1,43 @@
+[PATCH 0/3] CF-SV1: read-only probe subcommands + read-path notes
+
+Hello,
+
+This small series adds a read path and some documentation corrections for
+the CF-SV1 platform, based on a second unit (CF-SV1RDLVS / BIOS V2.00L23).
+It does **not** touch the daemon logic.
+
+Background
+----------
+The current research notes say EC registers on the CF-SV1 are write-only in
+practice (reads via `EC88(0xC0, ...)` do not reflect written values). That is
+correct for the **control** registers, but the EC **temperature** registers are
+readable via `EC50(reg)` (= `EC44(reg, 0, 0) & 0xFFFF`), and their values match
+the kernel's `SEN1..SEN7` thermal zones bit-for-bit. This series documents that
+precisely (it does not overturn the control-register statement).
+
+Patches
+-------
+1/3 probe.sh
+    Add read-only `sensors` (EC50 temperature sensors), `read <reg>`, and
+    `limits` (DPTF power-limit table) subcommands; detect the TFN1 cooling
+    device by type instead of assuming `cooling_device0`; correct the `state`
+    note.
+
+2/3 docs (DESIGN.md, research/CFSV1-2/CF-SV1S14KS/README.md)
+    Clarify control vs temperature register reads; correct the `_FST`
+    description to the package `[Status, PEN1, 0xFFFFFFFF]`.
+
+3/3 research/CFSV1-2/CF-SV1RDLVS/README.md (new)
+    Second-unit notes: EC50 sensor map vs SEN1..SEN7; measured DPTF
+    power-limit table; custom PL write semantics (unit 1 W, steady-state
+    governed by min(PL1, PL2), overwritten by REPL); no control-register
+    readback; no fan RPM readback.
+
+Testing
+-------
+All observations are from CF-SV1RDLVS / BIOS V2.00L23 / kernel 7.0.0-38,
+read via `acpi_call`; the probe subcommands are read-only. The custom-PL
+material is documented as **research only** — no interface change is proposed
+for it here.
+
+<your-name> <<your-email>>

@@ -1,0 +1,88 @@
+# SV 外部写者所有权协议 — 设计判定（2026-10-12）
+
+> **用户拍板 2026-10-12。** 本文件是 `sv` 对外部写者（`platform_profile` / PPD）的**所有权协议设计判定**。
+> 机理（AML 摘录、谁写谁赢）见 [`../ec/reference/firmware-reapply-20261012.md`](../ec/reference/firmware-reapply-20261012.md)；
+> 执行工单见任务书 `/root/.opencode/plan/SV-TASKS-2026-10-10.md` §7。
+
+## 0. 决定（拍板）
+
+1. **分层混合**：**风扇 = 掩蔽**（闭环接管时持 `_FSL≠0`）；**PL = 串行化**（心跳 + 漂移检测重断言）。
+2. **释放态（`_FSL=0`）的 durable 曲线钉 `CEFM=0`（cool）** —— **fail-safe 底线**；**`quiet` 只作挥发性叠加**（sv 直写 `0x79`，任何重推导后自动回落到 cool 再重贴）。
+3. **不采纳"让位"**（把 fan/PL 交给 `platform_profile`）：它与项目核心目标（**连续风扇 `0x77` + 自定义瓦数**，即"超越 panafanpwr"的定义）直接冲突。**记为将来可选降级模式**，附触发条件（上游 ABI 落地 + 用户接受降级）。
+
+## 1. 问题
+
+EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已由本机 SSDT2 锁定）：
+
+| 层 | 载体 | 跨唤醒？ | 谁写 |
+|---|---|---|---|
+| **策略层** | `CEFM`/`EPLE`（`SEFM`/`SEPL`） | ✅ durable（是 `REPL`/`REFM` 的**输入**） | 固件 `_OSC`；**PPD / `platform_profile`**；本项目 CLI `reset`/`resume` |
+| **覆盖层** | `_FSL`（`0x77`） | ✅ durable，且 **`_FSL≠0` 时 EC 忽略 `0x79`** | `sv-hw`（唯一 EC 写者） |
+| **推导层** | `0x79`/`0xCA`/`0xCB` | ❌ 每次 `WAK`/`SEFM`/`SEPL` 被 `REFM`/`REPL` 重写 | `sv-hw` 直写 → **必被 clobber** |
+
+**外部写者**：上游 `platform_profile`（panasonic-laptop）写 `SEFM`/`SEPL` → 触发 `REFM`/`REPL` → 异步冲掉 sv 的 `0x79`/`0xCA`/`0xCB`。
+- **本机现状**：`/sys/firmware/acpi/platform_profile*` **不存在**（`panasonic_laptop` 只是旧 hotkey 驱动）→ 风险**已识别、未发生**；PPD 一旦发现该 ABI 即会按电源档驱动它。
+- 上游作者**明确不动 `_FSL`** → 风扇覆盖层永远归 sv；冲突只在**曲线/PL 的推导层**。
+
+**现场漂移证据（2026-10-12 live）**：`sv sensors` = `CEFM=0x0`(→cool) / `EPLE=0x0`(→0xFF 无限)，而 `sv status` = `fan=auto:quiet` / `limits=15/15W`。
+即**策略层与推导层已经不一致**：任一次 `WAK`/`SEPL` 会把 PL 变 `0xFF`、把曲线变回 `cool`，靠 `pl_reassert`（≤60 s）兜回。
+
+## 2. 协议
+
+### 2.1 所有权令牌 `_FSL`
+
+- **语义**：`_FSL≠0` = sv **拥有**风扇（由构造屏蔽 `REFM` 的曲线重写）；`_FSL=0` = **交回**曲线。
+- **获取**：闭环首次把 duty 提到 >0 时获取（写 `_FSL=duty`）。
+- **释放**（谁获取谁释放）：`duty==0`、`mode=system`、执行器退出 / **哨兵**直写 `_FSL=0`。
+- **记一条**：获取/释放各写一条 journal（令牌语义要可审计，而非隐式状态）。
+
+### 2.2 风扇 = 掩蔽
+
+- 闭环接管期间持 `_FSL≠0`（现状已如此）；任何曲线写会释放 `_FSL`（`platform.rs` 约束 1），故**曲线写后必须重断言 duty**（现状已如此）。
+- 由此，外部写者的 `REFM` 曲线写**被 EC 忽略**——风扇被构造性保护。
+
+### 2.3 释放态 durable 曲线 = 钉 `CEFM=0`（cool）
+
+- **行为变更**：sv 在 `sv` 模式下**确保 `CEFM=0`**（durable cool），并在**检测到漂移**时重钉。
+- **不改变**：稳态仍用 sv 直写 `0x79` 表达 `quiet`（挥发性叠加）——只是在任何重推导后**先回到安全的 cool，再重贴**。
+- **不改变**：档位不驱动风扇（`SKIN-THERMAL §5.4`）——tier 仍只影响 PL 包络与 EPP；durable 曲线恒 cool。
+- **注意**：`mode_for()` 的 `MODE_ECO={sefm:1}` 是固件"eco→quiet"映射；**本项目不用它**（从不写 `SEFM(1)`），钉 `CEFM=0` 只把现有事实显式化。
+
+### 2.4 PL = 串行化（+ 漂移检测）
+
+- PL **没有覆盖层**（不像风扇有 `_FSL`）→ 唯一能保住自定义瓦数的路是**重断言**。
+- **保留**：`pl_reassert` 心跳（≤60 s）+ resume 重断言（≤1 tick）。
+- **新增**：读 `EPLE`/`CEFM`（`state_actions` 已读）与上次值比对；**漂移即当拍重断言** PL（+ 曲线）→ 把外部写者的掩蔽窗从 ≤60 s 压到 **≤1 tick（5 s）**。
+- **阈值/去抖**：由 `7.3`（对抗写者实测）标定，避免与写者拉锯抖动。
+
+### 2.5 第二写者登记
+
+在 `docs/` 与本文件明确：`platform_profile`（内核 ABI）+ **PPD**=**已知外部写者**；机理见 §1；本项目对其策略为 §2.2–§2.4。
+
+## 3. fail-safe 不变量（不得破坏）
+
+1. **durable 曲线 = cool**：任何提权者/写者/唤醒之后，最坏落在 cool（安全曲线），绝不落在无保护的 quiet。
+2. **PL 有界**：自定义 PL 的失效方向是**固件表值**（回退，不是无限）；漂移窗 ≤ 1 tick。
+3. **`_FSL` 可释放**：执行器死 → 哨兵直写 `_FSL=0`（现状），风扇回无覆盖曲线。
+4. **单 EC 写者**：全部写入仍经 `sv-hw`（不得引入第二写者）。
+
+## 4. 实现清单（给执行者；**改码 → soak 窗内**）
+
+1. `sv-core`/`sv`：跟踪上次 `CEFM`/`EPLE`（telemetry 已带 `aml`）；漂移 → 触发一次 reconcile（曲线 + PL）。
+2. `sv`（`daemon.rs`）：`sv` 模式启动 / 漂移时**确保 `CEFM=0`**；序列尾部按 `platform.rs` 约束重贴 desired 曲线 + 自定义 PL。
+3. `sv-hw`（`platform.rs`）：若需新动作，沿用 `AcpiAction`（`Sefm(0)` 已有）；保持三条重应用约束与写序。
+4. `daemon.rs`：`_FSL` 获取/释放各记一条 journal（令牌可审计）。
+5. 本文件 + `docs/`：登记第二写者（§2.5）。
+6. **不动**：`reassert_cool/quiet` 心跳语义、哨兵释放逻辑、`mode=system` 一次性让位。
+
+## 5. 待验证 / 未决
+
+- `7.3` 对抗写者实测：sv 的**察觉延迟 / 恢复时间 / 是否拉锯**；用于标定 §2.4 的检测去抖阈值。
+- 释放态 `quiet` 叠加是否保留（现为保留；若实测"回到 cool 再重贴"造成可感抖动，可改为 durable=desired）。
+- "让位"模式的触发条件与形态（未采纳，留将来）。
+
+## 6. 证据
+
+- 机理/AML：`ec/reference/firmware-reapply-20261012.md`、`ec/dsl/REAPPLY-NOTE.md`、`docs/upstream-lkml-20261011/acpi-ssdt2/ssdt2.dsl`。
+- 上游：`docs/upstream-lkml-20261011/reply-body.txt`（`_FSL` 掩蔽 `platform_profile`、profile 跨 suspend 存活）。
+- 现场：`sv sensors`（`CEFM`/`EPLE`）vs `sv status`（fan/limits）；`sv-hw` journal（每 ~60 s 重发 `0xCA`）。

@@ -35,6 +35,7 @@ sv-v2/
 │   └── run-all-tests.sh               # 全部验收门禁
 ├── sentinel/sv-sentinel.sh            # 独立热哨兵（§11.3(a)）
 ├── systemd/                           # 单元 + drop-in + 定时器
+├── docs/                              # 设计文档（历史参考，代码为准；见 docs/README.md）
 └── tests/                             # （Rust 测试在各 crate 内，见下）
 ```
 

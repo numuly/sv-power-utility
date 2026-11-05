@@ -108,8 +108,9 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 
 - 优先级：**代码 > README 的运行时状态表 > DESIGN.md**。DESIGN.md 是设计史（含已删除类型的描述），
   冲突时以代码为准；§7.0 清理说明了哪些类型已不存在。
-- **已知悬空引用**：README 与 `sv-tray` 引用了 `docs/OWNERSHIP.md`、`docs/archive/UI-DESIGN.md`，
-  但仓库里**没有 `docs/` 目录**。不要假装它们存在，也不要自己造一份冒充原文件。
+- **文档在 `docs/`**：2026-11-05 从旧工作区仓（现 `mint/sv-legacy`）导入，属于**历史参考**，
+  代码为准；`docs/README.md` 说明每份文件，以及哪些证据/原件留在归档仓。README 与 `sv-tray`
+  引用的 `docs/OWNERSHIP.md`、`docs/archive/UI-DESIGN.md` 现在都可直接读。
 - `tests/bench/*.jsonl`、`tests/shadow-summary.jsonl` 是验收证据，不要删改或重新生成覆盖。
 - **§12-D 的待拍板项**（fork 形态、配置来源、命名、CLI 兼容）不许自行决定，要决定就问用户。
 
