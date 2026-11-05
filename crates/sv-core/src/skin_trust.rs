@@ -13,7 +13,7 @@
 //! judging is suppressed during a settle window and a failure must persist before it counts.
 //!
 //! Both envelope tables are measured, not guessed: `Delta = die - max(skin1,skin2)` from 391
-//! on-disk `(power_w, die, skin)` points (`ec/scripts/die-skin-envelope.py`), 2 W bins, forced
+//! on-disk `(power_w, die, skin)` points (`mint/sv-legacy`: `legacy/sv1/ec/scripts/die-skin-envelope.py`), 2 W bins, forced
 //! monotone non-decreasing, linearly interpolated, held flat outside the sampled range.
 
 use crate::model::BootTime;

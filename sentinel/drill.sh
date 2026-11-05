@@ -22,6 +22,8 @@
 #  13. torn streak file        -> must not abort the watchdog (counts as 0)
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SENTINEL="$ROOT/sentinel/sv-sentinel.sh"
 SB="$(mktemp -d /tmp/opencode/sentinel-drill.XXXXXX)"
 BIN="$SB/bin"
 mkdir -p "$BIN" "$SB/state"
@@ -103,7 +105,7 @@ run_case() {
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_BIN="$BIN/sv" \
       PATH="$BIN:$PATH" \
-      bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+      bash "$SENTINEL"; then
     fail "sentinel exited non-zero"
   fi
 }
@@ -160,7 +162,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=999 SV_SENTINEL_STALE_SECS=60 SV_SENTINEL_GRACE_SECS=90 \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 0 "no action (grace)"
@@ -174,7 +176,7 @@ for _ in 1 2; do
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 SV_SENTINEL_COOLDOWN_SECS=300 \
       SV_BIN="$BIN/sv" PATH="$BIN:$PATH" DRILL_UNIT_STATE=active \
-      bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+      bash "$SENTINEL"; then
     fail "sentinel exited non-zero"
   fi
 done
@@ -190,7 +192,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 2 "reset-failed + start the executor"
@@ -210,7 +212,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 0 "no second start inside the cooldown"
@@ -226,7 +228,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 2 "reset-failed + start the executor"
@@ -245,7 +247,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=activating DRILL_EXEC_SUB=auto-restart \
     DRILL_EXEC_UNIT="drill-executor.service" \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 2 "reset-failed + start the executor"
@@ -261,7 +263,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active DRILL_EXEC_UNIT="drill-executor.service" \
     DRILL_SV_FAIL=1 \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
 expect_actions 2 "stop + the refused cool attempt (no fallback configured)"
@@ -275,7 +277,7 @@ if env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=2 \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active \
-    bash /root/sv1/sv/sentinel/sv-sentinel.sh; then
+    bash "$SENTINEL"; then
   ok "survived a corrupt streak file"
 else
   fail "aborted on a corrupt streak file"

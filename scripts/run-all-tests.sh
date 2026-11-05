@@ -71,7 +71,7 @@ for t in test_fan_gov test_bootstrap test_preconditions test_robustness test_loo
 done
 
 # §7.1: a malformed line in the soak evidence must not crash the verdict (it is skipped and
-# counted). Regression for ec/evidence/soak.jsonl:418 (a NUL-prefixed row).
+# counted). Regression for the live soak log (/root/sv1/ec/evidence/soak.jsonl:418, a NUL-prefixed row).
 echo "== soak-verdict self-test (malformed-line tolerance)"
 python3 "$ROOT/scripts/soak-verdict.py" --self-test
 

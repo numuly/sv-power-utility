@@ -73,7 +73,7 @@ def load_rows(path: Path) -> tuple[list[dict], int]:
 def _self_test() -> int:
     """Regression: a malformed line is skipped (counted), never crashes the verdict.
 
-    The real trigger is ec/evidence/soak.jsonl:418 -- 99 NUL bytes in front of a valid JSON
+    The real trigger is the live soak log (/root/sv1/ec/evidence/soak.jsonl:418) -- 99 NUL bytes in front of a valid JSON
     object, which `.strip()` cannot repair (the NULs are interior to the line).
     """
     import tempfile
