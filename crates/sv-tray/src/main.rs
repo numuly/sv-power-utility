@@ -15,16 +15,36 @@
 //! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
 //! mailbox would be a second one (docs/archive/UI-DESIGN.md §0, hard constraint 1).
 //!
+//! ## Hide / show
+//!
+//! Hiding is **unregistering the icon**, not `Status::Passive`. Plasma's own
+//! `calculateEffectiveStatus()` overrides a Passive item whenever the user pinned it to
+//! "always shown", so Passive is a hint the host may ignore; unregistering is the same path
+//! the app takes when it quits, which every host handles deterministically. Showing is the
+//! same path as starting: spawn the item again.
+//!
+//! The single-instance token is a unix socket, so a second launch can forward a command to
+//! the instance that already owns the icon:
+//!
+//! * `sv-tray`             — manual launch: show the icon (and remember "visible")
+//! * `sv-tray --at-login`  — the autostart entry: honour the remembered hidden state
+//! * `sv-tray --show/--hide/--quit/--status`
+//! * `sv-tray autostart on|off|status` — the per-user login entry (and the app-menu entry)
+//!
+//! The hidden state lives in `$XDG_STATE_HOME/sv/tray.state` (usually
+//! `~/.local/state/sv/tray.state`): per user, no root, and independent of the system units.
+//!
 //! Degraded path (docs/archive/UI-DESIGN.md §6.4): a desktop with no StatusNotifierItem host cannot show a
 //! tray at all. The tray menu is the whole UI (TASKS T7): there is no separate panel window,
 //! so no second binary and no GUI toolkit dependency.
 
-use ksni::blocking::TrayMethods;
+use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,9 +56,14 @@ const INTENT: &str = "/var/lib/sv/tier";
 /// The control-mode file (TASKS A): `system` hands the fan/PL/EPP back to the firmware / PPD,
 /// `sv` runs the closed loop. The tray writes it; the governor reads it each tick.
 const MODE: &str = "/var/lib/sv/mode";
+/// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
+/// this is the only thing that wakes it -- there is no polling tick.
 const REFRESH: Duration = Duration::from_secs(3);
 /// The three tiers' wire names, in menu order.
 const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
+/// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
+/// `target/release/...` when `autostart on` is run from a development build.
+const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
 
 /// UI strings, chosen from the environment so the tray follows the system language (the
 /// retired panel did the same; HISTORY gui commits). English is the fallback.
@@ -60,6 +85,7 @@ struct Text {
     firmware_default: &'static str,
     tier_labels: [&'static str; 3],
     mode_labels: [&'static str; 2],
+    hide: &'static str,
     quit: &'static str,
 }
 
@@ -79,6 +105,7 @@ const EN: Text = Text {
     firmware_default: "firmware default",
     tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
     mode_labels: ["System default", "Smart control"],
+    hide: "Hide icon",
     quit: "Quit tray",
 };
 
@@ -98,6 +125,7 @@ const ZH: Text = Text {
     firmware_default: "固件默认",
     tier_labels: ["最佳能效", "平衡", "最佳性能"],
     mode_labels: ["系统默认", "智能调节（推荐）"],
+    hide: "隐藏图标",
     quit: "退出托盘",
 };
 
@@ -159,19 +187,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let token = dir.join("sv-tray.lock");
 
+        // Keep the first listener alive for the duration of the check: dropping it would
+        // release the address and make the second claim succeed.
+        let first = claim_single_instance(&token);
         assert!(
-            claim_single_instance(&token),
+            matches!(first, Claim::Started(_)),
             "the first claim wins the token"
         );
         assert!(
-            !claim_single_instance(&token),
+            matches!(claim_single_instance(&token), Claim::Running),
             "a live holder refuses a second claim"
         );
         // The holder exiting unlinks its socket; the token is then reclaimable, so a crash never
         // wedges the tray permanently.
         std::fs::remove_file(&token).unwrap();
         assert!(
-            claim_single_instance(&token),
+            matches!(claim_single_instance(&token), Claim::Started(_)),
             "a released token is reclaimable"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -353,16 +384,30 @@ fn read_view(socket: &Path) -> View {
     view
 }
 
+/// Cross-thread requests. The menu callbacks and the IPC listener **send** one of these; the
+/// main loop performs the action. Calling `Handle::shutdown()` from inside a menu callback
+/// would deadlock -- ksni runs the callback on the same task that serves the handle.
+///
+/// A channel (not a 100 ms polling tick) is what makes a click immediate and an idle tray
+/// completely quiet: the loop blocks in `recv()`/`recv_timeout()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Show,
+    Hide,
+    Quit,
+}
+
 struct Tray {
     view: Arc<Mutex<View>>,
     socket: PathBuf,
-    stop: Arc<AtomicBool>,
+    signals: Sender<Signal>,
 }
 
 impl Tray {
     fn refresh(&self) {
+        let fresh = read_view(&self.socket);
         if let Ok(mut view) = self.view.lock() {
-            *view = read_view(&self.socket);
+            *view = fresh;
         }
     }
 
@@ -376,6 +421,12 @@ impl Tray {
     fn set_mode(&mut self, mode: &str) {
         write_mode(mode);
         self.refresh();
+    }
+
+    /// Ask the main loop to do something. A send error means the loop is gone (shutdown),
+    /// which is not worth reporting from a menu callback.
+    fn signal(&self, signal: Signal) {
+        let _ = self.signals.send(signal);
     }
 }
 
@@ -398,7 +449,7 @@ fn radio(label: &str, enabled: bool) -> RadioItem {
 
 impl ksni::Tray for Tray {
     // A left click opens the menu rather than doing something invisible: the tray's whole
-    // job is to make the state and the four actions reachable in one gesture.
+    // job is to make the state and the actions reachable in one gesture.
     const MENU_ON_ACTIVATE: bool = true;
 
     fn id(&self) -> String {
@@ -507,12 +558,92 @@ impl ksni::Tray for Tray {
             }
             .into(),
             MenuItem::Separator,
-            item(t.quit, true, |tray| {
-                tray.stop.store(true, Ordering::SeqCst);
-                std::process::exit(0);
-            }),
+            item(t.hide, true, |tray| tray.signal(Signal::Hide)),
+            item(t.quit, true, |tray| tray.signal(Signal::Quit)),
         ]
     }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent hidden state
+// ---------------------------------------------------------------------------
+
+/// One XDG base directory: the variable when set and non-empty, else `$HOME/<fallback>`,
+/// else the temp dir (headless fallback).
+///
+/// Keeping the three bases in one function is deliberate: the app entry once went to
+/// `~/.config/applications` because "config" and "data" were confused, and a second copy of
+/// this logic would let them drift again.
+fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
+    if let Some(value) = std::env::var_os(variable) {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(fallback);
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// `$XDG_STATE_HOME/sv`, else `~/.local/state/sv`, else the temp dir.
+fn state_dir() -> PathBuf {
+    xdg_dir("XDG_STATE_HOME", ".local/state").join("sv")
+}
+
+fn state_path() -> PathBuf {
+    state_dir().join("tray.state")
+}
+
+/// Read the remembered hidden flag. A missing or unreadable file means visible: the icon
+/// appearing is the safe default (hiding is the surprise, not showing).
+fn read_hidden(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .any(|line| line.trim() == "hidden=1" || line.trim() == "hidden=true")
+        })
+        .unwrap_or(false)
+}
+
+/// Persist the hidden flag with a temp file + rename, so a crash mid-write cannot leave a
+/// half-written state file that reads as garbage.
+fn write_hidden(path: &Path, hidden: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, format!("hidden={}\n", u8::from(hidden)))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+fn persist(hidden: bool) {
+    if let Err(err) = write_hidden(&state_path(), hidden) {
+        eprintln!(
+            "sv-tray: cannot record the hidden state at {}: {err}",
+            state_path().display()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single instance + IPC
+// ---------------------------------------------------------------------------
+
+/// The result of trying to own the single-instance token.
+#[derive(Debug)]
+enum Claim {
+    /// We own the socket; the listener serves `show`/`hide`/`quit`/`status`.
+    Started(UnixListener),
+    /// Another instance is alive and answering.
+    Running,
+    /// The token could not be created; the tray still runs, just without IPC.
+    Unavailable(std::io::Error),
 }
 
 /// The per-user runtime directory (or the temp dir when `XDG_RUNTIME_DIR` is unset), where the
@@ -523,94 +654,517 @@ fn runtime_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// Claim the single-instance token at `path` by binding a unix socket there. `bind` is atomic, so
-/// of two racing starts exactly one wins; the loser gets `false` and the caller exits 0 -- no
-/// second tray icon and no error. A STALE socket left by a crash (bind fails, nothing listening)
-/// is reclaimed, so a crash never wedges the tray. The token is best-effort: any other error still
-/// returns `true` (never refuse to run just because the token could not be created). The bound
-/// listener is leaked so the socket stays owned for the whole process lifetime.
-fn claim_single_instance(path: &Path) -> bool {
+/// Claim the single-instance token at `path` by binding a unix socket. `bind` is atomic, so of
+/// two racing starts exactly one wins; the loser gets [`Claim::Running`] and the caller exits 0.
+/// A STALE socket left by a crash (bind fails, nothing listening) is reclaimed, so a crash
+/// never wedges the tray. Any other bind error still lets the tray run: losing IPC is not worth
+/// refusing to show the icon.
+fn claim_single_instance(path: &Path) -> Claim {
     match UnixListener::bind(path) {
-        Ok(listener) => {
-            std::mem::forget(listener);
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+        Ok(listener) => Claim::Started(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
             if UnixStream::connect(path).is_ok() {
-                return false;
+                return Claim::Running;
             }
             let _ = std::fs::remove_file(path);
             match UnixListener::bind(path) {
-                Ok(listener) => {
-                    std::mem::forget(listener);
-                    true
-                }
-                Err(_) => false,
+                Ok(listener) => Claim::Started(listener),
+                Err(err) => Claim::Unavailable(err),
             }
         }
-        Err(_) => true,
+        Err(err) => Claim::Unavailable(err),
     }
 }
 
-fn main() {
-    if let Some(arg) = std::env::args().nth(1) {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "sv-tray — SV Power Utility tray menu\n\n  Left click opens the menu: \
-                     tier presets (policy) and quit."
-                );
-                return;
+/// Forward one command to the instance that owns the token.
+fn send_command(token: &Path, command: &str) -> Option<String> {
+    let stream = UnixStream::connect(token).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    {
+        let mut writer = stream.try_clone().ok()?;
+        writer.write_all(command.as_bytes()).ok()?;
+        writer.write_all(b"\n").ok()?;
+    }
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    Some(line.trim().to_owned())
+}
+
+/// Serve commands on the single-instance socket until the process exits.
+///
+/// Signals are sent, not performed here: the main loop owns the ksni handle and does the
+/// actual (un)registration, which keeps this thread free of the deadlock described on
+/// [`Signal`]. `status` is answered directly from the shared visibility flag.
+fn serve(token_listener: UnixListener, signals: Sender<Signal>, visible: Arc<AtomicBool>) {
+    for stream in token_listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            continue;
+        }
+        let reply = match line.trim() {
+            "show" => {
+                let _ = signals.send(Signal::Show);
+                "ok"
             }
-            other => {
-                eprintln!("sv-tray: unknown argument {other:?}");
+            "hide" => {
+                let _ = signals.send(Signal::Hide);
+                "ok"
+            }
+            "quit" => {
+                let _ = signals.send(Signal::Quit);
+                "ok"
+            }
+            "status" => {
+                if visible.load(Ordering::SeqCst) {
+                    "visible"
+                } else {
+                    "hidden"
+                }
+            }
+            _ => "unknown",
+        };
+        let mut writer = stream;
+        let _ = writer.write_all(reply.as_bytes());
+        let _ = writer.write_all(b"\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Autostart entries (per user)
+// ---------------------------------------------------------------------------
+
+fn autostart_path() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("autostart/sv-tray.desktop")
+}
+
+/// The application menu is DATA, not CONFIG: `$XDG_DATA_HOME/applications`, never
+/// `$XDG_CONFIG_HOME/applications`.
+fn app_menu_path() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("applications/sv-tray.desktop")
+}
+
+fn login_entry() -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=SV Tray\n\
+         Comment=SV Power Utility tray (starts hidden if it was hidden before)\n\
+         Exec={DEPLOYED_BIN} --at-login\n\
+         X-KDE-autostart-after=panel\n"
+    )
+}
+
+fn app_entry() -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=SV Power Utility\n\
+         Comment=Show the SV tray icon\n\
+         Exec={DEPLOYED_BIN}\n\
+         Icon=temperature-normal\n\
+         Terminal=false\n"
+    )
+}
+
+fn write_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, contents)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// `sv-tray autostart on|off|status`: the per-user login entry, plus an app-menu entry.
+///
+/// `off` removes only the login entry; the app-menu entry stays, because starting the tray by
+/// hand is exactly how a hidden icon comes back.
+fn autostart(verb: Option<&str>) -> Result<(), String> {
+    let verb = verb.unwrap_or("status");
+    match verb {
+        "status" => {
+            let login = if autostart_path().is_file() {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            println!("login entry: {login} ({})", autostart_path().display());
+            println!(
+                "app entry:   {} ({})",
+                if app_menu_path().is_file() {
+                    "present"
+                } else {
+                    "missing"
+                },
+                app_menu_path().display()
+            );
+            Ok(())
+        }
+        "on" => {
+            write_file_atomic(&autostart_path(), &login_entry())
+                .and_then(|()| write_file_atomic(&app_menu_path(), &app_entry()))
+                .map_err(|err| format!("cannot write the autostart entries: {err}"))?;
+            println!("autostart enabled ({})", autostart_path().display());
+            Ok(())
+        }
+        "off" => match std::fs::remove_file(autostart_path()) {
+            Ok(()) => {
+                println!("autostart disabled ({})", autostart_path().display());
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("autostart already disabled");
+                Ok(())
+            }
+            Err(err) => Err(format!(
+                "cannot remove {}: {err}",
+                autostart_path().display()
+            )),
+        },
+        other => Err(format!("autostart takes on|off|status, got {other:?}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invocation
+// ---------------------------------------------------------------------------
+
+/// How this process was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launch {
+    /// The user launched it (app menu, command line): show the icon.
+    Manual,
+    /// The login entry: honour the remembered hidden state.
+    Login,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Run(Launch),
+    Show,
+    Hide,
+    Quit,
+    Status,
+    Autostart(Option<String>),
+    Help,
+}
+
+const USAGE: &str = "\
+sv-tray — SV Power Utility tray menu
+
+USAGE
+    sv-tray                 start and show the icon
+    sv-tray --at-login      start, honouring the remembered hidden state (autostart entry)
+    sv-tray --show          show the icon of a running instance
+    sv-tray --hide          hide the icon (the process keeps running)
+    sv-tray --quit          stop the tray process
+    sv-tray --status        report running / hidden
+    sv-tray autostart [on|off|status]
+                            manage the per-user login and app-menu entries
+    sv-tray help            this text
+";
+
+fn parse_args(args: &[String]) -> Result<Invocation, String> {
+    match args {
+        [] => Ok(Invocation::Run(Launch::Manual)),
+        [flag] if flag == "--at-login" => Ok(Invocation::Run(Launch::Login)),
+        [flag] if flag == "--show" => Ok(Invocation::Show),
+        [flag] if flag == "--hide" => Ok(Invocation::Hide),
+        [flag] if flag == "--quit" => Ok(Invocation::Quit),
+        [flag] if flag == "--status" => Ok(Invocation::Status),
+        [flag] if flag == "-h" || flag == "--help" || flag == "help" => Ok(Invocation::Help),
+        [verb] if verb == "autostart" => Ok(Invocation::Autostart(None)),
+        [verb, action] if verb == "autostart" => {
+            if matches!(action.as_str(), "on" | "off" | "status") {
+                Ok(Invocation::Autostart(Some(action.clone())))
+            } else {
+                Err(format!("autostart takes on|off|status, got {action:?}"))
+            }
+        }
+        [other, ..] => Err(format!("unknown argument {other:?}")),
+    }
+}
+
+/// The visibility a fresh process should start with.
+fn start_visible(launch: Launch, persisted_hidden: bool) -> bool {
+    match launch {
+        // The user just asked for the app: always show it, and forget the hidden state.
+        Launch::Manual => true,
+        Launch::Login => !persisted_hidden,
+    }
+}
+
+fn spawn_tray(
+    view: Arc<Mutex<View>>,
+    socket: PathBuf,
+    signals: Sender<Signal>,
+) -> Result<Handle<Tray>, String> {
+    Tray {
+        view,
+        socket,
+        signals,
+    }
+    .spawn()
+    .map_err(|err| err.to_string())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let invocation = match parse_args(&args) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("sv-tray: {err}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    let token = runtime_dir().join("sv-tray.lock");
+    match invocation {
+        Invocation::Help => {
+            print!("{USAGE}");
+        }
+        Invocation::Autostart(verb) => {
+            if let Err(err) = autostart(verb.as_deref()) {
+                eprintln!("sv-tray: {err}");
                 std::process::exit(2);
             }
         }
+        Invocation::Status => match send_command(&token, "status") {
+            Some(state) => println!("running ({state})"),
+            None => println!(
+                "not running ({})",
+                if read_hidden(&state_path()) {
+                    "hidden"
+                } else {
+                    "visible"
+                }
+            ),
+        },
+        Invocation::Show => {
+            if send_command(&token, "show").is_none() {
+                // No instance: start one visible. `run` persists "visible" for us.
+                run(Launch::Manual, &token);
+            }
+        }
+        Invocation::Hide => {
+            if send_command(&token, "hide").is_none() {
+                // No instance: remember it, so the login entry starts hidden.
+                persist(true);
+                println!("hidden (no running instance)");
+            }
+        }
+        Invocation::Quit => {
+            let _ = send_command(&token, "quit");
+        }
+        Invocation::Run(launch) => run(launch, &token),
     }
+}
 
-    let token = runtime_dir().join("sv-tray.lock");
-    if !claim_single_instance(&token) {
-        eprintln!(
-            "sv-tray: already running (single-instance token {} is held); exiting",
-            token.display()
-        );
-        std::process::exit(0);
+fn run(launch: Launch, token: &Path) {
+    let visible = Arc::new(AtomicBool::new(false));
+    let (signals, requests) = mpsc::channel();
+    // The main thread keeps a sender alive for the whole run: while the icon is hidden there
+    // is no Tray to hold one, and a disconnected channel would look like "quit".
+    let _keepalive = signals.clone();
+
+    match claim_single_instance(token) {
+        Claim::Running => {
+            // A second launch while the first owns the icon: a manual click means "show me
+            // again"; a login start means someone else already has it, so do nothing.
+            if launch == Launch::Manual {
+                let _ = send_command(token, "show");
+            }
+            return;
+        }
+        Claim::Started(listener) => {
+            let signals = signals.clone();
+            let visible = Arc::clone(&visible);
+            std::thread::spawn(move || serve(listener, signals, visible));
+        }
+        Claim::Unavailable(err) => {
+            eprintln!(
+                "sv-tray: warning: no IPC token at {} ({err}); \
+                 `sv-tray --show/--hide` will not reach this instance",
+                token.display()
+            );
+        }
     }
 
     let socket = socket_of();
+    let hidden = !start_visible(launch, read_hidden(&state_path()));
+    if launch == Launch::Manual {
+        // The user asked for the app: the remembered state must not fight the next login.
+        persist(false);
+    }
+    // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
+    // already correct (it used to show the defaults until the first 3 s refresh).
     let view = Arc::new(Mutex::new(read_view(&socket)));
-    let stop = Arc::new(AtomicBool::new(false));
-    let tray = Tray {
-        view: Arc::clone(&view),
-        socket: socket.clone(),
-        stop: Arc::clone(&stop),
-    };
-    let handle = match tray.spawn() {
-        Ok(handle) => handle,
-        Err(err) => {
-            eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "sv-tray: registered on the session bus, following {}",
-        socket.display()
-    );
 
-    let refresher = Arc::clone(&view);
-    let refresher_socket = socket;
-    std::thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(REFRESH);
-            if let Ok(mut slot) = refresher.lock() {
-                *slot = read_view(&refresher_socket);
+    let mut handle = if hidden {
+        None
+    } else {
+        match spawn_tray(Arc::clone(&view), socket.clone(), signals.clone()) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
+                std::process::exit(1);
             }
-            let _ = handle.update(|_tray| {});
         }
-    });
+    };
+    visible.store(handle.is_some(), Ordering::SeqCst);
+    if hidden {
+        println!("sv-tray: started hidden (use `sv-tray --show` or the app menu to restore)");
+    } else {
+        println!(
+            "sv-tray: registered on the session bus, following {}",
+            socket.display()
+        );
+    }
 
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        // While visible, wake every REFRESH to keep the view current. While hidden there is
+        // no view to refresh, so block until someone asks for something: zero idle wakeups.
+        let signal = if handle.is_some() {
+            match requests.recv_timeout(REFRESH) {
+                Ok(signal) => signal,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(current) = handle.as_ref() {
+                        let fresh = read_view(&socket);
+                        if let Ok(mut view) = view.lock() {
+                            *view = fresh;
+                        }
+                        let _ = current.update(|_tray| {});
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // The keepalive sender means this only fails if the process is shutting down.
+            match requests.recv() {
+                Ok(signal) => signal,
+                Err(_) => break,
+            }
+        };
+
+        match signal {
+            Signal::Quit => break,
+            Signal::Hide => {
+                if let Some(current) = handle.take() {
+                    current.shutdown().wait();
+                    persist(true);
+                    visible.store(false, Ordering::SeqCst);
+                    println!("sv-tray: hidden");
+                }
+            }
+            Signal::Show => {
+                if handle.is_none() {
+                    match spawn_tray(Arc::clone(&view), socket.clone(), signals.clone()) {
+                        Ok(new_handle) => {
+                            // Fresh frame on the first paint after a show.
+                            let fresh = read_view(&socket);
+                            if let Ok(mut view) = view.lock() {
+                                *view = fresh;
+                            }
+                            handle = Some(new_handle);
+                            persist(false);
+                            visible.store(true, Ordering::SeqCst);
+                            println!("sv-tray: shown");
+                        }
+                        Err(err) => {
+                            eprintln!("sv-tray: cannot show the icon: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = handle {
+        handle.shutdown().wait();
+    }
+    let _ = std::fs::remove_file(token);
+}
+
+#[cfg(test)]
+mod invocation_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn invocations_parse_without_touching_the_session() {
+        assert_eq!(parse_args(&[]).unwrap(), Invocation::Run(Launch::Manual));
+        assert_eq!(
+            parse_args(&args(&["--at-login"])).unwrap(),
+            Invocation::Run(Launch::Login)
+        );
+        assert_eq!(parse_args(&args(&["--show"])).unwrap(), Invocation::Show);
+        assert_eq!(parse_args(&args(&["--hide"])).unwrap(), Invocation::Hide);
+        assert_eq!(parse_args(&args(&["--quit"])).unwrap(), Invocation::Quit);
+        assert_eq!(
+            parse_args(&args(&["--status"])).unwrap(),
+            Invocation::Status
+        );
+        assert_eq!(
+            parse_args(&args(&["autostart", "on"])).unwrap(),
+            Invocation::Autostart(Some("on".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&args(&["autostart"])).unwrap(),
+            Invocation::Autostart(None)
+        );
+        assert!(parse_args(&args(&["autostart", "maybe"])).is_err());
+        assert!(parse_args(&args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn a_manual_launch_always_shows_and_forgets_hidden() {
+        assert!(start_visible(Launch::Manual, false));
+        assert!(start_visible(Launch::Manual, true));
+    }
+
+    #[test]
+    fn the_login_entry_honours_the_persisted_state() {
+        assert!(start_visible(Launch::Login, false));
+        assert!(!start_visible(Launch::Login, true));
+    }
+
+    #[test]
+    fn the_hidden_state_round_trips() {
+        let dir = std::env::temp_dir().join(format!("sv-tray-state-{}", std::process::id()));
+        let path = dir.join("tray.state");
+        assert!(!read_hidden(&path), "missing state means visible");
+        write_hidden(&path, true).unwrap();
+        assert!(read_hidden(&path));
+        write_hidden(&path, false).unwrap();
+        assert!(!read_hidden(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_entries_live_in_their_xdg_bases() {
+        assert!(autostart_path().ends_with("autostart/sv-tray.desktop"));
+        // DATA, not CONFIG: the app menu must never land in `~/.config/applications`.
+        assert!(app_menu_path().ends_with("applications/sv-tray.desktop"));
+        assert!(!app_menu_path().to_string_lossy().contains("/.config/"));
+    }
+
+    #[test]
+    fn the_login_entry_starts_the_deployed_binary() {
+        let login = login_entry();
+        assert!(login.contains(DEPLOYED_BIN));
+        assert!(login.contains("--at-login"));
+        assert!(!login.contains("panafanpwr"));
+        let app = app_entry();
+        assert!(app.contains(DEPLOYED_BIN));
+        assert!(!app.contains("--at-login"), "the app entry always shows");
     }
 }
