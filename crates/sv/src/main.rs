@@ -13,7 +13,7 @@
 //! dispatch, so the two cannot drift apart. This file only parses the global options, boots
 //! the daemon when asked, and turns [`CliError`] into the documented exit code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sv::cli::{self, Action, CliError, EXIT_OK};
@@ -53,6 +53,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     let mut extra: Vec<String> = Vec::new();
     let mut want_help = false;
     let mut want_version = false;
+    let mut json = false;
     while idx < args.len() {
         let arg = args[idx].as_str();
         match arg {
@@ -86,6 +87,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             "--dry-run" | "--shadow" => {
                 config.dry_run = true;
+                idx += 1;
+            }
+            // Accepted anywhere (the parser has always been position-independent). It only
+            // changes off/on/autostart/intent/mode; commands that already print JSON are
+            // untouched, so passing it there is a no-op rather than a second envelope.
+            "--json" => {
+                json = true;
                 idx += 1;
             }
             "--once" => {
@@ -200,20 +208,47 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         }
         Action::Request(build) => {
             let request = build(&extra)?;
-            send_request(request, socket_override.unwrap_or(config.socket))
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            send_request(request, &socket)
+        }
+        Action::Pl => {
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            if extra.is_empty() {
+                let Reply::Status { limits, .. } = read_status(&socket)? else {
+                    return Err(CliError::error("executor answered with a non-status reply"));
+                };
+                println!("{}", cli::format_pl(limits.map(|l| (l.pl1, l.pl2))));
+                Ok(ExitCode::from(EXIT_OK))
+            } else {
+                send_request(cli::pl_request(&extra)?, &socket)
+            }
+        }
+        Action::FanProfile => {
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            match extra.as_slice() {
+                [] => {
+                    let Reply::Status { fan, .. } = read_status(&socket)? else {
+                        return Err(CliError::error("executor answered with a non-status reply"));
+                    };
+                    println!("{}", cli::format_fan_claim(&fan));
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                [arg] if arg == "list" => send_request(Request::FanProfiles, &socket),
+                _ => send_request(cli::fan_profile_request(&extra)?, &socket),
+            }
         }
         Action::Sensors => {
             if !extra.is_empty() {
                 return Err(CliError::usage("sensors takes no arguments"));
             }
-            sensors(socket_override.unwrap_or(config.socket))
+            sensors(socket_override.unwrap_or_else(|| config.socket.clone()))
         }
         Action::Intent => {
-            println!("{}", cli::intent(&config, &extra)?);
+            println!("{}", cli::intent(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Mode => {
-            println!("{}", cli::mode(&config, &extra)?);
+            println!("{}", cli::mode(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Stop => {
@@ -221,25 +256,61 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 return Err(CliError::usage("off takes no arguments"));
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
-            let report = service::stop(&socket, config.dry_run)?;
-            print_report(report);
-            Ok(ExitCode::from(EXIT_OK))
+            match service::stop(&socket, config.dry_run) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", service_json(&report, config.dry_run));
+                    } else {
+                        print_report(report);
+                    }
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                Err(err) if json => {
+                    println!("{}", json_error(&err));
+                    Ok(ExitCode::from(err.code()))
+                }
+                Err(err) => Err(err),
+            }
         }
         Action::Start => {
             if !extra.is_empty() {
                 return Err(CliError::usage("on takes no arguments"));
             }
-            let report = service::start(config.dry_run)?;
-            print_report(report);
-            Ok(ExitCode::from(EXIT_OK))
+            match service::start(config.dry_run) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", service_json(&report, config.dry_run));
+                    } else {
+                        print_report(report);
+                    }
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                Err(err) if json => {
+                    println!("{}", json_error(&err));
+                    Ok(ExitCode::from(err.code()))
+                }
+                Err(err) => Err(err),
+            }
         }
         Action::Autostart => {
             if extra.len() > 1 {
                 return Err(CliError::usage("autostart takes on|off|status"));
             }
-            let report = service::autostart(extra.first().map(String::as_str), config.dry_run)?;
-            print_report(report);
-            Ok(ExitCode::from(EXIT_OK))
+            match service::autostart(extra.first().map(String::as_str), config.dry_run) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", service_json(&report, config.dry_run));
+                    } else {
+                        print_report(report);
+                    }
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                Err(err) if json => {
+                    println!("{}", json_error(&err));
+                    Ok(ExitCode::from(err.code()))
+                }
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -280,8 +351,8 @@ fn run_daemon(
 }
 
 /// Send one typed request and print the reply.
-fn send_request(request: Request, socket: PathBuf) -> Result<ExitCode, CliError> {
-    let client = unix_client(&socket);
+fn send_request(request: Request, socket: &Path) -> Result<ExitCode, CliError> {
+    let client = unix_client(socket);
     let reply = client.send(request).ok_or_else(|| {
         CliError::unreachable(format!(
             "no usable answer from {socket:?} (is sv-hw.service running?)"
@@ -324,6 +395,39 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
              (is sv-hw.service running the current build?)"
         ))),
     }
+}
+
+/// One `status` round trip, for the read-only forms of `pl` and `fan-profile`.
+fn read_status(socket: &std::path::Path) -> Result<Reply, CliError> {
+    let client = unix_client(socket);
+    client.send(Request::Status).ok_or_else(|| {
+        CliError::unreachable(format!(
+            "no usable answer from {socket:?} (is sv-hw.service running?)"
+        ))
+    })
+}
+
+/// The `--json` shape for a service command: `ok`, whether it was a dry run, the steps and
+/// the warnings. `units` is present only for `autostart`.
+fn service_json(report: &service::Report, dry_run: bool) -> String {
+    let mut value = serde_json::json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "warnings": &report.warnings,
+    });
+    if let Some(units) = &report.units {
+        // `autostart` has a structured answer; repeating it as human lines would be noise.
+        value["units"] = serde_json::json!(units);
+    } else {
+        value["steps"] = serde_json::json!(&report.lines);
+    }
+    value.to_string()
+}
+
+/// With `--json`, a failure is still machine-readable: the object goes to stdout and the
+/// documented exit code carries the class (usage/refused/...).
+fn json_error(err: &CliError) -> String {
+    serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()
 }
 
 fn print_report(report: service::Report) {
@@ -379,6 +483,38 @@ mod tests {
     fn a_surplus_argument_is_a_usage_error() {
         let err = run(&["status", "surplus"]).unwrap_err();
         assert_eq!(err.code(), sv::cli::EXIT_USAGE);
+    }
+
+    #[test]
+    fn service_json_has_the_documented_shape() {
+        let mut report = service::Report::default();
+        report.lines.push("systemctl stop sv.service".to_owned());
+        report.warnings.push("a warning".to_owned());
+        report
+            .units
+            .get_or_insert_with(std::collections::BTreeMap::new)
+            .insert("sv.service".to_owned(), "enabled".to_owned());
+
+        let value: serde_json::Value =
+            serde_json::from_str(&service_json(&report, true)).expect("valid json");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["warnings"][0], "a warning");
+        assert_eq!(value["units"]["sv.service"], "enabled");
+        assert!(
+            value.get("steps").is_none(),
+            "units replace the human steps in JSON"
+        );
+
+        report.units = None;
+        let value: serde_json::Value =
+            serde_json::from_str(&service_json(&report, false)).expect("valid json");
+        assert_eq!(value["steps"][0], "systemctl stop sv.service");
+
+        let failure: serde_json::Value =
+            serde_json::from_str(&json_error(&CliError::refused("no"))).expect("valid json");
+        assert_eq!(failure["ok"], false);
+        assert_eq!(failure["error"], "no");
     }
 
     #[test]

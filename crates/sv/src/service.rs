@@ -24,6 +24,7 @@
 //! `--dry-run` prints the plan and changes nothing; it is the only way to exercise this on a
 //! production box without stopping the thermal governor.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -68,6 +69,8 @@ pub struct Report {
     pub lines: Vec<String>,
     /// Non-fatal problems for stderr: a release that did not land, a unit that may come back.
     pub warnings: Vec<String>,
+    /// `autostart` only: unit -> enablement, for `--json` (`{"units":{...}}`).
+    pub units: Option<BTreeMap<String, String>>,
 }
 
 /// Stop the stack for this boot.
@@ -167,11 +170,13 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
     let mut report = Report::default();
     match verb.unwrap_or("status") {
         "status" => {
+            let mut units = BTreeMap::new();
             for unit in AUTOSTART_UNITS {
-                report
-                    .lines
-                    .push(format!("{unit}: {}", enabled_state(unit)?));
+                let state = enabled_state(unit)?;
+                report.lines.push(format!("{unit}: {state}"));
+                units.insert((*unit).to_owned(), state);
             }
+            report.units = Some(units);
         }
         "on" | "off" => {
             let action = if verb == Some("on") {
@@ -188,6 +193,7 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
                 } else {
                     "disabled"
                 };
+                let mut units = BTreeMap::new();
                 for unit in AUTOSTART_UNITS {
                     let state = enabled_state(unit)?;
                     if state != expected {
@@ -196,7 +202,9 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
                              different enablement (masked or preset override?)"
                         ));
                     }
+                    units.insert((*unit).to_owned(), state);
                 }
+                report.units = Some(units);
             }
         }
         other => {

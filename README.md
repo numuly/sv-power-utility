@@ -59,14 +59,23 @@ sv --dry-run
 sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
+sv help                    # 分组帮助 + 术语表 + 示例（-h/--help 同效）
 sv status
 sv sensors                 # 只读 EC 遥测（温度 + AML 状态）
+sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
 sv pl 6                    # 自定义功耗上限（3-20W，同时设 PL1/PL2）
 sv pl --reset              # 重应用系统功率档，由固件重新推导限值（不是撤销！）
 sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件，闭环继续跑
                            # （pl_per_tier=true 时治理器每步会重推自己的包络，手动上限是临时的）
-sv fan-profile cool
-sv fan-profiles
+sv fan-profile             # 只读：executor 的 fan 声明（claim），不是 EC 回读
+sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）
+sv fan-profiles            # 别名 fan-curves；低层协议镜像，平时不用
+
+# 机器可读（--json 只影响这五条；位置随意：sv --json mode / sv mode --json）
+sv --json intent           # {"intent":"power-saver"}
+sv --json mode             # {"mode":"sv"}
+sv --json autostart status # {"ok":true,"units":{...},"warnings":[]}
+sv --json off --dry-run    # {"ok":true,"dry_run":true,"steps":[...],"warnings":[]}
 
 # 服务生命周期（headless / agent 友好，无交互提示）
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
@@ -74,8 +83,7 @@ sv off                     # 本次停止（要 sudo）：停哨兵 → 停治�
 sv on                      # 反向拉起（执行器先于治理器）
 sv autostart status        # 五个单元的 enablement（on|off 整组切换）
 
-# 帮助（与命令表同源，不会漏命令）
-sv help
+# 单条命令的帮助（与命令表同源，不会漏命令）
 sv help pl
 ```
 
