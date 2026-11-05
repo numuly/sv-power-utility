@@ -35,14 +35,12 @@ EXTRACT_ROOT="${SV_ACPI_EXTRACT_ROOT:-/}"
 
 log() { logger -t sv-acpi-guard -- "$*" 2>/dev/null; echo "sv-acpi-guard: $*" >&2; }
 
-# The version is the INSTALLED package's, never a constant: after an acpi_call-dkms upgrade a
-# hard-coded 1.2.2 path would build the wrong module against an rpm database that says
-# otherwise. The cached package is only used when it carries the same version.
-INSTALLED_VER=$(rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || true)
-[ -n "$INSTALLED_VER" ] || INSTALLED_VER="${SV_ACPI_VERSION:-1.2.2}"
-SRC="${SV_ACPI_SRC:-/usr/src/${MODULE}-${INSTALLED_VER}}"
-
 # Already good: only make sure the boot-time load config survives the package's %preun.
+#
+# This check comes BEFORE any rpm call on purpose. `rpm -q` from this unlabeled script runs
+# as initrc_t and SELinux denies its nnp_transition to rpm_t (audit 2026-11-05) -- harmless,
+# but every healthy boot produced a setroubleshoot popup for a script that only had to stat
+# /proc/acpi/call. The version lookup belongs on the repair path, not the fast path.
 if [ -e "$PROC" ]; then
   if [ ! -e "$CONF" ]; then
     if printf '%s\n' "$MODULE" > "$CONF" 2>/dev/null; then
@@ -53,6 +51,13 @@ if [ -e "$PROC" ]; then
   fi
   exit 0
 fi
+
+# The version is the INSTALLED package's, never a constant: after an acpi_call-dkms upgrade a
+# hard-coded 1.2.2 path would build the wrong module against an rpm database that says
+# otherwise. The cached package is only used when it carries the same version.
+INSTALLED_VER=$(rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || true)
+[ -n "$INSTALLED_VER" ] || INSTALLED_VER="${SV_ACPI_VERSION:-1.2.2}"
+SRC="${SV_ACPI_SRC:-/usr/src/${MODULE}-${INSTALLED_VER}}"
 
 log "WARN: $PROC is missing -- the $MODULE module is not loaded"
 
