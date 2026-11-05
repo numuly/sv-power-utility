@@ -16,12 +16,14 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod cli;
 pub mod client;
 pub mod clock;
 pub mod config;
 pub mod daemon;
 pub mod journal;
 pub mod sensors;
+pub mod service;
 
 pub use client::{
     unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport,

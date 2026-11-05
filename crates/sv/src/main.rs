@@ -9,62 +9,36 @@
 )]
 //! `sv` — governor daemon plus a thin CLI (DESIGN.md §4.7).
 //!
-//! * no subcommand (or `daemon`/`run`): run the governor.
-//! * `status`, `fan-profile`, `fan-speed`, `power-modes`, `fan-profiles`,
-//!   `ctl ...`: proxy one command to the existing socket and print the reply.
+//! The CLI surface lives in [`sv::cli`]: one table drives both the help text and the
+//! dispatch, so the two cannot drift apart. This file only parses the global options, boots
+//! the daemon when asked, and turns [`CliError`] into the documented exit code.
 
-use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+use sv::cli::{self, Action, CliError, EXIT_OK};
 use sv::client::unix_client;
-use sv::config::{GovernorConfig, Mode, DEFAULT_GOVERNOR_CONFIG};
+use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
+use sv::service;
 use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
-use sv_core::{Curve, PowerLimits, Spp};
-use sv_ipc::typed::{FanSpeed, Reply, Request};
-
-const USAGE: &str = "\
-sv — temperature-driven fan quiet/cool governor (CF-SV1)
-
-USAGE:
-    sv [daemon] [OPTIONS]     run the governor
-    sv <COMMAND> [ARGS]       talk to the executor over the control socket
-
-DAEMON OPTIONS:
-    --config PATH    INI file to read (default: /etc/sv.conf)
-    --socket PATH    control socket (default: /run/sv/control.sock)
-    --heartbeat PATH touch PATH every tick for the thermal sentinel
-    --dry-run        shadow mode: decide but never write registers
-    --shadow        alias of --dry-run
-    --once          run a single tick then exit
-    --max-ticks N   stop after N ticks
-
-COMMANDS:
-    status                       show executor status
-    sensors                      read-only EC telemetry (EC50 temps + AML state)
-    pl <3-20>                    set custom power limits (both PL1 and PL2), watts
-    pl --reset                   re-apply the system power profile (firmware limits)
-    fan-profile <quiet|cool>     select a firmware fan curve
-    fan-speed <0-100>            override fan speed (0 releases to auto)
-    power-modes                  list available power modes
-    fan-profiles                 list available fan profiles
-    intent [tier]                read or set the user tier (power-saver|balanced|performance)
-    mode [system|sv]             read or set the control mode (system default | smart control)
-    version                      print version
-";
+use sv_ipc::typed::{Reply, Request};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("sv: {err:#}");
-            ExitCode::from(1)
+            eprintln!("sv: {err}");
+            if err.code() == cli::EXIT_USAGE {
+                eprintln!("sv: try `sv help` or `sv help <command>`");
+            }
+            ExitCode::from(err.code())
         }
     }
 }
 
-fn dispatch(args: &[String]) -> Result<ExitCode> {
+fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     // Split off daemon options from the subcommand.
     //
     // Start from the file the service is configured with, NOT the bare upstream default:
@@ -77,32 +51,37 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
     let mut idx = 0;
     let mut subcommand: Option<String> = None;
     let mut extra: Vec<String> = Vec::new();
+    let mut want_help = false;
+    let mut want_version = false;
     while idx < args.len() {
-        let arg = args[idx].clone();
-        match arg.as_str() {
-            "daemon" | "run" => {
-                subcommand = None;
-                extra.clear();
+        let arg = args[idx].as_str();
+        match arg {
+            "daemon" | "run" if subcommand.is_none() => {
+                subcommand = Some(arg.to_owned());
                 idx += 1;
             }
             "--config" => {
                 idx += 1;
-                let path = args.get(idx).context("--config needs a path")?;
+                let path = args
+                    .get(idx)
+                    .ok_or_else(|| CliError::usage("--config needs a path"))?;
                 config = GovernorConfig::load(&PathBuf::from(path));
                 idx += 1;
             }
             "--socket" => {
                 idx += 1;
                 socket_override = Some(PathBuf::from(
-                    args.get(idx).context("--socket needs a path")?,
+                    args.get(idx)
+                        .ok_or_else(|| CliError::usage("--socket needs a path"))?,
                 ));
                 idx += 1;
             }
             "--heartbeat" => {
                 idx += 1;
-                heartbeat = Some(PathBuf::from(
-                    args.get(idx).context("--heartbeat needs a path")?,
-                ));
+                heartbeat =
+                    Some(PathBuf::from(args.get(idx).ok_or_else(|| {
+                        CliError::usage("--heartbeat needs a path")
+                    })?));
                 idx += 1;
             }
             "--dry-run" | "--shadow" => {
@@ -115,24 +94,32 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
             }
             "--max-ticks" => {
                 idx += 1;
-                let n = args.get(idx).context("--max-ticks needs a number")?;
-                config.max_ticks = Some(n.parse().context("--max-ticks must be an integer")?);
+                let raw = args
+                    .get(idx)
+                    .ok_or_else(|| CliError::usage("--max-ticks needs a number"))?;
+                config.max_ticks = Some(
+                    raw.parse()
+                        .map_err(|_| CliError::usage("--max-ticks must be an integer"))?,
+                );
                 idx += 1;
             }
+            // `--help`/`--version` win at ANY position, not just before the command:
+            // `sv pl --help` is muscle memory for agents and must print the `pl` help, not
+            // fail as a surplus argument (the old CLI did exactly that).
             "-h" | "--help" => {
-                print!("{USAGE}");
-                return Ok(ExitCode::SUCCESS);
+                want_help = true;
+                idx += 1;
             }
-            "-V" | "--version" | "version" => {
-                println!("sv {}", env!("CARGO_PKG_VERSION"));
-                return Ok(ExitCode::SUCCESS);
+            "-V" | "--version" => {
+                want_version = true;
+                idx += 1;
             }
             // Daemon options are recognised ANYWHERE (§7.1 #18), so `sv status --socket X`
             // works. After the subcommand, a flag that is not a daemon option belongs to the
             // subcommand (e.g. `pl --reset`); before one it is a typo.
             other if other.starts_with('-') => {
                 if subcommand.is_none() {
-                    anyhow::bail!("unknown option {other:?}\n\n{USAGE}");
+                    return Err(CliError::usage(format!("unknown option {other:?}")));
                 }
                 extra.push(other.to_owned());
                 idx += 1;
@@ -148,17 +135,122 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         }
     }
 
-    if let Some(cmd) = subcommand {
-        let extra = extra.as_slice();
-        if cmd == "intent" {
-            return intent_cmd(extra, &config);
+    // `sv ctl <command>` is a legacy alias of `sv <command>` (DESIGN.md §4.7); it stays
+    // runnable but is not a command of its own, so it is handled before the lookup.
+    let mut command_name = subcommand;
+    if command_name.as_deref() == Some("ctl") {
+        let mut rest = extra.into_iter();
+        match rest.next() {
+            Some(name) => {
+                command_name = Some(name);
+                extra = rest.collect();
+            }
+            None => return Err(CliError::usage("ctl needs a command")),
         }
-        if cmd == "mode" {
-            return mode_cmd(extra, &config);
-        }
-        return cli(&cmd, extra, socket_override, config.socket);
     }
 
+    if want_help {
+        let text = match command_name.as_deref() {
+            None => cli::help_for(None)?,
+            Some(name) => {
+                cli::find(name)
+                    .ok_or_else(|| CliError::usage(format!("unknown command {name:?}")))?;
+                cli::help_for(Some(name))?
+            }
+        };
+        print!("{text}");
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+    if want_version {
+        println!("sv {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+
+    let command = match command_name {
+        None => None,
+        Some(name) => Some(
+            cli::find(&name).ok_or_else(|| CliError::usage(format!("unknown command {name:?}")))?,
+        ),
+    };
+
+    let Some(command) = command else {
+        return run_daemon(config, socket_override, heartbeat, once);
+    };
+
+    match &command.action {
+        Action::Daemon => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("daemon takes no arguments"));
+            }
+            run_daemon(config, socket_override, heartbeat, once)
+        }
+        Action::Help => {
+            if extra.len() > 1 {
+                return Err(CliError::usage("help takes at most one command name"));
+            }
+            print!("{}", cli::help_for(extra.first().map(String::as_str))?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Version => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("version takes no arguments"));
+            }
+            println!("sv {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Request(build) => {
+            let request = build(&extra)?;
+            send_request(request, socket_override.unwrap_or(config.socket))
+        }
+        Action::Sensors => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("sensors takes no arguments"));
+            }
+            sensors(socket_override.unwrap_or(config.socket))
+        }
+        Action::Intent => {
+            println!("{}", cli::intent(&config, &extra)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Mode => {
+            println!("{}", cli::mode(&config, &extra)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Stop => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("off takes no arguments"));
+            }
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            let report = service::stop(&socket, config.dry_run)?;
+            print_report(report);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Start => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("on takes no arguments"));
+            }
+            let report = service::start(config.dry_run)?;
+            print_report(report);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Autostart => {
+            if extra.len() > 1 {
+                return Err(CliError::usage("autostart takes on|off|status"));
+            }
+            let report = service::autostart(extra.first().map(String::as_str), config.dry_run)?;
+            print_report(report);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+    }
+}
+
+/// Boot the governor, mapping its failures onto the documented exit codes.
+fn run_daemon(
+    mut config: GovernorConfig,
+    socket_override: Option<PathBuf>,
+    heartbeat: Option<PathBuf>,
+    once: bool,
+) -> Result<ExitCode, CliError> {
     config.apply_cli(false, socket_override, heartbeat, once);
     init_logging();
     // Surface parse problems (typos keep their default) and refuse to start on
@@ -170,7 +262,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         for error in &errors {
             eprintln!("sv: FATAL: invalid configuration: {error}");
         }
-        anyhow::bail!("refusing to start with an invalid [governor] configuration");
+        return Err(CliError::error(
+            "refusing to start with an invalid [governor] configuration",
+        ));
     }
     let client = unix_client(&config.socket);
     match run(
@@ -180,189 +274,123 @@ fn dispatch(args: &[String]) -> Result<ExitCode> {
         StderrJournal::new(),
         config,
     ) {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(DaemonError::Protocol(_)) => Ok(ExitCode::from(3)),
+        Ok(()) => Ok(ExitCode::from(EXIT_OK)),
+        Err(DaemonError::Protocol(_)) => Ok(ExitCode::from(cli::EXIT_UNREACHABLE)),
     }
 }
 
-/// Read or set the control mode (TASKS A).
-///
-/// The mode is a policy input the governor reads each tick, not a hardware write: `system`
-/// hands the fan, PL and EPP back to the firmware / PPD, `sv` runs the closed loop. The tray
-/// and this CLI are its only writers, both via the same write-then-rename.
-fn mode_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
-    match extra {
-        [] => {
-            let mode = std::fs::read_to_string(&config.mode_file)
-                .ok()
-                .and_then(|raw| Mode::parse(&raw))
-                .unwrap_or_default(); // nothing recorded = the default (system)
-            println!("{}", mode.name());
-            Ok(ExitCode::SUCCESS)
-        }
-        [name] => {
-            let mode = Mode::parse(name)
-                .ok_or_else(|| anyhow::anyhow!("mode must be system|sv, got {name:?}"))?;
-            write_intent(&config.mode_file, mode.name())
-                .with_context(|| format!("writing the mode file {}", config.mode_file.display()))?;
-            println!("{}", mode.name());
-            Ok(ExitCode::SUCCESS)
-        }
-        _ => anyhow::bail!("mode takes at most one value: system|sv"),
-    }
-}
-
-/// Read or set the user's tier (TASKS T3).
-///
-/// The tier is a **policy preset**, not a hardware write: the panel expresses an intent by
-/// writing this one file, and the governor — the single decision maker — turns it into
-/// curves and power limits. That is what keeps the panel from becoming a second strategy
-/// source (HISTORY §31.1/§31.3).
-fn intent_cmd(extra: &[String], config: &GovernorConfig) -> Result<ExitCode> {
-    match extra {
-        [] => {
-            let tier = std::fs::read_to_string(&config.intent_file)
-                .ok()
-                .and_then(|raw| Spp::parse(raw.trim()).ok())
-                .unwrap_or(Spp::Balanced); // nothing recorded = the governor's own default
-            println!("{}", tier.official_name());
-            Ok(ExitCode::SUCCESS)
-        }
-        [tier] => {
-            let parsed = Spp::parse(tier).map_err(|err| anyhow::anyhow!(err))?;
-            write_intent(&config.intent_file, parsed.name()).with_context(|| {
-                format!("writing the intent file {}", config.intent_file.display())
-            })?;
-            println!("{}", parsed.official_name());
-            Ok(ExitCode::SUCCESS)
-        }
-        _ => anyhow::bail!("intent takes at most one tier: power-saver|balanced|performance"),
-    }
-}
-
-/// Write the intent via a temp file + rename (TASKS T3).
-///
-/// The intent file may be owned by root (the soak driver maintains it), so an in-place write
-/// needs write permission the desktop user does not have -- the trap that made the tray
-/// buttons dead. The DIRECTORY is group-writable (sv-ctl), so writing our own temp file
-/// there and renaming over the target needs only directory write, and the rename is atomic
-/// for the governor reading it.
-fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = dir.join(format!(".intent.{}.tmp", std::process::id()));
-    let result =
-        std::fs::write(&tmp, format!("{tier}\n")).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn cli(
-    cmd: &str,
-    extra: &[String],
-    socket_override: Option<PathBuf>,
-    config_socket: PathBuf,
-) -> Result<ExitCode> {
-    let socket = socket_override.unwrap_or(config_socket);
+/// Send one typed request and print the reply.
+fn send_request(request: Request, socket: PathBuf) -> Result<ExitCode, CliError> {
     let client = unix_client(&socket);
-    if cmd == "sensors" {
-        return sensors_cmd(&client);
+    let reply = client.send(request).ok_or_else(|| {
+        CliError::unreachable(format!(
+            "no usable answer from {socket:?} (is sv-hw.service running?)"
+        ))
+    })?;
+    println!("{}", serde_json::to_string_pretty(&reply)?);
+    reply_outcome(&reply)?;
+    Ok(ExitCode::from(EXIT_OK))
+}
+
+/// A refusal is an answer, not an outage: it gets its own exit code so a script does not
+/// retry a policy decision. Everything else (Ack, a shadow plan, a table, ...) is success.
+fn reply_outcome(reply: &Reply) -> Result<(), CliError> {
+    if let Reply::Refused { note } = reply {
+        let note = if note.is_empty() {
+            "request refused".to_owned()
+        } else {
+            note.clone()
+        };
+        return Err(CliError::refused(note));
     }
-    let command = match cmd {
-        "ctl" => {
-            let (name, rest) = extra.split_first().context("ctl needs a command")?;
-            build_command(name, rest)?
-        }
-        other => build_command(other, extra)?,
-    };
-    let response = client
-        .send(command)
-        .with_context(|| format!("no response from {socket:?} (is the executor running?)"))?;
-    println!("{}", serde_json::to_string_pretty(&response)?);
-    Ok(match response {
-        // A refusal is the only "not ok": everything else is an answer, including the
-        // shadow reply (which means "decided but deliberately not written").
-        Reply::Refused { .. } => ExitCode::from(1),
-        _ => ExitCode::SUCCESS,
-    })
+    Ok(())
 }
 
-fn build_command(name: &str, rest: &[String]) -> Result<Request> {
-    Ok(match name {
-        "status" => Request::Status,
-        "pl" => {
-            let raw = rest
-                .first()
-                .context("pl needs a wattage (3-20) or --reset")?;
-            if raw == "--reset" {
-                // Reset is not a PL-specific command: re-applying the system power
-                // profile makes the firmware re-derive PL1/PL2 from its own table
-                // (REPL), which is exactly the undo we want.
-                Request::Reset
-            } else {
-                let watts: u8 = raw.parse().context("pl wattage must be an integer 3-20")?;
-                // Refuse here as well as at the executor, so an out-of-range
-                // request never even reaches the privileged side.
-                let limits = PowerLimits::new(watts, watts)?;
-                Request::SetPowerLimits {
-                    pl1: limits.pl1(),
-                    pl2: limits.pl2(),
-                }
-            }
-        }
-        "fan-profile" => {
-            let value = rest.first().context("fan-profile needs quiet|cool")?;
-            Request::SetFanProfile {
-                name: parse_curve(value)?,
-            }
-        }
-        "fan-speed" => {
-            let raw: u8 = rest
-                .first()
-                .context("fan-speed needs 0-100")?
-                .parse()
-                .context("fan-speed must be 0-100")?;
-            // `FanSpeed` is the contract's own validated type: an out-of-range value cannot
-            // be represented, so the bound is structural rather than a check here.
-            Request::SetFanSpeed {
-                value: FanSpeed::try_from(raw).context("fan-speed must be 0-100")?,
-            }
-        }
-        "power-modes" => Request::PowerModes,
-        "fan-profiles" => Request::FanProfiles,
-        "reset" => Request::Reset,
-        "resume" => Request::Resume,
-        other => anyhow::bail!("unknown command {other:?}\n\n{USAGE}"),
-    })
-}
-
-/// `sv sensors` — read-only EC telemetry (ROADMAP Stage A3).
+/// `sv sensors` — read-only EC telemetry.
 ///
-/// Needs the executor's `state` command (served natively by `sv-hw`).
-/// Temperatures are `EC50` readings; `null` means the register reported
-/// invalid, never a guess. The `aml` block is the executor's view of its own
-/// state variables — a claim, not EC confirmation (DESIGN.md §4.3/B1).
-fn sensors_cmd(client: &sv::Client<sv::UnixTransport>) -> Result<ExitCode> {
+/// Needs the executor's `state` command (served natively by `sv-hw`). Temperatures are
+/// `EC50` readings; `null` means the register reported invalid, never a guess. The `aml`
+/// block is the executor's view of its own state variables -- a claim, not EC confirmation
+/// (DESIGN.md §4.3/B1).
+fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
+    let client = unix_client(&socket);
     match client.state() {
         Some(state) => {
             println!("{}", serde_json::to_string_pretty(&state)?);
-            Ok(ExitCode::SUCCESS)
+            Ok(ExitCode::from(EXIT_OK))
         }
-        None => {
-            eprintln!(
-                "sv: EC telemetry unavailable — the executor did not answer the `state` \
-                 command.\n      Is sv-hw.service running the current build?"
-            );
-            Ok(ExitCode::from(1))
-        }
+        None => Err(CliError::unreachable(format!(
+            "EC telemetry unavailable -- the executor did not answer `state` on {socket:?} \
+             (is sv-hw.service running the current build?)"
+        ))),
     }
 }
 
-fn parse_curve(value: &str) -> Result<Curve> {
-    match value {
-        "quiet" => Ok(Curve::Quiet),
-        "cool" => Ok(Curve::Cool),
-        other => anyhow::bail!("unknown fan profile {other:?} (expected quiet|cool)"),
+fn print_report(report: service::Report) {
+    for line in report.lines {
+        println!("{line}");
+    }
+    for warning in report.warnings {
+        eprintln!("sv: warning: {warning}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sv::cli::{EXIT_OK, EXIT_REFUSED};
+
+    #[test]
+    fn a_refusal_is_not_a_success_exit() {
+        let err = reply_outcome(&Reply::Refused {
+            note: "pl 3 W is below the envelope".to_owned(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("below the envelope"));
+    }
+
+    /// `sv <command> --help` is muscle memory for agents; it must print that command's help
+    /// instead of failing as a surplus argument.
+    fn run(args: &[&str]) -> Result<ExitCode, CliError> {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        dispatch(&owned)
+    }
+
+    #[test]
+    fn help_is_accepted_after_the_command() {
+        for args in [
+            &["status", "--help"][..],
+            &["pl", "-h"],
+            &["pl", "--help"],
+            &["--help"],
+            &["help", "pl"],
+            &["ctl", "status", "--help"],
+        ] {
+            assert!(run(args).is_ok(), "{args:?} should print help");
+        }
+        assert!(
+            run(&["nope", "--help"]).is_err(),
+            "an unknown command stays an error even with --help"
+        );
+    }
+
+    #[test]
+    fn a_surplus_argument_is_a_usage_error() {
+        let err = run(&["status", "surplus"]).unwrap_err();
+        assert_eq!(err.code(), sv::cli::EXIT_USAGE);
+    }
+
+    #[test]
+    fn every_other_reply_is_success() {
+        for reply in [
+            Reply::Ack,
+            Reply::Shadow {
+                planned: vec!["EC88".to_owned()],
+            },
+        ] {
+            assert!(reply_outcome(&reply).is_ok());
+        }
+        assert_eq!(EXIT_OK, 0);
     }
 }
