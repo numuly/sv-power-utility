@@ -9,6 +9,22 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The legacy Python oracle (the pre-migration governor, kept as the rollback reference).
+# It is no longer on this box by default: it lives in mint/sv-legacy. An explicit
+# PY_ORACLE_DIR always wins; otherwise probe the known locations so a moved clone still works.
+ORACLE_CANDIDATES=(
+  "$ROOT/../sv-legacy/legacy/nagi"
+  "$ROOT/../../sv-legacy/legacy/nagi"
+  "/root/sv-legacy/legacy/nagi"
+  "/root/sv-backup"
+)
+if [ -z "${PY_ORACLE_DIR:-}" ]; then
+  for cand in "${ORACLE_CANDIDATES[@]}"; do
+    if [ -f "$cand/deployed/usr/local/bin/nagi.py" ]; then
+      PY_ORACLE_DIR="$cand"
+      break
+    fi
+  done
+fi
 PY_ORACLE_DIR="${PY_ORACLE_DIR:-/root/sv-backup}"
 PY_ORACLE_GOV="${PY_ORACLE_GOV:-$PY_ORACLE_DIR/deployed/usr/local/bin/nagi.py}"
 
@@ -47,16 +63,25 @@ fi
 echo "== sentinel drill (isolated, 13 cases)"
 "$ROOT/sentinel/drill.sh"
 
+# §4.5: the acpi_call repair path. Isolated (stubbed rpm/dkms/modprobe, every path in a temp
+# dir); a missing/stale cache must fail loudly, not silently disable the self-heal.
+echo "== acpi_call guard drill (isolated, 4 cases)"
+"$ROOT/scripts/sv-acpi-guard-drill.sh"
+
 # 4) Legacy Python oracle suites (§7.1 #5). Parameterized and REQUIRED: the old code
 #    hard-coded the dir and silently printed PASS whenever the oracle was absent
 #    (fallback-as-success). The suites import the governor by its pre-rename name, so the
 #    gate resolves it from the snapshot; a missing dir, governor or suite is a hard FAIL.
 if [ ! -d "$PY_ORACLE_DIR" ]; then
   echo "FAIL: oracle dir missing: $PY_ORACLE_DIR (set PY_ORACLE_DIR)" >&2
+  echo "  The oracle lives in mint/sv-legacy. Clone it and point at legacy/nagi:" >&2
+  echo "    git clone http://100.87.227.113:3000/mint/sv-legacy.git /root/sv-legacy" >&2
+  echo "    export PY_ORACLE_DIR=/root/sv-legacy/legacy/nagi" >&2
   exit 1
 fi
 if [ ! -f "$PY_ORACLE_GOV" ]; then
   echo "FAIL: oracle governor missing: $PY_ORACLE_GOV (set PY_ORACLE_GOV)" >&2
+  echo "  Did PY_ORACLE_DIR point at the repo root instead of legacy/nagi?" >&2
   exit 1
 fi
 echo "== ported Python suites (oracle $PY_ORACLE_GOV)"

@@ -18,9 +18,8 @@
 # the upgrade deleted it. It is ordered Before=sv-hw.service and is a no-op when the
 # module is already loaded, so a healthy boot pays nothing.
 #
-# Refresh the cached package after every acpi_call-dkms upgrade:
-#   dnf download --destdir /tmp acpi_call-dkms
-#   install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-dkms.rpm
+# Refresh the cached package after every acpi_call-dkms upgrade (deploy.sh warns when the
+# cache is missing or stale; the exact commands are in DEPLOYMENT.md).
 #
 # Exit codes: 0 = module loaded (or already was), 1 = could not repair (sv-hw will fail;
 # the journal says why instead of a bare 226/NAMESPACE).
@@ -30,7 +29,9 @@ MODULE=acpi_call
 PKG="${MODULE}-dkms"
 CACHED_RPM="${SV_ACPI_CACHED_RPM:-/var/lib/sv/packages/acpi_call-dkms.rpm}"
 PROC="${SV_ACPI_PROC:-/proc/acpi/call}"
-CONF="/etc/modules-load.d/${MODULE}.conf"
+CONF="${SV_ACPI_CONF:-/etc/modules-load.d/${MODULE}.conf}"
+# Test hooks (the drill sets these to a temp dir). Production uses the defaults.
+EXTRACT_ROOT="${SV_ACPI_EXTRACT_ROOT:-/}"
 
 log() { logger -t sv-acpi-guard -- "$*" 2>/dev/null; echo "sv-acpi-guard: $*" >&2; }
 
@@ -39,7 +40,7 @@ log() { logger -t sv-acpi-guard -- "$*" 2>/dev/null; echo "sv-acpi-guard: $*" >&
 # otherwise. The cached package is only used when it carries the same version.
 INSTALLED_VER=$(rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || true)
 [ -n "$INSTALLED_VER" ] || INSTALLED_VER="${SV_ACPI_VERSION:-1.2.2}"
-SRC="/usr/src/${MODULE}-${INSTALLED_VER}"
+SRC="${SV_ACPI_SRC:-/usr/src/${MODULE}-${INSTALLED_VER}}"
 
 # Already good: only make sure the boot-time load config survives the package's %preun.
 if [ -e "$PROC" ]; then
@@ -64,7 +65,7 @@ if [ ! -d "$SRC" ]; then
   fi
   if [ -n "$CACHED_VER" ] && [ "$CACHED_VER" = "$INSTALLED_VER" ]; then
     log "restoring $SRC from $CACHED_RPM"
-    rpm2cpio "$CACHED_RPM" | cpio -idm -D / >/dev/null 2>&1 \
+    rpm2cpio "$CACHED_RPM" | cpio -idm -D "$EXTRACT_ROOT" >/dev/null 2>&1 \
       || log "ERROR: could not extract $CACHED_RPM"
   elif [ -n "$CACHED_VER" ]; then
     log "ERROR: $SRC is missing and the cache holds $CACHED_VER (installed: $INSTALLED_VER) -- refresh $CACHED_RPM or reinstall $PKG"

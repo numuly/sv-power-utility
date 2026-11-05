@@ -170,7 +170,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 | `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
 | `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
 | `sv-hw` | 已部署的唯一 EC 写者 |
-| `sv-acpi-guard.service` | **已部署**：`/proc/acpi/call` 缺失时用 `/var/lib/sv/packages/acpi_call-dkms.rpm` 重建模块（2026-11-04 升级事故的自愈） |
+| `sv-acpi-guard.service` | **已部署**：`/proc/acpi/call` 缺失时用 `/var/lib/sv/packages/acpi_call-dkms.rpm` 重建模块（2026-11-04 升级事故的自愈；缓存刷新见 `DEPLOYMENT.md`） |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
 

@@ -29,8 +29,9 @@ sudo scripts/run-all-tests.sh
   分步跑，并在汇报里说清楚哪一步没跑。
 - 门禁失败就报失败。不许跳过、注释掉、把 FAIL 改 PASS、或归咎于「环境」。
   `run-all-tests.sh` 本身刻意不谎报（缺工具会打印 `SKIPPED`）。
-- 缺 `PY_ORACLE_DIR`（默认 `/root/sv-backup`）时门禁硬 FAIL：说明缺哪一套，
-  **不要新建目录或套件去凑**。
+- 缺 Python oracle 时门禁硬 FAIL：`run-all-tests.sh` 会先探测 `$ROOT/../sv-legacy/legacy/nagi`、
+  `/root/sv-legacy/legacy/nagi`、`/root/sv-backup`；都没有就按提示 clone `mint/sv-legacy`
+  并把 `PY_ORACLE_DIR` 指向 `legacy/nagi`。**不要新建目录或套件去凑**。
 - 工具链锁在 `rust-toolchain.toml`（1.93.1）。本机 rustc 来自 Ubuntu 包而非 rustup，
   clippy/rustfmt 是配套 apt 包；换机器前先确认版本。
 - 复现构建 / 校验和：`scripts/repro-build.sh`。
@@ -97,6 +98,9 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
   `systemctl start sv-hw`；停执行器维护前先停 `sv-sentinel.timer` 或切 `mode=system`。
 - **不要给 `sv-hw.service` 加 `After=power-profiles-daemon.service`**：PPD 在 multi-user
   之后、本单元在它之前，会形成开机排序环，systemd 会删掉启动任务（2026-10-27 实测）。
+- **升级 `acpi_call-dkms` 后刷新 `/var/lib/sv/packages/acpi_call-dkms.rpm`**：
+  `sv-acpi-guard` 只能从这份本地副本恢复被升级脚本删掉的 dkms 源码；`deploy.sh` 会检查
+  缺失/版本不一致并告警，但不会联网替你下载。
 - **沙箱不是「只许放宽」**：`check-sandbox-write.sh` 存在的理由就是「收紧也会坏」。
   写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:sv-ctl` 0775）
   必须保留 `CAP_DAC_OVERRIDE`，不要照抄 `sv-hw` 的空 `CapabilityBoundingSet`。

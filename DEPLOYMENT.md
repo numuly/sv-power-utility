@@ -3,7 +3,7 @@
 ## Phase 0 — 冻结基线
 
 ```sh
-git -C /root/sv-backup log --oneline -1        # 记录基线
+git -C /root/sv-legacy log --oneline -1       # 记录基线（旧工作区仓；没有就 clone mint/sv-legacy）
 sha256sum /usr/local/bin/sv.py                  # 记录 Python 治理器哈希
 scripts/run-all-tests.sh                          # 全门禁绿
 ```
@@ -49,6 +49,19 @@ sudo sv mode sv  # 切到闭环控制（哨兵随之武装）
 回滚到 Python 治理器时同理：`rollback.sh` 现在会先检查快照里是否真有
 `/usr/local/bin/sv.py` 和 Python 时代的 `sv.service`，缺任何一个就**直接拒绝、什么都不改**，
 不会再出现"打印已回滚、实际没有治理器"的状态。
+
+**升级 `acpi_call-dkms` 后必须刷新修复缓存。** `sv-acpi-guard` 只能从
+`/var/lib/sv/packages/acpi_call-dkms.rpm` 恢复被升级脚本删掉的 dkms 源码；这个文件
+不由任何包管理器维护。`deploy.sh` 结束时现在会检查它是否存在、版本是否与已安装包一致，
+缺失或过期会打 `WARN`：
+
+```sh
+sudo dnf download --destdir /tmp acpi_call-dkms
+sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-dkms.rpm
+```
+
+不做这一步，平时运行没问题；但下次升级再把 `/usr/src/acpi_call-*` 删掉时，自愈单元
+只能报错，不能重建。
 
 ## Phase 4 — 清理
 

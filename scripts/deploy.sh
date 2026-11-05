@@ -252,6 +252,29 @@ if [ "$ctrl_mode" != "sv" ]; then
   echo "      sentinel is disarmed. Enable the closed loop with: sudo sv mode sv"
 fi
 
+# The acpi_call repair unit can only restore a deleted source tree from this local rpm copy.
+# Nothing else installs it, so a missing/stale cache silently disables the self-heal and the
+# 2026-11-04 failure (dkms source deleted by an upgrade) would come back. Warn loudly; do not
+# fail the deploy, because the module may already be loaded and the cache is only the repair path.
+ACPI_CACHE=/var/lib/sv/packages/acpi_call-dkms.rpm
+acpi_cache_state=ok
+if [ ! -f "$ACPI_CACHE" ]; then
+  acpi_cache_state="missing"
+else
+  cached_ver="$(rpm -qp --qf '%{VERSION}' "$ACPI_CACHE" 2>/dev/null || true)"
+  installed_ver="$(rpm -q --qf '%{VERSION}' acpi_call-dkms 2>/dev/null || true)"
+  if [ -n "$installed_ver" ] && [ "$cached_ver" != "$installed_ver" ]; then
+    acpi_cache_state="stale (cache $cached_ver, installed $installed_ver)"
+  fi
+fi
+if [ "$acpi_cache_state" != "ok" ]; then
+  echo
+  echo "WARN: the acpi_call repair cache is $acpi_cache_state: $ACPI_CACHE"
+  echo "      sv-acpi-guard can rebuild /proc/acpi/call only from this copy. Refresh it with:"
+  echo "        sudo dnf download --destdir /tmp acpi_call-dkms"
+  echo "        sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm $ACPI_CACHE"
+fi
+
 if [ "$restart_ok" -eq 0 ]; then
   echo
   echo "DEPLOY FAILED: at least one unit did not start (files are installed)." >&2
