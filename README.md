@@ -52,7 +52,7 @@ cargo build --release --offline --locked -p sv
 ## 使用
 
 ```sh
-# 影子模式：只决策、不写寄存器（与 Python 版并行观察）
+# 影子模式：只决策、不写寄存器（别名 --shadow）
 sv --dry-run
 
 # 前台接管（真正写 EC 曲线；正常由 systemd 管理）
@@ -62,10 +62,43 @@ sv --config /etc/sv.conf
 sv status
 sv sensors                 # 只读 EC 遥测（温度 + AML 状态）
 sv pl 6                    # 自定义功耗上限（3-20W，同时设 PL1/PL2）
-sv pl --reset              # 回退：重应用系统功率档，由固件重新推导限值
+sv pl --reset              # 重应用系统功率档，由固件重新推导限值（不是撤销！）
+sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件，闭环继续跑
+                           # （pl_per_tier=true 时治理器每步会重推自己的包络，手动上限是临时的）
 sv fan-profile cool
 sv fan-profiles
+
+# 服务生命周期（headless / agent 友好，无交互提示）
+sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
+                           # 与其正在跑的 oneshot → 释放风扇/PL → 最后停执行器
+sv on                      # 反向拉起（执行器先于治理器）
+sv autostart status        # 五个单元的 enablement（on|off 整组切换）
+
+# 帮助（与命令表同源，不会漏命令）
+sv help
+sv help pl
 ```
+
+**退出码**（脚本/agent 可依赖）：`0` 成功、`1` 运行失败、`2` 用法错误、
+`3` 执行器没有可用答复、`4` 执行器明确拒绝。`3` 和 `4` 分开，脚本才不会把
+"没人应答"当成"策略说不"去重试。
+
+### 托盘（`sv-tray`）
+
+```sh
+sv-tray                    # 手动启动：一定显示图标（并清掉"已隐藏"）
+sv-tray --at-login         # 登录自启用：沿用上次的隐藏状态
+sv-tray --show/--hide      # 通知正在跑的实例显示/隐藏
+sv-tray --status           # running (visible|hidden) / not running
+sv-tray --quit             # 结束托盘进程（隐藏状态不受影响）
+sv-tray autostart on|off|status   # 每用户的登录项 + 应用菜单项
+```
+
+隐藏的做法是**注销图标**（和退出走同一条路），不是 `Status::Passive`——Plasma 会把
+Passive 覆盖成"总是显示"。隐藏状态记在 `~/.local/state/sv/tray.state`；下一次登录
+（`--at-login`）沿用，手动启动则总是显示。点击应用菜单里的 “SV Power Utility”
+会通知正在运行的实例把图标显示回来。
+
 
 ### `sv sensors` / `sv pl`（只读遥测 + 守卫式 PL）
 
