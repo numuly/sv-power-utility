@@ -34,6 +34,18 @@ pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 /// EPP back to the firmware/PPD; `sv` runs the closed loop. Written by the tray / `sv mode`.
 pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
 
+/// Config keys accepted for compatibility but no longer stored or read (retired 2026-10-12).
+/// One list keeps the warning and the parser from drifting apart.
+const RETIRED_KEYS: [&str; 7] = [
+    "high",
+    "reset_band",
+    "quiet_hold",
+    "skin_band_c",
+    "ambient_gain_pct",
+    "ambient_ref_c",
+    "ambient_sysfs",
+];
+
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
 /// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `System`
 /// by the governor, so a fresh machine stays dormant (the firmware keeps owning the fan/PL/EPP).
@@ -87,9 +99,6 @@ pub struct GovernorConfig {
     /// Where the control mode (`system`/`sv`) is read from each tick (TASKS A). Missing or
     /// empty = `system` (dormant: the firmware keeps owning the fan/PL/EPP).
     pub mode_file: PathBuf,
-    /// Where to read an ambient/chassis temperature from, if any (risk R6/R8). `None` = no
-    /// ambient input, so the tier target is not biased by the environment.
-    pub ambient_sysfs: Option<std::path::PathBuf>,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
@@ -153,7 +162,6 @@ impl Default for GovernorConfig {
             socket: PathBuf::from(DEFAULT_SOCKET),
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
-            ambient_sysfs: None,
             dry_run: false,
             max_ticks: None,
             heartbeat: None,
@@ -205,10 +213,13 @@ impl GovernorConfig {
         let mut warnings = Vec::new();
         {
             let p = &mut cfg.params;
-            set_int(&ini, "high", &mut p.high, &mut warnings);
             set_int(&ini, "low", &mut p.low, &mut warnings);
-            set_int(&ini, "reset_band", &mut p.reset_band, &mut warnings);
-            set_u64(&ini, "quiet_hold", &mut p.quiet_hold, &mut warnings);
+            set_int(
+                &ini,
+                "skin_gate_hyst_c",
+                &mut p.skin_gate_hyst_c,
+                &mut warnings,
+            );
             set_u64(&ini, "interval", &mut p.interval, &mut warnings);
             set_u64(&ini, "gap_reset", &mut p.gap_reset, &mut warnings);
             set_u64(&ini, "reassert_cool", &mut p.reassert_cool, &mut warnings);
@@ -239,26 +250,6 @@ impl GovernorConfig {
         if let Some(v) = ini.get("governor", "mode_file") {
             cfg.mode_file = PathBuf::from(v);
         }
-        if let Some(v) = ini.get("governor", "ambient_sysfs") {
-            let v = v.trim();
-            cfg.ambient_sysfs = if v.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(v))
-            };
-        }
-        cfg.params.ambient_gain_pct = get_i32(
-            &ini,
-            "ambient_gain_pct",
-            cfg.params.ambient_gain_pct,
-            &mut warnings,
-        );
-        cfg.params.ambient_ref_c = get_i32(
-            &ini,
-            "ambient_ref_c",
-            cfg.params.ambient_ref_c,
-            &mut warnings,
-        );
         if let Some(raw) = ini.get("governor", "pl_per_tier") {
             let raw = raw.trim().to_ascii_lowercase();
             match raw.as_str() {
@@ -280,23 +271,15 @@ impl GovernorConfig {
             }
         }
         // Retired knobs (2026-11-05). The temperature hysteresis and the skin band/ambient bias
-        // were retired with the cold timer and the continuous-fan redesign; the keys are still
-        // PARSED (so an existing /etc/sv.conf keeps loading) but NOTHING reads them. Say so.
-        // `low` (re-assert period) and `skin_gate_c` (the revived skin red line) are NOT in this
-        // list -- both are live.
-        for key in [
-            "high",
-            "reset_band",
-            "quiet_hold",
-            "skin_band_c",
-            "ambient_gain_pct",
-            "ambient_ref_c",
-            "ambient_sysfs",
-        ] {
+        // were retired with the cold timer and the continuous-fan redesign. Accept the keys so an
+        // existing /etc/sv.conf keeps loading, but do not store or read them; say so once.
+        // `low`, `skin_gate_c` and `skin_gate_hyst_c` are live and deliberately NOT in the list.
+        for key in RETIRED_KEYS {
             if ini.get("governor", key).is_some() {
                 warnings.push(format!(
                     "[governor] {key} is retired and has no effect (the hysteresis and the \
-                     skin band/ambient bias were removed; the continuous fan owns the hot side)"
+                     skin band/ambient bias were removed; the fan loop and the skin red line \
+                     own the hot side)"
                 ));
             }
         }

@@ -10,14 +10,9 @@ use std::collections::BTreeSet;
 /// Governor tuning parameters (defaults match the deployed `sv.py`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
-    /// °C — at or above this, go to `Cool` immediately.
-    pub high: i32,
-    /// °C — at or below this, start/continue the cold timer.
+    /// °C — LIVE: the warm/cold boundary for the heartbeat. A `Cool` desire at/above this
+    /// re-asserts on the tight [`reassert_cool`](Self::reassert_cool) period.
     pub low: i32,
-    /// °C — only `>= low + reset_band` breaks the cold timer (sampling-noise guard).
-    pub reset_band: i32,
-    /// Seconds of sustained cold required before `Quiet`.
-    pub quiet_hold: u64,
     /// Seconds between samples.
     pub interval: u64,
     /// A tick gap larger than this means suspend/resume (reset timer + reassert).
@@ -45,42 +40,36 @@ pub struct Params {
     /// Skin safety gate in °C (TASKS T8 / SKIN-THERMAL §12.1-2): at or above this skin
     /// temperature the governor must never rest on `quiet`, whatever the package-temperature
     /// policy wants. `quiet` was measured 12.9 °C hotter than `cool` at 20 W (§6.4), which
-    /// put the skin at 48.23 °C -- past the 46 °C hard line. Defaults to
-    /// [`DEFAULT_SKIN_GATE_C`] (45 °C); `None` turns the red line off.
+    /// put the skin at 48.23 °C -- past the 43 °C hard line. Defaults to
+    /// [`DEFAULT_SKIN_GATE_C`] (42 °C, 1 °C under the hard line); `None` turns the red line off.
     pub skin_gate_c: Option<i32>,
-    /// Skin hysteresis band in °C ([`DEFAULT_SKIN_BAND_C`]): MUST exceed the fan's quiet<->cool
-    /// skin swing or the 1-bit actuator limit-cycles.
-    pub skin_band_c: i32,
+    /// Skin-gate hysteresis in °C: once the gate has pinned `Cool`, release back to `Quiet`
+    /// only at/below `skin_gate_c - skin_gate_hyst_c`. This is the "enter quickly, leave
+    /// slowly" band that keeps a skin hovering near the line from flapping the 2-state curve.
+    /// `0` = no hysteresis (pure threshold). Defaults to [`DEFAULT_SKIN_GATE_HYST_C`] (3 °C).
+    pub skin_gate_hyst_c: i32,
     /// Die reflex in °C ([`DIE_REFLEX_C`]).
     pub die_reflex_c: i32,
-    /// Nominal ambient in °C ([`DEFAULT_AMBIENT_REF_C`]); the reference for [`ambient_bias`].
-    pub ambient_ref_c: i32,
-    /// Ambient bias strength in percent ([`DEFAULT_AMBIENT_GAIN_PCT`]); 0 = no bias.
-    pub ambient_gain_pct: i32,
 }
 
-/// Default tunables (DESIGN.md §4.2). Named so the compile-time invariant below
-/// actually tracks them (previously the assert used literals and could drift).
-pub const DEFAULT_HIGH: i32 = 50;
-/// See [`DEFAULT_HIGH`].
+/// Default tunables (DESIGN.md §4.2).
+/// The heartbeat's warm/cold boundary (°C). See [`Params::low`].
 pub const DEFAULT_LOW: i32 = 40;
-/// See [`DEFAULT_HIGH`].
-pub const DEFAULT_RESET_BAND: i32 = 3;
 
 /// Skin red line in °C: at or above this validated skin temperature the curve pins `Cool`.
 ///
-/// 45 sits just under the 46 °C IEC hard line (SKIN-THERMAL §12.1-2) and well above the
-/// measured idle skin (28.6-32.5 °C), so it never churns the fan at idle. It is the fail-safe
-/// for the curve-only configuration; with the continuous fan the loop owns the hot side.
-pub const DEFAULT_SKIN_GATE_C: i32 = 45;
+/// 42 sits 1 °C under the 43 °C hard line (SKIN-THERMAL §12.1-2 / the fan's 100 % point) and
+/// well above the measured idle skin (28.6-32.5 °C), so it never churns the fan at idle. The
+/// hysteresis keeps it from flapping while the skin hovers around the line.
+pub const DEFAULT_SKIN_GATE_C: i32 = 42;
+
+/// Default skin-gate hysteresis in °C: enter `Cool` at the gate, release at gate − 3 °C.
+pub const DEFAULT_SKIN_GATE_HYST_C: i32 = 3;
 
 impl Default for Params {
     fn default() -> Self {
         Self {
-            high: DEFAULT_HIGH,
             low: DEFAULT_LOW,
-            reset_band: DEFAULT_RESET_BAND,
-            quiet_hold: 180,
             interval: 5,
             gap_reset: 30,
             reassert_cool: 300,
@@ -89,10 +78,8 @@ impl Default for Params {
             pl_reassert: 60,
             pl_step_interval: 20,
             skin_gate_c: Some(DEFAULT_SKIN_GATE_C),
-            skin_band_c: DEFAULT_SKIN_BAND_C,
+            skin_gate_hyst_c: DEFAULT_SKIN_GATE_HYST_C,
             die_reflex_c: DIE_REFLEX_C,
-            ambient_ref_c: DEFAULT_AMBIENT_REF_C,
-            ambient_gain_pct: DEFAULT_AMBIENT_GAIN_PCT,
         }
     }
 }
@@ -107,8 +94,6 @@ impl Params {
     /// * `reassert_cool == 0` / `reassert_quiet == 0`: the heartbeat fires every
     ///   tick instead of every few minutes;
     /// * `interval == 0`: a busy loop;
-    /// * `low + reset_band > high` (or `high <= low`): breaks the hysteresis
-    ///   invariant the compile-time assert enforces for the defaults;
     /// * `bootstrap_at` not strictly ascending: a later point can fire first.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -164,15 +149,6 @@ impl Params {
                 self.pl_step_interval, self.interval
             ));
         }
-        if self.high <= self.low {
-            errors.push(format!("high ({}) must be > low ({})", self.high, self.low));
-        } else if self.low.saturating_add(self.reset_band) > self.high {
-            errors.push(format!(
-                "low + reset_band ({} + {}) must be <= high ({}); otherwise the \
-                 noise dead-zone overlaps the danger threshold",
-                self.low, self.reset_band, self.high
-            ));
-        }
         if self.bootstrap_at.windows(2).any(|w| w[0] >= w[1]) {
             errors.push(format!(
                 "bootstrap_at {:?} must be strictly ascending (a later point could \
@@ -186,20 +162,17 @@ impl Params {
                     "skin_gate_c ({gate}) must be in 1..=60 C (unset it to disable the gate)"
                 ));
             }
-        }
-        if self.skin_band_c <= 0 {
-            errors.push("skin_band_c must be > 0 (a band of 0 would flap every tick)".to_owned());
+            if self.skin_gate_hyst_c < 0 || self.skin_gate_hyst_c >= gate {
+                errors.push(format!(
+                    "skin_gate_hyst_c ({}) must be >= 0 and < skin_gate_c ({gate})",
+                    self.skin_gate_hyst_c
+                ));
+            }
         }
         if !(60..=110).contains(&self.die_reflex_c) {
             errors.push(format!(
                 "die_reflex_c ({}) must be in 60..=110 C",
                 self.die_reflex_c
-            ));
-        }
-        if !(0..=200).contains(&self.ambient_gain_pct) {
-            errors.push(format!(
-                "ambient_gain_pct ({}) must be in 0..=200",
-                self.ambient_gain_pct
             ));
         }
         if errors.is_empty() {
@@ -209,11 +182,6 @@ impl Params {
         }
     }
 }
-
-// Compile-time sanity: the dead-zone band must not overlap the danger threshold.
-// (`Params::validate` enforces the same invariant for operator-supplied config.)
-#[allow(clippy::assertions_on_constants)] // this is a deliberate compile-time check
-const _: () = assert!(DEFAULT_LOW + DEFAULT_RESET_BAND <= DEFAULT_HIGH);
 
 /// The cold-boot compensation schedule (issue #12, erratum B6).
 ///
@@ -687,51 +655,6 @@ pub const SKIN_HARD_LINE_C: i32 = 43;
 /// The die reflex (SKIN-THERMAL §12.1-8): at or above this package temperature the curve is
 /// pinned cool regardless of the skin.
 pub const DIE_REFLEX_C: i32 = 92;
-/// The default skin hysteresis band in °C. MUST exceed the fan's quiet<->cool skin swing
-/// (measured +6.1 °C at 5 W and up to ~13 °C at 20 W); with a narrower band the 1-bit actuator
-/// limit-cycles (measured: a ~450 s quiet<->cool cycle).
-pub const DEFAULT_SKIN_BAND_C: i32 = 14;
-/// Nominal ambient in °C: the reference for [`ambient_bias`].
-pub const DEFAULT_AMBIENT_REF_C: i32 = 35;
-/// Ambient bias strength in percent; `0` means the bias is off until tuned on the plant.
-pub const DEFAULT_AMBIENT_GAIN_PCT: i32 = 0;
-
-/// How far to RAISE the quiet edge for the environment (SKIN-THERMAL §12.1; risk R6/R8): in a
-/// hotter ambient the governor should stay off `quiet` (use `cool`) more, and vice versa. The
-/// offset is a fraction of the ambient deviation from nominal; `gain_pct` `0` (the default)
-/// means no bias until it is tuned on the plant.
-#[must_use]
-pub fn ambient_quiet_bias(ambient_c: Option<i32>, ref_c: i32, gain_pct: i32) -> i32 {
-    match ambient_c {
-        Some(a) => (a - ref_c) * gain_pct / 100,
-        None => 0,
-    }
-}
-
-/// The skin-first hysteresis window (SKIN-THERMAL §12, revised 2026-10-09).
-///
-/// The fan is a 1-bit actuator with a large skin gain, so the band MUST be wider than that
-/// swing or the loop limit-cycles. The window is anchored at the hard line and extends only
-/// DOWNWARD, so its WIDTH is always `band_c` -- a per-tier target cannot hold a tight band with
-/// this actuator, so the tiers differ through PL/EPP, not the curve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SkinWindow {
-    /// At or below this skin temperature `quiet` is allowed (after the dwell).
-    pub low: i32,
-    /// At or above this skin temperature the curve must be `cool` (the hard cap).
-    pub high: i32,
-}
-
-impl SkinWindow {
-    /// Build the window from the swing-derived band, the hard cap, and the quiet-edge bias.
-    #[must_use]
-    pub fn fixed(band_c: i32, hard_c: i32, quiet_bias_c: i32) -> Self {
-        Self {
-            low: hard_c - band_c.max(0) + quiet_bias_c,
-            high: hard_c,
-        }
-    }
-}
 
 /// The skin-first inputs for one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,28 +667,41 @@ pub struct SkinInputs {
 
 /// The single skin decision -- ONE rule for one actuator (risk R9). Returns the curve to want.
 ///
-/// Three SAFETY branches: a hot package (`die >= die_reflex`), a missing skin reading, or a
-/// skin at/above the optional red line (`skin_gate_c`) all pin `Cool`; otherwise the RELEASE
-/// state is `Quiet` (2026-10-12 closeout-4; see the body). The hysteresis window and the cold
-/// dwell were retired with the cold timer, so neither is a parameter any more (§7.1 #14).
+/// A hot package (`die >= die_reflex`) or a missing skin reading pins `Cool`. Above the red
+/// line (`skin_gate_c`) the curve is pinned `Cool`; between the line and the hysteresis release
+/// point the previous curve is held, so a skin hovering near the line cannot flap the 2-state
+/// curve. Otherwise the RELEASE state is `Quiet` (2026-10-12 closeout-4).
 #[must_use]
-pub fn skin_desired(i: SkinInputs, die_reflex_c: i32, skin_gate_c: Option<i32>) -> Curve {
+pub fn skin_desired(
+    i: SkinInputs,
+    die_reflex_c: i32,
+    skin_gate_c: Option<i32>,
+    skin_gate_hyst_c: i32,
+    prev: Curve,
+) -> Curve {
     // Safety first (unchanged): a hot package or a missing skin still pins the cooling curve.
     if i.die_c.is_some_and(|d| d >= die_reflex_c) {
         return Curve::Cool;
     }
-    if i.skin_c.is_none() {
+    let Some(skin) = i.skin_c else {
         return Curve::Cool;
-    }
+    };
+    let Some(gate) = skin_gate_c else {
+        return Curve::Quiet;
+    };
     // The skin red line (2026-11-05, revived from TASKS T8). Without it the CURVE-ONLY
     // configuration has NO hot branch at all -- it sat on the eco curve until the die reflex
     // at 92 C, while `quiet` was measured 12.9 C hotter than `cool` at 20 W (skin 48.2 C, past
-    // the 46 C hard line). With the continuous fan the loop already owns the hot side, so this
+    // the 43 C hard line). With the continuous fan the loop already owns the hot side, so this
     // is the fail-safe for the default and rollback configurations.
-    if let (Some(gate), Some(skin)) = (skin_gate_c, i.skin_c) {
-        if skin >= gate {
-            return Curve::Cool;
-        }
+    if skin >= gate {
+        return Curve::Cool;
+    }
+    // Hysteresis: entering `Cool` is immediate; leaving it waits until the skin falls below
+    // `gate - hyst`. Inside the band the previous decision wins. `hyst = 0` is a pure threshold.
+    let release = gate.saturating_sub(skin_gate_hyst_c.max(0));
+    if prev == Curve::Cool && skin > release {
+        return Curve::Cool;
     }
     // The RELEASE state is QUIET (2026-10-12, closeout-4). The old
     // `skin >= window.high -> Cool` branch ran the EC's cooling curve whenever the skin sat
@@ -783,6 +719,25 @@ mod validate_tests {
     #[test]
     fn defaults_are_valid() {
         assert!(Params::default().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_a_skin_hysteresis_outside_the_gate() {
+        for hyst in [-1, 42] {
+            let p = Params {
+                skin_gate_c: Some(42),
+                skin_gate_hyst_c: hyst,
+                ..Params::default()
+            };
+            assert!(
+                p.validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.contains("skin_gate_hyst_c")),
+                "hyst={hyst} must be rejected: {:?}",
+                p.validate()
+            );
+        }
     }
 
     #[test]
@@ -806,30 +761,6 @@ mod validate_tests {
             ..Params::default()
         };
         assert!(p.validate().unwrap_err()[0].contains(">= interval"));
-    }
-
-    #[test]
-    fn rejects_broken_hysteresis() {
-        let p = Params {
-            low: 48, // 48 + 3 > 50
-            ..Params::default()
-        };
-        assert!(p
-            .validate()
-            .unwrap_err()
-            .iter()
-            .any(|e| e.contains("dead-zone")));
-
-        let p = Params {
-            high: 39,
-            low: 40,
-            ..Params::default()
-        };
-        assert!(p
-            .validate()
-            .unwrap_err()
-            .iter()
-            .any(|e| e.contains("> low")));
     }
 
     #[test]
@@ -860,23 +791,6 @@ mod validate_tests {
         assert!(
             p.validate().is_ok(),
             "empty = bootstrap disabled, which is legal"
-        );
-    }
-
-    #[test]
-    fn extreme_values_do_not_overflow() {
-        // `low + reset_band` overflows i32; saturating_add must keep validate
-        // honest (and must not overflow in debug).
-        let p = Params {
-            low: 2_000_000_000,
-            reset_band: 2_000_000_000,
-            high: 2_100_000_000,
-            ..Params::default()
-        };
-        let errs = p.validate().unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("dead-zone")),
-            "saturating add must still report the dead-zone violation: {errs:?}"
         );
     }
 }
@@ -1054,7 +968,7 @@ mod tier_tests {
         assert_eq!(applied_pl_limits(20, true).pl2(), 10);
     }
 
-    // 2026-10-12 closeout-4: the skin rule is now "two safety branches, else release to QUIET".
+    // 2026-10-12 closeout-4: the skin rule is "safety branches, else release to QUIET".
     // The window no longer decides anything: a hot skin is the continuous fan's problem (target
     // 38 C + the 43 C hard line), and a released curve must be quiet so the EC never runs its
     // cooling curve while the governor is not overriding the fan.
@@ -1068,6 +982,8 @@ mod tier_tests {
                 },
                 92,
                 None,
+                3,
+                Curve::Quiet,
             )
         }
 
@@ -1095,6 +1011,8 @@ mod tier_tests {
                 },
                 92,
                 gate,
+                3,
+                Curve::Quiet,
             )
         }
 
@@ -1114,21 +1032,30 @@ mod tier_tests {
         assert_eq!(call(None, Some(40), None), Curve::Cool);
     }
 
-    // The window must never exceed the hard line, whatever the tier target.
     #[test]
-    fn the_window_extends_downward_from_the_hard_line() {
-        assert_eq!(
-            SkinWindow::fixed(14, 45, 0),
-            SkinWindow { low: 31, high: 45 }
-        );
-        assert_eq!(
-            SkinWindow::fixed(14, 45, 3),
-            SkinWindow { low: 34, high: 45 }
-        );
-        assert_eq!(
-            SkinWindow::fixed(0, 45, 0),
-            SkinWindow { low: 45, high: 45 }
-        );
+    fn the_skin_gate_hysteresis_holds_the_previous_curve() {
+        fn call(skin: i32, hyst: i32, prev: Curve) -> Curve {
+            skin_desired(
+                SkinInputs {
+                    skin_c: Some(skin),
+                    die_c: Some(40),
+                },
+                92,
+                Some(42),
+                hyst,
+                prev,
+            )
+        }
+
+        // Inside [39, 42) the previous decision wins: no flap around the line.
+        assert_eq!(call(41, 3, Curve::Cool), Curve::Cool);
+        assert_eq!(call(41, 3, Curve::Quiet), Curve::Quiet);
+        // At/above the gate -> cool regardless of the previous state.
+        assert_eq!(call(42, 3, Curve::Quiet), Curve::Cool);
+        // At/below the release point -> quiet regardless of the previous state.
+        assert_eq!(call(39, 3, Curve::Cool), Curve::Quiet);
+        // `0` is a pure threshold (the old behaviour).
+        assert_eq!(call(41, 0, Curve::Cool), Curve::Quiet);
     }
 
     // Stage 2 (hotfix v2.0.1): the continuous fan duty -- a PI law with a safety override + a slew
@@ -1438,23 +1365,5 @@ mod tier_tests {
         assert_eq!(fan_duty(Some(43.0), Some(50), 30, 0, &cfg).duty, 100);
         // 42.9 C is below the line: a normal P step, NOT the forced 100 % (35 % here).
         assert_eq!(fan_duty(Some(42.9), Some(50), 30, 0, &cfg).duty, 35);
-    }
-
-    #[test]
-    fn a_zero_band_is_rejected() {
-        let p = Params {
-            skin_band_c: 0,
-            ..Params::default()
-        };
-        assert!(p.validate().is_err());
-    }
-
-    // R6/R8: the ambient bias couples the target to the environment; off by default.
-    #[test]
-    fn the_ambient_quiet_bias_tracks_the_environment() {
-        assert_eq!(ambient_quiet_bias(Some(45), 35, 0), 0); // gain 0 -> no bias
-        assert_eq!(ambient_quiet_bias(Some(45), 35, 100), 10); // hot -> raise the quiet edge
-        assert_eq!(ambient_quiet_bias(Some(25), 35, 100), -10); // cold -> lower it
-        assert_eq!(ambient_quiet_bias(None, 35, 100), 0); // no reading -> no bias
     }
 }

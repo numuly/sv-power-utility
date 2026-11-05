@@ -41,11 +41,16 @@ socket = /run/sv/control.sock
 # Skin red line in °C (TASKS T8 / SKIN-THERMAL §12.1-2, revived 2026-11-05): at or above this
 # VALIDATED skin temperature the curve is pinned to `cool`. This is the hot branch the
 # curve-only configuration otherwise lacks -- `quiet` measured 12.9 C hotter than `cool` at
-# 20 W, putting the skin at 48.2 C, past the 46 C hard line. 45 sits just under that line and
+# 20 W, putting the skin at 48.2 C, past the 43 C hard line. 42 sits 1 C under that line and
 # well above the idle skin (28.6-32.5 C), so it never churns the fan at idle. With the
 # continuous fan the loop also owns the hot side; this is the fail-safe for the default and
 # rollback configs. `skin_gate_c =` (empty) disables the red line.
-skin_gate_c = 45
+skin_gate_c = 42
+
+# Once the red line pins `cool`, release back to `quiet` only at/below
+# `skin_gate_c - skin_gate_hyst_c` (42 - 3 = 39 C). This is the "enter quickly, leave slowly"
+# band that stops a skin hovering near the line from flapping the two-state curve. 0 = no band.
+skin_gate_hyst_c = 3
 
 # RETIRED (2026-10-12, closeout-4): `skin_band_c` and the `ambient_*` bias belonged to the old
 # 1-bit quiet/cool hysteresis. They are still parsed so an existing /etc/sv.conf loads, but

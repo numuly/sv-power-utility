@@ -55,27 +55,16 @@ fn missing_file_is_all_defaults() {
 
 #[test]
 fn unparseable_value_warns_and_keeps_default() {
-    let cfg = parse("[governor]\nhigh = 5O\ninterval = five\n");
+    let cfg = parse("[governor]\nlow = 4O\ninterval = five\n");
     assert_eq!(
-        cfg.params.high,
-        Params::default().high,
+        cfg.params.low,
+        Params::default().low,
         "typo keeps the default"
     );
     assert_eq!(cfg.params.interval, Params::default().interval);
-    // Two parse warnings (one per bad value) plus the retirement notes for `high`.
-    let parse_warnings: Vec<&String> = cfg
-        .warnings
-        .iter()
-        .filter(|w| !w.contains("retired"))
-        .collect();
-    assert_eq!(parse_warnings.len(), 2, "{:?}", cfg.warnings);
-    assert!(parse_warnings[0].contains("high"));
-    assert!(parse_warnings[1].contains("interval"));
-    assert!(
-        cfg.warnings.iter().any(|w| w.contains("high is retired")),
-        "{:?}",
-        cfg.warnings
-    );
+    assert_eq!(cfg.warnings.len(), 2, "{:?}", cfg.warnings);
+    assert!(cfg.warnings[0].contains("low"));
+    assert!(cfg.warnings[1].contains("interval"));
 }
 
 #[test]
@@ -87,10 +76,25 @@ fn write_storm_config_is_rejected() {
 }
 
 #[test]
-fn broken_hysteresis_is_rejected() {
+fn retired_hysteresis_is_not_a_startup_error() {
+    // 2026-11-05: `high`/`reset_band` are parsed for compatibility but no longer read. A
+    // leftover `high = 50` must not reject a live `low` change (it used to fail with
+    // "dead-zone overlaps the danger threshold").
     let cfg = parse("[governor]\nlow = 49\nreset_band = 3\nhigh = 50\n");
-    let errors = cfg.validate().unwrap_err();
-    assert!(errors.iter().any(|e| e.contains("dead-zone")), "{errors:?}");
+    assert!(
+        cfg.validate().is_ok(),
+        "retired knobs must not block a valid config: {:?}",
+        cfg.validate().unwrap_err()
+    );
+    for key in ["high", "reset_band"] {
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains(key) && w.contains("retired")),
+            "{key}: {:?}",
+            cfg.warnings
+        );
+    }
 }
 
 #[test]
@@ -201,12 +205,9 @@ fn ini_parser_handles_inline_comments() {
 
 #[test]
 fn uppercase_keys_are_accepted() {
-    // configparser lower-cases option names; a `HIGH = 60` typo must not be
-    // silently ignored.
+    // configparser lower-cases option names; a `LOW = 45` typo must not be silently ignored.
     let cfg = parse("[governor]\nHIGH = 60\nLOW = 45\nRESET_BAND = 5\n");
-    assert_eq!(cfg.params.high, 60);
     assert_eq!(cfg.params.low, 45);
-    assert_eq!(cfg.params.reset_band, 5);
     // HIGH/RESET_BAND are retired: still accepted, but the operator is told they do nothing.
     assert!(
         cfg.warnings.iter().any(|w| w.contains("high is retired")),
@@ -234,15 +235,21 @@ fn retired_knobs_warn_and_live_ones_do_not() {
             cfg.warnings
         );
     }
-    // `low` still selects the re-assert period and `skin_gate_c` is the live red line: neither
-    // may be reported as retired.
-    let cfg = parse("[governor]\nlow = 41\nskin_gate_c = 42\n");
+    // `low`, `skin_gate_c` and `skin_gate_hyst_c` are live: none may be reported as retired.
+    let cfg = parse("[governor]\nlow = 41\nskin_gate_c = 42\nskin_gate_hyst_c = 4\n");
     assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     assert_eq!(cfg.params.skin_gate_c, Some(42));
+    assert_eq!(cfg.params.skin_gate_hyst_c, 4);
 
-    // The default red line is ON (45 C) so a fresh config is safe without editing anything.
+    // The default red line is ON (42 C, 1 C under the hard line) so a fresh config is safe.
     let cfg = parse("[governor]\ninterval = 5\n");
-    assert_eq!(cfg.params.skin_gate_c, Some(45));
+    assert_eq!(cfg.params.skin_gate_c, Some(42));
+    assert_eq!(cfg.params.skin_gate_hyst_c, 3);
+
+    // Retired knobs are parsed but no longer validated (2026-11-05): an old or nonsensical
+    // value must not reject a config whose live knobs are fine.
+    let cfg = parse("[governor]\nskin_band_c = 0\nambient_gain_pct = 201\n");
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate().unwrap_err());
 }
 
 #[test]

@@ -102,6 +102,17 @@ struct State {
     state_read_fails: bool,
     /// How many times the fake executor was asked to pin the durable curve (§7.1 #1).
     pin_calls: usize,
+    /// Last CONFIRMED fan override; `None` = released (`_FSL` 0). A refused write must not
+    /// change this (2026-11-05).
+    fan_duty: Option<u8>,
+    /// Every `set-fan-speed` attempt: `(tick, pct)`. The tick makes the retry/release
+    /// assertions fail loudly instead of matching some unrelated call.
+    fan_calls: Vec<(u64, u8)>,
+    /// When false, `set_fan_speed` refuses (models a refused or unreachable write).
+    fan_ok: bool,
+    /// Inclusive tick window where `telemetry()` reports the executor as down, so a test can
+    /// model a restart/reconnect without a second mock.
+    telemetry_down: Option<(u64, u64)>,
 }
 
 impl State {
@@ -219,6 +230,11 @@ impl HwClient for FakeHw {
     fn telemetry(&self) -> Option<Telemetry> {
         // One aligned snapshot, matching a real client's single status + state read (§10③).
         let state = self.0.lock().unwrap();
+        if let Some((from, to)) = state.telemetry_down {
+            if state.tick >= from && state.tick <= to {
+                return None;
+            }
+        }
         Some(Telemetry {
             status: StatusView::new(state.fan.clone(), state.profile_config.clone()),
             power_watts: None,
@@ -239,6 +255,24 @@ impl HwClient for FakeHw {
         ApplyOutcome {
             ok: true,
             warnings: Vec::new(),
+        }
+    }
+
+    fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
+        let mut state = self.0.lock().unwrap();
+        let tick = state.tick;
+        state.fan_calls.push((tick, pct));
+        if state.fan_ok {
+            state.fan_duty = if pct == 0 { None } else { Some(pct) };
+            ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            ApplyOutcome {
+                ok: false,
+                warnings: vec![format!("set-fan-speed {pct} refused (fake)")],
+            }
         }
     }
 }
@@ -294,6 +328,10 @@ fn setup(
         aml: BTreeMap::new(),
         state_read_fails: false,
         pin_calls: 0,
+        fan_duty: None,
+        fan_calls: Vec::new(),
+        fan_ok: true,
+        telemetry_down: None,
     }));
     let mut params = Params {
         interval,
@@ -361,6 +399,14 @@ fn pl_gaps(state: &Arc<Mutex<State>>) -> Vec<u64> {
 
 fn pl_at(state: &Arc<Mutex<State>>) -> Vec<u64> {
     state.lock().unwrap().pl_at.clone()
+}
+
+fn fan_calls(state: &Arc<Mutex<State>>) -> Vec<(u64, u8)> {
+    state.lock().unwrap().fan_calls.clone()
+}
+
+fn fan_duty(state: &Arc<Mutex<State>>) -> Option<u8> {
+    state.lock().unwrap().fan_duty
 }
 
 // ---------------------------------------------------------------------------
@@ -646,11 +692,11 @@ fn s6_missing_sensor_skips_then_recovers() {
 // T8: the skin safety gate
 // ---------------------------------------------------------------------------
 
-/// 2026-11-05: the skin red line (`skin_gate_c`, default 45 C). The previous rule let a hot
+/// 2026-11-05: the skin red line (`skin_gate_c`, default 42 C). The previous rule let a hot
 /// skin stay on the eco curve because "the continuous fan owns the hot side" -- true for THIS
 /// machine's config, false for the default and rollback configs, which have no fan loop. The
 /// measured cost of the gap: `quiet` ran 12.9 C hotter than `cool` at 20 W (skin 48.2 C, past
-/// the 46 C hard line). A skin at/above the gate now pins the cooling curve; with the
+/// the 43 C hard line). A skin at/above the gate now pins the cooling curve; with the
 /// continuous fan the fan loop runs too and masks the curve while `_FSL` is held.
 #[test]
 fn a_hot_skin_pins_the_cooling_curve() {
@@ -667,6 +713,23 @@ fn a_hot_skin_pins_the_cooling_curve() {
         applies(&state)
     );
     assert!(!log.contains("FATAL"), "{log}");
+}
+
+/// Hysteresis: the curve starts on `cool`, and a skin inside the band (40 C, between the 42 C
+/// gate and the 39 C release) must HOLD `cool`, not flap back to quiet. Without the band this
+/// would apply quiet as soon as the trust vote passes.
+#[test]
+fn a_skin_inside_the_hysteresis_band_holds_cool() {
+    let mut s = setup(vec![42], BTreeMap::new(), 6, None, None);
+    // Isolate the gate from the 120 s trust settle window; the live default is true.
+    s.config.skin_trust = false;
+    s.state.lock().unwrap().skin_c = Some(40);
+    let (state, log) = drive(s);
+    assert!(
+        !applies(&state).contains(&Curve::Quiet),
+        "inside the band the previous cool must hold: {:?}\n{log}",
+        applies(&state)
+    );
 }
 
 /// T8: the curve decision follows the SKIN, not the package temperature.
@@ -718,6 +781,71 @@ fn an_untrusted_skin_forces_cool_over_a_stuck_low_reading() {
         "after the vote fails the curve must pin cool: {applied:?}"
     );
     assert!(!log.contains("FATAL"), "{log}");
+}
+
+/// Configure the fake world for the continuous-fan path. The defaults are off, so without
+/// this the daemon never calls `set_fan_speed` (that gap is what hid the 2026-11-05 fixes).
+fn enable_fan(s: &mut Setup) {
+    s.config.fan_continuous = true;
+    s.config.fan_target_c = 34;
+    s.config.fan_kp_pct_c = 6;
+    s.config.fan_deadband_c = 0;
+    s.config.fan_rate_pct = 100;
+}
+
+/// 2026-11-05 (`31421f9`): a REFUSED fan write must not become the PI baseline. If it did, the
+/// next tick would compute the same duty, see `duty == fan_duty`, and never retry -- the fan
+/// stays at the old speed while the log claims it moved. Fails if the `outcome.ok` branch is
+/// removed: `fan_calls` would then contain a single attempt.
+#[test]
+fn a_refused_fan_write_is_not_recorded_and_is_retried() {
+    let mut s = setup(vec![50], BTreeMap::new(), 5, None, None);
+    enable_fan(&mut s);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.skin_c = Some(40); // target 34, Kp 6 -> a stable 36 % request
+        state.fan_ok = false;
+    }
+    let (state, log) = drive(s);
+
+    let calls = fan_calls(&state);
+    assert!(
+        calls.len() >= 2,
+        "a refused write must be retried every tick: {calls:?}\n{log}"
+    );
+    assert!(calls.iter().all(|(_, pct)| *pct > 0), "{calls:?}");
+    assert_eq!(
+        fan_duty(&state),
+        None,
+        "a refusal must not be recorded as the confirmed duty"
+    );
+    assert!(log.contains("REFUSED"), "{log}");
+}
+
+/// 2026-11-05 (`31421f9`): the EC keeps `_FSL` across an executor restart while the fresh
+/// executor's claim resets to `auto`. A cool machine (duty 0) must therefore send one explicit
+/// release after the reconnect, or the fan spins at the old duty forever. Fails if the
+/// reconnect branch stops setting `fan_release_pending`.
+#[test]
+fn a_reconnect_forces_a_release_even_when_the_duty_is_zero() {
+    let mut s = setup(vec![35], BTreeMap::new(), 8, None, None);
+    enable_fan(&mut s);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.skin_c = Some(30); // below the target -> duty 0
+        state.telemetry_down = Some((3, 4));
+    }
+    let (state, log) = drive(s);
+
+    let calls = fan_calls(&state);
+    assert!(
+        calls.iter().any(|(tick, pct)| *tick == 0 && *pct == 0),
+        "the fresh process must release once at startup: {calls:?}\n{log}"
+    );
+    assert!(
+        calls.iter().any(|(tick, pct)| *tick >= 5 && *pct == 0),
+        "the reconnect at tick 5 must release the EC-held _FSL again: {calls:?}\n{log}"
+    );
 }
 
 /// §10⑤: a protocol mismatch is fatal BY DESIGN -- the loop stops (systemd restarts the unit)

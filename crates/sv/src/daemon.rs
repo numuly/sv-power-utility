@@ -164,13 +164,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         self.journal.event(&format!(
-            "start: desired={} low={} gate={} interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
+            "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
             self.gov.ledger.desired,
             self.gov.params.low,
             self.gov
                 .params
                 .skin_gate_c
                 .map_or("off".to_owned(), |g| format!("{g}C")),
+            self.gov.params.skin_gate_hyst_c,
             self.gov.params.interval,
             self.gov.params.bootstrap_at,
             self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
@@ -358,10 +359,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         };
 
         let prev = self.gov.ledger.desired;
-        // Skin-first: TWO safety branches, else release to QUIET (2026-10-12 closeout-4). The
-        // hysteresis window and the cold dwell were retired with the cold timer (§7.1 #14), so
-        // they are neither computed nor passed any more.
-        // §10②: decide on the TRUST-VALIDATED skin, not the raw sensor reading.
+        // Skin-first: safety branches pin Cool; otherwise the red line + hysteresis decide, and
+        // a released curve is Quiet. §10②: decide on the TRUST-VALIDATED skin, not the raw
+        // sensor reading.
         let skin = skin_control;
         let inputs = sv_core::SkinInputs {
             skin_c: skin,
@@ -371,6 +371,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             inputs,
             self.gov.params.die_reflex_c,
             self.gov.params.skin_gate_c,
+            self.gov.params.skin_gate_hyst_c,
+            prev,
         );
         // While the skin is untrusted we cannot confirm the surface is cool, so the curve
         // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
