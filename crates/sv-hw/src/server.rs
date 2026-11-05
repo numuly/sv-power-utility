@@ -480,7 +480,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // before handle_line() can reject it, so a client that never sends '\n' could grow
             // this String without bound and OOM the only EC writer (an abort leaves `_FSL`
             // held). MAX_LINE+1 is enough to detect and refuse an oversized line.
-            let read = Read::take(&mut reader, MAX_LINE as u64 + 1).read_line(&mut line)?;
+            let read = read_capped_line(&mut reader, &mut line)?;
             if read == 0 {
                 return Ok(()); // client closed
             }
@@ -499,6 +499,16 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
         }
     }
+}
+
+/// Read one request line, but never more than `MAX_LINE + 1` bytes.
+///
+/// `read_line` allocates everything the peer sends before `handle_line` can reject it, so a
+/// client that never writes `'\n'` could grow the line without bound and OOM the only EC
+/// writer. The cap is the fix; keeping it in one function lets the regression test drive a
+/// reader that would otherwise never end.
+fn read_capped_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+    Read::take(reader, MAX_LINE as u64 + 1).read_line(line)
 }
 
 /// Refuse to write while another EC writer is reachable.
@@ -1037,6 +1047,19 @@ mod tests {
             "an oversized line must mark the connection for close (§7.1 #23①)"
         );
         assert!(s.acpi.calls.is_empty());
+    }
+
+    /// 2026-11-05: the READ is capped, not just `handle_line`. Without the cap, `read_line`
+    /// keeps consuming (and allocating) a client that never sends `'\n'`, so the only EC
+    /// writer can be OOM-aborted. The source supplies 4*MAX_LINE bytes and then EOF: the
+    /// pre-fix code would return all 4*MAX_LINE bytes, so the equality below fails loudly.
+    #[test]
+    fn the_request_read_is_capped_without_a_newline() {
+        let mut reader = std::io::BufReader::new(std::io::repeat(b'x').take((MAX_LINE * 4) as u64));
+        let mut line = String::new();
+        let read = read_capped_line(&mut reader, &mut line).expect("the cap must stop the read");
+        assert_eq!(read, MAX_LINE + 1, "the cap is MAX_LINE+1 bytes");
+        assert_eq!(line.len(), MAX_LINE + 1);
     }
 
     #[test]
