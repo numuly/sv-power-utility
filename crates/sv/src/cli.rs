@@ -510,7 +510,7 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --config PATH    INI file to read (default /etc/sv.conf)
     --socket PATH    control socket (default: [governor] socket, else /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
-    --dry-run        decide but never write registers (alias: --shadow)
+    --dry-run        writes: print, never send; daemon: decide only (--shadow)
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks";
 
@@ -552,7 +552,9 @@ const JSON_SHAPES: &str =
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
 
-/// Five things people actually type, before the command table (npm-style opening).
+/// Five things people actually type, shown on the long page (`--all`) under COMMON TASKS.
+/// The short page does not repeat them: the command table's second column already carries
+/// one real invocation per command, and two grids on one screen was the problem.
 const QUICK_EXAMPLES: &str = "    sv status                what the executor reports right now
     sv pl 12                 cap both power limits at 12 W
     sv fan-profile quiet     pick the quiet fan curve
@@ -646,7 +648,7 @@ fn command_rows(syntax: bool) -> String {
     out
 }
 
-/// The short page: one screen, one line per command, a real invocation in the second column.
+/// The short page: one screen, one table, one detail column.
 fn full_help() -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -654,8 +656,6 @@ fn full_help() -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("Usage  sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
-    out.push_str(QUICK_EXAMPLES);
-    out.push('\n');
     out.push_str(&command_rows(false));
     out.push('\n');
     out.push_str(EXIT_SUMMARY);
@@ -783,6 +783,48 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
         Reply::Status { .. } | Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
         _ => Ok(format_reply(reply)),
     }
+}
+
+/// Whether this request mutates the EC.
+///
+/// The match is exhaustive on purpose: a new [`Request`] variant will not compile until it
+/// is classified here, so `--dry-run` cannot silently grow a write it does not cover.
+#[must_use]
+pub fn is_write(request: &Request) -> bool {
+    match request {
+        Request::Status | Request::State | Request::PowerModes | Request::FanProfiles => false,
+        Request::SetFanProfile { .. }
+        | Request::ReleaseFanSpeed
+        | Request::SetFanSpeed { .. }
+        | Request::ApplySystemPowerProfile { .. }
+        | Request::Reset
+        | Request::Resume
+        | Request::SetPowerLimits { .. }
+        | Request::ClearPowerLimits
+        | Request::PinDurableCurve => true,
+    }
+}
+
+/// What `--dry-run` prints for a write command it did not send.
+#[must_use]
+pub fn format_dry_run(name: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        format!("[dry-run] would send {name}")
+    } else {
+        format!("[dry-run] would send {name} {}", args.join(" "))
+    }
+}
+
+/// The `--json` form of the same announcement.
+#[must_use]
+pub fn format_dry_run_json(name: &str, args: &[String]) -> String {
+    serde_json::json!({
+        "ok": true,
+        "dry_run": true,
+        "would_send": name,
+        "args": args,
+    })
+    .to_string()
 }
 
 /// `sv --json pl`: a flat object, like `intent`/`mode`, not a reply envelope.
@@ -1068,21 +1110,31 @@ mod tests {
         assert!(widest <= 80, "widest line is {widest} columns");
     }
 
-    /// The opening is npm-style: things people want to do, inside the first screenful.
+    /// The short page is one table with one detail column: the old grid + example block was
+    /// two alignments on one screen and repeated the same five invocations.
     #[test]
-    fn the_short_help_opens_with_real_invocations() {
+    fn the_short_help_is_one_table_with_one_detail_column() {
         let help = full_help();
-        let head: Vec<&str> = help.lines().take(12).collect();
-        for example in [
-            "sv status",
-            "sv pl 12",
-            "sv fan-profile quiet",
-            "sv intent balanced",
-            "sudo sv off",
-        ] {
-            assert!(
-                head.iter().any(|line| line.contains(example)),
-                "{example:?} should be in the first 12 lines"
+        assert!(help.lines().count() <= 36, "{} lines", help.lines().count());
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.starts_with("    sv ") || line.starts_with("    sudo sv")),
+            "an example block is still on the short page"
+        );
+        for command in COMMANDS.iter().filter(|command| !command.hidden) {
+            let row = help
+                .lines()
+                .find(|line| {
+                    line.trim_start().starts_with(&format!("{} ", command.name))
+                        || line.trim_start() == command.name
+                })
+                .unwrap_or_else(|| panic!("{} has no row", command.name));
+            assert_eq!(
+                row.find(short_summary(command)),
+                Some(23),
+                "{}: {row:?}",
+                command.name
             );
         }
     }
@@ -1357,6 +1409,50 @@ mod tests {
         assert_eq!(format_pl_json(Some((10, 10))), r#"{"pl1":10,"pl2":10}"#);
         assert_eq!(format_pl_json(None), r#"{"pl1":null,"pl2":null}"#);
         assert_eq!(format_fan_json("auto:quiet"), r#"{"fan":"auto:quiet"}"#);
+    }
+
+    /// `--dry-run` gates on this: every request variant is classified, reads first.
+    #[test]
+    fn reads_are_not_writes_and_every_variant_is_classified() {
+        for request in [
+            Request::Status,
+            Request::State,
+            Request::PowerModes,
+            Request::FanProfiles,
+        ] {
+            assert!(!is_write(&request), "{request:?} must be read-only");
+        }
+        let writes = [
+            Request::SetFanProfile { name: Curve::Cool },
+            Request::ReleaseFanSpeed,
+            Request::SetFanSpeed {
+                value: FanSpeed::try_from(40).expect("40 is a valid duty"),
+            },
+            Request::ApplySystemPowerProfile { spp: Spp::Balanced },
+            Request::Reset,
+            Request::Resume,
+            Request::SetPowerLimits { pl1: 10, pl2: 10 },
+            Request::ClearPowerLimits,
+            Request::PinDurableCurve,
+        ];
+        assert_eq!(writes.len(), 9, "Request has 4 reads + 9 writes");
+        for request in writes {
+            assert!(is_write(&request), "{request:?} must be a write");
+        }
+    }
+
+    #[test]
+    fn dry_run_announces_the_request_instead_of_sending_it() {
+        let args = vec!["12".to_owned()];
+        assert_eq!(format_dry_run("pl", &args), "[dry-run] would send pl 12");
+        assert_eq!(format_dry_run("reset", &[]), "[dry-run] would send reset");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&format_dry_run_json("pl", &args)).expect("valid json");
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["dry_run"], serde_json::json!(true));
+        assert_eq!(value["would_send"], serde_json::json!("pl"));
+        assert_eq!(value["args"], serde_json::json!(["12"]));
     }
 
     /// The output matrix, in one place: default is human, `--json` is the envelope, and the

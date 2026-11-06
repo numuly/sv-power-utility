@@ -215,6 +215,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         Action::Request(build) => {
             let request = build(&extra)?;
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            if config.dry_run && cli::is_write(&request) {
+                return dry_run_request(command.name, &extra, json);
+            }
             send_request(request, &socket, json)
         }
         Action::Pl => {
@@ -231,7 +234,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 }
                 Ok(ExitCode::from(EXIT_OK))
             } else {
-                send_request(cli::pl_request(&extra)?, &socket, json)
+                let request = cli::pl_request(&extra)?;
+                if config.dry_run && cli::is_write(&request) {
+                    return dry_run_request("pl", &extra, json);
+                }
+                send_request(request, &socket, json)
             }
         }
         Action::FanProfile => {
@@ -249,7 +256,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     Ok(ExitCode::from(EXIT_OK))
                 }
                 [arg] if arg == "list" => send_request(Request::FanProfiles, &socket, json),
-                _ => send_request(cli::fan_profile_request(&extra)?, &socket, json),
+                _ => {
+                    let request = cli::fan_profile_request(&extra)?;
+                    if config.dry_run && cli::is_write(&request) {
+                        return dry_run_request("fan-profile", &extra, json);
+                    }
+                    send_request(request, &socket, json)
+                }
             }
         }
         Action::Doctor => {
@@ -385,6 +398,16 @@ fn run_daemon(
         Ok(()) => Ok(ExitCode::from(EXIT_OK)),
         Err(DaemonError::Protocol(_)) => Ok(ExitCode::from(cli::EXIT_UNREACHABLE)),
     }
+}
+
+/// `--dry-run` on a write command: announce exactly what would be sent, send nothing.
+fn dry_run_request(name: &str, args: &[String], json: bool) -> Result<ExitCode, CliError> {
+    if json {
+        println!("{}", cli::format_dry_run_json(name, args));
+    } else {
+        println!("{}", cli::format_dry_run(name, args));
+    }
+    Ok(ExitCode::from(EXIT_OK))
 }
 
 /// Send one typed request and print the reply.
