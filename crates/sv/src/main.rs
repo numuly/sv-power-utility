@@ -259,7 +259,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // Second read-only round trip: the temperatures live in `state`. A missing answer
             // costs exactly one line, never the whole command.
             let state = unix_client(&socket).state();
-            if let Some(text) = cli::format_status(&reply, state.as_ref()) {
+            let intent = cli::read_intent(&config);
+            if let Some(text) = cli::format_status(&reply, state.as_ref(), intent.as_deref()) {
                 println!("{text}");
             }
             reply_outcome(&reply)?;

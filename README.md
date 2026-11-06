@@ -72,6 +72,7 @@ sv --config /etc/sv.conf
 # 排障 CLI（说现有 JSON 协议）
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
 sv status                  # 人话摘要：mode/fan claim/PL/power/ppd/tier/temps（--json 是完整回包）
+                           # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
 sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）

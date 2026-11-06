@@ -213,10 +213,11 @@ pub const COMMANDS: &[Command] = &[
         summary: "show the executor's status (mode, fan, limits, power)",
         notes: "This is the executor's view, rendered for people: mode, the fan claim, PL, \
                 power, PPD, tier and the skin/VR/memory/charger temperatures. `--json` prints \
-                the complete reply envelope instead (unchanged). The temperature line needs \
-                the executor's `state` answer; when it does not come, that one line says \
-                `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
-                view, not this summary.",
+                the complete reply envelope instead (unchanged). `tier` is the effective tier; \
+                `(user intent: <tier>)` is added only when the policy file differs (on battery \
+                it folds to power-saver). The temperature line needs the executor's `state` \
+                answer; when it does not come, that one line says `unavailable` and the rest \
+                still prints. `sv sensors` is the raw EC telemetry view, not this summary.",
         action: Action::Status,
         group: Group::Telemetry,
         hidden: false,
@@ -773,8 +774,16 @@ pub fn format_fan_claim(claim: &str) -> String {
 /// The temperature line needs a second round trip (`state`); `state: None` means the
 /// executor did not answer it, and only that line says so. Every value is the executor's own
 /// claim -- `fan` in particular is not an EC read-back.
+///
+/// `intent` is the tier recorded in the policy file. The executor reports the *effective*
+/// tier, which folds to `power-saver` on battery; when the two differ, the line says so
+/// instead of letting `sv intent` and `sv status` look like they contradict each other.
 #[must_use]
-pub fn format_status(status: &Reply, state: Option<&EcState>) -> Option<String> {
+pub fn format_status(
+    status: &Reply,
+    state: Option<&EcState>,
+    intent: Option<&str>,
+) -> Option<String> {
     let Reply::Status {
         mode,
         authoritative,
@@ -818,11 +827,17 @@ pub fn format_status(status: &Reply, state: Option<&EcState>) -> Option<String> 
         (None, false) => "not observed".to_owned(),
     };
     lines.push(format!("{:<8}{ppd_text}", "ppd"));
-    lines.push(format!(
-        "{:<8}{}",
-        "tier",
-        effective_tier.as_deref().unwrap_or("unknown")
-    ));
+    let effective = effective_tier.as_deref();
+    let tier_text = match (effective, intent) {
+        // Only a real disagreement is worth a suffix: a missing/unknown intent, or one that
+        // matches the effective tier, keeps the line exactly as it was.
+        (Some(effective), Some(intent)) if effective != intent => {
+            format!("{effective} (user intent: {intent})")
+        }
+        (Some(effective), _) => effective.to_owned(),
+        (None, _) => "unknown".to_owned(),
+    };
+    lines.push(format!("{:<8}{tier_text}", "tier"));
     lines.push(format!("{:<8}{}", "temps", temps_line(state)));
     Some(lines.join("\n"))
 }
@@ -904,7 +919,7 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
     match reply {
         Reply::Refused { .. } => Ok(None),
         Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
-        Reply::Status { .. } => Ok(format_status(reply, None)),
+        Reply::Status { .. } => Ok(format_status(reply, None, None)),
         _ => Ok(format_reply(reply)),
     }
 }
@@ -1175,6 +1190,18 @@ pub fn format_policy_dry_run(path: &std::path::Path, value: &str, json: bool) ->
     } else {
         format!("[dry-run] would write {} = {value}", path.display())
     }
+}
+
+/// The tier recorded in the intent file, as its short wire name, when it parses.
+///
+/// This is the user's choice, not what the OS currently enforces: the executor folds it to
+/// `power-saver` on battery (`effective_tier`), and `sv status` prints both when they differ.
+#[must_use]
+pub fn read_intent(config: &GovernorConfig) -> Option<String> {
+    std::fs::read_to_string(&config.intent_file)
+        .ok()
+        .and_then(|raw| Spp::parse(raw.trim()).ok())
+        .map(|tier| tier.name().to_owned())
 }
 
 /// Write a policy file via a temp file + rename (TASKS T3).
@@ -1559,7 +1586,7 @@ mod tests {
             assert!(format_reply(&reply).is_none());
         }
         assert!(format_reply(&status_reply()).is_none());
-        assert!(format_status(&status_reply(), None).is_some());
+        assert!(format_status(&status_reply(), None, None).is_some());
     }
 
     #[test]
@@ -1889,7 +1916,7 @@ mod tests {
             .insert("memory".to_owned(), Some(36.25));
         state.temperatures_c.insert("charger1".to_owned(), None);
 
-        let text = format_status(&status, Some(&state)).expect("status renders");
+        let text = format_status(&status, Some(&state), None).expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             (5..=8).contains(&lines.len()),
@@ -1913,9 +1940,55 @@ mod tests {
         }
 
         // An executor that does not answer `state` costs exactly one line, not the command.
-        let text = format_status(&status, None).expect("status renders without state");
+        let text = format_status(&status, None, None).expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
         assert!(text.contains("firmware default"));
+    }
+
+    /// On battery the executor folds the tier to `power-saver`; the status line names the
+    /// user's file value only when it differs, so `sv intent` and `sv status` stop looking
+    /// like they contradict each other.
+    #[test]
+    fn status_names_the_user_intent_only_when_it_differs() {
+        let status: Reply = serde_json::from_str(
+            r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,
+                "ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,
+                "power_mode":null,"power_watts":4.26,"effective_tier":"power-saver"}"#,
+        )
+        .expect("a status reply");
+
+        let differs = format_status(&status, None, Some("performance")).expect("status");
+        assert!(
+            differs.contains("tier    power-saver (user intent: performance)"),
+            "{differs}"
+        );
+        let widest = differs.lines().map(str::len).max().unwrap_or(0);
+        assert!(widest <= 80, "widest status line is {widest} columns");
+
+        let same = format_status(&status, None, Some("power-saver")).expect("status");
+        assert!(!same.contains("user intent"), "{same}");
+
+        let unknown = format_status(&status, None, None).expect("status");
+        assert!(!unknown.contains("user intent"), "{unknown}");
+    }
+
+    /// The policy file is the only source for the user intent: short names, nothing guessed.
+    #[test]
+    fn read_intent_reads_the_policy_file_and_parses_short_names() {
+        let dir = std::env::temp_dir().join(format!("sv-read-intent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            intent_file: dir.join("tier"),
+            ..GovernorConfig::default()
+        };
+
+        assert_eq!(read_intent(&config), None, "a missing file is not a guess");
+        std::fs::write(&config.intent_file, "Best performance\n").unwrap();
+        assert_eq!(read_intent(&config).as_deref(), Some("performance"));
+        std::fs::write(&config.intent_file, "nonsense\n").unwrap();
+        assert_eq!(read_intent(&config), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
