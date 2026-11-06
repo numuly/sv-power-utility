@@ -36,7 +36,14 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStartPre=-/sbin/modprobe acpi_call
+# NO `ExecStartPre=modprobe acpi_call` here (removed 2026-11-06). `ProtectKernelModules=yes`
+# below hides the module tree from this unit, so that fallback could only ever fail: it
+# logged `modprobe: FATAL: Module acpi_call not found` at every start (39 times since
+# 2026-11-02) while the module was loaded all along -- reproduced with
+# `systemd-run -p ProtectKernelModules=yes modprobe -n acpi_call` (exit 1) vs the same
+# command without the property (exit 0). sv-acpi-guard (Wants/After above) is the loader,
+# and it is the only unit allowed to call modprobe. If the guard cannot repair the module,
+# the binary's own `/proc/acpi/call not found` message is the clear failure.
 # --live          : it writes (this is the point of the unit)
 # --ppd           : follow power-profiles-daemon
 # --config        : the file carrying `run_as`; WITHOUT it sv-hw stays root (Uid 0),

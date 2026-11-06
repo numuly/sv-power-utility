@@ -107,6 +107,17 @@ else
   echo "FAIL: sv-hw.service lost ProtectKernelTunables=yes -- re-verify the EC write path" >&2
   fail=1
 fi
+# 2026-11-06: an `ExecStartPre=modprobe acpi_call` here can only ever fail -- with
+# ProtectKernelModules=yes the unit cannot see /usr/lib/modules, so it logged
+# "modprobe: FATAL: Module acpi_call not found" on every start while the module was loaded.
+# sv-acpi-guard is the loader; the binary reports a genuinely missing mailbox.
+if grep -qE '^ExecStartPre=.*modprobe' "$SYSTEMD_DIR/sv-hw.service"; then
+  echo "FAIL: sv-hw.service must not call modprobe: ProtectKernelModules=yes hides the module" >&2
+  echo "      tree, so it only logs 'Module acpi_call not found' (leave loading to sv-acpi-guard)" >&2
+  fail=1
+else
+  echo "PASS: sv-hw.service leaves module loading to sv-acpi-guard"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "SANDBOX WRITE CHECK FAILED" >&2
