@@ -56,6 +56,8 @@ cargo build --release --offline --locked -p sv
 # 守护进程只决策、不写 EC（前台跑治理器，所以带 --once 才是一次性试跑）。
 sv --dry-run --once
 sv --dry-run pl 12          # [dry-run] would send pl 12（不写 0xCA/0xCB）
+sv --dry-run mode system    # [dry-run] would write /var/lib/sv/mode = system（不落盘）
+sv --dry-run intent balanced  # 同上：策略文件也只打印、不写
 sv --json --dry-run pl 12   # {"ok":true,"dry_run":true,"would_send":"pl","args":["12"]}
 sv --dry-run fan-speed 40   # 同形：fan-speed/reset/resume/fan-profile <curve> 都适用
 
@@ -69,10 +71,11 @@ sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
-sv status
-sv sensors                 # 只读 EC 遥测（温度 + AML 状态）
+sv status                  # 人话摘要：mode/fan claim/PL/power/ppd/tier/temps（--json 是完整回包）
+sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
-sv pl 6                    # 自定义功耗上限（3-20W，同时设 PL1/PL2）
+sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）
+sv pl 15 20                # 非对称：PL1=15W（连续）、PL2=20W（短时），即 AC 性能档包络
 sv pl --reset              # 重应用系统功率档，由固件重新推导限值（不是撤销！）
 sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件，闭环继续跑
                            # （pl_per_tier=true 时治理器每步会重推自己的包络，手动上限是临时的）
@@ -81,21 +84,21 @@ sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）
 sv fan-profiles            # 别名 fan-curves；低层协议镜像，平时不用
 
 # 机器可读（默认给人读，--json 给机器读；位置随意：sv --json mode / sv mode --json）
-# status / sensors 两种模式都是 JSON；其余命令默认是人话，--json 打完整回包或扁平对象。
+# status 默认是人话摘要、--json 是执行器完整回包；sensors 两种模式都是原始 JSON。
 sv --json power-modes       # {"reply":"table","entries":{...}}（默认是两列人话表）
 sv --json pl 6              # {"reply":"ack"}（默认一行 ok）
 sv --json pl                # {"pl1":10,"pl2":10}（固件默认时两个 null）
 sv --json fan-profile       # {"fan":"auto:quiet"}
 sv --json intent            # {"intent":"power-saver"}
 sv --json mode              # {"mode":"sv"}
-sv --json autostart status  # {"ok":true,"units":{...},"warnings":[]}
+sv --json autostart status  # {"ok":true,"units":{...},"tray_login":"absent","warnings":[]}
 sv --json off --dry-run     # {"ok":true,"dry_run":true,"steps":[...],"warnings":[]}
 
 # 服务生命周期（headless / agent 友好，无交互提示）
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
                            # 与其正在跑的 oneshot → 释放风扇/PL → 最后停执行器
 sv on                      # 反向拉起（执行器先于治理器）
-sv autostart status        # 五个单元的 enablement（on|off 整组切换）
+sv autostart status        # 五个单元 enablement + 托盘登录项（present/absent/unknown）；on|off 整组切换
 
 # 单条命令的帮助（与命令表同源，不会漏命令）
 sv help pl

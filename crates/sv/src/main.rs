@@ -57,36 +57,62 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     let mut want_help = false;
     let mut want_version = false;
     let mut json = false;
+    // The four options that take a value accept `--opt=value` as well as `--opt value`.
+    // `--bogus=1` must still read as `unknown option "--bogus"`, not as a flag that
+    // "takes no arguments", so the value is stripped before the match.
+    const VALUE_OPTIONS: [&str; 4] = ["--config", "--socket", "--heartbeat", "--max-ticks"];
     while idx < args.len() {
-        let arg = args[idx].as_str();
+        let mut arg = args[idx].as_str();
+        let mut inline: Option<&str> = None;
+        if let Some((name, value)) = arg.split_once('=') {
+            if VALUE_OPTIONS.contains(&name) {
+                arg = name;
+                inline = Some(value);
+            } else if name.starts_with("--") && subcommand.is_none() {
+                return Err(CliError::usage(format!("unknown option {name:?}")));
+            }
+        }
         match arg {
             "daemon" | "run" if subcommand.is_none() => {
                 subcommand = Some(arg.to_owned());
                 idx += 1;
             }
             "--config" => {
-                idx += 1;
-                let path = args
-                    .get(idx)
-                    .ok_or_else(|| CliError::usage("--config needs a path"))?;
+                let path = match inline {
+                    Some(value) => value.to_owned(),
+                    None => {
+                        idx += 1;
+                        args.get(idx)
+                            .ok_or_else(|| CliError::usage("--config needs a path"))?
+                            .clone()
+                    }
+                };
                 config_path = PathBuf::from(path);
                 config = GovernorConfig::load(&config_path);
                 idx += 1;
             }
             "--socket" => {
-                idx += 1;
-                socket_override = Some(PathBuf::from(
-                    args.get(idx)
-                        .ok_or_else(|| CliError::usage("--socket needs a path"))?,
-                ));
+                socket_override = Some(PathBuf::from(match inline {
+                    Some(value) => value.to_owned(),
+                    None => {
+                        idx += 1;
+                        args.get(idx)
+                            .ok_or_else(|| CliError::usage("--socket needs a path"))?
+                            .clone()
+                    }
+                }));
                 idx += 1;
             }
             "--heartbeat" => {
-                idx += 1;
-                heartbeat =
-                    Some(PathBuf::from(args.get(idx).ok_or_else(|| {
-                        CliError::usage("--heartbeat needs a path")
-                    })?));
+                heartbeat = Some(PathBuf::from(match inline {
+                    Some(value) => value.to_owned(),
+                    None => {
+                        idx += 1;
+                        args.get(idx)
+                            .ok_or_else(|| CliError::usage("--heartbeat needs a path"))?
+                            .clone()
+                    }
+                }));
                 idx += 1;
             }
             "--dry-run" | "--shadow" => {
@@ -108,10 +134,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 idx += 1;
             }
             "--max-ticks" => {
-                idx += 1;
-                let raw = args
-                    .get(idx)
-                    .ok_or_else(|| CliError::usage("--max-ticks needs a number"))?;
+                let raw = match inline {
+                    Some(value) => value.to_owned(),
+                    None => {
+                        idx += 1;
+                        args.get(idx)
+                            .ok_or_else(|| CliError::usage("--max-ticks needs a number"))?
+                            .clone()
+                    }
+                };
                 config.max_ticks = Some(
                     raw.parse()
                         .map_err(|_| CliError::usage("--max-ticks must be an integer"))?,
@@ -210,6 +241,28 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 return Err(CliError::usage("version takes no arguments"));
             }
             println!("sv {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Status => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("status takes no arguments"));
+            }
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            if json {
+                // The machine shape is the executor's reply, byte for byte: no summary.
+                return send_request(Request::Status, &socket, true);
+            }
+            let reply = read_status(&socket)?;
+            if !matches!(reply, Reply::Status { .. }) {
+                return Err(CliError::error("executor answered with a non-status reply"));
+            }
+            // Second read-only round trip: the temperatures live in `state`. A missing answer
+            // costs exactly one line, never the whole command.
+            let state = unix_client(&socket).state();
+            if let Some(text) = cli::format_status(&reply, state.as_ref()) {
+                println!("{text}");
+            }
+            reply_outcome(&reply)?;
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Request(build) => {
@@ -508,6 +561,10 @@ fn service_json(report: &service::Report, dry_run: bool) -> String {
     } else {
         value["steps"] = serde_json::json!(&report.lines);
     }
+    // Only `autostart status` fills this; `on`/`off` must not grow the field.
+    if let Some(tray_login) = &report.tray_login {
+        value["tray_login"] = serde_json::json!(tray_login);
+    }
     value.to_string()
 }
 
@@ -609,6 +666,16 @@ mod tests {
             value.get("steps").is_none(),
             "units replace the human steps in JSON"
         );
+        assert!(
+            value.get("tray_login").is_none(),
+            "off/on must not grow a tray field"
+        );
+
+        // Only `autostart status` fills the tray field.
+        report.tray_login = Some("absent".to_owned());
+        let value: serde_json::Value =
+            serde_json::from_str(&service_json(&report, false)).expect("valid json");
+        assert_eq!(value["tray_login"], "absent");
 
         report.units = None;
         let value: serde_json::Value =

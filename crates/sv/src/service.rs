@@ -75,6 +75,11 @@ pub struct Report {
     pub warnings: Vec<String>,
     /// `autostart` only: unit -> enablement, for `--json` (`{"units":{...}}`).
     pub units: Option<BTreeMap<String, String>>,
+    /// `autostart status` only: the tray's XDG login entry (`present` / `absent` / `unknown`).
+    ///
+    /// Read-only and deliberately separate from `units`: the tray is a desktop-session item,
+    /// not one of the five system units `on`/`off` toggle.
+    pub tray_login: Option<String>,
 }
 
 /// Stop the stack for this boot.
@@ -181,6 +186,14 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
                 units.insert((*unit).to_owned(), state);
             }
             report.units = Some(units);
+            // Read-only, and never guessed: an unset XDG_CONFIG_HOME means "we do not know
+            // which desktop user's autostart directory to look at", not "root's home".
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from);
+            let (state, line) = tray_login_state(xdg.as_deref());
+            report.lines.push(line);
+            report.tray_login = Some(state);
         }
         "on" | "off" => {
             let action = if verb == Some("on") {
@@ -218,6 +231,29 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
         }
     }
     Ok(report)
+}
+
+/// The tray's XDG autostart entry: its state and the one human line that reports it.
+///
+/// The path rule is the one `sv-tray autostart` writes:
+/// `$XDG_CONFIG_HOME/autostart/sv-tray.desktop`. With no `XDG_CONFIG_HOME` there is no way to
+/// name the desktop user's directory, so the answer is `unknown` -- substituting root's
+/// `$HOME` would name the wrong user's file, which is worse than saying "I do not know".
+fn tray_login_state(xdg_config_home: Option<&Path>) -> (String, String) {
+    match xdg_config_home {
+        Some(dir) => {
+            let path = dir.join("autostart").join("sv-tray.desktop");
+            let state = if path.is_file() { "present" } else { "absent" };
+            (
+                state.to_owned(),
+                format!("tray login entry: {state} ({})", path.display()),
+            )
+        }
+        None => (
+            "unknown".to_owned(),
+            "tray login entry: unknown (XDG_CONFIG_HOME unset; run as the desktop user)".to_owned(),
+        ),
+    }
 }
 
 /// Hand every knob back to the firmware, in one idempotent command.
@@ -545,6 +581,28 @@ mod tests {
         plan_restore(&config, &mut report);
         assert_eq!(report.lines[3], "already policy mode=system");
         assert_eq!(report.lines[4], "already tier=balanced");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tray entry is read-only and never borrowed from root's `$HOME`.
+    #[test]
+    fn tray_login_state_is_read_only_and_never_guesses() {
+        let dir = std::env::temp_dir().join(format!("sv-tray-login-{}", std::process::id()));
+        let autostart = dir.join("autostart");
+        std::fs::create_dir_all(&autostart).expect("temp dir");
+
+        let (state, line) = tray_login_state(Some(&dir));
+        assert_eq!(state, "absent");
+        assert!(line.starts_with("tray login entry: absent ("));
+        assert!(line.contains("sv-tray.desktop"), "{line}");
+
+        std::fs::write(autostart.join("sv-tray.desktop"), "[Desktop Entry]\n").expect("entry");
+        assert_eq!(tray_login_state(Some(&dir)).0, "present");
+
+        let (state, line) = tray_login_state(None);
+        assert_eq!(state, "unknown");
+        assert!(line.contains("XDG_CONFIG_HOME unset"), "{line}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

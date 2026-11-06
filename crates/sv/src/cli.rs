@@ -23,6 +23,7 @@
 use crate::config::{GovernorConfig, Mode};
 use sv_core::{Curve, PowerLimits, Spp};
 use sv_ipc::typed::{FanSpeed, Reply, Request};
+use sv_ipc::EcState;
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -162,6 +163,8 @@ pub enum Action {
     Daemon,
     /// Send one typed request to the executor.
     Request(fn(&[String]) -> Result<Request, CliError>),
+    /// `status`: the executor's view, rendered for people (two round trips).
+    Status,
     /// `pl`: no argument reads the limits in force; otherwise a request.
     Pl,
     /// `fan-profile`: no argument shows the executor's claim; `list` lists; otherwise set.
@@ -208,9 +211,13 @@ pub const COMMANDS: &[Command] = &[
         name: "status",
         args: "",
         summary: "show the executor's status (mode, fan, limits, power)",
-        notes: "This is the executor's view. Temperatures and AML state live in `sv sensors`. \
-                The output is already JSON.",
-        action: Action::Request(status_request),
+        notes: "This is the executor's view, rendered for people: mode, the fan claim, PL, \
+                power, PPD, tier and the skin/VR/memory/charger temperatures. `--json` prints \
+                the complete reply envelope instead (unchanged). The temperature line needs \
+                the executor's `state` answer; when it does not come, that one line says \
+                `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
+                view, not this summary.",
+        action: Action::Status,
         group: Group::Telemetry,
         hidden: false,
     },
@@ -241,16 +248,19 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "pl",
-        args: "[<3-20> | --reset | --clear]",
+        args: "[<pl1> [pl2] | --reset | --clear]",
         summary: "read, set, re-apply or clear the custom power limits (watts)",
         notes: "With no argument it prints the limits in force (read-only): `<pl1>/<pl2> W` \
-                or `firmware default`. `<3-20>` sets PL1 and PL2 together. `--reset` \
-                re-applies the system power profile, so the firmware re-derives its own \
-                limits -- it does NOT drop a custom cap (a re-assert follows the derive). \
-                `--clear` is the undo: it hands `0xCA/0xCB` back to the firmware and leaves \
-                the loop running. With `pl_per_tier` enabled (the production default) the \
-                governor re-asserts its own envelope every step, so a manual cap is transient \
-                until the governor stops.",
+                or `firmware default`. `<pl1>` alone sets both limits to that value; \
+                `pl <pl1> <pl2>` sets them separately -- PL1 is the sustained limit (0xCA), \
+                PL2 the short-term one (0xCB), both 3-20 W. The governor's own envelope is \
+                15/20 W on AC performance, so the `15/20 W` it reports can be set back by \
+                hand. `--reset` re-applies the system power profile, so the firmware \
+                re-derives its own limits -- it does NOT drop a custom cap (a re-assert \
+                follows the derive). `--clear` is the undo: it hands `0xCA/0xCB` back to \
+                the firmware and leaves the loop running. With `pl_per_tier` enabled (the \
+                production default) the governor re-asserts its own envelope every step, so \
+                a manual cap is transient until the governor stops.",
         action: Action::Pl,
         group: Group::Control,
         hidden: false,
@@ -409,10 +419,11 @@ pub const COMMANDS: &[Command] = &[
         name: "autostart",
         args: "[on|off|status]",
         summary: "manage the boot-time autostart set (all five units)",
-        notes: "`status` (the default) prints enabled/disabled for every unit. `on`/`off` \
-                enable or disable the whole set together: half a set is worse than none. \
-                The tray's own login entry is separate (`sv-tray autostart`). `--json` \
-                prints {\"ok\":true,\"units\":{...}}.",
+        notes: "`status` (the default) prints enabled/disabled for every unit, plus whether \
+                the tray's desktop login entry is present. `on`/`off` enable or disable only \
+                the five system units, and always together: half a set is worse than none. \
+                The tray's own login entry is separate (`sv-tray autostart`) and is never \
+                changed here. `--json` prints {\"ok\":true,\"units\":{...}}.",
         action: Action::Autostart,
         group: Group::Service,
         hidden: false,
@@ -534,7 +545,7 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --config PATH    INI file to read (default /etc/sv.conf)
     --socket PATH    control socket (default: [governor] socket, else /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
-    --dry-run        writes: print, never send; daemon: decide only (--shadow)
+    --dry-run        print writes, never perform them (policy files too)
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks";
 
@@ -593,7 +604,7 @@ const EXIT_SUMMARY: &str = "    exit 0 ok · 1 error · 2 usage · 3 executor un
 /// name alone is already a complete invocation (`sv status`).
 fn example_args(name: &str) -> &'static str {
     match name {
-        "pl" => "12",
+        "pl" => "12 20",
         "fan-profile" => "quiet",
         "fan-speed" => "40",
         "intent" => "balanced",
@@ -698,7 +709,7 @@ fn full_help_all() -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("\nUSAGE\n");
-    out.push_str("    sv [OPTIONS]        run the governor in the foreground\n");
+    out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");
@@ -757,10 +768,94 @@ pub fn format_fan_claim(claim: &str) -> String {
     format!("{claim}  (executor claim; EC 0x79 is write-only, not a read-back)")
 }
 
+/// The human rendering of `sv status`: at most seven lines, 80 columns at most.
+///
+/// The temperature line needs a second round trip (`state`); `state: None` means the
+/// executor did not answer it, and only that line says so. Every value is the executor's own
+/// claim -- `fan` in particular is not an EC read-back.
+#[must_use]
+pub fn format_status(status: &Reply, state: Option<&EcState>) -> Option<String> {
+    let Reply::Status {
+        mode,
+        authoritative,
+        ppd,
+        ppd_error,
+        fan,
+        limits,
+        power_watts,
+        effective_tier,
+        ..
+    } = status
+    else {
+        return None;
+    };
+    let mut lines = Vec::new();
+    if *authoritative {
+        lines.push(format!("{:<8}{mode}", "mode"));
+    } else {
+        lines.push(format!(
+            "{:<8}{mode} (authoritative=false; not the EC writer)",
+            "mode"
+        ));
+    }
+    lines.push(format!(
+        "{:<8}{fan}  (executor claim; 0x79 is write-only, not a read-back)",
+        "fan"
+    ));
+    lines.push(match limits {
+        Some(limits) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
+        None => format!("{:<8}firmware default", "PL"),
+    });
+    lines.push(match power_watts {
+        Some(watts) => format!("{:<8}{watts:.1} W", "power"),
+        None => format!("{:<8}unavailable", "power"),
+    });
+    // The short wire names, the same vocabulary `--json` carries: a PPD profile is already
+    // one of power-saver|balanced|performance, and a failed read is not "no profile".
+    let ppd_text = match (ppd.as_deref(), ppd_error.is_some()) {
+        (Some(profile), _) => profile.to_owned(),
+        (None, true) => "read failed".to_owned(),
+        (None, false) => "not observed".to_owned(),
+    };
+    lines.push(format!("{:<8}{ppd_text}", "ppd"));
+    lines.push(format!(
+        "{:<8}{}",
+        "tier",
+        effective_tier.as_deref().unwrap_or("unknown")
+    ));
+    lines.push(format!("{:<8}{}", "temps", temps_line(state)));
+    Some(lines.join("\n"))
+}
+
+/// The five temperatures on one line: `--` where the EC reported the register invalid.
+fn temps_line(state: Option<&EcState>) -> String {
+    let Some(state) = state else {
+        return "unavailable (executor did not answer state)".to_owned();
+    };
+    let mut parts = Vec::new();
+    for (label, key) in [
+        ("skin1", "skin1"),
+        ("skin2", "skin2"),
+        ("vr", "vr"),
+        ("mem", "memory"),
+        ("chg", "charger1"),
+    ] {
+        let value = state
+            .temperatures_c
+            .get(key)
+            .copied()
+            .flatten()
+            .map_or_else(|| "--".to_owned(), |celsius| format!("{celsius:.1}C"));
+        parts.push(format!("{label} {value}"));
+    }
+    parts.join("  ")
+}
+
 /// The human rendering of an executor reply.
 ///
-/// `None` means this reply has no human form: `Status` and `State` are the JSON contract for
-/// `status`/`sensors`, and `Refused` is reported on stderr by the caller (exit 4).
+/// `None` means this reply has no human form *here*: `Status` needs the extra `state` round
+/// trip and is rendered by [`format_status`], `State` is the raw telemetry view, and `Refused`
+/// is reported on stderr by the caller (exit 4).
 #[must_use]
 pub fn format_reply(reply: &Reply) -> Option<String> {
     match reply {
@@ -795,8 +890,10 @@ fn format_table(entries: &std::collections::BTreeMap<String, String>) -> String 
 /// What `send_request` prints, and the one place the output dialect is decided.
 ///
 /// `--json` always prints the complete reply envelope. Otherwise: a refusal prints nothing
-/// here (the reason goes to stderr with exit 4), `status`/`sensors` keep the JSON contract
-/// they always had, and everything else gets the human form from [`format_reply`].
+/// here (the reason goes to stderr with exit 4), `sensors` keeps the JSON contract it always
+/// had, and everything else gets the human form from [`format_reply`]. `sv status` does not
+/// come through here: [`Action::Status`] renders it with [`format_status`] and a second
+/// `state` round trip, so its temperatures are real rather than "unavailable".
 ///
 /// # Errors
 /// Propagates a serialisation failure of the reply envelope.
@@ -806,7 +903,8 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
     }
     match reply {
         Reply::Refused { .. } => Ok(None),
-        Reply::Status { .. } | Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
+        Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
+        Reply::Status { .. } => Ok(format_status(reply, None)),
         _ => Ok(format_reply(reply)),
     }
 }
@@ -904,32 +1002,34 @@ fn no_args(args: &[String], what: &str) -> Result<(), CliError> {
     }
 }
 
-fn status_request(args: &[String]) -> Result<Request, CliError> {
-    no_args(args, "status")?;
-    Ok(Request::Status)
-}
-
 pub fn pl_request(args: &[String]) -> Result<Request, CliError> {
     match args {
         [flag] if flag == "--reset" => Ok(Request::Reset),
         [flag] if flag == "--clear" => Ok(Request::ClearPowerLimits),
-        [raw] if !raw.starts_with('-') => {
-            let watts: u8 = raw.parse().map_err(|_| {
-                CliError::usage(format!("pl wattage must be an integer, got {raw:?}"))
-            })?;
-            // Refuse here as well as at the executor, so an out-of-range request never even
-            // reaches the privileged side.
-            let limits =
-                PowerLimits::new(watts, watts).map_err(|err| CliError::usage(err.to_string()))?;
-            Ok(Request::SetPowerLimits {
-                pl1: limits.pl1(),
-                pl2: limits.pl2(),
-            })
-        }
+        [pl1] if !pl1.starts_with('-') => pl_limits(pl1, pl1),
+        [pl1, pl2] if !pl1.starts_with('-') && !pl2.starts_with('-') => pl_limits(pl1, pl2),
         _ => Err(CliError::usage(
-            "pl needs a wattage (3-20), --reset or --clear",
+            "pl needs one or two wattages (3-20), --reset or --clear",
         )),
     }
+}
+
+/// Build a limit pair from two decimal strings, naming the offending value.
+///
+/// `PowerLimits::new` enforces the 3-20 W envelope and says which field broke it; the parse
+/// errors below say which argument was not a number at all.
+fn pl_limits(pl1: &str, pl2: &str) -> Result<Request, CliError> {
+    let pl1: u8 = pl1
+        .parse()
+        .map_err(|_| CliError::usage(format!("PL1 must be an integer, got {pl1:?}")))?;
+    let pl2: u8 = pl2
+        .parse()
+        .map_err(|_| CliError::usage(format!("PL2 must be an integer, got {pl2:?}")))?;
+    let limits = PowerLimits::new(pl1, pl2).map_err(|err| CliError::usage(err.to_string()))?;
+    Ok(Request::SetPowerLimits {
+        pl1: limits.pl1(),
+        pl2: limits.pl2(),
+    })
 }
 
 pub fn fan_profile_request(args: &[String]) -> Result<Request, CliError> {
@@ -998,6 +1098,9 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
         [name] => {
             let mode = Mode::parse(name)
                 .ok_or_else(|| CliError::usage(format!("mode must be system|sv, got {name:?}")))?;
+            if config.dry_run {
+                return Ok(format_policy_dry_run(&config.mode_file, mode.name(), json));
+            }
             write_policy_file(&config.mode_file, mode.name()).map_err(|err| {
                 CliError::error(format!(
                     "writing the mode file {}: {err}",
@@ -1027,6 +1130,13 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
             .unwrap_or(Spp::Balanced), // nothing recorded = the governor's own default
         [tier] => {
             let parsed = Spp::parse(tier).map_err(CliError::usage)?;
+            if config.dry_run {
+                return Ok(format_policy_dry_run(
+                    &config.intent_file,
+                    parsed.name(),
+                    json,
+                ));
+            }
             write_policy_file(&config.intent_file, parsed.name()).map_err(|err| {
                 CliError::error(format!(
                     "writing the intent file {}: {err}",
@@ -1045,7 +1155,25 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
         // A flat object, deliberately: an agent asked for a value, not a reply envelope.
         Ok(serde_json::json!({ "intent": tier.name() }).to_string())
     } else {
-        Ok(tier.official_name().to_owned())
+        // The short wire name, the same one `--json`, the status field and PPD use. The
+        // official display names stay ACCEPTED on input (`Spp::parse`), just not printed.
+        Ok(tier.name().to_owned())
+    }
+}
+
+/// What `--dry-run` prints for a policy file it did not write.
+#[must_use]
+pub fn format_policy_dry_run(path: &std::path::Path, value: &str, json: bool) -> String {
+    if json {
+        serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "path": path.display().to_string(),
+            "value": value,
+        })
+        .to_string()
+    } else {
+        format!("[dry-run] would write {} = {value}", path.display())
     }
 }
 
@@ -1269,6 +1397,7 @@ mod tests {
         }
         assert!(has(|action| matches!(action, Action::Daemon)));
         assert!(has(|action| matches!(action, Action::Request(_))));
+        assert!(has(|action| matches!(action, Action::Status)));
         assert!(has(|action| matches!(action, Action::Pl)));
         assert!(has(|action| matches!(action, Action::FanProfile)));
         assert!(has(|action| matches!(action, Action::Sensors)));
@@ -1414,12 +1543,12 @@ mod tests {
         assert!(rendered.contains("\n  - a\n  - b"));
     }
 
-    /// These replies have no human form: status/state are the JSON contract, refusals go to
-    /// stderr with exit 4.
+    /// These replies have no human form: `sensors` is the JSON telemetry contract, refusals go
+    /// to stderr with exit 4. `status` is rendered by [`format_status`] instead (it needs the
+    /// extra `state` round trip).
     #[test]
     fn replies_without_a_human_form_stay_json() {
         for reply in [
-            status_reply(),
             Reply::State {
                 state: sv_ipc::EcState::default(),
             },
@@ -1429,6 +1558,8 @@ mod tests {
         ] {
             assert!(format_reply(&reply).is_none());
         }
+        assert!(format_reply(&status_reply()).is_none());
+        assert!(format_status(&status_reply(), None).is_some());
     }
 
     #[test]
@@ -1483,19 +1614,34 @@ mod tests {
     }
 
     /// The output matrix, in one place: default is human, `--json` is the envelope, and the
-    /// two JSON-contract commands plus a refusal are the exceptions.
+    /// raw telemetry view plus a refusal are the exceptions.
     #[test]
     fn render_reply_follows_the_output_matrix() {
-        // status/sensors keep their JSON in both modes.
-        let status = status_reply();
-        let default = render_reply(&status, false)
-            .expect("status renders")
+        // sensors keeps its JSON in both modes.
+        let state = Reply::State {
+            state: sv_ipc::EcState::default(),
+        };
+        let default = render_reply(&state, false)
+            .expect("state renders")
             .expect("output");
-        assert!(default.starts_with('{'), "status default must stay JSON");
+        assert!(default.starts_with('{'), "sensors default must stay JSON");
         assert_eq!(
-            render_reply(&status, true).expect("json").as_deref(),
+            render_reply(&state, true).expect("json").as_deref(),
             Some(default.as_str())
         );
+
+        // status has a human form now; `--json` is still the complete envelope.
+        let status = status_reply();
+        let human = render_reply(&status, false)
+            .expect("status renders")
+            .expect("output");
+        assert!(!human.starts_with('{'), "status default is for people now");
+        assert!(human.contains("claim"));
+        let json = render_reply(&status, true)
+            .expect("json")
+            .expect("envelope");
+        assert!(json.contains("\"reply\": \"status\""));
+        assert_ne!(json, human);
 
         // A refusal is stderr + exit 4 by default; --json still shows the envelope.
         let refused = Reply::Refused {
@@ -1552,12 +1698,22 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&config.mode_file).unwrap(), "sv\n");
 
-        // The human forms keep the official tier name and the bare mode token.
-        assert_eq!(intent(&config, &[], false).unwrap(), "Best performance");
+        // The human forms keep the short wire tier name and the bare mode token.
+        assert_eq!(intent(&config, &[], false).unwrap(), "performance");
         assert_eq!(mode(&config, &[], false).unwrap(), "sv");
         assert_eq!(
             intent(&config, &args(&["nope"]), false).unwrap_err().code(),
             EXIT_USAGE
+        );
+
+        // The official display name is still accepted as input (same value, same write).
+        assert_eq!(
+            intent(&config, &args(&["Best power efficiency"]), false).unwrap(),
+            "power-saver"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).unwrap(),
+            "power-saver\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1619,6 +1775,149 @@ mod tests {
         );
     }
 
+    /// The governor's own AC performance envelope is 15/20 W; the CLI must be able to set it
+    /// back, and a single value must stay the symmetric shorthand.
+    #[test]
+    fn pl_accepts_an_asymmetric_pair_and_names_the_bad_value() {
+        assert_eq!(
+            pl_request(&args(&["15", "20"])).unwrap(),
+            Request::SetPowerLimits { pl1: 15, pl2: 20 }
+        );
+        assert_eq!(
+            pl_request(&args(&["15"])).unwrap(),
+            Request::SetPowerLimits { pl1: 15, pl2: 15 }
+        );
+
+        let high = pl_request(&args(&["15", "21"])).unwrap_err();
+        assert_eq!(high.code(), EXIT_USAGE);
+        assert!(high.to_string().contains("pl2=21"), "{high}");
+        let low = pl_request(&args(&["2", "20"])).unwrap_err();
+        assert_eq!(low.code(), EXIT_USAGE);
+        assert!(low.to_string().contains("pl1=2"), "{low}");
+        let not_a_number = pl_request(&args(&["x", "20"])).unwrap_err();
+        assert_eq!(not_a_number.code(), EXIT_USAGE);
+        assert!(not_a_number.to_string().contains("PL1"), "{not_a_number}");
+        let surplus = pl_request(&args(&["15", "20", "9"])).unwrap_err();
+        assert_eq!(surplus.code(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn pl_help_explains_the_two_limits_and_the_governor_envelope() {
+        let help = command_help(find("pl").expect("pl row"));
+        for needle in ["PL1", "PL2", "--clear", "15/20"] {
+            assert!(help.contains(needle), "pl help lost {needle:?}");
+        }
+    }
+
+    /// `--dry-run` must not touch a policy file: it announces the write and exits 0, and the
+    /// read form is unaffected (it still reads the file that is really there).
+    #[test]
+    fn dry_run_policy_writes_announce_instead_of_writing() {
+        let dir = std::env::temp_dir().join(format!("sv-cli-dry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            dry_run: true,
+            ..GovernorConfig::default()
+        };
+
+        let out = mode(&config, &args(&["system"]), false).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "[dry-run] would write {} = system",
+                config.mode_file.display()
+            )
+        );
+        assert!(!config.mode_file.exists(), "dry-run wrote the mode file");
+
+        let out = intent(&config, &args(&["performance"]), false).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "[dry-run] would write {} = performance",
+                config.intent_file.display()
+            )
+        );
+        assert!(
+            !config.intent_file.exists(),
+            "dry-run wrote the intent file"
+        );
+
+        let value: serde_json::Value =
+            serde_json::from_str(&mode(&config, &args(&["sv"]), true).unwrap()).unwrap();
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["dry_run"], serde_json::json!(true));
+        assert_eq!(
+            value["path"],
+            serde_json::json!(config.mode_file.display().to_string())
+        );
+        assert_eq!(value["value"], serde_json::json!("sv"));
+        assert!(!config.mode_file.exists());
+
+        // Reads are not gated by --dry-run: an absent file is still the default.
+        assert_eq!(mode(&config, &[], false).unwrap(), "system");
+
+        // Without --dry-run the same call writes atomically (temp + rename).
+        let config = GovernorConfig {
+            dry_run: false,
+            ..config
+        };
+        assert_eq!(mode(&config, &args(&["sv"]), false).unwrap(), "sv");
+        assert_eq!(std::fs::read_to_string(&config.mode_file).unwrap(), "sv\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sv status` for people: at most eight lines of 80 columns, and the fan line never
+    /// pretends to be an EC read-back.
+    #[test]
+    fn status_renders_for_people_and_says_the_fan_is_a_claim() {
+        let status: Reply = serde_json::from_str(
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,
+                "ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,
+                "power_mode":null,"power_watts":4.26,"effective_tier":"power-saver"}"#,
+        )
+        .expect("a status reply");
+        let mut state = sv_ipc::EcState::default();
+        state.temperatures_c.insert("skin1".to_owned(), Some(32.95));
+        state.temperatures_c.insert("skin2".to_owned(), Some(31.04));
+        state.temperatures_c.insert("vr".to_owned(), Some(40.0));
+        state
+            .temperatures_c
+            .insert("memory".to_owned(), Some(36.25));
+        state.temperatures_c.insert("charger1".to_owned(), None);
+
+        let text = format_status(&status, Some(&state)).expect("status renders");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            (5..=8).contains(&lines.len()),
+            "status has {} lines",
+            lines.len()
+        );
+        let widest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+        assert!(widest <= 80, "widest status line is {widest} columns");
+        for needle in [
+            "fan",
+            "claim",
+            "not a read-back",
+            "authoritative=false",
+            "firmware default",
+            "power-saver",
+            "4.3 W",
+            "skin1 33.0C",
+            "chg --",
+        ] {
+            assert!(text.contains(needle), "status lost {needle:?}:\n{text}");
+        }
+
+        // An executor that does not answer `state` costs exactly one line, not the command.
+        let text = format_status(&status, None).expect("status renders without state");
+        assert!(text.contains("temps   unavailable (executor did not answer state)"));
+        assert!(text.contains("firmware default"));
+    }
+
     #[test]
     fn fan_commands_validate_their_arguments() {
         assert_eq!(
@@ -1652,8 +1951,7 @@ mod tests {
     fn read_only_commands_refuse_surplus_arguments() {
         // Silently ignoring a typo (`sv status foo`) would hide it from an agent.
         for build in [
-            status_request as fn(&[String]) -> Result<Request, CliError>,
-            power_modes_request,
+            power_modes_request as fn(&[String]) -> Result<Request, CliError>,
             fan_profiles_request,
             reset_request,
             resume_request,

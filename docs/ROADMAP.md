@@ -231,7 +231,11 @@ CF-SV1（`i5-1145G7`）上「**可观测 + 闭环 + 真 PL + 连续风扇**」�
 
 `sv restore`（隐藏别名 `defaults`）= 幂等归位：释放 fan 覆盖 → 清自定义 PL → 选 `cool` 曲线 →
 `mode=system` → tier `balanced`。它**不删配置、不停服务、不改 autostart**；想回闭环用 `sv mode sv`。
-`--dry-run` 对写命令只打印 `[dry-run] would send …`，不连执行器；读命令照常读。
+`--dry-run` 覆盖**所有**写：发往执行器的请求只打印 `[dry-run] would send …` 不连执行器，
+`mode`/`intent` 的策略文件只打印 `[dry-run] would write <path> = <value>` 不落盘；读命令照常读。
+`sv pl` 可设非对称限值：`pl <pl1>` = PL1=PL2，`pl <pl1> <pl2>` 分别设连续/短时上限（3–20 W）。
+`sv status` 默认是人话摘要（mode/fan claim/PL/power/ppd/tier/temps），`--json` 才是执行器的完整回包；
+`sv sensors` 仍是原始 EC 遥测 JSON。
 
 ## 档位（EPP 主导）与电源感知
 

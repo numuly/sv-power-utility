@@ -28,7 +28,7 @@ const USAGE: &str = "\
 sv-hw — the SV1 privileged EC executor
 
 USAGE:
-    sv-hw [--socket PATH] [--log PATH] [--acpi PATH] [--shadow]
+    sv-hw [OPTIONS]
 
 OPTIONS:
     --socket PATH   unix socket to serve (default /run/sv/control.sock)
@@ -38,8 +38,10 @@ OPTIONS:
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
     --shadow        decide and read, never write
     --live          perform the planned writes
-    --other-socket  refuse to start in live mode while this socket still answers (default: /run/panafanpwr.sock)
+    --other-socket PATH  refuse to start in live mode while this socket still answers
+                         (default: /run/panafanpwr.sock; empty disables the guard)
     --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
+    --no-ppd        do not follow power-profiles-daemon
     -h, --help      this text
     -V, --version   print the version
 
