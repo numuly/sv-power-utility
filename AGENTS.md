@@ -88,8 +88,11 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 
 - **默认只读**。观察行为用 `sv --dry-run` / `sv-hw --shadow`，或写单元测试离线重放。
 - 部署只有两条路：`sudo scripts/deploy.sh --build`（先加 `--dry-run`）、`sudo scripts/rollback.sh`。
-- **未经用户明确同意**，不要执行 deploy / rollback / `systemctl restart sv*`，
-  也不要真的发 `fan-profile` / `fan-speed` / `pl` 这类写命令。
+- **用户已授权（2026-11-06）**——门禁通过后，可直接 deploy / rollback / `systemctl restart sv*`，
+  也可发 `pl` / `fan-profile` / `fan-speed` 做真机验收，无需逐步征求同意。
+  底线不变：必须出现 `ALL GATES PASSED`；部署前想清 `rollback` 路径；`sv-hw` 保持**单 EC 写者**；
+  fail-safe 方向永远是更凉；`soak` 窗口有效。**部署是事件**：记时间戳，跨部署的窗口作废，
+  不要把两段混进一个 verdict。
 - **手动回滚时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust 治理器的
   心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。`rollback.sh` 已处理，手敲命令不会。
 - **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（13 例，逐条断言）**：路径、内容（BOOTTIME 秒）、
