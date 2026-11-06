@@ -745,6 +745,11 @@ fn app_menu_path() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share").join("applications/sv-tray.desktop")
 }
 
+/// A tray has no window and never sends the "startup finished" handshake, so the desktop
+/// launcher would keep its busy cursor spinning forever. Both entries declare that they do
+/// not participate in startup notification; KDE reads the `X-KDE-` variant.
+const NO_STARTUP_NOTIFY: &str = "StartupNotify=false\nX-KDE-StartupNotify=false\n";
+
 fn login_entry() -> String {
     format!(
         "[Desktop Entry]\n\
@@ -752,7 +757,8 @@ fn login_entry() -> String {
          Name=SV Tray\n\
          Comment=SV Power Utility tray (starts hidden if it was hidden before)\n\
          Exec={DEPLOYED_BIN} --at-login\n\
-         X-KDE-autostart-after=panel\n"
+         X-KDE-autostart-after=panel\n\
+         {NO_STARTUP_NOTIFY}"
     )
 }
 
@@ -764,7 +770,8 @@ fn app_entry() -> String {
          Comment=Show the SV tray icon\n\
          Exec={DEPLOYED_BIN}\n\
          Icon=temperature-normal\n\
-         Terminal=false\n"
+         Terminal=false\n\
+         {NO_STARTUP_NOTIFY}"
     )
 }
 
@@ -1172,5 +1179,16 @@ mod invocation_tests {
         let app = app_entry();
         assert!(app.contains(DEPLOYED_BIN));
         assert!(!app.contains("--at-login"), "the app entry always shows");
+    }
+
+    /// The launcher must not wait for a startup handshake this program never sends: a tray
+    /// has no window, so without these two keys KDE spins its busy cursor forever.
+    #[test]
+    fn both_entries_declare_no_startup_notification() {
+        for entry in [login_entry(), app_entry()] {
+            let lines: Vec<&str> = entry.lines().collect();
+            assert!(lines.contains(&"StartupNotify=false"), "{entry}");
+            assert!(lines.contains(&"X-KDE-StartupNotify=false"), "{entry}");
+        }
     }
 }
