@@ -112,18 +112,21 @@ sv help pl
 ### 托盘（`sv-tray`）
 
 ```sh
-sv-tray                    # 手动启动：一定显示图标（并清掉"已隐藏"）
-sv-tray --at-login         # 登录自启用：沿用上次的隐藏状态
-sv-tray --show/--hide      # 通知正在跑的实例显示/隐藏
-sv-tray --status           # running (visible|hidden) / not running
+sv-tray                    # 手动启动：显示图标（并清掉“已隐藏”）
+sv-tray --at-login         # 登录自启用：记住的是隐藏就直接退出（不常驻）
+sv-tray --show             # 没在跑就显示启动；在跑则 already running
+sv-tray --hide             # 记住 hidden=1 并结束托盘
 sv-tray --quit             # 结束托盘进程（隐藏状态不受影响）
+sv-tray --status           # running / not running (hidden|visible at next login)
 sv-tray autostart on|off|status   # 每用户的登录项 + 应用菜单项
 ```
 
-隐藏的做法是**注销图标**（和退出走同一条路），不是 `Status::Passive`——Plasma 会把
-Passive 覆盖成"总是显示"。隐藏状态记在 `~/.local/state/sv/tray.state`；下一次登录
-（`--at-login`）沿用，手动启动则总是显示。点击应用菜单里的 “SV Power Utility”
-会通知正在运行的实例把图标显示回来。
+**托盘进程只在图标显示时运行**：没有“隐藏但常驻”的状态。隐藏 = 记住
+`hidden=1` 并退出；`--at-login` 读到 hidden 就直接退出，不 spawn。菜单里只有
+**Quit tray**，没有单独的隐藏项。隐藏状态记在 `~/.local/state/sv/tray.state`。
+登录自启默认关（`sv-tray autostart off`），应用菜单里的 “SV Power Utility” 保留，
+想用时点一下即可。注销图标而不是用 `Status::Passive`，因为 Plasma 会把 Passive
+覆盖成“总是显示”。
 
 
 ### `sv sensors` / `sv pl`（只读遥测 + 守卫式 PL）

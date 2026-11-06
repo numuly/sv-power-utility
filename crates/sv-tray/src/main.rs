@@ -15,20 +15,22 @@
 //! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
 //! mailbox would be a second one (docs/archive/UI-DESIGN.md §0, hard constraint 1).
 //!
-//! ## Hide / show
+//! ## Show / hide / quit
 //!
-//! Hiding is **unregistering the icon**, not `Status::Passive`. Plasma's own
-//! `calculateEffectiveStatus()` overrides a Passive item whenever the user pinned it to
-//! "always shown", so Passive is a hint the host may ignore; unregistering is the same path
-//! the app takes when it quits, which every host handles deterministically. Showing is the
-//! same path as starting: spawn the item again.
+//! The tray process exists **only while the icon is showing** (2026-11-07): there is no
+//! "hidden but resident" state. Hiding is "remember `hidden=1` and exit"; the remembered flag
+//! is what `--at-login` reads, so the next login stays quiet. Showing is the same path as
+//! starting: spawn the item. The menu therefore has a single exit item, `Quit tray`.
 //!
 //! The single-instance token is a unix socket, so a second launch can forward a command to
 //! the instance that already owns the icon:
 //!
 //! * `sv-tray`             — manual launch: show the icon (and remember "visible")
-//! * `sv-tray --at-login`  — the autostart entry: honour the remembered hidden state
-//! * `sv-tray --show/--hide/--quit/--status`
+//! * `sv-tray --at-login`  — the autostart entry: exit immediately when hidden was remembered
+//! * `sv-tray --show`      — no-op when running, otherwise start visible
+//! * `sv-tray --hide`      — remember hidden and stop the running tray (or just remember it)
+//! * `sv-tray --quit`      — stop the tray; the remembered state is unchanged
+//! * `sv-tray --status`    — running / not running (hidden|visible at next login)
 //! * `sv-tray autostart on|off|status` — the per-user login entry (and the app-menu entry)
 //!
 //! The hidden state lives in `$XDG_STATE_HOME/sv/tray.state` (usually
@@ -43,7 +45,6 @@ use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,7 +86,6 @@ struct Text {
     firmware_default: &'static str,
     tier_labels: [&'static str; 3],
     mode_labels: [&'static str; 2],
-    hide: &'static str,
     quit: &'static str,
 }
 
@@ -105,7 +105,6 @@ const EN: Text = Text {
     firmware_default: "firmware default",
     tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
     mode_labels: ["System default", "Smart control"],
-    hide: "Hide icon",
     quit: "Quit tray",
 };
 
@@ -125,7 +124,6 @@ const ZH: Text = Text {
     firmware_default: "固件默认",
     tier_labels: ["最佳能效", "平衡", "最佳性能"],
     mode_labels: ["系统默认", "智能调节（推荐）"],
-    hide: "隐藏图标",
     quit: "退出托盘",
 };
 
@@ -418,16 +416,17 @@ fn read_view(socket: &Path) -> View {
     view
 }
 
-/// Cross-thread requests. The menu callbacks and the IPC listener **send** one of these; the
+/// Cross-thread requests. The menu callback and the IPC listener **send** one of these; the
 /// main loop performs the action. Calling `Handle::shutdown()` from inside a menu callback
 /// would deadlock -- ksni runs the callback on the same task that serves the handle.
 ///
 /// A channel (not a 100 ms polling tick) is what makes a click immediate and an idle tray
-/// completely quiet: the loop blocks in `recv()`/`recv_timeout()`.
+/// completely quiet: the loop blocks in `recv_timeout()`.
+///
+/// `Quit` is the only signal (2026-11-07): a tray that is not showing the icon has no reason
+/// to exist, so "hide" is "remember hidden, then quit" rather than a resident hidden state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
-    Show,
-    Hide,
     Quit,
 }
 
@@ -592,7 +591,6 @@ impl ksni::Tray for Tray {
             }
             .into(),
             MenuItem::Separator,
-            item(t.hide, true, |tray| tray.signal(Signal::Hide)),
             item(t.quit, true, |tray| tray.signal(Signal::Quit)),
         ]
     }
@@ -657,10 +655,14 @@ fn write_hidden(path: &Path, hidden: bool) -> std::io::Result<()> {
 }
 
 fn persist(hidden: bool) {
-    if let Err(err) = write_hidden(&state_path(), hidden) {
+    persist_at(&state_path(), hidden);
+}
+
+fn persist_at(path: &Path, hidden: bool) {
+    if let Err(err) = write_hidden(path, hidden) {
         eprintln!(
             "sv-tray: cannot record the hidden state at {}: {err}",
-            state_path().display()
+            path.display()
         );
     }
 }
@@ -726,10 +728,11 @@ fn send_command(token: &Path, command: &str) -> Option<String> {
 
 /// Serve commands on the single-instance socket until the process exits.
 ///
-/// Signals are sent, not performed here: the main loop owns the ksni handle and does the
-/// actual (un)registration, which keeps this thread free of the deadlock described on
-/// [`Signal`]. `status` is answered directly from the shared visibility flag.
-fn serve(token_listener: UnixListener, signals: Sender<Signal>, visible: Arc<AtomicBool>) {
+/// `hide` is the whole hidden state (2026-11-07): remember `hidden=1` here, then ask the main
+/// loop to quit. `quit` leaves the remembered state alone. `status` just proves an instance is
+/// running. Signals are sent, not performed here: the main loop owns the ksni handle, which
+/// keeps this thread free of the deadlock described on [`Signal`].
+fn serve(token_listener: UnixListener, signals: Sender<Signal>, hidden_state: PathBuf) {
     for stream in token_listener.incoming() {
         let Ok(stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
@@ -738,25 +741,16 @@ fn serve(token_listener: UnixListener, signals: Sender<Signal>, visible: Arc<Ato
             continue;
         }
         let reply = match line.trim() {
-            "show" => {
-                let _ = signals.send(Signal::Show);
-                "ok"
-            }
             "hide" => {
-                let _ = signals.send(Signal::Hide);
+                persist_at(&hidden_state, true);
+                let _ = signals.send(Signal::Quit);
                 "ok"
             }
             "quit" => {
                 let _ = signals.send(Signal::Quit);
                 "ok"
             }
-            "status" => {
-                if visible.load(Ordering::SeqCst) {
-                    "visible"
-                } else {
-                    "hidden"
-                }
-            }
+            "status" => "running",
             _ => "unknown",
         };
         let mut writer = stream;
@@ -901,11 +895,11 @@ sv-tray — SV Power Utility tray menu
 
 USAGE
     sv-tray                 start and show the icon
-    sv-tray --at-login      start, honouring the remembered hidden state (autostart entry)
-    sv-tray --show          show the icon of a running instance
-    sv-tray --hide          hide the icon (the process keeps running)
-    sv-tray --quit          stop the tray process
-    sv-tray --status        report running / hidden
+    sv-tray --at-login      start unless the remembered state is hidden (autostart entry)
+    sv-tray --show          start and show the icon (no-op if already running)
+    sv-tray --hide          remember hidden and stop the tray
+    sv-tray --quit          stop the tray (remembered state unchanged)
+    sv-tray --status        report running / not running (hidden|visible at next login)
     sv-tray autostart [on|off|status]
                             manage the per-user login and app-menu entries
     sv-tray help            this text
@@ -981,26 +975,27 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        Invocation::Status => match send_command(&token, "status") {
-            Some(state) => println!("running ({state})"),
-            None => println!(
-                "not running ({})",
-                if read_hidden(&state_path()) {
-                    "hidden"
-                } else {
-                    "visible"
-                }
-            ),
-        },
+        Invocation::Status => {
+            if send_command(&token, "status").is_some() {
+                println!("running");
+            } else if read_hidden(&state_path()) {
+                println!("not running (hidden at next login)");
+            } else {
+                println!("not running (visible at next login)");
+            }
+        }
         Invocation::Show => {
-            if send_command(&token, "show").is_none() {
-                // No instance: start one visible. `run` persists "visible" for us.
+            if send_command(&token, "status").is_some() {
+                println!("already running");
+            } else {
                 run(Launch::Manual, &token);
             }
         }
         Invocation::Hide => {
-            if send_command(&token, "hide").is_none() {
-                // No instance: remember it, so the login entry starts hidden.
+            if send_command(&token, "hide").is_some() {
+                println!("hidden; the tray is stopping");
+            } else {
+                // No instance: remember it, so a later `--at-login` stays quiet.
                 persist(true);
                 println!("hidden (no running instance)");
             }
@@ -1013,128 +1008,76 @@ fn main() {
 }
 
 fn run(launch: Launch, token: &Path) {
-    let visible = Arc::new(AtomicBool::new(false));
+    run_at(launch, token, &state_path());
+}
+
+fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
+    // The login entry must not keep a hidden tray resident (2026-11-07): hidden means
+    // "remember it and stay out of the way", so there is no process at all.
+    if !start_visible(launch, read_hidden(hidden_state)) {
+        println!("sv-tray: hidden at next login; not starting (use `sv-tray --show`)");
+        return;
+    }
+
     let (signals, requests) = mpsc::channel();
-    // The main thread keeps a sender alive for the whole run: while the icon is hidden there
-    // is no Tray to hold one, and a disconnected channel would look like "quit".
-    let _keepalive = signals.clone();
 
     match claim_single_instance(token) {
         Claim::Running => {
-            // A second launch while the first owns the icon: a manual click means "show me
-            // again"; a login start means someone else already has it, so do nothing.
-            if launch == Launch::Manual {
-                let _ = send_command(token, "show");
-            }
+            println!("sv-tray: already running");
             return;
         }
         Claim::Started(listener) => {
             let signals = signals.clone();
-            let visible = Arc::clone(&visible);
-            std::thread::spawn(move || serve(listener, signals, visible));
+            let hidden_state = hidden_state.to_path_buf();
+            std::thread::spawn(move || serve(listener, signals, hidden_state));
         }
         Claim::Unavailable(err) => {
             eprintln!(
                 "sv-tray: warning: no IPC token at {} ({err}); \
-                 `sv-tray --show/--hide` will not reach this instance",
+                 `sv-tray --show/--hide/--quit` will not reach this instance",
                 token.display()
             );
         }
     }
 
     let socket = socket_of();
-    let hidden = !start_visible(launch, read_hidden(&state_path()));
     if launch == Launch::Manual {
         // The user asked for the app: the remembered state must not fight the next login.
-        persist(false);
+        persist_at(hidden_state, false);
     }
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
     // already correct (it used to show the defaults until the first 3 s refresh).
     let view = Arc::new(Mutex::new(read_view(&socket)));
 
-    let mut handle = if hidden {
-        None
-    } else {
-        match spawn_tray(Arc::clone(&view), socket.clone(), signals.clone()) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
-                std::process::exit(1);
-            }
+    let handle = match spawn_tray(Arc::clone(&view), socket.clone(), signals) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
+            std::process::exit(1);
         }
     };
-    visible.store(handle.is_some(), Ordering::SeqCst);
-    if hidden {
-        println!("sv-tray: started hidden (use `sv-tray --show` or the app menu to restore)");
-    } else {
-        println!(
-            "sv-tray: registered on the session bus, following {}",
-            socket.display()
-        );
-    }
+    println!(
+        "sv-tray: registered on the session bus, following {}",
+        socket.display()
+    );
 
     loop {
-        // While visible, wake every REFRESH to keep the view current. While hidden there is
-        // no view to refresh, so block until someone asks for something: zero idle wakeups.
-        let signal = if handle.is_some() {
-            match requests.recv_timeout(REFRESH) {
-                Ok(signal) => signal,
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(current) = handle.as_ref() {
-                        let fresh = read_view(&socket);
-                        if let Ok(mut view) = view.lock() {
-                            *view = fresh;
-                        }
-                        let _ = current.update(|_tray| {});
-                    }
-                    continue;
+        // The icon is the process: while it is up, keep the view current every REFRESH and
+        // act on the one signal that exists. A disconnected channel means the sender (and
+        // therefore the tray) is gone, so quit too.
+        match requests.recv_timeout(REFRESH) {
+            Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let fresh = read_view(&socket);
+                if let Ok(mut view) = view.lock() {
+                    *view = fresh;
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            // The keepalive sender means this only fails if the process is shutting down.
-            match requests.recv() {
-                Ok(signal) => signal,
-                Err(_) => break,
-            }
-        };
-
-        match signal {
-            Signal::Quit => break,
-            Signal::Hide => {
-                if let Some(current) = handle.take() {
-                    current.shutdown().wait();
-                    persist(true);
-                    visible.store(false, Ordering::SeqCst);
-                    println!("sv-tray: hidden");
-                }
-            }
-            Signal::Show => {
-                if handle.is_none() {
-                    match spawn_tray(Arc::clone(&view), socket.clone(), signals.clone()) {
-                        Ok(new_handle) => {
-                            // Fresh frame on the first paint after a show.
-                            let fresh = read_view(&socket);
-                            if let Ok(mut view) = view.lock() {
-                                *view = fresh;
-                            }
-                            handle = Some(new_handle);
-                            persist(false);
-                            visible.store(true, Ordering::SeqCst);
-                            println!("sv-tray: shown");
-                        }
-                        Err(err) => {
-                            eprintln!("sv-tray: cannot show the icon: {err}");
-                        }
-                    }
-                }
+                let _ = handle.update(|_tray| {});
             }
         }
     }
 
-    if let Some(handle) = handle {
-        handle.shutdown().wait();
-    }
+    handle.shutdown().wait();
     let _ = std::fs::remove_file(token);
 }
 
@@ -1272,5 +1215,59 @@ mod invocation_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "balanced\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-11-07: `--hide` remembers hidden and asks the tray to quit; `--quit` must not
+    /// touch the remembered state.
+    #[test]
+    fn hide_remembers_and_quits_while_quit_leaves_state_alone() {
+        let dir = scratch_dir("serve");
+        let token = dir.join("tray.lock");
+        let state = dir.join("tray.state");
+        write_hidden(&state, false).unwrap();
+
+        let listener = UnixListener::bind(&token).unwrap();
+        let (sender, signals) = mpsc::channel();
+        let state_for_serve = state.clone();
+        std::thread::spawn(move || serve(listener, sender, state_for_serve));
+
+        assert_eq!(
+            send_command(&token, "status").as_deref(),
+            Some("running"),
+            "status proves an instance is running"
+        );
+        assert_eq!(send_command(&token, "quit").as_deref(), Some("ok"));
+        assert!(
+            matches!(
+                signals.recv_timeout(Duration::from_secs(2)),
+                Ok(Signal::Quit)
+            ),
+            "quit must ask the loop to stop"
+        );
+        assert!(!read_hidden(&state), "--quit must not change the state");
+
+        assert_eq!(send_command(&token, "hide").as_deref(), Some("ok"));
+        assert!(
+            matches!(
+                signals.recv_timeout(Duration::from_secs(2)),
+                Ok(Signal::Quit)
+            ),
+            "hide must also ask the loop to stop"
+        );
+        assert!(read_hidden(&state), "--hide must remember hidden=1");
+    }
+
+    /// 2026-11-07: a hidden login start must exit without claiming the token (no process).
+    #[test]
+    fn a_hidden_login_start_does_not_claim_or_spawn() {
+        let dir = scratch_dir("login-hidden");
+        let token = dir.join("tray.lock");
+        let state = dir.join("tray.state");
+        write_hidden(&state, true).unwrap();
+
+        run_at(Launch::Login, &token, &state);
+
+        assert!(!token.exists(), "no token means no process was spawned");
+        assert!(read_hidden(&state), "the remembered state is unchanged");
     }
 }
