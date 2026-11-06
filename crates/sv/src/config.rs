@@ -46,6 +46,42 @@ const RETIRED_KEYS: [&str; 7] = [
     "ambient_sysfs",
 ];
 
+/// Keys `[governor]` actually reads. Anything else is a warning: a typo like
+/// `fan_continuos` must not look like it took effect (TASKS S5). Retired keys are checked
+/// separately, since they warn with a different message. Keep this in sync with `load`.
+const KNOWN_GOVERNOR_KEYS: &[&str] = &[
+    "low",
+    "interval",
+    "gap_reset",
+    "reassert_cool",
+    "reassert_quiet",
+    "pl_reassert",
+    "pl_step_interval",
+    "bootstrap_at",
+    "socket",
+    "intent_file",
+    "mode_file",
+    "heartbeat",
+    "pl_watts",
+    "pl_per_tier",
+    "fan_continuous",
+    "dry_run",
+    "skin_trust",
+    "skin_gate_c",
+    "skin_gate_hyst_c",
+    "die_reflex_c",
+    "fan_duty_min",
+    "fan_duty_max",
+    "fan_kp_pct_c",
+    "fan_ki_centi_pct_c",
+    "fan_release_bleed_centi_pct",
+    "fan_rate_pct",
+    "fan_target_c",
+    "fan_deadband_c",
+    "fan_die_target_c",
+    "fan_die_scale",
+];
+
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
 /// firmware / PPD; `Sv` is the closed loop. Absent or unknown mode text is treated as `System`
 /// by the governor, so a fresh machine stays dormant (the firmware keeps owning the fan/PL/EPP).
@@ -188,12 +224,21 @@ impl Default for GovernorConfig {
 // surfaces cannot drift into three dialects). Only the file read stays here, because
 // `sv-core`'s contract forbids filesystem access.
 
-/// Read an INI file into the shared parser.
+/// Read an INI file into the shared parser, plus a warning when the file EXISTS but cannot be
+/// read (TASKS S5). Not-found is the normal "use defaults" case; any other error must not look
+/// like a clean, default config -- the operator would believe their file is in effect.
 #[must_use]
-pub fn load_ini(path: &Path) -> Ini {
+pub fn load_ini(path: &Path) -> (Ini, Option<String>) {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ini::parse(&text),
-        Err(_) => Ini::default(),
+        Ok(text) => (Ini::parse(&text), None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Ini::default(), None),
+        Err(err) => (
+            Ini::default(),
+            Some(format!(
+                "cannot read {}: {err} -- using built-in defaults",
+                path.display()
+            )),
+        ),
     }
 }
 
@@ -208,9 +253,9 @@ impl GovernorConfig {
     /// caught by [`GovernorConfig::validate`].
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let ini = load_ini(path);
+        let (ini, read_warning) = load_ini(path);
         let mut cfg = Self::default();
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = read_warning.into_iter().collect();
         {
             let p = &mut cfg.params;
             set_int(&ini, "low", &mut p.low, &mut warnings);
@@ -225,6 +270,13 @@ impl GovernorConfig {
             set_u64(&ini, "reassert_cool", &mut p.reassert_cool, &mut warnings);
             set_u64(&ini, "reassert_quiet", &mut p.reassert_quiet, &mut warnings);
             set_u64(&ini, "pl_reassert", &mut p.pl_reassert, &mut warnings);
+            set_u64(
+                &ini,
+                "pl_step_interval",
+                &mut p.pl_step_interval,
+                &mut warnings,
+            );
+            set_int(&ini, "die_reflex_c", &mut p.die_reflex_c, &mut warnings);
             if let Some(raw) = ini.get("governor", "bootstrap_at") {
                 if raw.trim().is_empty() {
                     // Explicitly empty = disable cold-boot compensation.
@@ -249,6 +301,18 @@ impl GovernorConfig {
         }
         if let Some(v) = ini.get("governor", "mode_file") {
             cfg.mode_file = PathBuf::from(v);
+        }
+        // TASKS S7: only the governor reads these paths. The tray, sv-epp.sh, the sentinel and
+        // the soak sampler hard-code /var/lib/sv/{tier,mode}, so a non-default path is a
+        // half-applied configuration; say so instead of pretending it is global.
+        if cfg.intent_file != Path::new(DEFAULT_INTENT_FILE)
+            || cfg.mode_file != Path::new(DEFAULT_MODE_FILE)
+        {
+            warnings.push(
+                "[governor] intent_file/mode_file 非默认值：sv-tray、sv-epp.sh、哨兵、\
+                 soak-sample.py 仍用默认路径 /var/lib/sv/{tier,mode}"
+                    .to_owned(),
+            );
         }
         if let Some(raw) = ini.get("governor", "pl_per_tier") {
             let raw = raw.trim().to_ascii_lowercase();
@@ -282,6 +346,16 @@ impl GovernorConfig {
                      own the hot side)"
                 ));
             }
+        }
+        // A key the loader never reads is worse than a typo: the operator believes it is in
+        // effect. Name it once (TASKS S5).
+        for key in ini.keys("governor") {
+            if KNOWN_GOVERNOR_KEYS.contains(&key) || RETIRED_KEYS.contains(&key) {
+                continue;
+            }
+            warnings.push(format!(
+                "[governor] {key} is not a recognised option and has no effect"
+            ));
         }
 
         cfg.fan_duty_min = get_u8(&ini, "fan_duty_min", cfg.fan_duty_min, &mut warnings);
@@ -394,6 +468,57 @@ impl GovernorConfig {
                  drive the fan the wrong way)"
                     .to_owned(),
             );
+        }
+        // TASKS S6: the continuous fan is a control loop; a single typo here can stop the fan
+        // (`rate=0`), make every write be refused (`duty_max>100`), or pin the duty
+        // (`min>max`). Refuse at startup instead of discovering it on a hot machine.
+        if self.fan_kp_pct_c < 0 {
+            errors.push(
+                "[governor] fan_kp_pct_c must be >= 0 (a negative gain would drive the fan \
+                 the wrong way)"
+                    .to_owned(),
+            );
+        }
+        if self.fan_rate_pct == 0 {
+            errors.push(
+                "[governor] fan_rate_pct must be > 0 (a zero slew rate freezes the fan)".to_owned(),
+            );
+        }
+        if self.fan_duty_max > 100 {
+            errors.push(format!(
+                "[governor] fan_duty_max={} must be <= 100 (FanSpeed refuses anything higher)",
+                self.fan_duty_max
+            ));
+        }
+        if self.fan_duty_min > self.fan_duty_max {
+            errors.push(format!(
+                "[governor] fan_duty_min={} must be <= fan_duty_max={} (otherwise the duty is \
+                 pinned)",
+                self.fan_duty_min, self.fan_duty_max
+            ));
+        }
+        if self.fan_deadband_c < 0 {
+            errors.push(format!(
+                "[governor] fan_deadband_c={} must be >= 0",
+                self.fan_deadband_c
+            ));
+        }
+        if self.fan_die_scale == 0 {
+            errors.push(
+                "[governor] fan_die_scale must not be 0 (it would erase the die term)".to_owned(),
+            );
+        }
+        if !(20..=60).contains(&self.fan_target_c) {
+            errors.push(format!(
+                "[governor] fan_target_c={} must be in 20..=60 C",
+                self.fan_target_c
+            ));
+        }
+        if !(60..=110).contains(&self.fan_die_target_c) {
+            errors.push(format!(
+                "[governor] fan_die_target_c={} must be in 60..=110 C",
+                self.fan_die_target_c
+            ));
         }
         if errors.is_empty() {
             Ok(())

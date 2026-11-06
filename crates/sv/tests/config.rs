@@ -53,6 +53,42 @@ fn missing_file_is_all_defaults() {
     assert!(cfg.warnings.is_empty());
 }
 
+/// TASKS S5: a file that EXISTS but cannot be read must not look like a clean default config.
+#[test]
+fn unreadable_file_warns_instead_of_silently_defaulting() {
+    let dir = std::env::temp_dir().join(format!("sv-cfg-eisdir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = GovernorConfig::load(&dir);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("cannot read")),
+        "{:?}",
+        cfg.warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TASKS S5: a typo must not look like it took effect.
+#[test]
+fn an_unknown_governor_key_warns() {
+    let cfg = parse("[governor]\nfan_continuos = true\n");
+    assert!(
+        cfg.warnings
+            .iter()
+            .any(|w| w.contains("fan_continuos") && w.contains("no effect")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+/// TASKS S5: the example advertises `pl_step_interval`; it must actually be read.
+#[test]
+fn pl_step_interval_and_die_reflex_c_are_parsed() {
+    let cfg = parse("[governor]\npl_step_interval = 30\ndie_reflex_c = 95\n");
+    assert_eq!(cfg.params.pl_step_interval, 30);
+    assert_eq!(cfg.params.die_reflex_c, 95);
+    assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+}
+
 #[test]
 fn unparseable_value_warns_and_keeps_default() {
     let cfg = parse("[governor]\nlow = 4O\ninterval = five\n");
@@ -65,6 +101,49 @@ fn unparseable_value_warns_and_keeps_default() {
     assert_eq!(cfg.warnings.len(), 2, "{:?}", cfg.warnings);
     assert!(cfg.warnings[0].contains("low"));
     assert!(cfg.warnings[1].contains("interval"));
+}
+
+/// TASKS S6: one typo in the continuous-fan block must be a startup error, not a dead fan.
+#[test]
+fn a_bad_continuous_fan_value_is_rejected() {
+    type Mutate = fn(&mut GovernorConfig);
+    let cases: &[(&str, Mutate)] = &[
+        ("fan_kp_pct_c", |c| c.fan_kp_pct_c = -1),
+        ("fan_rate_pct", |c| c.fan_rate_pct = 0),
+        ("fan_duty_max", |c| c.fan_duty_max = 255),
+        ("fan_duty_min", |c| {
+            c.fan_duty_min = 60;
+            c.fan_duty_max = 50;
+        }),
+        ("fan_deadband_c", |c| c.fan_deadband_c = -1),
+        ("fan_die_scale", |c| c.fan_die_scale = 0),
+        ("fan_target_c", |c| c.fan_target_c = 19),
+        ("fan_die_target_c", |c| c.fan_die_target_c = 59),
+    ];
+    for (name, mutate) in cases {
+        let mut cfg = GovernorConfig::default();
+        mutate(&mut cfg);
+        let errors = cfg.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.contains(name)),
+            "{name}: {errors:?}"
+        );
+    }
+    // The defaults (and therefore the shipped example) stay valid.
+    assert!(GovernorConfig::default().validate().is_ok());
+}
+
+/// TASKS S7: a non-default policy path is only half-honoured; the warning must say so.
+#[test]
+fn a_non_default_policy_path_warns_about_the_other_components() {
+    let cfg = parse("[governor]\nintent_file = /tmp/sv-tier\n");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("仍用默认路径")),
+        "{:?}",
+        cfg.warnings
+    );
+    // The default path stays silent.
+    assert!(parse("[governor]\nlow = 40\n").warnings.is_empty());
 }
 
 #[test]
