@@ -134,6 +134,29 @@ pub fn power_mode_actions(
     actions
 }
 
+/// Release the power policy to the firmware while keeping the durable fan policy cool
+/// (TASKS S10; OWNERSHIP.md §2.3).
+///
+/// Used by `sv pl --clear`, `sv restore` and `mode=system`. `SEFM(0)` makes the firmware's
+/// REFM pass derive `0x79 = 0x00` (cool), and `SEPL(1)` makes REPL restore the firmware's
+/// **bounded** eco table (10/10 W). `SEPL(0)` is deliberately NOT used: its re-derive writes
+/// `0xFF` (no limit), which is not the fail-safe direction. The desired curve is re-asserted
+/// last, so the sequence never leaves the machine on a firmware default.
+#[must_use]
+pub fn release_to_firmware_actions(desired_curve: Curve) -> Vec<AcpiAction> {
+    vec![
+        AcpiAction::Fsl(0),
+        AcpiAction::Sefm(0x00),
+        AcpiAction::Sepl(0x01),
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: FAN_PROFILE_REG,
+            lo: desired_curve.byte(),
+            hi: 0,
+        },
+    ]
+}
+
 /// Write guarded custom power limits: PL1 with `EPLT`, PL2 with `0` (sv-spec §3).
 #[must_use]
 pub fn power_limit_actions(limits: PowerLimits) -> Vec<AcpiAction> {

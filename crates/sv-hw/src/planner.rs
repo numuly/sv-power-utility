@@ -100,6 +100,9 @@ pub fn claim_for(request: &Request, ctx: &Context) -> Option<String> {
         Request::ApplySystemPowerProfile { .. } | Request::Reset | Request::Resume => {
             Some(curve_claim(ctx.desired_curve))
         }
+        // A clear/release ends with the desired curve re-asserted, so the claim follows it
+        // (TASKS S10).
+        Request::ClearPowerLimits => Some(curve_claim(ctx.desired_curve)),
         // Pinning the durable curve writes `SEFM(0)`; the firmware's REFM pass then derives
         // `0x79 = 0x00`, i.e. cool. Claiming anything else here is telemetry that lies
         // (TASKS S3).
@@ -161,13 +164,11 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             ctx.desired_limits,
         )),
         // Handing the registers back to the firmware is exactly what `reset` does for the
-        // power mode: a SEPL re-derive restores the firmware's own table. The only difference
-        // is that no custom cap is written afterwards -- which is the point of this request.
-        Request::ClearPowerLimits => ack(platform::power_mode_actions(
-            platform::mode_for(ctx.spp),
-            ctx.desired_curve,
-            None,
-        )),
+        // power mode: a SEPL re-derive restores the firmware's own table. The difference is
+        // that no custom cap is written afterwards -- and, since TASKS S10, the durable fan
+        // policy is left at `CEFM=0` (cool) and the bounded eco PL table, never `SEFM(1)`
+        // (quiet) or `SEPL(0)` (0xFF = unlimited).
+        Request::ClearPowerLimits => ack(platform::release_to_firmware_actions(ctx.desired_curve)),
         // OWNERSHIP.md §2.3: pin the durable curve to `CEFM=0`; the caller re-applies its own
         // curve/limits afterwards (this op only writes `SEFM(0)` and leaves `EPLE` alone).
         Request::PinDurableCurve => ack(platform::pin_durable_curve_actions()),

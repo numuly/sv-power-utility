@@ -69,6 +69,44 @@ fn fan_profile_releases_fsl_before_writing_the_curve() {
     );
 }
 
+#[test]
+fn clearing_the_power_limits_keeps_the_durable_curve_cool() {
+    // TASKS S10: the release path must not hand the fan back as quiet (SEFM(1)) or unlock PL
+    // (SEPL(0) -> 0xFF). It writes SEFM(0), SEPL(1), then re-asserts the desired curve.
+    let ctx = Context {
+        desired_curve: Curve::Quiet,
+        spp: Spp::Performance,
+        ..Context::default()
+    };
+    let p = plan(&Request::ClearPowerLimits, &ctx);
+    assert!(matches!(p.reply, ReplyPlan::Fixed(Reply::Ack)));
+    let sefms: Vec<u8> = p
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            AcpiAction::Sefm(mode) => Some(*mode),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sefms, vec![0x00], "release must leave SEFM(0)");
+    assert!(!p.actions.contains(&AcpiAction::Sefm(0x01)));
+    assert!(p.actions.contains(&AcpiAction::Sepl(0x01)));
+    assert!(!p.actions.contains(&AcpiAction::Sepl(0x00)));
+
+    let curve_write = AcpiAction::Ec88 {
+        cmd: 0xB5,
+        reg: 0x79,
+        lo: Curve::Quiet.byte(),
+        hi: 0,
+    };
+    let last_curve = p
+        .actions
+        .iter()
+        .rposition(|action| matches!(action, AcpiAction::Ec88 { reg: 0x79, .. }))
+        .expect("the desired curve is re-asserted");
+    assert_eq!(p.actions[last_curve], curve_write);
+}
+
 // --- constraint 2: SEFM's REFM pass re-derives 0x79 --------------------------
 
 #[test]
