@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sv_ipc::{Reply, Request};
 
@@ -174,9 +174,6 @@ pub struct Server<A: Acpi, J: Journal> {
     /// The injected reads for the DISPLAY-only `effective_tier` field (SV-TASKS §7.2). `None`
     /// (the default) makes the field `null`; the real binary attaches the machine's paths.
     power_state: Option<PowerState>,
-    /// Set when the last handled line leaves the connection unrecoverable (framing lost on an
-    /// oversized line), so the accept loop closes instead of sniffing the reply text (§7.1 #23①).
-    close_after_reply: bool,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -215,7 +212,6 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
-            close_after_reply: false,
         }
     }
 
@@ -231,22 +227,29 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// Never panics and never disconnects on bad input: a malformed request is a
     /// refusal, which is a reply like any other.
     pub fn handle_line(&mut self, line: &str) -> String {
-        // Reset first: only the oversized-line branch marks the connection unrecoverable.
-        self.close_after_reply = false;
+        self.handle_line_with_close(line).0
+    }
+
+    /// Handle one request line, returning `(reply, close)`.
+    ///
+    /// `close` means this connection's framing is unrecoverable (an oversized line), so the
+    /// caller must stop reading from it. It is **per-connection** state, not server state:
+    /// with one thread per connection a shared flag would let two clients close each other's
+    /// sockets (TASKS S8).
+    pub fn handle_line_with_close(&mut self, line: &str) -> (String, bool) {
         if line.len() > MAX_LINE {
             let note = format!("request line too long ({} > {MAX_LINE} bytes)", line.len());
             self.journal.event(&note);
             // Framing is unrecoverable: the rest of the oversized line is still unread, so the
             // caller must close rather than sniff the reply for "too long" (§7.1 #23①).
-            self.close_after_reply = true;
-            return encode(&Reply::Refused { note });
+            return (encode(&Reply::Refused { note }), true);
         }
         let request: Request = match serde_json::from_str(line) {
             Ok(request) => request,
             Err(err) => {
                 let note = format!("malformed request: {err}");
                 self.journal.event(&note);
-                return encode(&Reply::Refused { note });
+                return (encode(&Reply::Refused { note }), false);
             }
         };
         let planned = plan(&request, &self.ctx);
@@ -306,7 +309,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             self.ctx.desired_limits = self.applied_limits;
         }
         let reply = self.reply_for(&planned.reply, &execution);
-        encode(&reply)
+        (encode(&reply), false)
     }
 
     /// Attach the RAPL counter, opened while the process was still privileged.
@@ -447,62 +450,110 @@ impl<A: Acpi, J: Journal> Server<A, J> {
 
     /// Serve until `stop` is set. Returns Ok once stopped.
     ///
+    /// **One thread per connection** (TASKS S8). Before this, the accept loop handled one
+    /// connection to completion, so any local process in `sv-ctl` could hold the only EC
+    /// writer forever with a keep-alive and block the sentinel's emergency `cool` write.
+    /// The EC is still serialized: every `handle_line` runs under the server mutex, so two
+    /// connections interleave whole requests, never ACPI calls.
+    ///
     /// # Errors
     /// Propagates only listener-level failures; a bad connection is journalled and
-    /// the loop continues, because one malformed client must not take the executor
+    /// its thread exits, because one malformed client must not take the executor
     /// down.
-    pub fn serve(
-        &mut self,
-        listener: &UnixListener,
-        stop: &Arc<AtomicBool>,
-    ) -> std::io::Result<()> {
+    pub fn serve(self, listener: &UnixListener, stop: &Arc<AtomicBool>) -> std::io::Result<()>
+    where
+        Self: Send + 'static,
+    {
         // Non-blocking accept so `stop` is honoured within a poll interval instead of only
         // after the next connection (§7.1 #23②). `listener.incoming()` blocked forever.
         listener.set_nonblocking(true)?;
+        let server = Arc::new(Mutex::new(self));
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false)?;
                     let _ = stream.set_read_timeout(Some(CONN_TIMEOUT));
-                    if let Err(err) = self.handle_connection(stream) {
-                        self.journal.event(&format!("connection error: {err}"));
-                    }
+                    let server = Arc::clone(&server);
+                    let stop = Arc::clone(stop);
+                    // Detached on purpose: an idle client may hold its socket until
+                    // CONN_TIMEOUT, and shutdown must not wait for it. The worker checks
+                    // `stop` between reads and exits on its own.
+                    std::thread::spawn(move || handle_connection(server, stream, &stop));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL);
                 }
-                Err(err) => self.journal.event(&format!("accept error: {err}")),
+                Err(err) => log_event(&server, format!("accept error: {err}")),
             }
         }
         Ok(())
     }
+}
 
-    fn handle_connection(&mut self, mut stream: UnixStream) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            // Cap the READ, not just the line: read_line() allocates whatever the peer sends
-            // before handle_line() can reject it, so a client that never sends '\n' could grow
-            // this String without bound and OOM the only EC writer (an abort leaves `_FSL`
-            // held). MAX_LINE+1 is enough to detect and refuse an oversized line.
-            let read = read_capped_line(&mut reader, &mut line)?;
-            if read == 0 {
-                return Ok(()); // client closed
+/// Lock the shared server, recovering from a panicked worker instead of poisoning the only
+/// EC writer for the rest of the boot.
+fn lock_server<'a, A: Acpi, J: Journal>(
+    server: &'a Arc<Mutex<Server<A, J>>>,
+) -> std::sync::MutexGuard<'a, Server<A, J>> {
+    server
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn log_event<A: Acpi, J: Journal>(server: &Arc<Mutex<Server<A, J>>>, message: String) {
+    lock_server(server).journal.event(&message);
+}
+
+/// One connection's read loop. Reads outside the lock; the whole request (plan + ACPI
+/// sequence + claim update) runs inside it, so the EC stays single-accessor (TASKS S8).
+fn handle_connection<A: Acpi, J: Journal>(
+    server: Arc<Mutex<Server<A, J>>>,
+    mut stream: UnixStream,
+    stop: &AtomicBool,
+) {
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(err) => {
+            log_event(&server, format!("connection error: {err}"));
+            return;
+        }
+    };
+    let mut line = String::new();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        line.clear();
+        // Cap the READ, not just the line: read_line() allocates whatever the peer sends
+        // before handle_line() can reject it, so a client that never sends '\n' could grow
+        // this String without bound and OOM the only EC writer (an abort leaves `_FSL`
+        // held). MAX_LINE+1 is enough to detect and refuse an oversized line.
+        let read = match read_capped_line(&mut reader, &mut line) {
+            Ok(read) => read,
+            Err(err) => {
+                log_event(&server, format!("connection error: {err}"));
+                return;
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let reply = self.handle_line(line.trim_end());
-            let close = self.close_after_reply;
-            stream.write_all(reply.as_bytes())?;
-            stream.write_all(b"\n")?;
-            stream.flush()?;
-            if close {
-                // Framing is unrecoverable on this connection: the rest of the oversized
-                // line is still unread.
-                return Ok(());
-            }
+        };
+        if read == 0 {
+            return; // client closed
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (reply, close) = lock_server(&server).handle_line_with_close(line.trim_end());
+        let written = stream
+            .write_all(reply.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush());
+        if let Err(err) = written {
+            log_event(&server, format!("connection error: {err}"));
+            return;
+        }
+        if close {
+            // Framing is unrecoverable on this connection: the rest of the oversized
+            // line is still unread.
+            return;
         }
     }
 }
@@ -1073,10 +1124,10 @@ mod tests {
     fn an_oversized_line_is_refused_and_reported() {
         let mut s = server(Mode::Shadow, &[]);
         let huge = "x".repeat(MAX_LINE + 1);
-        let reply = s.handle_line(&huge);
+        let (reply, close) = s.handle_line_with_close(&huge);
         assert!(reply.contains("too long"), "{reply}");
         assert!(
-            s.close_after_reply,
+            close,
             "an oversized line must mark the connection for close (§7.1 #23①)"
         );
         assert!(s.acpi.calls.is_empty());
@@ -1098,8 +1149,8 @@ mod tests {
     #[test]
     fn a_normal_line_does_not_close_the_connection() {
         let mut s = server(Mode::Shadow, &[]);
-        let _ = s.handle_line(r#"{"command":"status"}"#);
-        assert!(!s.close_after_reply);
+        let (_, close) = s.handle_line_with_close(r#"{"command":"status"}"#);
+        assert!(!close);
     }
 
     #[test]
@@ -1111,7 +1162,7 @@ mod tests {
         let path = dir.join("s.sock");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).expect("bind");
-        let mut s = server(Mode::Shadow, &[]);
+        let s = server(Mode::Shadow, &[]);
         let stop = Arc::new(AtomicBool::new(true));
         s.serve(&listener, &stop).expect("serve should stop");
         let _ = std::fs::remove_file(&path);

@@ -59,7 +59,7 @@ fn serves_requests_over_a_real_socket_and_stops_on_request() {
             "0xc16", "0xbf5", "0xFFFF", "0x0aab", "0x1088", "0x1", "0x1", "0xa", "0x0", "0x1",
             "0x0",
         ];
-        let mut server = Server::new(
+        let server = Server::new(
             MockAcpi::with_responses(&responses),
             Context::default(),
             Mode::Shadow,
@@ -108,4 +108,50 @@ fn serves_requests_over_a_real_socket_and_stops_on_request() {
     let _ = UnixStream::connect(&path);
     handle.join().expect("thread");
     // The Drop guard removes the socket and the directory.
+}
+
+/// TASKS S8: one client that connects and never sends must not occupy the only EC writer.
+/// Before the per-connection threads, the accept loop sat inside `handle_connection` until
+/// the idle client closed, so a local `sv-ctl` member could block the sentinel's cool write.
+#[test]
+fn an_idle_connection_does_not_block_another_client() {
+    let (_cleanup, path) = temp_socket("concurrent");
+    let listener = UnixListener::bind(&path).expect("bind");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        let server = Server::new(
+            MockAcpi::new(),
+            Context::default(),
+            Mode::Shadow,
+            VecJournal::default(),
+        );
+        server.serve(&listener, &stop_thread).expect("serve");
+    });
+
+    // A connects and says nothing; it must be accepted (and parked in its own thread).
+    let idle = UnixStream::connect(&path).expect("connect idle");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // B must be answered within one second.
+    let stream = UnixStream::connect(&path).expect("connect second");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .expect("read timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut writer = stream;
+    writer
+        .write_all(b"{\"command\":\"status\"}\n")
+        .expect("write");
+    let mut reply = String::new();
+    reader.read_line(&mut reply).expect("B must be answered");
+    assert!(reply.contains("\"reply\":\"status\""), "{reply}");
+
+    drop(idle);
+    drop(reader);
+    drop(writer);
+    stop.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&path);
+    handle.join().expect("thread");
 }
