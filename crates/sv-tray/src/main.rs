@@ -852,6 +852,7 @@ enum Invocation {
     Status,
     Autostart(Option<String>),
     Help,
+    Version,
 }
 
 const USAGE: &str = "\
@@ -867,6 +868,7 @@ USAGE
     sv-tray autostart [on|off|status]
                             manage the per-user login and app-menu entries
     sv-tray help            this text
+    sv-tray --version       print the version
 ";
 
 fn parse_args(args: &[String]) -> Result<Invocation, String> {
@@ -878,6 +880,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         [flag] if flag == "--quit" => Ok(Invocation::Quit),
         [flag] if flag == "--status" => Ok(Invocation::Status),
         [flag] if flag == "-h" || flag == "--help" || flag == "help" => Ok(Invocation::Help),
+        [flag] if flag == "-V" || flag == "--version" => Ok(Invocation::Version),
         [verb] if verb == "autostart" => Ok(Invocation::Autostart(None)),
         [verb, action] if verb == "autostart" => {
             if matches!(action.as_str(), "on" | "off" | "status") {
@@ -927,6 +930,9 @@ fn main() {
     match invocation {
         Invocation::Help => {
             print!("{USAGE}");
+        }
+        Invocation::Version => {
+            println!("sv-tray {}", env!("CARGO_PKG_VERSION"));
         }
         Invocation::Autostart(verb) => {
             if let Err(err) = autostart(verb.as_deref()) {
