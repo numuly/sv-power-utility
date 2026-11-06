@@ -20,6 +20,7 @@
 #  11. crash loop + no acpi_call -> the journal must NAME the missing module
 #  12. trip + live executor + refused cool -> must NOT write _FSL directly (two-writer race)
 #  13. torn streak file        -> must not abort the watchdog (counts as 0)
+#  14. planted symlink         -> state writes must not follow it (TASKS S2)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -284,9 +285,28 @@ else
 fi
 expect_log "hot: .*streak 1/2" "the corrupt counter was reset to 0 and incremented"
 
+echo "== case: planted symlink at a state file (must not write through it, TASKS S2)"
+reset_case
+: > "$SB/outside"
+ln -s "$SB/outside" "$SB/state/streak"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero"
+fi
+expect_actions 2 "force cool + stop the governor"
+if [ -s "$SB/outside" ]; then
+  fail "the planted symlink target was written: $(cat "$SB/outside")"
+else
+  ok "symlink target stayed empty"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (13 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (14 cases); sandbox: $SB"

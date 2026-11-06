@@ -310,14 +310,48 @@ fn set_intent(tier: &str) {
 }
 
 fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // TASKS S2: the directory is group-writable, so a symlink can be planted at the target.
+    // Refuse it instead of letting the rename (or an in-place write) decide what happens.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to replace symlink {}", path.display()),
+        ));
+    }
+
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = dir.join(format!(".intent.{}.tmp", std::process::id()));
-    let result =
-        std::fs::write(&tmp, format!("{tier}\n")).and_then(|()| std::fs::rename(&tmp, path));
+    let tmp = dir.join(format!(
+        ".intent.{}.{}.tmp",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(format!("{tier}\n").as_bytes())?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Per-process unique temp suffix; `create_new` is what defeats a planted path.
+fn unique_suffix() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    nanos ^ u128::from(COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 fn read_mode() -> String {
@@ -1190,5 +1224,53 @@ mod invocation_tests {
             assert!(lines.contains(&"StartupNotify=false"), "{entry}");
             assert!(lines.contains(&"X-KDE-StartupNotify=false"), "{entry}");
         }
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn intent_writes_refuse_a_symlink_and_leave_its_target_alone() {
+        // TASKS S2: /var/lib/sv is group-writable, so the intent path can be swapped for a link.
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("symlink");
+        let outside = dir.join("outside");
+        std::fs::write(&outside, "keep me\n").unwrap();
+        let link = dir.join("tier");
+        symlink(&outside, &link).unwrap();
+
+        let err = write_intent(&link, "power-saver").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intent_writes_are_group_readable_regardless_of_umask() {
+        // TASKS S7: the governor runs as another user; a 0600 temp file made the intent dead.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch_dir("mode");
+        let path = dir.join("tier");
+        write_intent(&path, "balanced").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o040,
+            0,
+            "group must be able to read the intent file"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "balanced\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

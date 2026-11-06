@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +46,66 @@ INTENT = Path("/var/lib/sv/tier")
 
 def log(msg: str) -> None:
     print(f"[{datetime.now():%F %T}] {msg}", flush=True)
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write a policy file via a same-directory temp file + os.replace (TASKS S2).
+
+    This driver runs as root and the target directory (/var/lib/sv) is group-writable, so a
+    member of sv-ctl can plant a symlink at `path` and make root's write land on any file.
+    `os.replace` replaces the link itself rather than following it, and a symlink already at
+    the target is refused outright. The explicit 0644 keeps the file readable by the
+    unprivileged governor (its umask-independent counterpart to the Rust writers).
+    """
+    if path.is_symlink():
+        raise OSError(f"refusing to replace symlink {path}")
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def self_test() -> int:
+    """Prove the atomic writer neither follows nor clobbers a symlink (TASKS S2)."""
+    with tempfile.TemporaryDirectory(prefix="soak-drive-selftest.") as raw:
+        work = Path(raw)
+        outside = work / "outside"
+        outside.write_text("keep me\n")
+        link = work / "tier"
+        link.symlink_to(outside)
+        try:
+            write_atomic(link, "power-saver\n")
+        except OSError as err:
+            if "symlink" not in str(err):
+                print(f"FAIL: unexpected error {err!r}")
+                return 1
+        else:
+            print("FAIL: write_atomic replaced a symlink target")
+            return 1
+        if outside.read_text() != "keep me\n":
+            print("FAIL: the symlink target was modified")
+            return 1
+
+        normal = work / "mode"
+        write_atomic(normal, "sv\n")
+        if normal.read_text() != "sv\n":
+            print("FAIL: normal write did not round-trip")
+            return 1
+        if not normal.stat().st_mode & 0o040:
+            print("FAIL: written file is not group-readable")
+            return 1
+    print("soak-drive self-test OK")
+    return 0
 
 
 def sh(cmd: str) -> str:
@@ -115,7 +177,7 @@ def health(sock: str) -> dict:
 
 def do_intent() -> str:
     tier = TIERS[int(time.time()) % len(TIERS)]
-    INTENT.write_text(f"{tier}\n")
+    write_atomic(INTENT, f"{tier}\n")
     return f"intent={tier}"
 
 
@@ -141,7 +203,15 @@ def main() -> int:
     ap.add_argument("--load-secs", type=int, default=60)
     ap.add_argument("--allow-resume", action="store_true", help="also inject a real suspend")
     ap.add_argument("--jsonl", default=None)
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run the atomic-writer self-test and exit",
+    )
     args = ap.parse_args()
+
+    if args.self_test:
+        return self_test()
 
     sock = socket_of()
     jsonl = Path(args.jsonl) if args.jsonl else EVID / f"soak-drive-{datetime.now():%Y-%m-%d}.jsonl"
@@ -192,7 +262,7 @@ def main() -> int:
         if original_intent is None:
             INTENT.unlink(missing_ok=True)
         else:
-            INTENT.write_text(original_intent)
+            write_atomic(INTENT, original_intent)
         log(f"restored intent={original_intent.strip() if original_intent else '<absent>'}")
 
     log(f"soak-drive done: {i} event(s), {failures} failure(s)")

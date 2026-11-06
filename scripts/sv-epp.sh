@@ -31,8 +31,16 @@ setv() {
 # The state file is the applier's memory of what it last set. A silent failure here would let a
 # later `system` transition skip the hand-back (or re-enforce needlessly), so it must be VISIBLE:
 # log an ERROR and exit non-zero rather than swallow it with `2>/dev/null || true` (v2.0.3).
+# Write via a same-directory temp + mv (TASKS S2): /run/sv-sentinel is group-writable, so an
+# in-place redirect would follow a planted symlink. `mv` renames over the link instead.
 state_write() {
-  printf '%s' "$1" > "$STATE_FILE" || {
+  local tmp
+  tmp="$(mktemp "${STATE_FILE}.XXXXXX" 2>/dev/null)" || {
+    logger -t sv-epp -- "ERROR: cannot create state file next to $STATE_FILE"
+    return 1
+  }
+  printf '%s' "$1" > "$tmp" && mv -f "$tmp" "$STATE_FILE" || {
+    rm -f "$tmp"
     logger -t sv-epp -- "ERROR: cannot write state file $STATE_FILE"
     return 1
   }

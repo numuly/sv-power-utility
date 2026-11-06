@@ -87,8 +87,23 @@ log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 # failure is logged AND reflected in the unit's exit code (v2.0.3: an empty CapabilityBoundingSet
 # made every one of these writes fail EACCES, and the sustained-overheat trip never fired).
 STATE_FAIL=0
+# Write via a same-directory temp + mv (TASKS S2): /run/sv-sentinel is group-writable, so a
+# redirect would follow a symlink planted at the state path and land root's write elsewhere.
+# `mv` renames over the link itself. A failure still counts as a failed tick (STATE_FAIL).
 state_write() {
-  printf '%s' "$2" > "$1" || { log "ERROR: cannot write $1 -- the sentinel cannot count or latch"; STATE_FAIL=1; }
+  local tmp
+  tmp="$(mktemp "${1}.XXXXXX" 2>/dev/null)" || {
+    log "ERROR: cannot create temp for $1 -- the sentinel cannot count or latch"
+    STATE_FAIL=1
+    return 0
+  }
+  if printf '%s' "$2" > "$tmp" && mv -f "$tmp" "$1"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  log "ERROR: cannot write $1 -- the sentinel cannot count or latch"
+  STATE_FAIL=1
+  return 0
 }
 
 # The SAME temperature sources the governor uses (coretemp + TCPU), so the two
