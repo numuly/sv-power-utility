@@ -8,7 +8,7 @@ checks health after each, so N hours cover far more than N hours of idling.
 
 Events (non-disruptive by default):
   status  a health check only: units active, executor reachable, the claim in the governor's
-          vocabulary, and every EC temperature under the 46 C hard line.
+          vocabulary, and every EC temperature under the 43 C hard line.
   intent  cycle the user tier (TASKS T3): write the intent file rendering round-trips and the
           governor must observe it (journal "intent: <tier>") without the curve flapping.
   load    a bounded CPU load, so the skin-first policy actually moves the curve.
@@ -39,7 +39,7 @@ CONF = Path("/etc/sv.conf")
 EVID = Path("/root/sv1/ec/evidence")
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer"]
 CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool|auto|override:\d+)$")
-HARD_LINE_C = 46.0
+HARD_LINE_C = 43.0
 TIERS = ["power-saver", "balanced", "performance"]
 INTENT = Path("/var/lib/sv/tier")
 

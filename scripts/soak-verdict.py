@@ -42,12 +42,28 @@ UNITS = ("sv-hw.service", "sv.service", "sv-sentinel.timer")
 MIN_HOURS = 24.0
 
 
-def suspends_since(since: str) -> int:
-    out = subprocess.run(
-        ["journalctl", "--since", since, "--no-pager"],
-        capture_output=True, text=True,
-    ).stdout
+def suspends_since(since: str, until: str | None = None) -> int:
+    """Count suspend entries in the journal for the window.
+
+    `--until` is passed whenever the verdict has one (TASKS S9): a suspend AFTER the declared
+    window must not "explain" a sampling gap INSIDE it.
+    """
+    cmd = ["journalctl", "--since", since, "--no-pager"]
+    if until:
+        cmd = ["journalctl", "--since", since, "--until", until, "--no-pager"]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
     return out.count("PM: suspend entry")
+
+
+def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool:
+    """Compare timestamps as INSTANTS, not strings (TASKS S9).
+
+    The sampler writes `+00:00`; a local `--since 2026-01-01T08:00:00+08:00` sorts AFTER
+    `2026-01-01T00:30:00+00:00` as text even though it is the earlier instant, so a string
+    comparison silently picks the wrong rows.
+    """
+    at = datetime.fromisoformat(row["at"])
+    return (since is None or at >= since) and (until is None or at <= until)
 
 
 def load_rows(path: Path) -> tuple[list[dict], int]:
@@ -89,8 +105,22 @@ def _self_test() -> int:
     finally:
         path.unlink()
     ok = len(rows) == 2 and malformed == 1
-    print(f"soak-verdict self-test: {'PASS' if ok else 'FAIL'} (rows={len(rows)} malformed={malformed})")
-    return 0 if ok else 1
+
+    # TASKS S9: window selection must compare instants. `--since` at 08:00+08:00 is 00:00Z,
+    # so only the 00:30Z row belongs to the window; a string compare would pick none.
+    utc_rows = [
+        {"at": "2025-12-31T23:30:00+00:00"},
+        {"at": "2026-01-01T00:30:00+00:00"},
+    ]
+    since = datetime.fromisoformat("2026-01-01T08:00:00+08:00")
+    picked = [row for row in utc_rows if in_window(row, since, None)]
+    window_ok = len(picked) == 1 and picked[0]["at"] == "2026-01-01T00:30:00+00:00"
+
+    print(
+        f"soak-verdict self-test: {'PASS' if ok and window_ok else 'FAIL'} "
+        f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)})"
+    )
+    return 0 if ok and window_ok else 1
 
 
 def main() -> int:
@@ -118,11 +148,13 @@ def main() -> int:
     all_rows, malformed = load_rows(Path(args.jsonl))
     if malformed:
         print(f"{malformed} malformed line(s) skipped", file=sys.stderr)
-    rows = all_rows
-    if args.since:
-        rows = [r for r in rows if r["at"] >= args.since]
-    if args.until:
-        rows = [r for r in rows if r["at"] <= args.until]
+    try:
+        since = datetime.fromisoformat(args.since) if args.since else None
+        until = datetime.fromisoformat(args.until) if args.until else None
+    except ValueError as err:
+        print(f"soak-verdict: bad --since/--until: {err}", file=sys.stderr)
+        return 2
+    rows = [row for row in all_rows if in_window(row, since, until)]
     if len(rows) < 2:
         print("not enough samples in the declared window", file=sys.stderr)
         return 1
@@ -203,20 +235,37 @@ def main() -> int:
     check("thermal band sane (max < 60 C)", t_peak is not None and t_peak < 60,
           f"mean {t_mean:.1f} max {t_peak:.1f}" if temps else "no temperature samples")
 
+    # TASKS S9: `t_max_c` is the EC registers only. The die reflex and the fan's die term use
+    # the kernel's coretemp, so a die-only hot spot could pass the EC check above. The sampler
+    # records `die_c`; require it and hold it under the reflex threshold.
+    dies = [r["die_c"] for r in rows if r.get("die_c") is not None]
+    die_mean = statistics.mean(dies) if dies else None
+    die_peak = max(dies) if dies else None
+    check(
+        "die band sane (max < 92 C, the reflex threshold)",
+        die_peak is not None and die_peak < 92,
+        (
+            f"mean {die_mean:.1f} max {die_peak:.1f} over {len(dies)}/{len(rows)} rows"
+            if dies
+            else "no die samples (sampler predates die_c?)"
+        ),
+    )
+
     intervals = [
         (datetime.fromisoformat(rows[i + 1]["at"]) - datetime.fromisoformat(rows[i]["at"])).total_seconds() / 60
         for i in range(len(rows) - 1)
     ]
     big = [g for g in intervals if g > 6]
-    # `first` is a UTC timestamp (the sampler writes +00:00) and journalctl --since interprets
-    # its argument as LOCAL time, so passing it raw shifted the window by the UTC offset (CST:
-    # 8 h) and counted suspends from before the soak -- masking real sampling gaps.
-    try:
-        first_local = datetime.fromisoformat(first).astimezone()
-        since_arg = first_local.strftime("%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        since_arg = first.replace("T", " ")[:19]
-    suspends = suspends_since(since_arg)
+    # `first`/`last` are UTC timestamps (the sampler writes +00:00) and journalctl interprets
+    # its arguments as LOCAL time, so passing them raw shifted the window by the UTC offset
+    # (CST: 8 h) and counted suspends from before the soak -- masking real sampling gaps.
+    def local_arg(stamp: str) -> str:
+        try:
+            return datetime.fromisoformat(stamp).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return stamp.replace("T", " ")[:19]
+
+    suspends = suspends_since(local_arg(first), local_arg(last))
     check("every sampling gap is accounted for by a suspend",
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
 

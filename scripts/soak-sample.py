@@ -60,6 +60,23 @@ def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
     return json.loads(data.decode())
 
 
+def die_c() -> int | None:
+    """The kernel's package die temperature (coretemp), in °C.
+
+    TASKS S9: the verdict used only the EC registers, but the die reflex and the fan's die
+    term act on this value -- a die-only hot spot would have passed unnoticed.
+    """
+    for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (hwmon / "name").read_text().strip() != "coretemp":
+                continue
+            raw = int((hwmon / "temp1_input").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        return raw // 1000
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--jsonl", default=None)
@@ -89,6 +106,7 @@ def main() -> int:
     # a mid-window reboot would have read as a PASS.
     row["boot_id"] = sh("cat /proc/sys/kernel/random/boot_id")
     row["sv_start"] = sh("systemctl show sv.service -p ExecMainStartTimestamp --value")
+    row["die_c"] = die_c()
     try:
         status = ask(sock, '{"command":"status"}')
         row["mode"] = status.get("mode")
