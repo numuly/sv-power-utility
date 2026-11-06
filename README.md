@@ -59,7 +59,7 @@ sv --dry-run
 sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
-sv help                    # 分组帮助 + 术语表 + 示例（-h/--help 同效）
+sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
 sv status
 sv sensors                 # 只读 EC 遥测（温度 + AML 状态）
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
@@ -71,11 +71,16 @@ sv fan-profile             # 只读：executor 的 fan 声明（claim），不�
 sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）
 sv fan-profiles            # 别名 fan-curves；低层协议镜像，平时不用
 
-# 机器可读（--json 只影响这五条；位置随意：sv --json mode / sv mode --json）
-sv --json intent           # {"intent":"power-saver"}
-sv --json mode             # {"mode":"sv"}
-sv --json autostart status # {"ok":true,"units":{...},"warnings":[]}
-sv --json off --dry-run    # {"ok":true,"dry_run":true,"steps":[...],"warnings":[]}
+# 机器可读（默认给人读，--json 给机器读；位置随意：sv --json mode / sv mode --json）
+# status / sensors 两种模式都是 JSON；其余命令默认是人话，--json 打完整回包或扁平对象。
+sv --json power-modes       # {"reply":"table","entries":{...}}（默认是两列人话表）
+sv --json pl 6              # {"reply":"ack"}（默认一行 ok）
+sv --json pl                # {"pl1":10,"pl2":10}（固件默认时两个 null）
+sv --json fan-profile       # {"fan":"auto:quiet"}
+sv --json intent            # {"intent":"power-saver"}
+sv --json mode              # {"mode":"sv"}
+sv --json autostart status  # {"ok":true,"units":{...},"warnings":[]}
+sv --json off --dry-run     # {"ok":true,"dry_run":true,"steps":[...],"warnings":[]}
 
 # 服务生命周期（headless / agent 友好，无交互提示）
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器

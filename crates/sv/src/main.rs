@@ -202,7 +202,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         Action::Request(build) => {
             let request = build(&extra)?;
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
-            send_request(request, &socket)
+            send_request(request, &socket, json)
         }
         Action::Pl => {
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
@@ -210,10 +210,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 let Reply::Status { limits, .. } = read_status(&socket)? else {
                     return Err(CliError::error("executor answered with a non-status reply"));
                 };
-                println!("{}", cli::format_pl(limits.map(|l| (l.pl1, l.pl2))));
+                let limits = limits.map(|l| (l.pl1, l.pl2));
+                if json {
+                    println!("{}", cli::format_pl_json(limits));
+                } else {
+                    println!("{}", cli::format_pl(limits));
+                }
                 Ok(ExitCode::from(EXIT_OK))
             } else {
-                send_request(cli::pl_request(&extra)?, &socket)
+                send_request(cli::pl_request(&extra)?, &socket, json)
             }
         }
         Action::FanProfile => {
@@ -223,11 +228,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     let Reply::Status { fan, .. } = read_status(&socket)? else {
                         return Err(CliError::error("executor answered with a non-status reply"));
                     };
-                    println!("{}", cli::format_fan_claim(&fan));
+                    if json {
+                        println!("{}", cli::format_fan_json(&fan));
+                    } else {
+                        println!("{}", cli::format_fan_claim(&fan));
+                    }
                     Ok(ExitCode::from(EXIT_OK))
                 }
-                [arg] if arg == "list" => send_request(Request::FanProfiles, &socket),
-                _ => send_request(cli::fan_profile_request(&extra)?, &socket),
+                [arg] if arg == "list" => send_request(Request::FanProfiles, &socket, json),
+                _ => send_request(cli::fan_profile_request(&extra)?, &socket, json),
             }
         }
         Action::Sensors => {
@@ -344,14 +353,20 @@ fn run_daemon(
 }
 
 /// Send one typed request and print the reply.
-fn send_request(request: Request, socket: &Path) -> Result<ExitCode, CliError> {
+///
+/// The default rendering is for people (`ok`, a two-column table, the shadow plan);
+/// `--json` prints the complete reply envelope, transport tag included. A refusal is printed
+/// first and then still becomes exit 4.
+fn send_request(request: Request, socket: &Path, json: bool) -> Result<ExitCode, CliError> {
     let client = unix_client(socket);
     let reply = client.send(request).ok_or_else(|| {
         CliError::unreachable(format!(
             "no usable answer from {socket:?} (is sv-hw.service running?)"
         ))
     })?;
-    println!("{}", serde_json::to_string_pretty(&reply)?);
+    if let Some(text) = cli::render_reply(&reply, json)? {
+        println!("{text}");
+    }
     reply_outcome(&reply)?;
     Ok(ExitCode::from(EXIT_OK))
 }

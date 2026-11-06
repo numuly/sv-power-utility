@@ -22,7 +22,7 @@
 
 use crate::config::{GovernorConfig, Mode};
 use sv_core::{Curve, PowerLimits, Spp};
-use sv_ipc::typed::{FanSpeed, Request};
+use sv_ipc::typed::{FanSpeed, Reply, Request};
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -490,7 +490,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 /// flags, parsed anywhere on the line (`sv status --socket X` must keep working).
 const OPTIONS: &str = "    -h, --help       this help; after a command, that command's help
     -V, --version    print the version
-    --json           machine-readable output for off/on/autostart/intent/mode only
+    --json           machine-readable output (every command; default is for people)
     --config PATH    INI file to read (default /etc/sv.conf)
     --socket PATH    control socket (default: [governor] socket, else /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
@@ -521,10 +521,17 @@ const EXAMPLES: &str = "    sv status                     what the executor repo
     sudo sv off                   stop the stack for this boot";
 
 const JSON_SHAPES: &str =
-    "    Only off, on, autostart, intent and mode change under --json; commands that
-    already print JSON (status, sensors, tables) are untouched.
-      {\"intent\":\"balanced\"}                 sv --json intent
-      {\"mode\":\"sv\"}                         sv --json mode
+    "    Default output is for people; --json is for machines. Every command honours it:
+    the switchable verbs print the executor's reply, the read-only forms print a flat
+    object, and status/sensors are JSON either way.
+      {\"reply\":\"ack\"}                        sv --json pl 12
+      {\"reply\":\"table\",\"entries\":{...}}      sv --json power-modes
+      {\"reply\":\"shadow\",\"planned\":[...]}     sv --json fan-speed 0 (executor in shadow mode)
+      {\"pl1\":10,\"pl2\":10}                    sv --json pl
+      {\"pl1\":null,\"pl2\":null}                sv --json pl (firmware default)
+      {\"fan\":\"auto:quiet\"}                   sv --json fan-profile
+      {\"intent\":\"balanced\"}                  sv --json intent
+      {\"mode\":\"sv\"}                          sv --json mode
       {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
@@ -706,6 +713,78 @@ pub fn format_pl(limits: Option<(u8, u8)>) -> String {
 #[must_use]
 pub fn format_fan_claim(claim: &str) -> String {
     format!("{claim}  (executor claim; EC 0x79 is write-only, not a read-back)")
+}
+
+/// The human rendering of an executor reply.
+///
+/// `None` means this reply has no human form: `Status` and `State` are the JSON contract for
+/// `status`/`sensors`, and `Refused` is reported on stderr by the caller (exit 4).
+#[must_use]
+pub fn format_reply(reply: &Reply) -> Option<String> {
+    match reply {
+        Reply::Ack => Some("ok".to_owned()),
+        Reply::Table { entries } => Some(format_table(entries)),
+        Reply::Shadow { planned } => {
+            let mut out = String::from("shadow (not executed):");
+            for payload in planned {
+                out.push_str("\n  - ");
+                out.push_str(payload);
+            }
+            Some(out)
+        }
+        Reply::Status { .. } | Reply::State { .. } | Reply::Refused { .. } => None,
+    }
+}
+
+/// A name -> description table as two left-aligned columns. `BTreeMap` already sorts the
+/// keys, so `eco` comes before `perf` without any help from here.
+fn format_table(entries: &std::collections::BTreeMap<String, String>) -> String {
+    if entries.is_empty() {
+        return "(none)".to_owned();
+    }
+    let width = entries.keys().map(String::len).max().unwrap_or(0);
+    entries
+        .iter()
+        .map(|(key, description)| format!("{key:<width$}  {description}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What `send_request` prints, and the one place the output dialect is decided.
+///
+/// `--json` always prints the complete reply envelope. Otherwise: a refusal prints nothing
+/// here (the reason goes to stderr with exit 4), `status`/`sensors` keep the JSON contract
+/// they always had, and everything else gets the human form from [`format_reply`].
+///
+/// # Errors
+/// Propagates a serialisation failure of the reply envelope.
+pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(reply).map(Some);
+    }
+    match reply {
+        Reply::Refused { .. } => Ok(None),
+        Reply::Status { .. } | Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
+        _ => Ok(format_reply(reply)),
+    }
+}
+
+/// `sv --json pl`: a flat object, like `intent`/`mode`, not a reply envelope.
+#[must_use]
+pub fn format_pl_json(limits: Option<(u8, u8)>) -> String {
+    match limits {
+        Some((pl1, pl2)) => serde_json::json!({ "pl1": pl1, "pl2": pl2 }),
+        None => {
+            serde_json::json!({ "pl1": serde_json::Value::Null, "pl2": serde_json::Value::Null })
+        }
+    }
+    .to_string()
+}
+
+/// `sv --json fan-profile`: the claim in a flat object.
+#[must_use]
+pub fn format_fan_json(claim: &str) -> String {
+    serde_json::json!({ "fan": claim }).to_string()
 }
 
 /// Wrap prose at `width` columns without splitting words.
@@ -1161,6 +1240,128 @@ mod tests {
         assert!(claim.starts_with("auto:quiet"));
         assert!(claim.contains("claim"));
         assert!(claim.contains("not a read-back"));
+    }
+
+    fn table(pairs: &[(&str, &str)]) -> Reply {
+        Reply::Table {
+            entries: pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn status_reply() -> Reply {
+        serde_json::from_str(
+            r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,
+                "ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,
+                "power_mode":null,"power_watts":null,"effective_tier":null}"#,
+        )
+        .expect("a status reply")
+    }
+
+    /// The two-column table is the human face of `power-modes` / `fan-profiles`.
+    #[test]
+    fn a_table_renders_as_two_aligned_columns() {
+        let rendered = format_reply(&table(&[
+            ("perf", "power limits unlocked, DPTF disabled"),
+            ("eco", "DPTF power limits active"),
+        ]))
+        .expect("a table is human readable");
+        assert_eq!(
+            rendered,
+            "eco   DPTF power limits active\nperf  power limits unlocked, DPTF disabled"
+        );
+        // The transport tag never leaks into the human rendering.
+        assert!(!rendered.contains("reply"));
+        assert!(!rendered.contains('{'));
+
+        // The key column follows the longest key, not a fixed width.
+        let wide = format_reply(&table(&[("a", "one"), ("longer", "two")])).expect("a table");
+        assert_eq!(wide, "a       one\nlonger  two");
+    }
+
+    #[test]
+    fn an_empty_table_says_none() {
+        assert_eq!(format_reply(&table(&[])).as_deref(), Some("(none)"));
+    }
+
+    #[test]
+    fn an_ack_is_one_line_ok() {
+        let rendered = format_reply(&Reply::Ack).expect("an ack");
+        // `println!` adds the newline; the rendered text itself carries no trailing space.
+        assert_eq!(format!("{rendered}\n"), "ok\n");
+    }
+
+    #[test]
+    fn a_shadow_plan_lists_what_it_would_have_written() {
+        let rendered = format_reply(&Reply::Shadow {
+            planned: vec!["a".to_owned(), "b".to_owned()],
+        })
+        .expect("a shadow plan");
+        assert_eq!(rendered.lines().count(), 3);
+        assert!(rendered.starts_with("shadow (not executed):"));
+        assert!(rendered.contains("\n  - a\n  - b"));
+    }
+
+    /// These replies have no human form: status/state are the JSON contract, refusals go to
+    /// stderr with exit 4.
+    #[test]
+    fn replies_without_a_human_form_stay_json() {
+        for reply in [
+            status_reply(),
+            Reply::State {
+                state: sv_ipc::EcState::default(),
+            },
+            Reply::Refused {
+                note: "no".to_owned(),
+            },
+        ] {
+            assert!(format_reply(&reply).is_none());
+        }
+    }
+
+    #[test]
+    fn the_read_only_json_forms_are_flat_objects() {
+        assert_eq!(format_pl_json(Some((10, 10))), r#"{"pl1":10,"pl2":10}"#);
+        assert_eq!(format_pl_json(None), r#"{"pl1":null,"pl2":null}"#);
+        assert_eq!(format_fan_json("auto:quiet"), r#"{"fan":"auto:quiet"}"#);
+    }
+
+    /// The output matrix, in one place: default is human, `--json` is the envelope, and the
+    /// two JSON-contract commands plus a refusal are the exceptions.
+    #[test]
+    fn render_reply_follows_the_output_matrix() {
+        // status/sensors keep their JSON in both modes.
+        let status = status_reply();
+        let default = render_reply(&status, false)
+            .expect("status renders")
+            .expect("output");
+        assert!(default.starts_with('{'), "status default must stay JSON");
+        assert_eq!(
+            render_reply(&status, true).expect("json").as_deref(),
+            Some(default.as_str())
+        );
+
+        // A refusal is stderr + exit 4 by default; --json still shows the envelope.
+        let refused = Reply::Refused {
+            note: "no".to_owned(),
+        };
+        assert!(render_reply(&refused, false).expect("refusal").is_none());
+        assert!(render_reply(&refused, true)
+            .expect("json refusal")
+            .expect("envelope")
+            .contains("\"reply\": \"refused\""));
+
+        // Everything else is human by default.
+        assert_eq!(
+            render_reply(&Reply::Ack, false).expect("ack").as_deref(),
+            Some("ok")
+        );
+        assert!(render_reply(&Reply::Ack, true)
+            .expect("json ack")
+            .expect("envelope")
+            .contains("\"reply\": \"ack\""));
     }
 
     fn temp_config(dir: &std::path::Path) -> GovernorConfig {
