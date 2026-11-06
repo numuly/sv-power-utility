@@ -116,6 +116,9 @@ impl From<serde_json::Error> for CliError {
 
 /// The help sections. They mirror what an operator is trying to do, not the crate layout:
 /// look at the machine, write one executor knob, run the governor, manage systemd.
+///
+/// `sv doctor` (the planned end-to-end self-check) belongs in [`Group::Telemetry`], next to
+/// `status` and `sensors`; it gets no placeholder row until the command is actually dispatched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Telemetry,
@@ -140,11 +143,11 @@ impl Group {
 
     fn title(self) -> &'static str {
         match self {
-            Group::Telemetry => "READ-ONLY TELEMETRY",
-            Group::Control => "EXECUTOR CONTROL (writes; the governor may re-assert)",
-            Group::Debug => "LOW-LEVEL / DEBUG (protocol mirrors; rarely used by people)",
-            Group::Governor => "GOVERNOR (policy and process)",
-            Group::Service => "SERVICE (systemd; needs root for off/on/autostart on|off)",
+            Group::Telemetry => "TELEMETRY",
+            Group::Control => "CONTROL",
+            Group::Debug => "DEBUG",
+            Group::Governor => "GOVERNOR",
+            Group::Service => "SERVICE",
             Group::Meta => "META",
         }
     }
@@ -403,16 +406,18 @@ pub const COMMANDS: &[Command] = &[
     },
 ];
 
-/// The help for one command, or the whole listing when `name` is `None`.
+/// The help for one command, or the listing when `name` is `None`.
+///
+/// `all` selects the long page (`sv help --all`): the short page plus options, examples, the
+/// glossary, the JSON shapes and the per-code exit contract.
 ///
 /// # Errors
 /// Returns a usage error for an unknown command name.
-pub fn help_for(name: Option<&str>) -> Result<String, CliError> {
+pub fn help_for(name: Option<&str>, all: bool) -> Result<String, CliError> {
     match name {
-        None => Ok(full_help()),
+        None => Ok(if all { full_help_all() } else { full_help() }),
         Some(name) => {
-            let command =
-                find(name).ok_or_else(|| CliError::usage(format!("unknown command {name:?}")))?;
+            let command = find(name).ok_or_else(|| unknown_command(name))?;
             Ok(command_help(command))
         }
     }
@@ -422,6 +427,63 @@ pub fn help_for(name: Option<&str>) -> Result<String, CliError> {
 #[must_use]
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// The usage error for a name that is not in the table.
+///
+/// A near miss gets one suggestion (`gh stat` answers `Did you mean status?`); a wild guess
+/// gets none, because a wrong suggestion is worse than silence. The exit code stays 2.
+#[must_use]
+pub fn unknown_command(name: &str) -> CliError {
+    match closest_command(name) {
+        Some(suggestion) => CliError::usage(format!(
+            "unknown command {name:?}\nDid you mean `{suggestion}`?"
+        )),
+        None => CliError::usage(format!("unknown command {name:?}")),
+    }
+}
+
+/// The runnable command closest to `name`, when it is close enough to be a typo.
+fn closest_command(name: &str) -> Option<&'static str> {
+    if name.len() < 3 {
+        return None;
+    }
+    let first = name.chars().next();
+    let mut best: Option<(&'static str, usize)> = None;
+    for command in COMMANDS {
+        let candidate = command.name;
+        let distance = edit_distance(name, candidate);
+        // "stat" -> "status" is a deliberate abbreviation; "statsu" is a fat finger. A shared
+        // first letter keeps an unrelated word from being pulled in by distance alone.
+        let close =
+            candidate.starts_with(name) || (distance <= 2 && candidate.chars().next() == first);
+        if !close {
+            continue;
+        }
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+/// Levenshtein distance over chars, two rows. One small table is cheaper than a dependency.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (row, left_char) in left.iter().enumerate() {
+        current[0] = row + 1;
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != right_char);
+            let insertion = current[column] + 1;
+            let deletion = previous[column + 1] + 1;
+            current[column + 1] = substitution.min(insertion).min(deletion);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
 }
 
 /// The options section is independent of the command table: these are the daemon/global
@@ -467,29 +529,68 @@ const JSON_SHAPES: &str =
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
 
-fn full_help() -> String {
-    let mut out = String::new();
-    out.push_str("sv ");
-    out.push_str(env!("CARGO_PKG_VERSION"));
-    out.push_str(" — temperature-driven fan quiet/cool governor (CF-SV1)\n\n");
-    out.push_str("USAGE\n");
-    out.push_str("    sv [OPTIONS]        run the governor in the foreground\n");
-    out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n\n");
-    out.push_str("OPTIONS\n");
-    out.push_str(OPTIONS);
-    out.push_str("\n\nCOMMANDS\n");
+/// Five things people actually type, before the command table (npm-style opening).
+const QUICK_EXAMPLES: &str = "    sv status                what the executor reports right now
+    sv pl 12                 cap both power limits at 12 W
+    sv fan-profile quiet     pick the quiet fan curve
+    sv intent balanced       set the power tier
+    sudo sv off              stop the whole stack for this boot";
 
-    // Keep the two-column layout when it fits; a long invocation goes on its own line so the
-    // summary is never pushed off the right edge.
+/// The one-line exit-code contract; `--all` spells out the same codes.
+const EXIT_SUMMARY: &str = "    exit 0 ok · 1 error · 2 usage · 3 executor unreachable · 4 refused";
+
+/// The real invocation shown in the short help's second column. An empty string means the
+/// name alone is already a complete invocation (`sv status`).
+fn example_args(name: &str) -> &'static str {
+    match name {
+        "pl" => "12",
+        "fan-profile" => "quiet",
+        "fan-speed" => "40",
+        "intent" => "balanced",
+        "mode" => "sv",
+        "autostart" => "on",
+        "help" => "pl",
+        _ => "",
+    }
+}
+
+/// The left column of one help row: `name`, plus either a real example (short help) or the
+/// argument syntax (long help).
+fn invocation(command: &Command, syntax: bool) -> String {
+    let tail = if syntax {
+        command.args
+    } else {
+        example_args(command.name)
+    };
+    if tail.is_empty() {
+        command.name.to_owned()
+    } else {
+        format!("{} {}", command.name, tail)
+    }
+}
+
+/// One-line summary for the short page. Most summaries already fit the 80-column budget; the
+/// three long ones get a shorter wording here so the per-command help keeps its detail.
+fn short_summary(command: &Command) -> &'static str {
+    match command.name {
+        "pl" => "read or set the power limits (watts)",
+        "fan-profile" => "read the claim, or pick quiet/cool",
+        "off" => "stop the governor and executor (root)",
+        _ => command.summary,
+    }
+}
+
+/// Every command row, grouped. The short page never wraps a row (one command, one line); the
+/// long page may put a long syntax on its own line so the summary stays readable.
+fn command_rows(syntax: bool) -> String {
+    let mut out = String::new();
     let width = COMMANDS
         .iter()
         .filter(|command| !command.hidden)
-        .map(|command| {
-            command.name.len() + command.args.len() + usize::from(!command.args.is_empty())
-        })
+        .map(|command| invocation(command, syntax).len())
         .max()
         .unwrap_or(0)
-        .min(30)
+        .min(28)
         + 2;
     for group in Group::ALL {
         let rows: Vec<&Command> = COMMANDS
@@ -503,34 +604,72 @@ fn full_help() -> String {
         out.push_str(group.title());
         out.push('\n');
         for command in rows {
-            let invocation = if command.args.is_empty() {
-                command.name.to_owned()
+            let invocation = invocation(command, syntax);
+            let summary = if syntax {
+                command.summary
             } else {
-                format!("{} {}", command.name, command.args)
+                short_summary(command)
             };
             if invocation.len() + 2 > width {
-                out.push_str(&format!("    {invocation}\n        {}\n", command.summary));
+                out.push_str(&format!("    {invocation}\n        {summary}\n"));
             } else {
                 out.push_str(&format!(
-                    "    {invocation:<width$}{}\n",
-                    command.summary,
+                    "    {invocation:<width$}{summary}\n",
                     width = width
                 ));
             }
         }
     }
+    out
+}
+
+/// The short page: one screen, one line per command, a real invocation in the second column.
+fn full_help() -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "sv {} — temperature-driven fan quiet/cool governor (CF-SV1)\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("Usage  sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
+    out.push_str(QUICK_EXAMPLES);
+    out.push('\n');
+    out.push_str(&command_rows(false));
+    out.push('\n');
+    out.push_str(EXIT_SUMMARY);
+    out.push('\n');
+    out.push_str("    more: sv help <command>  ·  sv help --all\n");
+    out
+}
+
+/// The long page: everything the short page dropped, but no new promises.
+fn full_help_all() -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "sv {} — temperature-driven fan quiet/cool governor (CF-SV1)\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("\nUSAGE\n");
+    out.push_str("    sv [OPTIONS]        run the governor in the foreground\n");
+    out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
+    out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
+    out.push_str("COMMON TASKS\n");
+    out.push_str(QUICK_EXAMPLES);
+    out.push('\n');
+    out.push_str("\nOPTIONS\n");
+    out.push_str(OPTIONS);
+    out.push('\n');
+    out.push_str("\nCOMMANDS\n");
+    out.push_str(&command_rows(true));
     out.push_str("\n\nEXAMPLES\n");
     out.push_str(EXAMPLES);
     out.push_str("\n\nGLOSSARY\n");
     out.push_str(GLOSSARY);
     out.push_str("\n\nJSON\n");
     out.push_str(JSON_SHAPES);
-    out.push_str(
-        "\n\nEXIT CODES\n\
-         \x20   0 ok   1 error   2 usage   3 executor unreachable   4 refused\n\n\
-         `sv ctl <command>` is a legacy alias of `sv <command>`.\n\
-         `sv help <command>` explains one command.\n",
-    );
+    out.push_str("\n\nEXIT CODES\n");
+    out.push_str("   0 ok   1 error   2 usage   3 executor unreachable   4 refused\n");
+    out.push_str("\n`sv ctl <command>` is a legacy alias of `sv <command>`.\n");
+    out.push_str("`sv help <command>` explains one command.\n");
     out
 }
 
@@ -788,23 +927,150 @@ mod tests {
         let help = full_help();
         let lines: Vec<&str> = help.lines().map(str::trim_start).collect();
         for command in COMMANDS.iter().filter(|command| !command.hidden) {
-            let invocation = if command.args.is_empty() {
-                command.name.to_owned()
-            } else {
-                format!("{} {}", command.name, command.args)
-            };
-            // Match a whole command line, not a substring: "on" must not be satisfied by
-            // "control" appearing somewhere else in the page.
+            // Match a whole command row: the name followed by a space (its example) or the
+            // end of the line. "on" must not be satisfied by "control".
             assert!(
-                lines
-                    .iter()
-                    .any(|line| *line == invocation || line.starts_with(&format!("{invocation} "))),
+                lines.iter().any(|line| {
+                    *line == command.name
+                        || line
+                            .strip_prefix(command.name)
+                            .is_some_and(|rest| rest.starts_with(' '))
+                }),
                 "{} is missing from the help",
                 command.name
             );
         }
         assert!(help.contains("3 executor unreachable"));
         assert!(help.contains("4 refused"));
+    }
+
+    /// One command, one line: a wrapped row (the old `pl`) would silently lose its summary.
+    #[test]
+    fn every_command_row_is_one_line_with_its_summary() {
+        let help = full_help();
+        for command in COMMANDS.iter().filter(|command| !command.hidden) {
+            let row = help
+                .lines()
+                .find(|line| {
+                    line.trim_start().starts_with(&format!("{} ", command.name))
+                        || line.trim_start() == command.name
+                })
+                .unwrap_or_else(|| panic!("{} has no row", command.name));
+            assert!(
+                row.contains(short_summary(command)),
+                "{} is split across lines",
+                command.name
+            );
+        }
+    }
+
+    /// The short page must fit an 80x40 terminal; the old one was 87 lines and 97 columns.
+    #[test]
+    fn the_short_help_fits_one_screen() {
+        let help = full_help();
+        assert!(help.lines().count() <= 40, "{} lines", help.lines().count());
+        let widest = help.lines().map(str::len).max().unwrap_or(0);
+        assert!(widest <= 80, "widest line is {widest} columns");
+    }
+
+    /// The opening is npm-style: things people want to do, inside the first screenful.
+    #[test]
+    fn the_short_help_opens_with_real_invocations() {
+        let help = full_help();
+        let head: Vec<&str> = help.lines().take(12).collect();
+        for example in [
+            "sv status",
+            "sv pl 12",
+            "sv fan-profile quiet",
+            "sv intent balanced",
+            "sudo sv off",
+        ] {
+            assert!(
+                head.iter().any(|line| line.contains(example)),
+                "{example:?} should be in the first 12 lines"
+            );
+        }
+    }
+
+    /// Group titles are plain upper-case words: no parenthesised explanations.
+    #[test]
+    fn group_titles_are_short_and_plain() {
+        let help = full_help();
+        for group in Group::ALL {
+            let title = group.title();
+            assert!(
+                !title.contains('(') && !title.contains(')'),
+                "group title {title:?} carries an explanation"
+            );
+            assert!(help.contains(title), "missing group {title:?}");
+        }
+    }
+
+    /// `--all` is a superset: every section the short page dropped is still reachable.
+    #[test]
+    fn the_all_page_keeps_the_long_sections() {
+        let short = full_help();
+        let long = full_help_all();
+        for needle in [
+            "sv pl 10",
+            "EPP / PPD",
+            r#"{"mode":"sv"}"#,
+            "3 executor unreachable",
+            "not an EC read-back",
+        ] {
+            assert!(long.contains(needle), "--all lost {needle:?}");
+        }
+        assert!(
+            long.len() >= 4364,
+            "--all is only {} bytes, shorter than the old page",
+            long.len()
+        );
+        assert!(long.len() > short.len());
+    }
+
+    /// The short page may not advertise a command the dispatcher does not handle. Every name
+    /// it prints is either a table row or one of the fixed tail/example lines.
+    #[test]
+    fn the_help_lists_nothing_that_is_not_a_command() {
+        let help = full_help();
+        let allowed: HashSet<&str> = COMMANDS
+            .iter()
+            .map(|command| command.name)
+            .chain(["sv", "sudo", "Usage", "exit", "more:"])
+            .collect();
+        for line in help.lines() {
+            if !line.starts_with("    ") {
+                continue;
+            }
+            let token = line.split_whitespace().next().unwrap_or("");
+            assert!(
+                allowed.contains(token),
+                "the help lists {token:?}, which is not a command"
+            );
+        }
+    }
+
+    /// `sv doctor` is planned, not implemented: the help must not promise it.
+    #[test]
+    fn the_help_does_not_advertise_doctor() {
+        assert!(!full_help().to_ascii_lowercase().contains("doctor"));
+        assert!(!full_help_all().to_ascii_lowercase().contains("doctor"));
+    }
+
+    /// Every `Command` with arguments must show a real example in the short help.
+    #[test]
+    fn every_command_with_arguments_has_a_real_example() {
+        for command in COMMANDS.iter().filter(|command| !command.hidden) {
+            if command.args.is_empty() {
+                assert_eq!(example_args(command.name), "", "{}", command.name);
+            } else {
+                assert!(
+                    !example_args(command.name).is_empty(),
+                    "{} needs an example",
+                    command.name
+                );
+            }
+        }
     }
 
     /// Every `Action` variant has at least one row. If a variant is added without a row this
@@ -839,7 +1105,19 @@ mod tests {
             );
         }
         // This sentence is part of the contract: fan-profile is a claim, never an EC fact.
-        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The short page compresses it, the long page and `sv help fan-profile` keep it whole.
+        for page in [full_help(), full_help_all()] {
+            let flat = page.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("the executor's CLAIM, not an EC read-back")
+                    || flat.contains("read the claim, or pick quiet/cool"),
+                "the claim caveat vanished"
+            );
+        }
+        let flat = full_help_all()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(flat.contains("the executor's CLAIM, not an EC read-back"));
     }
 
@@ -932,9 +1210,32 @@ mod tests {
 
     #[test]
     fn help_for_an_unknown_command_is_a_usage_error() {
-        let err = help_for(Some("nope")).unwrap_err();
+        let err = help_for(Some("nope"), false).unwrap_err();
         assert_eq!(err.code(), EXIT_USAGE);
         assert!(err.to_string().contains("unknown command"));
+    }
+
+    /// A typo close to a real verb gets one suggestion, like `gh stat`.
+    #[test]
+    fn a_near_miss_command_suggests_the_close_name() {
+        let err = unknown_command("stat");
+        assert_eq!(err.code(), EXIT_USAGE);
+        assert!(err.to_string().contains("Did you mean `status`?"), "{err}");
+        assert!(unknown_command("statsu").to_string().contains("`status`"));
+        assert!(unknown_command("inten").to_string().contains("`intent`"));
+    }
+
+    /// A different word gets no guess: a wrong suggestion is worse than silence.
+    #[test]
+    fn an_unrelated_command_gets_no_suggestion() {
+        for name in ["xyzzy", "nope", "qqq"] {
+            let err = unknown_command(name);
+            assert_eq!(err.code(), EXIT_USAGE);
+            assert!(
+                !err.to_string().contains("Did you mean"),
+                "{name} got a suggestion: {err}"
+            );
+        }
     }
 
     #[test]

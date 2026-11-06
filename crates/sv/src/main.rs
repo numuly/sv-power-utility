@@ -158,14 +158,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     }
 
     if want_help {
-        let text = match command_name.as_deref() {
-            None => cli::help_for(None)?,
-            Some(name) => {
-                cli::find(name)
-                    .ok_or_else(|| CliError::usage(format!("unknown command {name:?}")))?;
-                cli::help_for(Some(name))?
-            }
-        };
+        let text = cli::help_for(command_name.as_deref(), false)?;
         print!("{text}");
         return Ok(ExitCode::from(EXIT_OK));
     }
@@ -176,9 +169,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
 
     let command = match command_name {
         None => None,
-        Some(name) => Some(
-            cli::find(&name).ok_or_else(|| CliError::usage(format!("unknown command {name:?}")))?,
-        ),
+        Some(name) => Some(cli::find(&name).ok_or_else(|| cli::unknown_command(&name))?),
     };
 
     let Some(command) = command else {
@@ -193,10 +184,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             run_daemon(config, socket_override, heartbeat, once)
         }
         Action::Help => {
-            if extra.len() > 1 {
-                return Err(CliError::usage("help takes at most one command name"));
+            match extra.as_slice() {
+                [] => print!("{}", cli::help_for(None, false)?),
+                [flag] if flag == "--all" => print!("{}", cli::help_for(None, true)?),
+                [name] => print!("{}", cli::help_for(Some(name), false)?),
+                _ => return Err(CliError::usage("help takes one command name, or --all")),
             }
-            print!("{}", cli::help_for(extra.first().map(String::as_str))?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Version => {
@@ -469,6 +462,7 @@ mod tests {
             &["pl", "--help"],
             &["--help"],
             &["help", "pl"],
+            &["help", "--all"],
             &["ctl", "status", "--help"],
         ] {
             assert!(run(args).is_ok(), "{args:?} should print help");
@@ -477,6 +471,14 @@ mod tests {
             run(&["nope", "--help"]).is_err(),
             "an unknown command stays an error even with --help"
         );
+    }
+
+    /// The suggestion is wired into the dispatcher, not only into the cli module.
+    #[test]
+    fn a_typo_gets_a_suggestion_from_dispatch() {
+        let err = run(&["stat"]).unwrap_err();
+        assert_eq!(err.code(), sv::cli::EXIT_USAGE);
+        assert!(err.to_string().contains("Did you mean `status`?"), "{err}");
     }
 
     #[test]
