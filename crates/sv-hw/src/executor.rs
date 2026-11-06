@@ -276,6 +276,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_aml_register_is_omitted_so_the_daemon_can_treat_it_as_unknown() {
+        // TASKS S4: only the failed register is dropped; the daemon then refuses to call the
+        // incomplete pair a "firmware move".
+        let readings = vec![
+            (
+                AcpiAction::EcRead("CEFM"),
+                Err(AcpiError::Refused {
+                    expr: String::from(r"\CEFM"),
+                    response: "Error: AE_NOT_FOUND".to_owned(),
+                }),
+            ),
+            (AcpiAction::EcRead("EPLE"), Ok("0x1".to_owned())),
+        ];
+        let state = state_from_readings(&readings);
+        assert!(!state.aml.contains_key("CEFM"));
+        assert_eq!(state.aml["EPLE"], "0x1");
+    }
+
+    #[test]
     fn deci_kelvin_window_matches_the_aml() {
         assert_eq!(deci_kelvin_to_c("0xc16"), Some(36.25));
         assert_eq!(deci_kelvin_to_c("0xFFFF"), None);

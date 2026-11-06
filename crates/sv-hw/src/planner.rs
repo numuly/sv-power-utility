@@ -100,6 +100,10 @@ pub fn claim_for(request: &Request, ctx: &Context) -> Option<String> {
         Request::ApplySystemPowerProfile { .. } | Request::Reset | Request::Resume => {
             Some(curve_claim(ctx.desired_curve))
         }
+        // Pinning the durable curve writes `SEFM(0)`; the firmware's REFM pass then derives
+        // `0x79 = 0x00`, i.e. cool. Claiming anything else here is telemetry that lies
+        // (TASKS S3).
+        Request::PinDurableCurve => Some(curve_claim(Curve::Cool)),
         _ => None,
     }
 }

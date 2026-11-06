@@ -98,9 +98,10 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     mode_raw: Option<String>,
     /// True while `system` mode has released everything and is dormant (no writes).
     dormant: bool,
-    /// The last `(CEFM, EPLE)` read from the EC, for the external-writer drift check
-    /// (OWNERSHIP.md §2.4). `None` = nothing read yet.
-    last_firmware: Option<(Option<String>, Option<String>)>,
+    /// The last COMPLETE `(CEFM, EPLE)` pair read from the EC, for the external-writer drift
+    /// check (OWNERSHIP.md §2.4). `None` = nothing complete read yet; a partial read leaves the
+    /// previous pair in place (TASKS S4).
+    last_firmware: Option<(String, String)>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -301,10 +302,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // writer's masking window to <= 1 interval (not <= pl_reassert's 60 s).
         // A failed `state` read leaves the AML map unknown (§7.1 #1): treat it as UNKNOWN,
         // never as "moved", so a transient read error cannot force a spurious re-pin.
-        let firmware = telemetry
-            .aml
-            .as_ref()
-            .map(|aml| (aml.get("CEFM").cloned(), aml.get("EPLE").cloned()));
+        //
+        // TASKS S4: the same holds for a SINGLE failed register. `state_from_readings` omits
+        // only the key that failed, so requiring BOTH CEFM and EPLE here is what keeps a
+        // one-register hiccup from looking like an external writer moved the policy.
+        let firmware = telemetry.aml.as_ref().and_then(|aml| {
+            let cefm = aml.get("CEFM").cloned();
+            let eple = aml.get("EPLE").cloned();
+            match (cefm, eple) {
+                (Some(cefm), Some(eple)) => Some((cefm, eple)),
+                _ => None,
+            }
+        });
         let mut pin_now = false;
         let mut firmware_drift = false;
         if let Some(cur) = firmware {

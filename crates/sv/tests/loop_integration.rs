@@ -60,6 +60,10 @@ enum EventKind {
     SensorOff,
     SensorOn,
     FirmwareMove,
+    /// TASKS S4: only CEFM fails to read this tick (EPLE stays valid).
+    AmlDropCefm,
+    /// TASKS S4: the register reads again.
+    AmlRestore,
 }
 
 #[derive(Debug)]
@@ -145,6 +149,14 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::FirmwareMove => {
             state.aml.insert("CEFM".to_owned(), "0x1".to_owned());
             state.aml.insert("EPLE".to_owned(), "0x0".to_owned());
+        }
+        // TASKS S4: a single register read fails / recovers.
+        EventKind::AmlDropCefm => {
+            state.aml.remove("CEFM");
+        }
+        EventKind::AmlRestore => {
+            state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+            state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
         }
     }
 }
@@ -251,7 +263,12 @@ impl HwClient for FakeHw {
     }
 
     fn pin_durable_curve(&self) -> ApplyOutcome {
-        self.0.lock().unwrap().pin_calls += 1;
+        let mut state = self.0.lock().unwrap();
+        state.pin_calls += 1;
+        // TASKS S3: pinning writes SEFM(0), so the EC curve really becomes cool. The fake
+        // must model that or it would hide claim!=truth.
+        state.fan = "auto:cool".to_owned();
+        state.ec = Some(Curve::Cool);
         ApplyOutcome {
             ok: true,
             warnings: Vec::new(),
@@ -424,7 +441,15 @@ fn fan_duty(state: &Arc<Mutex<State>>) -> Option<u8> {
 fn a_firmware_policy_drift_is_caught_and_reconciled() {
     let mut events = BTreeMap::new();
     events.insert(40, EventKind::FirmwareMove);
-    let (state, log) = drive(setup(vec![35], events, 70, None, None));
+    let s = setup(vec![35], events, 70, None, None);
+    // Establish a complete baseline so tick 40 is a real MOVE, not the first known pair
+    // (TASKS S4: a partial/absent pair is unknown, not a move).
+    {
+        let mut state = s.state.lock().unwrap();
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(s);
     assert!(log.contains("firmware policy moved"), "{log}");
     assert!(
         log.contains("durable curve pinned"),
@@ -449,6 +474,55 @@ fn a_failed_state_read_is_unknown_not_a_firmware_move() {
         0,
         "a failed state read must not pin the durable curve: {log}"
     );
+}
+
+/// TASKS S3: pinning writes `SEFM(0)`, so the EC curve is cool while the governor still wants
+/// quiet. The executor's claim must move to `auto:cool` and the next tick must reconcile, not
+/// sit on a Noop until the 45 s bootstrap. Fails if `claim_for`/the context ignore the pin.
+#[test]
+fn a_pinned_curve_is_reconciled_on_the_next_tick() {
+    let s = setup(vec![35], BTreeMap::new(), 4, None, None);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan = "auto:quiet".to_owned();
+        state.ec = Some(Curve::Quiet);
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(s);
+    assert_eq!(state.lock().unwrap().pin_calls, 1, "{log}");
+    assert!(
+        !applies(&state).is_empty(),
+        "the pin must be reconciled within a tick, not left as a Noop: {log}"
+    );
+    assert!(log.contains("durable curve pinned"), "{log}");
+    assert!(log.contains("reconcile:"), "{log}");
+}
+
+/// TASKS S4: one failed register (CEFM) must be "unknown", not "the firmware policy moved".
+/// A partial `(None, Some(..))` pair used to differ from the previous full pair, which forced
+/// two extra SEFM writes and two extra curve writes plus a lying journal line.
+#[test]
+fn a_single_failed_aml_register_is_not_a_firmware_move() {
+    let mut events = BTreeMap::new();
+    events.insert(1, EventKind::AmlDropCefm);
+    events.insert(2, EventKind::AmlRestore);
+    let s = setup(vec![35], events, 4, None, None);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan = "auto:quiet".to_owned();
+        state.ec = Some(Curve::Quiet);
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(s);
+    assert!(
+        !log.contains("firmware policy moved"),
+        "a missing register must not be reported as a move: {log}"
+    );
+    // Only the initial pin and the S3 reconcile; the failed read adds neither.
+    assert_eq!(state.lock().unwrap().pin_calls, 1, "{log}");
+    assert_eq!(applies(&state).len(), 1, "{log}");
 }
 
 /// Off by default: the governor must not touch `0xCA`/`0xCB` unless asked.

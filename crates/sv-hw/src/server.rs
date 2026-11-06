@@ -274,6 +274,12 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             if let Request::SetFanProfile { name } = request {
                 self.ctx.desired_curve = name;
             }
+            // Pinning writes `SEFM(0)`; REFM then derives `0x79 = 0x00` (cool), so the curve
+            // the executor would re-assert must be cool too -- otherwise a later reset/resume
+            // restores the stale `quiet` while the claim says cool (TASKS S3).
+            if matches!(request, Request::PinDurableCurve) {
+                self.ctx.desired_curve = sv_core::Curve::Cool;
+            }
             // Handing the registers back to the firmware is the inverse `set-power-limits`
             // never had (see the contract's ClearPowerLimits).
             if matches!(request, Request::ClearPowerLimits) {
@@ -704,6 +710,33 @@ mod tests {
     /// user's intent on AC, but power-saver on battery (where EPP is forced to `power`), so a UI
     /// never displays `performance` while the machine is capped. Hermetic: both reads are
     /// injected from a temp dir, so the host's real power state cannot affect the assertion.
+    #[test]
+    fn pinning_the_durable_curve_claims_cool_and_reset_writes_cool() {
+        // TASKS S3: pin writes SEFM(0), so the EC curve is cool. A leftover `auto:quiet`
+        // claim made the governor see claim==desired and never reconcile.
+        let mut s = server(Mode::Live, &[]);
+        s.claim = "auto:quiet".to_owned();
+        s.ctx.desired_curve = sv_core::Curve::Quiet;
+
+        let reply = s.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert_eq!(reply, r#"{"reply":"ack"}"#);
+        let status = s.handle_line(r#"{"command":"status"}"#);
+        assert!(status.contains(r#""fan":"auto:cool""#), "{status}");
+
+        // A later reset re-asserts the curve the executor believes is pinned: after the pin
+        // that is cool, so the 0x79 write must be 0x00.
+        s.acpi.calls.clear();
+        s.handle_line(r#"{"command":"reset"}"#);
+        assert!(
+            s.acpi
+                .calls
+                .iter()
+                .any(|call| call.contains("EC88 0xB5 0x79 0x00 0x00")),
+            "{:?}",
+            s.acpi.calls
+        );
+    }
+
     #[test]
     fn status_reports_the_effective_tier_from_the_power_state() {
         let dir = std::env::temp_dir().join(format!(
