@@ -41,6 +41,7 @@ OPTIONS:
     --other-socket  refuse to start in live mode while this socket still answers (default: /run/panafanpwr.sock)
     --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
     -h, --help      this text
+    -V, --version   print the version
 
 `--live` writes through the held EC mailbox and is what the unit runs; `--shadow` plans
 every request, executes the reads, and reports exactly what it would have written. This
@@ -89,6 +90,10 @@ fn main() -> ExitCode {
             "--no-ppd" => overrides.ppd = Some(false),
             "-h" | "--help" => {
                 print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("sv-hw {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             other => return usage_error(&format!("unknown argument {other:?}")),
