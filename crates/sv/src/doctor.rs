@@ -74,6 +74,9 @@ pub struct Check {
     pub level: Level,
     /// The sentence printed after the name.
     pub detail: String,
+    /// The rest of a multi-line finding. The human line stays one line (`(+N more)`);
+    /// `--json` carries every note so nothing is truncated for a script.
+    pub notes: Vec<String>,
 }
 
 /// `systemctl show` fields we need for one unit.
@@ -178,12 +181,21 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
 }
 
 /// The human report: one line per check, then the summary. The caller prints it as-is.
+///
+/// Only [`Check::detail`] is printed; the remaining [`Check::notes`] collapse into
+/// `(+N more)` so a long config list cannot push the table off the screen. `--json` keeps
+/// them all.
 #[must_use]
 pub fn render(checks: &[Check]) -> String {
     let mut out = String::new();
     for check in checks {
+        let more = if check.notes.is_empty() {
+            String::new()
+        } else {
+            format!(" (+{} more)", check.notes.len())
+        };
         out.push_str(&format!(
-            "{:<5} {:<10} {}\n",
+            "{:<5} {:<10} {}{more}\n",
             check.level.word(),
             check.name,
             check.detail
@@ -194,18 +206,24 @@ pub fn render(checks: &[Check]) -> String {
     out
 }
 
-/// The `--json` report: a flat object with the same facts.
+/// The `--json` report: a flat object with the same facts, no truncation.
 #[must_use]
 pub fn render_json(checks: &[Check]) -> String {
     let (ok, warn, fail) = counts(checks);
     let items: Vec<serde_json::Value> = checks
         .iter()
         .map(|check| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "check": check.name,
                 "level": check.level.word(),
                 "detail": check.detail,
-            })
+            });
+            // Keep the shape unchanged for the common one-line check; only a multi-line
+            // finding grows a `notes` array.
+            if !check.notes.is_empty() {
+                item["notes"] = serde_json::json!(check.notes);
+            }
+            item
         })
         .collect();
     serde_json::json!({
@@ -237,6 +255,7 @@ fn ok(name: &'static str, detail: impl Into<String>) -> Check {
         name,
         level: Level::Ok,
         detail: detail.into(),
+        notes: Vec::new(),
     }
 }
 
@@ -245,6 +264,7 @@ fn warn(name: &'static str, detail: impl Into<String>) -> Check {
         name,
         level: Level::Warn,
         detail: detail.into(),
+        notes: Vec::new(),
     }
 }
 
@@ -253,6 +273,7 @@ fn fail(name: &'static str, detail: impl Into<String>) -> Check {
         name,
         level: Level::Fail,
         detail: detail.into(),
+        notes: Vec::new(),
     }
 }
 
@@ -334,9 +355,6 @@ fn check_units(snap: &Snapshot) -> Check {
     if snap.units.is_empty() {
         return warn("units", "unit state unavailable (systemctl show failed)");
     }
-    if !is_active(snap, "sv.service") && !is_active(snap, "sv-hw.service") {
-        return ok("units", "stack stopped for this boot");
-    }
     let labels = [
         ("sv.service", "sv"),
         ("sv-hw.service", "sv-hw"),
@@ -344,21 +362,51 @@ fn check_units(snap: &Snapshot) -> Check {
         ("sv-epp.timer", "epp"),
         ("sv-soak.timer", "soak"),
     ];
+    // A unit whose file vanished cannot be started again: that is a failure, not a warning.
+    // A merely DISABLED unit is not an error (a stopped stack is disabled on purpose).
+    let missing: Vec<&str> = labels
+        .iter()
+        .filter(|(unit, _)| {
+            snap.units
+                .get(*unit)
+                .is_some_and(|state| state.load == "not-found")
+        })
+        .map(|(_, label)| *label)
+        .collect();
+    if !missing.is_empty() {
+        return fail("units", format!("unit file missing: {}", missing.join(" ")));
+    }
+    if !is_active(snap, "sv.service") && !is_active(snap, "sv-hw.service") {
+        return ok("units", "stack stopped for this boot");
+    }
     let states: Vec<String> = labels
         .iter()
         .map(|(unit, label)| format!("{label}={}", active(snap, unit)))
+        .collect();
+    let disabled: Vec<&str> = labels
+        .iter()
+        .filter(|(unit, _)| {
+            snap.units
+                .get(*unit)
+                .is_some_and(|state| state.file == "disabled")
+        })
+        .map(|(_, label)| *label)
         .collect();
     let broken: Vec<&str> = labels
         .iter()
         .filter(|(unit, _)| !is_active(snap, unit))
         .map(|(_, label)| *label)
         .collect();
+    let mut detail = states.join(" ");
+    if !disabled.is_empty() {
+        detail.push_str(&format!("; disabled: {}", disabled.join(" ")));
+    }
     if broken.is_empty() {
-        ok("units", states.join(" "))
+        ok("units", detail)
     } else {
         warn(
             "units",
-            format!("{} not active; {}", broken.join(" "), states.join(" ")),
+            format!("{} not active; {detail}", broken.join(" ")),
         )
     }
 }
@@ -503,28 +551,17 @@ fn check_versions(snap: &Snapshot) -> Check {
 
 fn check_config(snap: &Snapshot) -> Check {
     if let Some(error) = snap.config_errors.first() {
-        let extra = snap.config_errors.len().saturating_sub(1);
-        let suffix = if extra == 0 {
-            String::new()
-        } else {
-            format!(" (+{extra} more)")
-        };
-        return fail(
-            "config",
-            format!("{}: {error}{suffix}", snap.config_path.display()),
-        );
+        let mut check = fail("config", format!("{}: {error}", snap.config_path.display()));
+        check.notes = snap.config_errors.iter().skip(1).cloned().collect();
+        return check;
     }
     if let Some(warning) = snap.config_warnings.first() {
-        let extra = snap.config_warnings.len().saturating_sub(1);
-        let suffix = if extra == 0 {
-            String::new()
-        } else {
-            format!(" (+{extra} more)")
-        };
-        return warn(
+        let mut check = warn(
             "config",
-            format!("{}: {warning}{suffix}", snap.config_path.display()),
+            format!("{}: {warning}", snap.config_path.display()),
         );
+        check.notes = snap.config_warnings.iter().skip(1).cloned().collect();
+        return check;
     }
     ok(
         "config",
@@ -612,33 +649,66 @@ fn boot_seconds() -> Option<u64> {
     Some(seconds as u64)
 }
 
+/// Where one `--version` probe landed. Missing (nothing to execute) is a failure; a binary
+/// that ran but did not answer recognisably is only a warning.
+enum VersionProbe {
+    Found(String),
+    Unreadable,
+    Missing,
+}
+
 fn probe_versions(missing: &mut Vec<&'static str>) -> BTreeMap<&'static str, Option<String>> {
     let mut versions = BTreeMap::new();
     versions.insert("sv", Some(env!("CARGO_PKG_VERSION").to_owned()));
+    // Resolve next to the running binary first: an absolute path does not depend on the
+    // caller's PATH, and a `sv` copied out of /usr/local/bin must not silently pick up a
+    // different `sv-hw` from somewhere else.
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     for name in ["sv-hw", "sv-tray"] {
-        match Command::new(name).arg("--version").output() {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let version = text
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .map(str::to_owned);
-                versions.insert(name, version);
+        let sibling = dir.as_deref().and_then(|dir| sibling(dir, name));
+        match probe_version(sibling.as_deref(), name) {
+            VersionProbe::Found(version) => {
+                versions.insert(name, Some(version));
             }
-            Ok(_) => {
+            VersionProbe::Unreadable => {
                 versions.insert(name, None);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            VersionProbe::Missing => {
                 missing.push(name);
-                versions.insert(name, None);
-            }
-            Err(_) => {
                 versions.insert(name, None);
             }
         }
     }
     versions
+}
+
+/// A binary with this name in `dir`, when it exists and is a regular file.
+fn sibling(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn probe_version(sibling: Option<&Path>, name: &str) -> VersionProbe {
+    let output = match sibling {
+        Some(path) => Command::new(path).arg("--version").output(),
+        None => Command::new(name).arg("--version").output(),
+    };
+    match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let version = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .map(str::to_owned);
+            version.map_or(VersionProbe::Unreadable, VersionProbe::Found)
+        }
+        Ok(_) => VersionProbe::Unreadable,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => VersionProbe::Missing,
+        Err(_) => VersionProbe::Unreadable,
+    }
 }
 
 fn group_gid(name: &str) -> Option<u32> {
@@ -652,6 +722,38 @@ fn group_gid(name: &str) -> Option<u32> {
         return fields.next()?.parse().ok();
     }
     None
+}
+
+/// Is this argv the retired Python writer?
+///
+/// Only the executable identity counts: `panafanpwrd` itself, or a `python*` interpreter
+/// whose arguments name the `panafanpwrd` script. A command line that merely *mentions* the
+/// word (grep, tail, an editor) is not a writer, and treating it as one made doctor lie.
+///
+/// The script is looked for anywhere after `argv[0]` rather than only at `argv[1]`: a
+/// `python3 -c ...` or `bash -c` wrapper pushes the real name further along.
+fn is_legacy_writer(argv: &[&[u8]]) -> bool {
+    let Some(argv0) = argv.first() else {
+        return false;
+    };
+    let exe = basename(argv0);
+    if exe == b"panafanpwrd" {
+        return true;
+    }
+    if !exe.starts_with(b"python") {
+        return false;
+    }
+    argv.iter()
+        .skip(1)
+        .any(|argument| basename(argument) == b"panafanpwrd")
+}
+
+/// The last path component of an argv entry (`/usr/bin/x` -> `x`).
+fn basename(argument: &[u8]) -> &[u8] {
+    argument
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .unwrap_or(argument)
 }
 
 fn legacy_writer_running() -> bool {
@@ -669,10 +771,11 @@ fn legacy_writer_running() -> bool {
         let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        if cmdline
-            .windows(b"panafanpwr".len())
-            .any(|window| window == b"panafanpwr")
-        {
+        let argv: Vec<&[u8]> = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|argument| !argument.is_empty())
+            .collect();
+        if is_legacy_writer(&argv) {
             return true;
         }
     }
@@ -891,5 +994,118 @@ mod tests {
             serde_json::from_str(&render_json(&diagnose(&snap))).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(false));
         assert_eq!(value["summary"]["fail"], serde_json::json!(1));
+    }
+
+    fn argv<'a>(parts: &'a [&'a str]) -> Vec<&'a [u8]> {
+        parts.iter().map(|part| part.as_bytes()).collect()
+    }
+
+    /// A command line that merely mentions the retired name is not the retired writer.
+    #[test]
+    fn only_the_executable_identity_makes_a_legacy_writer() {
+        assert!(!is_legacy_writer(&argv(&[
+            "grep",
+            "panafanpwr",
+            "/var/log/x"
+        ])));
+        assert!(!is_legacy_writer(&argv(&["sv"])));
+        assert!(!is_legacy_writer(&argv(&[
+            "python3",
+            "tool.py",
+            "panafanpwr"
+        ])));
+        assert!(is_legacy_writer(&argv(&["/usr/bin/panafanpwrd"])));
+        assert!(is_legacy_writer(&argv(&[
+            "python3",
+            "/usr/local/bin/panafanpwrd"
+        ])));
+        // A `-c` / `bash -c` wrapper pushes the script name past argv[1].
+        assert!(is_legacy_writer(&argv(&[
+            "python3",
+            "-c",
+            "sleep 5",
+            "panafanpwrd",
+            "/dev/null"
+        ])));
+    }
+
+    #[test]
+    fn a_sibling_binary_is_found_next_to_the_running_one() {
+        let dir = std::env::temp_dir().join(format!("sv-doctor-sibling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("sv-hw"), b"#!/bin/sh\n").expect("probe file");
+        assert_eq!(sibling(&dir, "sv-hw"), Some(dir.join("sv-hw")));
+        assert_eq!(sibling(&dir, "sv-tray"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The human line says `(+N more)`; `--json` carries every note.
+    #[test]
+    fn a_multi_note_finding_is_truncated_on_screen_but_not_in_json() {
+        let mut snap = healthy();
+        snap.config_warnings = vec![
+            "one is retired".to_owned(),
+            "two is retired".to_owned(),
+            "three is retired".to_owned(),
+        ];
+        let checks = diagnose(&snap);
+        let config = checks
+            .iter()
+            .find(|check| check.name == "config")
+            .expect("config");
+        assert_eq!(config.detail, "/etc/sv.conf: one is retired");
+        assert_eq!(config.notes.len(), 2);
+
+        let human = render(&checks);
+        assert_eq!(
+            human
+                .lines()
+                .filter(|line| line.starts_with("warn  config") && line.contains("(+2 more)"))
+                .count(),
+            1
+        );
+        assert!(!human.contains("three is retired"));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&checks)).expect("valid json");
+        let config = value["checks"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|item| item["check"] == serde_json::json!("config"))
+            .expect("config in json");
+        assert_eq!(config["notes"].as_array().expect("notes").len(), 2);
+        assert!(config["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|note| note == "three is retired"));
+
+        // A one-line check keeps the old shape: no `notes` key at all.
+        assert!(value["checks"][0].get("notes").is_none());
+    }
+
+    /// A vanished unit file is a failure; `disabled` is a legitimate state, not an error.
+    #[test]
+    fn a_missing_unit_file_fails_but_a_disabled_unit_does_not() {
+        let mut snap = healthy();
+        snap.units.get_mut("sv-epp.timer").expect("epp").load = "not-found".to_owned();
+        assert_eq!(level(&snap, "units"), Level::Fail);
+        assert!(diagnose(&snap)
+            .iter()
+            .find(|check| check.name == "units")
+            .expect("units")
+            .detail
+            .contains("unit file missing: epp"));
+
+        let mut snap = healthy();
+        snap.units.get_mut("sv-soak.timer").expect("soak").file = "disabled".to_owned();
+        assert_eq!(level(&snap, "units"), Level::Ok);
+        assert!(diagnose(&snap)
+            .iter()
+            .find(|check| check.name == "units")
+            .expect("units")
+            .detail
+            .contains("disabled: soak"));
     }
 }
