@@ -180,6 +180,8 @@ pub enum Action {
     Start,
     /// Enable, disable or report the boot-time autostart set.
     Autostart,
+    /// `sv restore`: hand every knob back to the firmware (idempotent).
+    Restore,
     /// `sv help [command]`.
     Help,
     /// `sv version`.
@@ -284,6 +286,28 @@ pub const COMMANDS: &[Command] = &[
         action: Action::Request(reset_request),
         group: Group::Control,
         hidden: false,
+    },
+    Command {
+        name: "restore",
+        args: "",
+        summary: "hand every knob back to the firmware (fan, PL, curve, tier, mode)",
+        notes: "Five idempotent steps: release the fan override, clear the custom PL, select \
+                the cool curve, write mode=system and write tier=balanced. It does NOT stop \
+                the services (use `sv off` for that) and does NOT change autostart (use \
+                `sv autostart off`). To come back to the closed loop, run `sv mode sv`.",
+        action: Action::Restore,
+        group: Group::Control,
+        hidden: false,
+    },
+    // The word people reach for when they mean "put it back"; same command, no second row.
+    Command {
+        name: "defaults",
+        args: "",
+        summary: "alias of `restore`",
+        notes: "Same command as `restore`; `restore` is the primary name.",
+        action: Action::Restore,
+        group: Group::Control,
+        hidden: true,
     },
     Command {
         name: "power-modes",
@@ -534,6 +558,7 @@ const EXAMPLES: &str = "    sv status                     what the executor repo
     sv pl 10                      set PL1=PL2=10 W
     sv fan-profile                the executor's fan claim (not an EC read-back)
     sv --json intent              {\"intent\":\"balanced\"}
+    sv restore                    hand every knob back to the firmware (idempotent)
     sudo sv off                   stop the stack for this boot";
 
 const JSON_SHAPES: &str =
@@ -548,7 +573,7 @@ const JSON_SHAPES: &str =
       {\"fan\":\"auto:quiet\"}                   sv --json fan-profile
       {\"intent\":\"balanced\"}                  sv --json intent
       {\"mode\":\"sv\"}                          sv --json mode
-      {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}
+      {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}   off/on/restore
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
 
@@ -601,6 +626,7 @@ fn short_summary(command: &Command) -> &'static str {
         "pl" => "read or set the power limits (watts)",
         "fan-profile" => "read the claim, or pick quiet/cool",
         "off" => "stop the governor and executor (root)",
+        "restore" => "hand every knob back to the firmware",
         _ => command.summary,
     }
 }
@@ -1030,7 +1056,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
 /// buttons dead. The DIRECTORY is group-writable (sv-ctl), so writing our own temp file
 /// there and renaming over the target needs only directory write, and the rename is atomic
 /// for the governor reading it.
-fn write_policy_file(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+pub(crate) fn write_policy_file(path: &std::path::Path, value: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let tmp = dir.join(format!(".sv.{}.tmp", std::process::id()));
     let result =
@@ -1252,6 +1278,7 @@ mod tests {
         assert!(has(|action| matches!(action, Action::Stop)));
         assert!(has(|action| matches!(action, Action::Start)));
         assert!(has(|action| matches!(action, Action::Autostart)));
+        assert!(has(|action| matches!(action, Action::Restore)));
         assert!(has(|action| matches!(action, Action::Help)));
         assert!(has(|action| matches!(action, Action::Version)));
     }

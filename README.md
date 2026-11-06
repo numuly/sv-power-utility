@@ -53,11 +53,16 @@ cargo build --release --offline --locked -p sv
 
 ```sh
 # 影子模式（别名 --shadow）：写命令只打印将要发送的内容、不连执行器；
-# 守护进程只决策、不写 EC。读命令照常读。
-sv --dry-run
+# 守护进程只决策、不写 EC（前台跑治理器，所以带 --once 才是一次性试跑）。
+sv --dry-run --once
 sv --dry-run pl 12          # [dry-run] would send pl 12（不写 0xCA/0xCB）
 sv --json --dry-run pl 12   # {"ok":true,"dry_run":true,"would_send":"pl","args":["12"]}
 sv --dry-run fan-speed 40   # 同形：fan-speed/reset/resume/fan-profile <curve> 都适用
+
+# 一键归位（幂等）：释放 fan 覆盖 → 清自定义 PL → cool 曲线 → mode=system → tier=balanced
+sv --dry-run restore        # 只看五步计划，不改任何状态
+sv restore                  # 真跑；不停服务、不改 autostart、不删配置
+sv mode sv                  # 想回到闭环时
 
 # 前台接管（真正写 EC 曲线；正常由 systemd 管理）
 sv --config /etc/sv.conf

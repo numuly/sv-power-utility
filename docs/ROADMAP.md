@@ -221,12 +221,17 @@ CF-SV1（`i5-1145G7`）上「**可观测 + 闭环 + 真 PL + 连续风扇**」�
 分层 `sv-core`（纯策略，`forbid(unsafe)`，无 I/O）← `sv-ipc` ← `sv`/`sv-hw`/`sv-tray`。
 
 ## 三条控制线
-
 1. **风扇 `0x77`（连续 %）** — 皮肤主执行器。`fan_target_c=34`（v2.0.4；v2.0.5 复核未改）、死区 1℃、Kp 6、`duty_min=0`、冷侧泄放 `fan_release_bleed_centi_pct=500`（v2.0.6；皮肤低于目标时单调泄放到 0）；
    `duty=0`=释放回曲线；`skin≥43 或 die≥92 → 100%`。
 2. **PL `0xCA/0xCB`** — `pl_envelope_step`（VR 47/50/52、die 85/88/92）是**主控**（VR 只能 PL 动）；
    皮肤只留**一条硬背板** `pl_skin_backstop`（`skin≥42` → 压地板）。天花板 = 档位包络 ∩ 电池(≤10W)。
 3. **曲线 `0x79`** — 释放态恒 `quiet`；档位不驱动曲线。
+
+## CLI 语义（DESIGN §4.7）
+
+`sv restore`（隐藏别名 `defaults`）= 幂等归位：释放 fan 覆盖 → 清自定义 PL → 选 `cool` 曲线 →
+`mode=system` → tier `balanced`。它**不删配置、不停服务、不改 autostart**；想回闭环用 `sv mode sv`。
+`--dry-run` 对写命令只打印 `[dry-run] would send …`，不连执行器；读命令照常读。
 
 ## 档位（EPP 主导）与电源感知
 

@@ -362,6 +362,27 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 Err(err) => Err(err),
             }
         }
+        Action::Restore => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("restore takes no arguments"));
+            }
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            match service::restore(&config, &socket, config.dry_run) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", service_json(&report, config.dry_run));
+                    } else {
+                        print_report(report);
+                    }
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                Err(err) if json => {
+                    println!("{}", json_error(&err));
+                    Ok(ExitCode::from(err.code()))
+                }
+                Err(err) => Err(err),
+            }
+        }
     }
 }
 

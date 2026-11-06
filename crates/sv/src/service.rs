@@ -28,8 +28,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use crate::cli::CliError;
+use sv_core::{Curve, Spp};
+use sv_ipc::typed::{Reply, Request};
+
+use crate::cli::{self, CliError};
 use crate::client::unix_client;
+use crate::config::GovernorConfig;
 
 /// Units stopped by `sv off`, in order.
 ///
@@ -216,6 +220,194 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
     Ok(report)
 }
 
+/// Hand every knob back to the firmware, in one idempotent command.
+///
+/// Five steps, each judged against the executor's own answer: release the fan override,
+/// clear the custom PL, select the `cool` curve, write `mode=system`, write `tier=balanced`.
+/// It never stops a unit, never edits `/etc/sv.conf`, and needs no root.
+///
+/// The order matters: under `mode=sv` the governor re-asserts its own PL every step, so
+/// clearing the PL first would simply be overwritten. `mode=system` is written near the end
+/// as the "insurance" step: the governor then goes dormant and releases the fan once more.
+///
+/// # Errors
+/// * `unreachable` when the executor does not answer: with the machine state unknown, **no**
+///   policy file is written.
+/// * `error` when a step failed. The remaining steps still run and the reasons are already in
+///   [`Report::warnings`]; the caller prints the report before surfacing the error.
+pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Report, CliError> {
+    let mut report = Report::default();
+    if dry_run {
+        plan_restore(config, &mut report);
+        return Ok(report);
+    }
+
+    let client = unix_client(socket);
+    let Some(reply) = client.send(Request::Status) else {
+        return Err(CliError::unreachable(format!(
+            "no usable answer from {socket:?} (is sv-hw.service running?)"
+        )));
+    };
+    let Reply::Status { fan, limits, .. } = reply else {
+        return Err(CliError::error("executor answered with a non-status reply"));
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. Fan override: anything that is not `auto*` means the executor pinned a duty.
+    if fan.starts_with("auto") {
+        report.lines.push("already no fan override".to_owned());
+    } else {
+        let outcome = client.set_fan_speed(0);
+        if outcome.ok {
+            report
+                .lines
+                .push(format!("released the fan override (was {fan})"));
+        } else {
+            fail_step(
+                &mut report,
+                &mut failures,
+                format!(
+                    "fan release did not land ({}); the governor's next tick retries",
+                    outcome.warnings.join("; ")
+                ),
+            );
+        }
+    }
+
+    // 2. Custom PL: `Some` means `0xCA/0xCB` hold our cap instead of the firmware's table.
+    match limits {
+        None => report
+            .lines
+            .push("already the firmware owns the PL".to_owned()),
+        Some(limits) => {
+            let was = format!("{}/{} W", limits.pl1, limits.pl2);
+            let outcome = client.clear_power_limits();
+            if outcome.ok {
+                report
+                    .lines
+                    .push(format!("cleared the custom PL (was {was})"));
+            } else {
+                fail_step(
+                    &mut report,
+                    &mut failures,
+                    format!(
+                        "custom PL not cleared ({}); the cap stays in force until a profile \
+                         change or reboot",
+                        outcome.warnings.join("; ")
+                    ),
+                );
+            }
+        }
+    }
+
+    // 3. Curve: `auto:cool` is the fail-safe baseline already.
+    if matches!(curve_of(&fan), Some("cool")) {
+        report.lines.push("already the cool curve".to_owned());
+    } else {
+        let outcome = client.apply_profile(Curve::Cool);
+        if outcome.ok {
+            report
+                .lines
+                .push(format!("selected the cool curve (was {fan})"));
+        } else {
+            fail_step(
+                &mut report,
+                &mut failures,
+                format!(
+                    "cool curve was not selected ({}); 0x79 is write-only, so verify via \
+                     `sv fan-profile`",
+                    outcome.warnings.join("; ")
+                ),
+            );
+        }
+    }
+
+    // 4. Policy mode: hand the fan, PL and EPP back to the firmware / PPD.
+    let mode_now = read_policy(&config.mode_file);
+    if mode_now.as_deref() == Some("system") {
+        report.lines.push("already policy mode=system".to_owned());
+    } else {
+        let was = mode_now.as_deref().unwrap_or("unset");
+        match cli::write_policy_file(&config.mode_file, "system") {
+            Ok(()) => report.lines.push(format!("wrote mode=system (was {was})")),
+            Err(err) => fail_step(
+                &mut report,
+                &mut failures,
+                format!(
+                    "writing the mode file {}: {err}",
+                    config.mode_file.display()
+                ),
+            ),
+        }
+    }
+
+    // 5. Policy tier: the user-facing preset goes back to the middle.
+    let tier_now = read_policy(&config.intent_file);
+    let tier_is_balanced =
+        tier_now.as_deref().and_then(|raw| Spp::parse(raw).ok()) == Some(Spp::Balanced);
+    if tier_is_balanced {
+        report.lines.push("already tier=balanced".to_owned());
+    } else {
+        let was = tier_now.as_deref().unwrap_or("unset");
+        match cli::write_policy_file(&config.intent_file, Spp::Balanced.name()) {
+            Ok(()) => report
+                .lines
+                .push(format!("wrote tier=balanced (was {was})")),
+            Err(err) => fail_step(
+                &mut report,
+                &mut failures,
+                format!(
+                    "writing the intent file {}: {err}",
+                    config.intent_file.display()
+                ),
+            ),
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(report)
+    } else {
+        Err(CliError::error(failures.join("; ")))
+    }
+}
+
+/// The `--dry-run` plan: no executor connection, no file write.
+fn plan_restore(config: &GovernorConfig, report: &mut Report) {
+    report
+        .lines
+        .push("would release the fan override".to_owned());
+    report.lines.push("would clear the custom PL".to_owned());
+    report.lines.push("would select the cool curve".to_owned());
+    for (path, value, label) in [
+        (&config.mode_file, "system", "policy mode"),
+        (&config.intent_file, Spp::Balanced.name(), "tier"),
+    ] {
+        if read_policy(path).as_deref() == Some(value) {
+            report.lines.push(format!("already {label}={value}"));
+        } else {
+            report.lines.push(format!("would write {label}={value}"));
+        }
+    }
+}
+
+fn fail_step(report: &mut Report, failures: &mut Vec<String>, message: String) {
+    report.warnings.push(message.clone());
+    failures.push(message);
+}
+
+/// The curve named by an `auto:<curve>` claim, when the executor reports one.
+fn curve_of(fan: &str) -> Option<&str> {
+    fan.strip_prefix("auto:")
+}
+
+fn read_policy(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 /// Release the fan override and the custom PL through the executor.
 ///
 /// Both are best-effort and reported: the fan has a second safety net (`ExecStopPost` asks
@@ -324,6 +516,38 @@ fn verify<'a>(expected: &str, units: impl Iterator<Item = &'a str>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dry-run plan is five lines, and the two policy steps say `already` when the files
+    /// are already at their defaults.
+    #[test]
+    fn the_restore_plan_is_five_idempotent_lines() {
+        let dir = std::env::temp_dir().join(format!("sv-restore-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = GovernorConfig {
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            ..GovernorConfig::default()
+        };
+
+        let mut report = Report::default();
+        plan_restore(&config, &mut report);
+        assert_eq!(report.lines.len(), 5);
+        assert!(report
+            .lines
+            .iter()
+            .all(|line| line.starts_with("would") || line.starts_with("already")));
+        assert_eq!(report.lines[0], "would release the fan override");
+        assert_eq!(report.lines[3], "would write policy mode=system");
+
+        std::fs::write(&config.mode_file, "system\n").expect("mode file");
+        std::fs::write(&config.intent_file, "balanced\n").expect("intent file");
+        let mut report = Report::default();
+        plan_restore(&config, &mut report);
+        assert_eq!(report.lines[3], "already policy mode=system");
+        assert_eq!(report.lines[4], "already tier=balanced");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn position(units: &[&str], unit: &str) -> usize {
         units
