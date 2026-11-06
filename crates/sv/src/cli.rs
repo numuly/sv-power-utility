@@ -229,8 +229,10 @@ pub const COMMANDS: &[Command] = &[
         summary: "check the stack end to end (read-only)",
         notes: "Eight checks, one line each: executor, single EC writer, units, socket \
                 permissions, heartbeat age, policy files, version drift and configuration. \
-                Exit code 1 when any check fails; warnings do not change it. It sends no \
-                write request, starts or stops nothing, and needs no root.",
+                By default only the problems (warn/fail) are printed, plus the summary; \
+                `--all` lists every check, and `--json` always carries all eight. Exit code \
+                1 when any check fails; warnings do not change it. It sends no write \
+                request, starts or stops nothing, and needs no root.",
         action: Action::Doctor,
         group: Group::Telemetry,
         hidden: false,
@@ -802,7 +804,7 @@ pub fn format_fan_json(claim: &str) -> String {
 }
 
 /// Wrap prose at `width` columns without splitting words.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {

@@ -163,8 +163,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
 
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
+        let retired = retired_suffix(&self.config.warnings);
         self.journal.event(&format!(
-            "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={} (high/reset_band/quiet_hold retired)",
+            "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={}{retired}",
             self.gov.ledger.desired,
             self.gov.params.low,
             self.gov
@@ -913,4 +914,44 @@ pub fn run(
     config: GovernorConfig,
 ) -> Result<(), DaemonError> {
     Daemon::new(clock, temps, hw, journal, config).run()
+}
+
+/// The banner suffix for retired config keys that are *actually present* in this file.
+///
+/// `GovernorConfig::warnings` carries one line per retired key (`[governor] high is retired
+/// and has no effect …`). A hardcoded list used to be printed even after the keys were
+/// removed, which made the banner lie about the file it had just read.
+fn retired_suffix(warnings: &[String]) -> String {
+    let keys: Vec<&str> = warnings
+        .iter()
+        .filter_map(|warning| warning.strip_prefix("[governor] "))
+        .filter_map(|warning| warning.split_once(" is retired").map(|(key, _)| key))
+        .collect();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" ({}) retired", keys.join("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_banner_only_names_retired_keys_that_were_read() {
+        assert_eq!(retired_suffix(&[]), "");
+        assert!(
+            !retired_suffix(&["[governor] interval must be > 0".to_owned()]).contains("retired")
+        );
+
+        let warnings = vec![
+            "[governor] high is retired and has no effect (…)".to_owned(),
+            "[governor] reset_band is retired and has no effect (…)".to_owned(),
+        ];
+        let suffix = retired_suffix(&warnings);
+        assert!(suffix.contains("high"));
+        assert!(suffix.contains("reset_band"));
+        assert!(suffix.ends_with(") retired"));
+    }
 }

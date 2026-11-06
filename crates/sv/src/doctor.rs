@@ -180,26 +180,44 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
     ]
 }
 
-/// The human report: one line per check, then the summary. The caller prints it as-is.
+/// Human output never exceeds this many columns.
+const LINE_WIDTH: usize = 80;
+/// Where the detail column starts: level (5) + space + name (10) + space.
+const DETAIL_COLUMN: usize = 17;
+
+/// The human report.
 ///
-/// Only [`Check::detail`] is printed; the remaining [`Check::notes`] collapse into
-/// `(+N more)` so a long config list cannot push the table off the screen. `--json` keeps
-/// them all.
+/// `all == false` is the default view: healthy checks are the absence of news, so only
+/// problems are printed. The summary line is always printed, so a healthy run is exactly
+/// one line. `all == true` is the full table. Every line is wrapped to [`LINE_WIDTH`] with
+/// the continuation indented to the detail column; the JSON path is separate and never
+/// wraps or truncates.
 #[must_use]
-pub fn render(checks: &[Check]) -> String {
+pub fn render(checks: &[Check], all: bool) -> String {
     let mut out = String::new();
     for check in checks {
+        if !all && check.level == Level::Ok {
+            continue;
+        }
         let more = if check.notes.is_empty() {
             String::new()
         } else {
             format!(" (+{} more)", check.notes.len())
         };
-        out.push_str(&format!(
-            "{:<5} {:<10} {}{more}\n",
-            check.level.word(),
-            check.name,
-            check.detail
-        ));
+        let text = format!("{}{more}", check.detail);
+        let prefix = format!("{:<5} {:<10} ", check.level.word(), check.name);
+        for (index, line) in crate::cli::wrap(&text, LINE_WIDTH - DETAIL_COLUMN)
+            .iter()
+            .enumerate()
+        {
+            if index == 0 {
+                out.push_str(&prefix);
+            } else {
+                out.push_str(&" ".repeat(DETAIL_COLUMN));
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     let (ok, warn, fail) = counts(checks);
     out.push_str(&format!("{ok} ok · {warn} warn · {fail} fail\n"));
@@ -863,7 +881,7 @@ mod tests {
         assert_eq!(checks.len(), 8);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
         assert_eq!(counts(&checks), (8, 0, 0));
-        assert!(render(&checks).ends_with("8 ok · 0 warn · 0 fail\n"));
+        assert!(render(&checks, true).ends_with("8 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -1056,7 +1074,7 @@ mod tests {
         assert_eq!(config.detail, "/etc/sv.conf: one is retired");
         assert_eq!(config.notes.len(), 2);
 
-        let human = render(&checks);
+        let human = render(&checks, true);
         assert_eq!(
             human
                 .lines()
@@ -1107,5 +1125,53 @@ mod tests {
             .expect("units")
             .detail
             .contains("disabled: soak"));
+    }
+
+    /// The default view is "what is wrong", not "what exists": a healthy machine is one line.
+    #[test]
+    fn the_default_view_only_shows_problems_and_always_the_summary() {
+        let checks = diagnose(&healthy());
+        let quiet = render(&checks, false);
+        assert_eq!(quiet, "8 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet.lines().count(), 1);
+        assert_eq!(render(&checks, true).lines().count(), 9);
+
+        let mut snap = healthy();
+        snap.socket = None;
+        snap.config_warnings = vec!["unknown key `high`".to_owned()];
+        let checks = diagnose(&snap);
+        assert_eq!(counts(&checks), (6, 1, 1));
+        let human = render(&checks, false);
+        assert_eq!(human.lines().count(), 3, "{human}");
+        assert!(human.contains("warn  config"));
+        assert!(human.contains("fail  socket"));
+        assert!(!human.contains("ok    executor"));
+        assert!(human.ends_with("6 ok · 1 warn · 1 fail\n"));
+    }
+
+    /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
+    /// column and joining the pieces back restores the sentence exactly.
+    #[test]
+    fn a_long_detail_wraps_to_80_columns_without_losing_text() {
+        let detail: String = (0..30)
+            .map(|index| format!("word{index:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.len() > 200);
+        let out = render(&[warn("config", detail.clone())], true);
+        assert!(out.lines().all(|line| line.chars().count() <= 80), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let body = &lines[..lines.len() - 1];
+        assert!(body.len() > 1, "the detail should have wrapped");
+        assert!(body[0].starts_with("warn  config     "));
+        assert!(body[1..]
+            .iter()
+            .all(|line| line.starts_with(&" ".repeat(DETAIL_COLUMN))));
+        let rejoined = body
+            .iter()
+            .map(|line| line[DETAIL_COLUMN..].to_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(rejoined, detail);
     }
 }

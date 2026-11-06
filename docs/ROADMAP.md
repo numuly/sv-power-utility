@@ -265,7 +265,8 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 - `sv doctor`（**已实现** 2026-11-06，`crates/sv/src/doctor.rs`）= 端到端**只读**自检：
   单 EC 写者、五个单元与 socket 权限、`sv`/`sv-hw`/`sv-tray` 版本一致、心跳年龄、
   `/var/lib/sv` 与执行器 `effective_tier` 一致、EPP/PPD 冲突、配置错误；
-  八项一行一个结论，有 fail 退出 1；并入 help 的 TELEMETRY 组（与 `status`/`sensors` 并列）。
+  八项一行一个结论，有 fail 退出 1；**默认只报异常**（健康时只有汇总一行），`--all` 打全八项，
+  `--json` 始终全量；并入 help 的 TELEMETRY 组（与 `status`/`sensors` 并列）。
 
 ## 审计遗留（2026-10-13 §7.3 全量代码检测）— **本轮已清**
 

@@ -48,6 +48,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     let mut config_path = PathBuf::from(DEFAULT_GOVERNOR_CONFIG);
     let mut config = GovernorConfig::load(&config_path);
     let mut once = false;
+    let mut dry_run = false;
     let mut socket_override: Option<PathBuf> = None;
     let mut heartbeat: Option<PathBuf> = None;
     let mut idx = 0;
@@ -89,6 +90,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 idx += 1;
             }
             "--dry-run" | "--shadow" => {
+                // Remembered separately as well: `--config` reloads the struct, and a flag
+                // that came earlier would otherwise be silently dropped by the reload.
+                dry_run = true;
                 config.dry_run = true;
                 idx += 1;
             }
@@ -144,6 +148,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 idx += 1;
             }
         }
+    }
+
+    // `--config` reloads the whole struct, so a `--dry-run` that came earlier would be
+    // dropped by the reload. Re-apply it once, after every option has been parsed.
+    if dry_run {
+        config.dry_run = true;
     }
 
     // `sv ctl <command>` is a legacy alias of `sv <command>` (DESIGN.md §4.7); it stays
@@ -243,9 +253,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
         }
         Action::Doctor => {
-            if !extra.is_empty() {
-                return Err(CliError::usage("doctor takes no arguments"));
-            }
+            let all = match extra.as_slice() {
+                [] => false,
+                [flag] if flag == "--all" => true,
+                _ => return Err(CliError::usage("doctor takes no arguments, or --all")),
+            };
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             if let Some(path) = &heartbeat {
                 config.heartbeat = Some(path.clone());
@@ -255,7 +267,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if json {
                 println!("{}", doctor::render_json(&checks));
             } else {
-                print!("{}", doctor::render(&checks));
+                print!("{}", doctor::render(&checks, all));
             }
             let failed = checks
                 .iter()
@@ -517,6 +529,14 @@ mod tests {
         let err = run(&["stat"]).unwrap_err();
         assert_eq!(err.code(), sv::cli::EXIT_USAGE);
         assert!(err.to_string().contains("Did you mean `status`?"), "{err}");
+    }
+
+    /// `doctor` accepts no arguments except `--all`; anything else stays a usage error.
+    #[test]
+    fn doctor_takes_only_the_all_flag() {
+        let err = run(&["doctor", "nope"]).unwrap_err();
+        assert_eq!(err.code(), sv::cli::EXIT_USAGE);
+        assert!(err.to_string().contains("--all"), "{err}");
     }
 
     #[test]
