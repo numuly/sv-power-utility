@@ -16,10 +16,11 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sv::cli::{self, Action, CliError, EXIT_OK};
+use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK};
 use sv::client::unix_client;
 use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
+use sv::doctor;
 use sv::service;
 use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
 use sv_ipc::typed::{Reply, Request};
@@ -44,7 +45,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     // Start from the file the service is configured with, NOT the bare upstream default:
     // the control socket lives in `[governor] socket`, so a bare `sv status`/`sv sensors`
     // must read it (TASKS T4). A missing file degrades to the documented defaults.
-    let mut config = GovernorConfig::load(&PathBuf::from(DEFAULT_GOVERNOR_CONFIG));
+    let mut config_path = PathBuf::from(DEFAULT_GOVERNOR_CONFIG);
+    let mut config = GovernorConfig::load(&config_path);
     let mut once = false;
     let mut socket_override: Option<PathBuf> = None;
     let mut heartbeat: Option<PathBuf> = None;
@@ -66,7 +68,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 let path = args
                     .get(idx)
                     .ok_or_else(|| CliError::usage("--config needs a path"))?;
-                config = GovernorConfig::load(&PathBuf::from(path));
+                config_path = PathBuf::from(path);
+                config = GovernorConfig::load(&config_path);
                 idx += 1;
             }
             "--socket" => {
@@ -238,6 +241,26 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 [arg] if arg == "list" => send_request(Request::FanProfiles, &socket, json),
                 _ => send_request(cli::fan_profile_request(&extra)?, &socket, json),
             }
+        }
+        Action::Doctor => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("doctor takes no arguments"));
+            }
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            if let Some(path) = &heartbeat {
+                config.heartbeat = Some(path.clone());
+            }
+            let snapshot = doctor::collect(&config, &config_path, &socket);
+            let checks = doctor::diagnose(&snapshot);
+            if json {
+                println!("{}", doctor::render_json(&checks));
+            } else {
+                print!("{}", doctor::render(&checks));
+            }
+            let failed = checks
+                .iter()
+                .any(|check| check.level == doctor::Level::Fail);
+            Ok(ExitCode::from(if failed { EXIT_ERROR } else { EXIT_OK }))
         }
         Action::Sensors => {
             if !extra.is_empty() {

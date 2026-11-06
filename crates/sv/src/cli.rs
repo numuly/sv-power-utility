@@ -117,8 +117,8 @@ impl From<serde_json::Error> for CliError {
 /// The help sections. They mirror what an operator is trying to do, not the crate layout:
 /// look at the machine, write one executor knob, run the governor, manage systemd.
 ///
-/// `sv doctor` (the planned end-to-end self-check) belongs in [`Group::Telemetry`], next to
-/// `status` and `sensors`; it gets no placeholder row until the command is actually dispatched.
+/// `sv doctor` (the end-to-end self-check) lives in [`Group::Telemetry`], next to `status`
+/// and `sensors`: it is the same question ("what is true right now?") with a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Telemetry,
@@ -168,6 +168,8 @@ pub enum Action {
     FanProfile,
     /// Read-only EC telemetry, printed as the bare `EcState` (not a reply envelope).
     Sensors,
+    /// `sv doctor`: eight read-only consistency checks, one line each.
+    Doctor,
     /// Read or write the user tier (policy intent, not a hardware write).
     Intent,
     /// Read or write the control mode (policy intent, not a hardware write).
@@ -218,6 +220,18 @@ pub const COMMANDS: &[Command] = &[
                 executor. `null` means the register reported invalid; it is never a guess. \
                 The output is already JSON.",
         action: Action::Sensors,
+        group: Group::Telemetry,
+        hidden: false,
+    },
+    Command {
+        name: "doctor",
+        args: "",
+        summary: "check the stack end to end (read-only)",
+        notes: "Eight checks, one line each: executor, single EC writer, units, socket \
+                permissions, heartbeat age, policy files, version drift and configuration. \
+                Exit code 1 when any check fails; warnings do not change it. It sends no \
+                write request, starts or stops nothing, and needs no root.",
+        action: Action::Doctor,
         group: Group::Telemetry,
         hidden: false,
     },
@@ -1129,11 +1143,25 @@ mod tests {
         }
     }
 
-    /// `sv doctor` is planned, not implemented: the help must not promise it.
+    /// `sv doctor` is implemented now, so the help must list it (inverted from the round
+    /// where it was still a plan: a help that hid a real command would be the same lie).
     #[test]
-    fn the_help_does_not_advertise_doctor() {
-        assert!(!full_help().to_ascii_lowercase().contains("doctor"));
-        assert!(!full_help_all().to_ascii_lowercase().contains("doctor"));
+    fn the_help_lists_doctor() {
+        let help = full_help();
+        assert!(
+            help.contains("doctor"),
+            "the short help must list `sv doctor`"
+        );
+        assert_eq!(
+            help.lines()
+                .filter(|line| line.trim_start().starts_with("doctor "))
+                .count(),
+            1
+        );
+        assert!(help_for(Some("doctor"), false)
+            .expect("doctor help")
+            .contains("check the stack end to end"));
+        assert_eq!(find("doctor").expect("doctor row").group, Group::Telemetry);
     }
 
     /// Every `Command` with arguments must show a real example in the short help.
@@ -1164,6 +1192,7 @@ mod tests {
         assert!(has(|action| matches!(action, Action::Pl)));
         assert!(has(|action| matches!(action, Action::FanProfile)));
         assert!(has(|action| matches!(action, Action::Sensors)));
+        assert!(has(|action| matches!(action, Action::Doctor)));
         assert!(has(|action| matches!(action, Action::Intent)));
         assert!(has(|action| matches!(action, Action::Mode)));
         assert!(has(|action| matches!(action, Action::Stop)));

@@ -262,9 +262,10 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 - `status.limits` 电池态 claim（固件把功耗压 ~7 W，非缺陷）。
 - 启动 durable 曲线钉是 `CEFM=0`(cool)，唤醒后 ≤1 tick 被治理器纠回（`OWNERSHIP §2.1`）。
 - ~~**风扇积分的"带内保持"**~~（v2.0.2 观察 → **v2.0.6 已解决**）：原先 FREEZE 积分在死区**两侧**都保持 duty，故负载消退后风扇晚回落、且皮肤已凉也不释放。v2.0.6 的**冷侧泄放**（`fan_release_bleed_centi_pct`，shipped 500）让 skin 低于目标时 duty 单调走到 0 释放；热侧仍 HOLD 保消抖。
-- `sv doctor`（**未实现**，规划中）= 端到端自检：单 EC 写者、五个单元与 socket 权限、
-  `sv`/`sv-hw`/`sv-tray` 版本一致、`/var/lib/sv` 与运行态一致、EPP/PPD 冲突；
-  落地时并入 help 的 TELEMETRY 组（与 `status`/`sensors` 并列），不单开一组。
+- `sv doctor`（**已实现** 2026-11-06，`crates/sv/src/doctor.rs`）= 端到端**只读**自检：
+  单 EC 写者、五个单元与 socket 权限、`sv`/`sv-hw`/`sv-tray` 版本一致、心跳年龄、
+  `/var/lib/sv` 与执行器 `effective_tier` 一致、EPP/PPD 冲突、配置错误；
+  八项一行一个结论，有 fail 退出 1；并入 help 的 TELEMETRY 组（与 `status`/`sensors` 并列）。
 
 ## 审计遗留（2026-10-13 §7.3 全量代码检测）— **本轮已清**
 

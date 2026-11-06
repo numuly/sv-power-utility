@@ -1,0 +1,895 @@
+//! `sv doctor` — one read-only pass that answers "is this machine self-consistent?".
+//!
+//! It automates the five review questions: is the deployed stack the one we built, is there
+//! exactly one EC writer, does the state on disk still tell the truth, has a schema/permission
+//! drifted, and would the sentinel be satisfied with the governor's heartbeat?
+//!
+//! Two halves, so the interesting half is testable without a machine:
+//!
+//! * [`collect`] does every I/O (one `Status` round trip, one `systemctl show`, a few file
+//!   reads, two `--version` probes);
+//! * [`diagnose`] is pure and turns the [`Snapshot`] into eight [`Check`]s, one per line.
+//!
+//! The whole command is read-only: it never sends a write request, never starts or stops a
+//! unit, and never creates a file. A missing executor is **not** an early exit — that is
+//! exactly when the other seven checks matter.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sv_ipc::typed::{Reply, Request};
+
+use crate::client::unix_client;
+use crate::config::GovernorConfig;
+
+/// The sentinel's default heartbeat path (`SV_SENTINEL_HEARTBEAT` in
+/// `sentinel/sv-sentinel.sh`). `sv.service` passes `--heartbeat` explicitly; when a one-shot
+/// CLI run has neither the flag nor the config key, this is the file the sentinel watches.
+pub const DEFAULT_HEARTBEAT: &str = "/run/sv-sentinel/heartbeat";
+
+/// How old (seconds) the heartbeat may be before it is worth a warning.
+pub const HEARTBEAT_WARN_SECS: u64 = 30;
+
+/// The sentinel's trip threshold. Kept equal to `STALE_SECS` in `sentinel/sv-sentinel.sh`
+/// (default `SV_SENTINEL_STALE_SECS=150`); a doctor that used a stricter number would report
+/// a failure the sentinel does not act on, and a looser one would miss a real restart.
+pub const HEARTBEAT_STALE_SECS: u64 = 150;
+
+/// The units `doctor` reports on, in output order.
+const UNITS: [&str; 5] = [
+    "sv.service",
+    "sv-hw.service",
+    "sv-sentinel.timer",
+    "sv-epp.timer",
+    "sv-soak.timer",
+];
+
+/// Severity of one check. Warnings are informational; only a failure changes the exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    /// The word used in the human output and in `--json`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Fail => "fail",
+        }
+    }
+}
+
+/// One line of the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// Stable identifier (`executor`, `writer`, …), also the `--json` key.
+    pub name: &'static str,
+    pub level: Level,
+    /// The sentence printed after the name.
+    pub detail: String,
+}
+
+/// `systemctl show` fields we need for one unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitState {
+    pub active: String,
+    pub file: String,
+    pub load: String,
+}
+
+/// Permissions of the control socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketInfo {
+    pub path: PathBuf,
+    pub is_socket: bool,
+    pub uid: u32,
+    pub gid: u32,
+    /// The permission bits only (`mode & 0o777`).
+    pub mode: u32,
+}
+
+/// Everything `diagnose` needs, gathered by [`collect`]. Every field is "None = could not
+/// read", never a guess.
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub status: Option<Reply>,
+    pub units: BTreeMap<String, UnitState>,
+    pub socket: Option<SocketInfo>,
+    pub socket_path: PathBuf,
+    /// Age of the heartbeat in BOOTTIME seconds, when it could be read.
+    pub heartbeat_age: Option<u64>,
+    /// `None` when the governor was not configured to write one.
+    pub heartbeat_path: Option<PathBuf>,
+    /// `/var/lib/sv/mode` (policy mode: `sv|system`), not the executor's `live|shadow`.
+    pub policy_mode: Option<String>,
+    /// `/var/lib/sv/tier`.
+    pub policy_tier: Option<String>,
+    pub ppd: Option<String>,
+    pub ppd_error: Option<String>,
+    /// Version reported by `sv`, `sv-hw` and `sv-tray`.
+    pub versions: BTreeMap<&'static str, Option<String>>,
+    /// Binaries that could not be executed at all (as opposed to a bad `--version`).
+    pub missing_binaries: Vec<&'static str>,
+    pub config_warnings: Vec<String>,
+    pub config_errors: Vec<String>,
+    pub config_path: PathBuf,
+    /// The group id of `sv-ctl`, from `/etc/group`.
+    pub sv_ctl_gid: Option<u32>,
+    /// A `panafanpwr` process alive anywhere on the machine (the retired writer).
+    pub legacy_writer: bool,
+}
+
+/// Gather the snapshot. Read-only: one status request, one `systemctl show`, file reads,
+/// and two `--version` probes.
+#[must_use]
+pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Snapshot {
+    let status = unix_client(socket).send(Request::Status);
+    let (ppd, ppd_error) = match &status {
+        Some(Reply::Status { ppd, ppd_error, .. }) => (ppd.clone(), ppd_error.clone()),
+        _ => (None, None),
+    };
+    let mut missing_binaries = Vec::new();
+    let heartbeat_path = config.heartbeat.clone().or_else(|| {
+        Path::new(DEFAULT_HEARTBEAT)
+            .exists()
+            .then(|| PathBuf::from(DEFAULT_HEARTBEAT))
+    });
+    Snapshot {
+        status,
+        units: probe_units(),
+        socket: probe_socket(socket),
+        socket_path: socket.to_path_buf(),
+        heartbeat_age: heartbeat_path.as_deref().and_then(probe_heartbeat),
+        heartbeat_path,
+        policy_mode: read_trim(&config.mode_file),
+        policy_tier: read_trim(&config.intent_file),
+        ppd,
+        ppd_error,
+        versions: probe_versions(&mut missing_binaries),
+        missing_binaries,
+        config_warnings: config.warnings.clone(),
+        config_errors: config.validate().err().unwrap_or_default(),
+        config_path: config_path.to_path_buf(),
+        sv_ctl_gid: group_gid("sv-ctl"),
+        legacy_writer: legacy_writer_running(),
+    }
+}
+
+/// The eight checks, in their fixed order.
+#[must_use]
+pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
+    vec![
+        check_executor(snap),
+        check_writer(snap),
+        check_units(snap),
+        check_socket(snap),
+        check_heartbeat(snap),
+        check_policy(snap),
+        check_versions(snap),
+        check_config(snap),
+    ]
+}
+
+/// The human report: one line per check, then the summary. The caller prints it as-is.
+#[must_use]
+pub fn render(checks: &[Check]) -> String {
+    let mut out = String::new();
+    for check in checks {
+        out.push_str(&format!(
+            "{:<5} {:<10} {}\n",
+            check.level.word(),
+            check.name,
+            check.detail
+        ));
+    }
+    let (ok, warn, fail) = counts(checks);
+    out.push_str(&format!("{ok} ok · {warn} warn · {fail} fail\n"));
+    out
+}
+
+/// The `--json` report: a flat object with the same facts.
+#[must_use]
+pub fn render_json(checks: &[Check]) -> String {
+    let (ok, warn, fail) = counts(checks);
+    let items: Vec<serde_json::Value> = checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "check": check.name,
+                "level": check.level.word(),
+                "detail": check.detail,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ok": fail == 0,
+        "checks": items,
+        "summary": { "ok": ok, "warn": warn, "fail": fail },
+    })
+    .to_string()
+}
+
+fn counts(checks: &[Check]) -> (usize, usize, usize) {
+    let ok = checks
+        .iter()
+        .filter(|check| check.level == Level::Ok)
+        .count();
+    let warn = checks
+        .iter()
+        .filter(|check| check.level == Level::Warn)
+        .count();
+    let fail = checks
+        .iter()
+        .filter(|check| check.level == Level::Fail)
+        .count();
+    (ok, warn, fail)
+}
+
+fn ok(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        level: Level::Ok,
+        detail: detail.into(),
+    }
+}
+
+fn warn(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        level: Level::Warn,
+        detail: detail.into(),
+    }
+}
+
+fn fail(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        level: Level::Fail,
+        detail: detail.into(),
+    }
+}
+
+/// `active` state of one unit, or `unknown` when `systemctl` could not tell us.
+fn active<'a>(snap: &'a Snapshot, unit: &str) -> &'a str {
+    snap.units
+        .get(unit)
+        .map_or("unknown", |state| state.active.as_str())
+}
+
+fn is_active(snap: &Snapshot, unit: &str) -> bool {
+    active(snap, unit) == "active"
+}
+
+fn check_executor(snap: &Snapshot) -> Check {
+    let Some(reply) = &snap.status else {
+        return fail(
+            "executor",
+            format!(
+                "no answer on {} (is sv-hw.service running?)",
+                snap.socket_path.display()
+            ),
+        );
+    };
+    let Reply::Status {
+        mode,
+        authoritative,
+        ..
+    } = reply
+    else {
+        return warn(
+            "executor",
+            "the executor answered, but not with a status reply",
+        );
+    };
+    let policy_is_sv = snap.policy_mode.as_deref() == Some("sv");
+    if policy_is_sv && (mode != "live" || !authoritative) {
+        return warn(
+            "executor",
+            format!("executor mode={mode}, authoritative={authoritative} while policy mode=sv"),
+        );
+    }
+    ok(
+        "executor",
+        format!("sv-hw answers, executor mode={mode}, authoritative={authoritative}"),
+    )
+}
+
+fn check_writer(snap: &Snapshot) -> Check {
+    if snap.legacy_writer {
+        return fail(
+            "writer",
+            "a panafanpwr process is running: the EC would have two writers",
+        );
+    }
+    if snap.units.is_empty() {
+        return warn("writer", "unit state unavailable (systemctl show failed)");
+    }
+    let sv = is_active(snap, "sv.service");
+    let hw = is_active(snap, "sv-hw.service");
+    match (sv, hw) {
+        (true, true) => ok(
+            "writer",
+            "no legacy panafanpwr process; sv + sv-hw both active",
+        ),
+        (false, false) => ok("writer", "the stack is stopped for this boot; no EC writer"),
+        _ => fail(
+            "writer",
+            format!(
+                "half-stopped stack: sv={} sv-hw={}",
+                active(snap, "sv.service"),
+                active(snap, "sv-hw.service")
+            ),
+        ),
+    }
+}
+
+fn check_units(snap: &Snapshot) -> Check {
+    if snap.units.is_empty() {
+        return warn("units", "unit state unavailable (systemctl show failed)");
+    }
+    if !is_active(snap, "sv.service") && !is_active(snap, "sv-hw.service") {
+        return ok("units", "stack stopped for this boot");
+    }
+    let labels = [
+        ("sv.service", "sv"),
+        ("sv-hw.service", "sv-hw"),
+        ("sv-sentinel.timer", "sentinel"),
+        ("sv-epp.timer", "epp"),
+        ("sv-soak.timer", "soak"),
+    ];
+    let states: Vec<String> = labels
+        .iter()
+        .map(|(unit, label)| format!("{label}={}", active(snap, unit)))
+        .collect();
+    let broken: Vec<&str> = labels
+        .iter()
+        .filter(|(unit, _)| !is_active(snap, unit))
+        .map(|(_, label)| *label)
+        .collect();
+    if broken.is_empty() {
+        ok("units", states.join(" "))
+    } else {
+        warn(
+            "units",
+            format!("{} not active; {}", broken.join(" "), states.join(" ")),
+        )
+    }
+}
+
+fn check_socket(snap: &Snapshot) -> Check {
+    let Some(socket) = &snap.socket else {
+        return fail(
+            "socket",
+            format!("no socket at {}", snap.socket_path.display()),
+        );
+    };
+    if !socket.is_socket {
+        return fail(
+            "socket",
+            format!("{} exists but is not a unix socket", socket.path.display()),
+        );
+    }
+    let mut problems = Vec::new();
+    if socket.mode != 0o660 {
+        problems.push(format!("mode {:04o} (want 0660)", socket.mode));
+    }
+    if socket.uid != 0 {
+        problems.push(format!("owner uid {} (want 0)", socket.uid));
+    }
+    match snap.sv_ctl_gid {
+        Some(gid) if socket.gid == gid => {}
+        Some(gid) => problems.push(format!("group gid {} (want sv-ctl={gid})", socket.gid)),
+        None => problems.push("group sv-ctl is missing from /etc/group".to_owned()),
+    }
+    if problems.is_empty() {
+        ok(
+            "socket",
+            format!("{} root:sv-ctl 0660", socket.path.display()),
+        )
+    } else {
+        warn("socket", problems.join("; "))
+    }
+}
+
+fn check_heartbeat(snap: &Snapshot) -> Check {
+    let applicable = snap.policy_mode.as_deref() == Some("sv") && is_active(snap, "sv.service");
+    if !applicable {
+        return ok(
+            "heartbeat",
+            "not applicable (policy mode is not sv, or the governor is stopped)",
+        );
+    }
+    let Some(path) = &snap.heartbeat_path else {
+        return ok("heartbeat", "not configured (sv runs without --heartbeat)");
+    };
+    match snap.heartbeat_age {
+        None => fail(
+            "heartbeat",
+            format!(
+                "{} is missing or unreadable; the sentinel would restart the governor",
+                path.display()
+            ),
+        ),
+        Some(age) if age > HEARTBEAT_STALE_SECS => fail(
+            "heartbeat",
+            format!("{age} s old (the sentinel restarts after {HEARTBEAT_STALE_SECS} s)"),
+        ),
+        Some(age) if age > HEARTBEAT_WARN_SECS => warn(
+            "heartbeat",
+            format!("{age} s old (warn {HEARTBEAT_WARN_SECS} s, fail {HEARTBEAT_STALE_SECS} s)"),
+        ),
+        Some(age) => ok(
+            "heartbeat",
+            format!("{age} s old (warn {HEARTBEAT_WARN_SECS} s, fail {HEARTBEAT_STALE_SECS} s)"),
+        ),
+    }
+}
+
+fn check_policy(snap: &Snapshot) -> Check {
+    let intent = snap.policy_tier.as_deref();
+    let effective = match &snap.status {
+        Some(Reply::Status { effective_tier, .. }) => effective_tier.as_deref(),
+        _ => None,
+    };
+    let mut problems = Vec::new();
+    match (intent, effective) {
+        (Some(intent), Some(effective)) if intent != effective => problems.push(format!(
+            "intent={intent} effective={effective} (battery: the OS lever is forced)"
+        )),
+        (None, _) => problems.push("tier file missing or unreadable".to_owned()),
+        (Some(_), None) => {
+            problems.push("effective tier unknown (the executor did not report it)".to_owned());
+        }
+        _ => {}
+    }
+    if let Some(error) = &snap.ppd_error {
+        if !error.is_empty() {
+            problems.push(format!("ppd: {error}"));
+        }
+    }
+    if !problems.is_empty() {
+        return warn("policy", problems.join("; "));
+    }
+    ok(
+        "policy",
+        format!(
+            "intent={} effective={}; ppd={}",
+            intent.unwrap_or("unknown"),
+            effective.unwrap_or("unknown"),
+            snap.ppd.as_deref().unwrap_or("unknown")
+        ),
+    )
+}
+
+fn check_versions(snap: &Snapshot) -> Check {
+    let own = env!("CARGO_PKG_VERSION");
+    let missing: Vec<&str> = snap.missing_binaries.clone();
+    if !missing.is_empty() {
+        return fail(
+            "versions",
+            format!("binary not found: {} (want {own})", missing.join(", ")),
+        );
+    }
+    let mut problems = Vec::new();
+    let mut parts = vec![format!("sv={own}")];
+    for name in ["sv-hw", "sv-tray"] {
+        match snap.versions.get(name) {
+            Some(Some(version)) if version == own => {
+                parts.push(format!("{name}={version}"));
+            }
+            Some(Some(version)) => {
+                problems.push(format!("{name}={version} != {own}"));
+                parts.push(format!("{name}={version}"));
+            }
+            _ => {
+                problems.push(format!("{name}: version unavailable"));
+                parts.push(format!("{name}=unknown"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        ok("versions", parts.join(" "))
+    } else {
+        warn("versions", problems.join("; "))
+    }
+}
+
+fn check_config(snap: &Snapshot) -> Check {
+    if let Some(error) = snap.config_errors.first() {
+        let extra = snap.config_errors.len().saturating_sub(1);
+        let suffix = if extra == 0 {
+            String::new()
+        } else {
+            format!(" (+{extra} more)")
+        };
+        return fail(
+            "config",
+            format!("{}: {error}{suffix}", snap.config_path.display()),
+        );
+    }
+    if let Some(warning) = snap.config_warnings.first() {
+        let extra = snap.config_warnings.len().saturating_sub(1);
+        let suffix = if extra == 0 {
+            String::new()
+        } else {
+            format!(" (+{extra} more)")
+        };
+        return warn(
+            "config",
+            format!("{}: {warning}{suffix}", snap.config_path.display()),
+        );
+    }
+    ok(
+        "config",
+        format!("{} parses, no warnings", snap.config_path.display()),
+    )
+}
+
+fn read_trim(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn probe_units() -> BTreeMap<String, UnitState> {
+    let mut units = BTreeMap::new();
+    let Ok(output) = Command::new("systemctl")
+        .args([
+            "show",
+            "-p",
+            "Id",
+            "-p",
+            "ActiveState",
+            "-p",
+            "UnitFileState",
+            "-p",
+            "LoadState",
+            "--",
+        ])
+        .args(UNITS)
+        .output()
+    else {
+        return units;
+    };
+    if !output.status.success() {
+        return units;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut current: Option<(String, UnitState)> = None;
+    for line in text.lines() {
+        if let Some(id) = line.strip_prefix("Id=") {
+            if let Some((name, state)) = current.take() {
+                units.insert(name, state);
+            }
+            current = Some((id.to_owned(), UnitState::default()));
+            continue;
+        }
+        let (Some((_, state)), Some((key, value))) = (current.as_mut(), line.split_once('='))
+        else {
+            continue;
+        };
+        match key {
+            "ActiveState" => state.active = value.to_owned(),
+            "UnitFileState" => state.file = value.to_owned(),
+            "LoadState" => state.load = value.to_owned(),
+            _ => {}
+        }
+    }
+    if let Some((name, state)) = current.take() {
+        units.insert(name, state);
+    }
+    units
+}
+
+fn probe_socket(path: &Path) -> Option<SocketInfo> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some(SocketInfo {
+        path: path.to_path_buf(),
+        is_socket: metadata.file_type().is_socket(),
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode() & 0o777,
+    })
+}
+
+fn probe_heartbeat(path: &Path) -> Option<u64> {
+    let beat: u64 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    let now = boot_seconds()?;
+    Some(now.saturating_sub(beat))
+}
+
+fn boot_seconds() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = raw.split_whitespace().next()?.parse().ok()?;
+    Some(seconds as u64)
+}
+
+fn probe_versions(missing: &mut Vec<&'static str>) -> BTreeMap<&'static str, Option<String>> {
+    let mut versions = BTreeMap::new();
+    versions.insert("sv", Some(env!("CARGO_PKG_VERSION").to_owned()));
+    for name in ["sv-hw", "sv-tray"] {
+        match Command::new(name).arg("--version").output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let version = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .map(str::to_owned);
+                versions.insert(name, version);
+            }
+            Ok(_) => {
+                versions.insert(name, None);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(name);
+                versions.insert(name, None);
+            }
+            Err(_) => {
+                versions.insert(name, None);
+            }
+        }
+    }
+    versions
+}
+
+fn group_gid(name: &str) -> Option<u32> {
+    let raw = std::fs::read_to_string("/etc/group").ok()?;
+    for line in raw.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some(name) {
+            continue;
+        }
+        let _password = fields.next();
+        return fields.next()?.parse().ok();
+    }
+    None
+}
+
+fn legacy_writer_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline
+            .windows(b"panafanpwr".len())
+            .any(|window| window == b"panafanpwr")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(mode: &str, authoritative: bool, effective: Option<&str>) -> Reply {
+        let raw = serde_json::json!({
+            "reply": "status",
+            "mode": mode,
+            "authoritative": authoritative,
+            "ppd": "balanced",
+            "ppd_error": null,
+            "fan": "auto:quiet",
+            "profile_config": {},
+            "limits": null,
+            "power_mode": null,
+            "power_watts": null,
+            "effective_tier": effective,
+        })
+        .to_string();
+        serde_json::from_str(&raw).expect("a status reply")
+    }
+
+    fn healthy() -> Snapshot {
+        let mut units = BTreeMap::new();
+        for unit in UNITS {
+            units.insert(
+                unit.to_owned(),
+                UnitState {
+                    active: "active".to_owned(),
+                    file: "enabled".to_owned(),
+                    load: "loaded".to_owned(),
+                },
+            );
+        }
+        Snapshot {
+            status: Some(status("live", true, Some("power-saver"))),
+            units,
+            socket: Some(SocketInfo {
+                path: PathBuf::from("/run/sv/control.sock"),
+                is_socket: true,
+                uid: 0,
+                gid: 1001,
+                mode: 0o660,
+            }),
+            socket_path: PathBuf::from("/run/sv/control.sock"),
+            heartbeat_age: Some(2),
+            heartbeat_path: Some(PathBuf::from("/run/sv-sentinel/heartbeat")),
+            policy_mode: Some("sv".to_owned()),
+            policy_tier: Some("power-saver".to_owned()),
+            ppd: Some("balanced".to_owned()),
+            ppd_error: None,
+            versions: [
+                ("sv", Some(env!("CARGO_PKG_VERSION").to_owned())),
+                ("sv-hw", Some(env!("CARGO_PKG_VERSION").to_owned())),
+                ("sv-tray", Some(env!("CARGO_PKG_VERSION").to_owned())),
+            ]
+            .into_iter()
+            .collect(),
+            missing_binaries: Vec::new(),
+            config_warnings: Vec::new(),
+            config_errors: Vec::new(),
+            config_path: PathBuf::from("/etc/sv.conf"),
+            sv_ctl_gid: Some(1001),
+            legacy_writer: false,
+        }
+    }
+
+    fn level(snap: &Snapshot, name: &str) -> Level {
+        diagnose(snap)
+            .into_iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("{name} is missing"))
+            .level
+    }
+
+    #[test]
+    fn a_healthy_machine_is_all_ok() {
+        let checks = diagnose(&healthy());
+        assert_eq!(checks.len(), 8);
+        assert!(checks.iter().all(|check| check.level == Level::Ok));
+        assert_eq!(counts(&checks), (8, 0, 0));
+        assert!(render(&checks).ends_with("8 ok · 0 warn · 0 fail\n"));
+    }
+
+    #[test]
+    fn an_unreachable_executor_fails_only_that_check() {
+        let mut snap = healthy();
+        snap.status = None;
+        let checks = diagnose(&snap);
+        assert_eq!(checks.len(), 8);
+        assert_eq!(level(&snap, "executor"), Level::Fail);
+        // The rest still runs: that is the point of doctor.
+        assert_eq!(level(&snap, "socket"), Level::Ok);
+        assert_eq!(level(&snap, "config"), Level::Ok);
+    }
+
+    #[test]
+    fn a_shadow_executor_under_policy_sv_is_a_warning() {
+        let mut snap = healthy();
+        snap.status = Some(status("shadow", false, Some("power-saver")));
+        assert_eq!(level(&snap, "executor"), Level::Warn);
+    }
+
+    #[test]
+    fn a_half_stopped_stack_fails_the_writer_check() {
+        let mut snap = healthy();
+        snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
+        assert_eq!(level(&snap, "writer"), Level::Fail);
+        assert_eq!(level(&snap, "units"), Level::Warn);
+    }
+
+    #[test]
+    fn a_legacy_writer_is_a_failure() {
+        let mut snap = healthy();
+        snap.legacy_writer = true;
+        assert_eq!(level(&snap, "writer"), Level::Fail);
+    }
+
+    #[test]
+    fn a_world_writable_socket_is_a_warning() {
+        let mut snap = healthy();
+        snap.socket.as_mut().expect("socket").mode = 0o666;
+        assert_eq!(level(&snap, "socket"), Level::Warn);
+
+        snap.socket.as_mut().expect("socket").mode = 0o660;
+        snap.socket.as_mut().expect("socket").gid = 0;
+        assert_eq!(level(&snap, "socket"), Level::Warn);
+    }
+
+    #[test]
+    fn a_missing_socket_is_a_failure() {
+        let mut snap = healthy();
+        snap.socket = None;
+        assert_eq!(level(&snap, "socket"), Level::Fail);
+    }
+
+    #[test]
+    fn heartbeat_ages_map_to_warn_and_fail() {
+        let mut snap = healthy();
+        snap.heartbeat_age = Some(40);
+        assert_eq!(level(&snap, "heartbeat"), Level::Warn);
+        snap.heartbeat_age = Some(200);
+        assert_eq!(level(&snap, "heartbeat"), Level::Fail);
+    }
+
+    #[test]
+    fn a_stopped_stack_does_not_judge_the_heartbeat() {
+        let mut snap = healthy();
+        for unit in ["sv.service", "sv-hw.service"] {
+            snap.units.get_mut(unit).expect("unit").active = "inactive".to_owned();
+        }
+        snap.heartbeat_age = None;
+        assert_eq!(level(&snap, "heartbeat"), Level::Ok);
+        assert_eq!(level(&snap, "units"), Level::Ok);
+        assert_eq!(level(&snap, "writer"), Level::Ok);
+    }
+
+    #[test]
+    fn a_battery_tier_override_is_a_warning_not_a_failure() {
+        let mut snap = healthy();
+        snap.policy_tier = Some("performance".to_owned());
+        snap.status = Some(status("live", true, Some("power-saver")));
+        assert_eq!(level(&snap, "policy"), Level::Warn);
+        assert!(diagnose(&snap)
+            .iter()
+            .find(|check| check.name == "policy")
+            .expect("policy")
+            .detail
+            .contains("battery"));
+    }
+
+    #[test]
+    fn version_drift_warns_and_a_missing_binary_fails() {
+        let mut snap = healthy();
+        snap.versions.insert("sv-hw", Some("2.0.1".to_owned()));
+        assert_eq!(level(&snap, "versions"), Level::Warn);
+
+        let mut snap = healthy();
+        snap.missing_binaries = vec!["sv-tray"];
+        assert_eq!(level(&snap, "versions"), Level::Fail);
+    }
+
+    #[test]
+    fn a_config_error_fails_and_a_warning_warns() {
+        let mut snap = healthy();
+        snap.config_errors = vec!["gap_reset must be >= interval".to_owned()];
+        assert_eq!(level(&snap, "config"), Level::Fail);
+
+        let mut snap = healthy();
+        snap.config_warnings = vec!["unknown key `high`".to_owned()];
+        assert_eq!(level(&snap, "config"), Level::Warn);
+    }
+
+    #[test]
+    fn the_json_report_is_a_flat_contract() {
+        let checks = diagnose(&healthy());
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&checks)).expect("valid json");
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["summary"]["fail"], serde_json::json!(0));
+        assert_eq!(value["checks"].as_array().expect("array").len(), 8);
+        assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
+    }
+
+    #[test]
+    fn a_failure_makes_the_json_not_ok() {
+        let mut snap = healthy();
+        snap.socket = None;
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&diagnose(&snap))).expect("valid json");
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert_eq!(value["summary"]["fail"], serde_json::json!(1));
+    }
+}
