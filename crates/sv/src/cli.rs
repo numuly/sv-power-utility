@@ -208,7 +208,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         args: "",
-        summary: "show the executor's status (mode, fan, limits, power)",
+        summary: "show the executor's status (executor, fan, limits, power)",
         notes: "This is the executor's view, rendered for people: mode, the fan claim, PL, \
                 power, PPD, tier and the skin/VR/memory/charger temperatures. `--json` prints \
                 the complete reply envelope instead (unchanged). `tier` is the effective tier; \
@@ -682,6 +682,30 @@ fn full_help_all() -> String {
     out
 }
 
+/// Extra prose for the two commands where the vocabulary is the real confusion (2026-11-07
+/// B3). Kept verbatim (not wrapped) so the small table stays aligned.
+const EXTRA_SWITCHES: &str = "\nTHE FOUR \"OFF\" SWITCHES
+    sv off              stop the governor + executor for this boot (processes)
+    sv mode system      governor stays up but hands fan/PL/EPP back (dormant)
+    sv autostart off    do not start the five system units at the next boot
+    systemctl stop ...  low-level unit stop; same effect as sv off, one unit at a time
+
+TIER NAMES
+    intent / tier / 档位 are the same axis: the user's power preset
+    (power-saver | balanced | performance). `intent` is the CLI, `tier` is the file/status.
+
+MODE IS EXACT
+    `sv mode` accepts only `system` or `sv`; `sv mode sys` is a usage error on purpose
+    (the exact spelling is a safety switch, not a convenience alias).
+";
+
+fn command_extra(name: &str) -> &'static str {
+    match name {
+        "off" | "mode" => EXTRA_SWITCHES,
+        _ => "",
+    }
+}
+
 fn command_help(command: &Command) -> String {
     let invocation = if command.args.is_empty() {
         command.name.to_owned()
@@ -697,6 +721,7 @@ fn command_help(command: &Command) -> String {
             out.push('\n');
         }
     }
+    out.push_str(command_extra(command.name));
     out.push_str("\n    sv help            list every command\n");
     out
 }
@@ -749,11 +774,10 @@ pub fn format_status(
     };
     let mut lines = Vec::new();
     if *authoritative {
-        lines.push(format!("{:<8}{mode}", "mode"));
+        lines.push(format!("executor {mode}"));
     } else {
         lines.push(format!(
-            "{:<8}{mode} (authoritative=false; not the EC writer)",
-            "mode"
+            "executor {mode} (authoritative=false; not the EC writer)"
         ));
     }
     lines.push(format!(
@@ -1571,6 +1595,16 @@ mod tests {
             .map(|command| command.name)
             .collect();
         assert_eq!(hidden, ["sensors", "daemon"]);
+        assert_eq!(
+            COMMANDS.iter().filter(|command| !command.hidden).count(),
+            12,
+            "the short help has 12 commands"
+        );
+        let all = full_help_all();
+        assert!(all.contains("HIDDEN (still runnable)"), "{all}");
+        for name in ["sensors", "daemon"] {
+            assert!(all.contains(name), "sv help --all must list {name}");
+        }
         for name in [
             "defaults",
             "power-modes",
@@ -1584,6 +1618,24 @@ mod tests {
             assert!(find(name).is_none(), "{name} must be gone");
         }
         assert!(find("fan-profile").is_some());
+    }
+
+    /// B3: the two commands where the vocabulary is confusing carry the same three notes.
+    #[test]
+    fn off_and_mode_help_explain_the_switches_and_the_exact_spelling() {
+        for name in ["off", "mode"] {
+            let help = help_for(Some(name), false).expect("command help");
+            for needle in ["THE FOUR \"OFF\" SWITCHES", "TIER NAMES", "MODE IS EXACT"] {
+                assert!(
+                    help.contains(needle),
+                    "{name} help lost {needle:?}:\n{help}"
+                );
+            }
+            assert!(
+                help.contains("sv mode sys"),
+                "{name} help lost the exact-mode note"
+            );
+        }
     }
 
     #[test]
@@ -2182,17 +2234,28 @@ mod tests {
     fn every_status_label_is_separated_from_its_value() {
         let text =
             format_status(&status_reply(), None, None, Some("released")).expect("status renders");
+        assert!(
+            text.starts_with("executor live"),
+            "the first line names the executor: {text}"
+        );
         assert!(text.contains("fan src released"), "{text}");
         for line in text.lines() {
-            assert_eq!(
-                line.as_bytes().get(7),
-                Some(&b' '),
-                "label and value are glued on {line:?}"
-            );
-            assert!(
-                !line.get(8..).unwrap_or("").trim().is_empty(),
-                "value is empty on {line:?}"
-            );
+            if let Some(rest) = line.strip_prefix("executor ") {
+                assert!(
+                    !rest.trim().is_empty(),
+                    "executor value is empty on {line:?}"
+                );
+            } else {
+                assert_eq!(
+                    line.as_bytes().get(7),
+                    Some(&b' '),
+                    "label and value are glued on {line:?}"
+                );
+                assert!(
+                    !line.get(8..).unwrap_or("").trim().is_empty(),
+                    "value is empty on {line:?}"
+                );
+            }
             assert!(
                 line.len() <= 80,
                 "widest status line is {} columns",
