@@ -66,6 +66,68 @@ def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool
     return (since is None or at >= since) and (until is None or at <= until)
 
 
+def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int]:
+    """Read `(fan_target_c, fan_deadband_c, fan_die_target_c)` from the governor config.
+
+    The verdict must use the machine's real action line, not a hard-coded 34: the target has
+    moved during tuning, and a stale constant would judge the wrong window (TASKS S2). Missing
+    or unreadable values fall back to the shipped defaults.
+    """
+    target, deadband, die_target = 41, 1, 88
+    try:
+        text = conf.read_text()
+    except OSError:
+        return target, deadband, die_target
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        try:
+            number = int(value)
+        except ValueError:
+            continue
+        if key.lower() == "fan_target_c":
+            target = number
+        elif key.lower() == "fan_deadband_c":
+            deadband = number
+        elif key.lower() == "fan_die_target_c":
+            die_target = number
+    return target, deadband, die_target
+
+
+def claim_verdict(
+    claims: set[str],
+    skin_peak: float | None,
+    die_peak: int | None,
+    action_skin: float,
+    die_near: int,
+) -> tuple[bool | None, str]:
+    """Three-state judgement of "was the governor actually called upon?" (TASKS S2).
+
+    `True` = PASS (the claim moved), `False` = FAIL (one claim while the window reached the
+    action line: the governor should have moved), `None` = NOT EXERCISED (one claim and the
+    window never got hot enough -- idle is not a stuck governor).
+    """
+    seen = sorted(str(claim) for claim in claims)
+    if len(claims) > 1:
+        return True, f"claims seen: {seen}"
+    reached = (skin_peak is not None and skin_peak >= action_skin) or (
+        die_peak is not None and die_peak >= die_near
+    )
+    if reached:
+        return (
+            False,
+            f"stuck: one claim {seen} but the window reached the action line "
+            f"(skin {skin_peak} >= {action_skin} or die {die_peak} >= {die_near})",
+        )
+    return (
+        None,
+        f"idle window; the governor was never called upon (one claim {seen}, "
+        f"skin {skin_peak} < {action_skin}, die {die_peak} < {die_near})",
+    )
+
+
 def load_rows(path: Path) -> tuple[list[dict], int]:
     """Parse the JSONL row by row, tolerating a malformed line.
 
@@ -116,11 +178,20 @@ def _self_test() -> int:
     picked = [row for row in utc_rows if in_window(row, since, None)]
     window_ok = len(picked) == 1 and picked[0]["at"] == "2026-01-01T00:30:00+00:00"
 
+    # TASKS S2: the three-state judgement. An idle window is NOT EXERCISED (not stuck), one
+    # claim while the window reached the action line is a real FAIL, and a moved claim is PASS.
+    idle = claim_verdict({"auto:quiet"}, 31.0, 37, 35.0, 86)
+    stuck = claim_verdict({"auto:quiet"}, 35.5, 37, 35.0, 86)
+    moved = claim_verdict({"auto:quiet", "auto:cool"}, 31.0, 37, 35.0, 86)
+    tri_ok = idle[0] is None and stuck[0] is False and moved[0] is True
+
+    all_ok = ok and window_ok and tri_ok
     print(
-        f"soak-verdict self-test: {'PASS' if ok and window_ok else 'FAIL'} "
-        f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)})"
+        f"soak-verdict self-test: {'PASS' if all_ok else 'FAIL'} "
+        f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
+        f"idle={idle[0]} stuck={stuck[0]} moved={moved[0]})"
     )
-    return 0 if ok and window_ok else 1
+    return 0 if all_ok else 1
 
 
 def main() -> int:
@@ -161,10 +232,11 @@ def main() -> int:
 
     first, last = rows[0]["at"], rows[-1]["at"]
     span_h = (datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() / 3600
-    checks: list[tuple[str, bool, str]] = []
+    checks: list[tuple[str, str, str]] = []
 
-    def check(label: str, ok: bool, detail: str = "") -> None:
-        checks.append((label, ok, detail))
+    def check(label: str, ok: bool | None, detail: str = "") -> None:
+        status = "PASS" if ok is True else ("NOT EXERCISED" if ok is None else "FAIL")
+        checks.append((label, status, detail))
 
     check(f"soak length >= {args.min_hours:g} h", span_h >= args.min_hours, f"{span_h:.2f} h")
     check("every sample reached the executor",
@@ -217,12 +289,31 @@ def main() -> int:
     )
 
     claims = {r.get("claim") for r in rows}
-    # With fan_continuous the claim is `override:<duty>` (or a steady `override:0` at idle),
-    # which is the fan mode's legitimate steady state -- so a single claim is not a stuck
-    # governor there, while the curve modes must still show movement.
-    fan_mode = bool(claims) and all(str(c).startswith("override:") for c in claims)
-    check("the governor actually moved the curve (claim changed)",
-          len(claims) > 1 or fan_mode, f"claims seen: {sorted(claims)}")
+    # TASKS S2: one claim is not automatically "stuck". With `fan_continuous = true` the
+    # governor releases the fan (`auto:quiet` / `override:0`) while the skin is cool, so an
+    # idle window legitimately shows a single claim. Ask instead whether the window ever got
+    # hot enough to call for action.
+    skins: list[float] = []
+    for row in rows:
+        temps_c = row.get("temps_c") or {}
+        for key in ("skin1", "skin2"):
+            value = temps_c.get(key)
+            if value is not None:
+                skins.append(float(value))
+    skin_peak = max(skins) if skins else None
+    die_values = [row["die_c"] for row in rows if row.get("die_c") is not None]
+    die_peak = max(die_values) if die_values else None
+    target_c, deadband_c, die_target_c = fan_limits()
+    action_skin = target_c + deadband_c
+    die_near = die_target_c - 2
+    claim_ok, claim_detail = claim_verdict(
+        claims, skin_peak, die_peak, action_skin, die_near
+    )
+    check(
+        "the governor moved the curve (or the window never called on it)",
+        claim_ok,
+        claim_detail,
+    )
     check("no claim outside the vocabulary",
           all(str(c).startswith("auto:") or str(c).startswith("override:") for c in claims),
           f"{sorted(claims)}")
@@ -280,9 +371,9 @@ def main() -> int:
     print(f"claims: {sorted(claims)}   t_max: "
           + (f"mean {t_mean:.1f} / max {t_peak:.1f}" if temps else "no samples"))
     print()
-    for label, ok, detail in checks:
-        print(f"  {'PASS' if ok else 'FAIL'}  {label}{'  -- ' + detail if detail else ''}")
-    failed = [c for c in checks if not c[1]]
+    for label, status, detail in checks:
+        print(f"  {status}  {label}{'  -- ' + detail if detail else ''}")
+    failed = [c for c in checks if c[1] != "PASS"]
     print()
     print(f"SOAK VERDICT: {'PASS' if not failed else 'FAIL'} ({len(checks) - len(failed)}/{len(checks)})")
     return 0 if not failed else 1
