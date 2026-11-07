@@ -46,6 +46,6 @@ pub use model::{
 pub use skin_trust::{
     classify_fan_source, delta_hi_c, delta_lo_c, hottest, skin_hi_c, FanSource, SkinSample,
     SkinTrust, SKIN_DEBOUNCE_TICKS, SKIN_DUTY_NONE_TICKS, SKIN_FREEZE_DIE_DELTA_C, SKIN_FREEZE_S,
-    SKIN_HI_MARGIN_C, SKIN_LAG_TAU_S, SKIN_LATCH_MAX_S, SKIN_PAIR_GAP_C, SKIN_RANGE_C,
-    SKIN_RECOVER_S, SKIN_SETTLE_S, VR_TOL_C,
+    SKIN_HI_MARGIN_C, SKIN_LAG_TAU_S, SKIN_LATCH_MAX_S, SKIN_RANGE_C, SKIN_RECOVER_S,
+    SKIN_SETTLE_S, VR_TOL_C,
 };
