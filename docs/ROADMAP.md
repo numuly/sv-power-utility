@@ -90,6 +90,28 @@
   旧数据只作诊断；**24 h 仍未开**。部署后 21 min 冒烟：`sv`/`sv-hw` `NRestarts=0`、
   deployed==built、`doctor 8 ok`、journal 无 warning；soak 行 `journal_errors=0`、
   `sv_start=21:00:39`。真机仍未切 `mode=system`（按任务书用 FakeHw 验证）。
+- **23:01:57 部署（第十六轮 S2）**：2026-11-07 **23:01:57** 部署了 `sv status` 的 control 行、
+  托盘 `max (all)` 标签与单次 `state` 失败的缓存温度（`d9da7bf`）。**21:00:39 窗口作废**
+  （部署 = 事件），旧数据只作诊断；**24 h 仍未开**。
+- **S1 带载证据（两份部署各一次，AC、`stress-ng --cpu 8 --cpu-method matrixprod`）**：
+  - 21:00:39 部署（`sv` sha256 `77969ffa…`）：窗口 **14:28:14–14:54:24Z**；`fan src`
+    14:30:52–14:49:17Z 为 `continuous`，duty 0→43 %（60 次变化），die ≤ 57 ℃、
+    skin ≤ 37.25 ℃、RAPL **8.81 W**（> 8 W）；journal 无 `trust lost`/`FATAL`/warning；
+    soak 6 行 `journal_errors=0`、`trust_lost=0`、`reachable` 全真；停载 15 s 内回到
+    `released`；`doctor 8 ok`。
+  - 23:01:57 部署（`sv` sha256 `feb7a48b…`）：窗口 **15:02:13–15:28:23Z**；`continuous`
+    15:03:37–15:23:16Z，duty 0→44 %，die ≤ 57 ℃、skin ≤ 37.25 ℃、RAPL **8.81 W**；
+    journal 无 warning；soak 5 行全 `journal_errors=0`、`trust_lost=0`、`reachable` 全真；
+    停载后 15 s 回到 `released`；`doctor 8 ok`、`NRestarts=0`。
+- **S3 挂起/恢复（2026-11-07 23:28:58→23:30:30 +08）**：`rtcwake -m mem -s 90` 后
+  `boot_id` 不变、心跳 67826→67937；journal `gap 95s > 30s (suspend/resume?), resetting
+  cold timer` + `resume: forcing desired=quiet`；无 `trust lost`/`FATAL`/warning；
+  `doctor 8 ok`、`mode sv`，`sv status` 温度/风扇无 `-`。
+- **S3 电池态（2026-11-07 21:28:26–21:38:55Z，单独标注）**：AC 拔掉 10.5 min；空载
+  RAPL 1.4–2.5 W；90 s 8 线程负载下 RAPL **8.7–9.1 W**，`sv status` PL 10/10（仍低于
+  上限，本次未出现 ~7 W 压限，无 claim≠truth）；die ≤ 50 ℃、skin ≤ 29.65 ℃，`fan src
+  released`；journal 无 error/warning；插回 AC 后 PL 仍 10/10、`doctor 8 ok`、soak 行
+  `journal_errors=0`/`trust_lost=0`。**不与 AC 带载数据混算。**
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 
@@ -342,8 +364,10 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：第十五轮（S4 UX + 24 h 决策）。
-24 h 未开；5 min 长期采样继续。
+本文件只留历史、证据与遗留，不写任务。当前任务书：第十六轮（S1 带载、S2 UX、S3 回归抽查
+已完成；S4 的 24 h **未获 owner 批准 → 未认证**）。
+**第十六轮关闭（2026-11-08）**：任务书暂无开放项；`sv-soak.timer` 5 min 采样继续，
+24 h 窗口仍未开。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
@@ -352,6 +376,10 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 遗留（非阻塞）
 
+- **已接受、不再当 bug 数（2026-11-07 第十六轮关闭）**：RPM/噪声不可观测（`_FST` 只回设定
+  值）；电池态 `status.limits` claim（固件把功耗压 ~7 W，非缺陷）；`balanced` EPP 不可分；
+  两条有意降级：`#18` 直写调试子命令未门控（`ExecStopPost`/哨兵 fail-safe/标定工具的承重
+  路径）、`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`。24 h 认证**未批准、未认证**。
 - **E1 治理器快照（可选，未做）**：A1 已把托盘从 3 s 调到 5 s；若还要再降 EC 读，
   另开一轮做 `/run` 快照（`system` 休眠 / `sv off` 时回退执行器）。不是当前任务；
   历史与验收见任务书/commit。
