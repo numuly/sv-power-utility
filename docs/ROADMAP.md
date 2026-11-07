@@ -324,6 +324,22 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 遗留（非阻塞）
 
+- **轮询效率（2026-11-07 审核评价，冻结后再说；最终窗口内只记录、不改代码）**：
+  托盘 `REFRESH=3 s` 每拍两次请求（`status`+`state`，`crates/sv-tray/src/main.rs`），
+  治理器 5 s 一拍也是两次（`crates/sv/src/client.rs` `telemetry`），人类可读的 `sv status`
+  再拉一次 `state`（`crates/sv/src/main.rs` `Action::Status`；`--json`、`sv pl`、
+  `sv fan-profile` 都不拉）。一次 `state` = 11 个 ACPI 调用 = 5×`EC50` + 4×EC0
+  （`CEFM/EPLE/PEN1/PEN2`）+ 2×根（`PWRS/S0IX`）；`status` 本身不读 EC。
+  可见托盘 + 治理器 ≈ 5.9 次 ACPI 调用/s（往返算术，文档无实测；5–10 次毫秒级调用，
+  不是 CPU/续航问题）。注意：3 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
+  ksni 0.3.6 的 `update` 已做 diff，没变不发信号。
+  **若重开**，顺序：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
+  周期刷新，不能完全事件化）；②治理器发布最近快照——但 `system` 模式治理器休眠、
+  `sv off` 时也没有快照，必须带新鲜度判断并回退执行器，且现在 `telemetry` 只留精简
+  `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 为一条请求，额外收益是
+  真正原子（现在两个请求是两次加锁）。**不做**：`status --follow`、托盘改 typed 客户端、
+  D-Bus（单机/EOL 不值）。现场：15:07 部署后托盘仍是 13:33 启动的旧进程（旧 exe 已删），
+  要实测先重启托盘；`sv-tray --status` 的令牌按用户隔离，root 跑会误报“未运行”。
 - `balanced` EPP 不可分（`balance_*` 与 `performance` 在高功率下不可区分）。
 - `status.limits` 电池态 claim（固件把功耗压 ~7 W，非缺陷）。
 - 启动 durable 曲线钉是 `CEFM=0`(cool)，唤醒后 ≤1 tick 被治理器纠回（`OWNERSHIP §2.1`）。
