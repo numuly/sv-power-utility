@@ -29,13 +29,20 @@
 - **11:43:24 窗口作废**：2026-11-07 **12:08:29** 部署了 H1/H3 修正（duty 范围限定最近
   `SKIN_FREEZE_S`=300 s；非控制态/手动/释放中传 `None` 并清空范围）。该窗口里的驱动数据
   **只作诊断**，不认证。
+- **12:08:29 窗口作废**：2026-11-07 **12:56:07** 部署了 R1–R5（verdict 分段、`fan_source`
+  观测、`note_gap`、单拍 None 容忍、die 口径/日志修正）。该窗口的数据只作诊断，不认证。
 - **freeze 投票修复**：控制动作期间（风扇 duty 在**最近 300 s** 内变化 ≥5 个百分点）皮肤恒定是
   闭环结果，不再算卡死；真卡死路径保留（duty 稳定或饱和、皮肤 5 min 不动、die 动 ≥10 ℃
   仍失票）。die/VR/双点/量程投票不变。
-- **verdict 判据**：连续风扇按 fan mode 判——`override:*` 多个值 = PASS；单一 `override:100`
-  = PASS（饱和）；单一 `0..99` 到动作线 = FAIL，未到 = NOT EXERCISED；`auto:*` 保留三态；
-  混合模式 = PASS。只有 NOT EXERCISED、无 FAIL 时打印 `SOAK VERDICT: INCONCLUSIVE`（退出码非 0）。
-- **最终窗口**从 **2026-11-07 12:08:29** 起（此后不再改代码，只跑驱动 + 24 h verdict）。
+- **verdict 判据**：按 `fan_source`/claim 分段判——`manual` 段排除（用户手动），`released`/`ec`
+  按空闲，`continuous` 套 fan-mode 规则（多值/100% PASS，单一 0..99 热 FAIL，冷 NOT EXERCISED）；
+  混合模式不再 blanket PASS；只有 NOT EXERCISED、无 FAIL 时打印 `SOAK VERDICT: INCONCLUSIVE`
+  （退出码非 0）。
+- **fan_source 观测**：governor 在变化/启动时原子写 `/run/sv-sentinel/fan-source`
+  （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出和 `--json`
+  都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh` 有 `sv.service`
+  真实身份的探针。
+- **最终窗口**从 **2026-11-07 12:56:07** 起（此后不再改代码，只跑驱动 + 24 h verdict）。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 
