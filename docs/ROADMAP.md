@@ -39,7 +39,9 @@
   `sv fan-speed N>0` 成功（`Ack`）后写 `/var/lib/sv/manual-fan`（source/speed/boottime/
   boot_id/unix，0644，不跟随符号链接），governor 每拍读它并发布 `manual`，即使 claim 与
   自己的 duty 相同；重启后旧 `boot_id` 的标记作废。`fan-speed 0`、`fan-profile`、`restore`、
-  `off` 都会清除标记。
+  `off` 都会清除标记。部署后 14:02–14:03 做过一次真机验收（`fan-speed 50` → `manual` →
+  `fan-profile cool` → `released` → `continuous`），该 manual 段会被 verdict 排除；除此之外
+  最终窗口不手动调速。
 - **freeze 投票修复**：控制动作期间（风扇 duty 在**最近 300 s** 内变化 ≥5 个百分点）皮肤恒定是
   闭环结果，不再算卡死；真卡死路径保留（duty 稳定或饱和、皮肤 5 min 不动、die 动 ≥10 ℃
   仍失票）。die/VR/双点/量程投票不变。
