@@ -872,7 +872,10 @@ pub fn format_reply(reply: &Reply) -> Option<String> {
             }
             Some(out)
         }
-        Reply::Status { .. } | Reply::State { .. } | Reply::Refused { .. } => None,
+        Reply::Status { .. }
+        | Reply::State { .. }
+        | Reply::Snapshot { .. }
+        | Reply::Refused { .. } => None,
     }
 }
 
@@ -919,7 +922,11 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
 #[must_use]
 pub fn is_write(request: &Request) -> bool {
     match request {
-        Request::Status | Request::State | Request::PowerModes | Request::FanProfiles => false,
+        Request::Status
+        | Request::State
+        | Request::Snapshot
+        | Request::PowerModes
+        | Request::FanProfiles => false,
         Request::SetFanProfile { .. }
         | Request::ReleaseFanSpeed
         | Request::SetFanSpeed { .. }

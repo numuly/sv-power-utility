@@ -299,6 +299,16 @@ fn state_never_reads_a_control_register() {
 }
 
 #[test]
+fn snapshot_plans_one_state_read_and_both_replies() {
+    let p = plan(&Request::Snapshot, &Context::default());
+    assert!(matches!(
+        p.reply,
+        sv_hw::planner::ReplyPlan::Read(sv_hw::planner::ReadKind::Snapshot)
+    ));
+    assert_eq!(p.actions, sv_hw::platform::state_actions());
+}
+
+#[test]
 fn status_needs_no_ec_access() {
     let p = plan(&Request::Status, &Context::default());
     assert!(p.actions.is_empty());

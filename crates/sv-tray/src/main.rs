@@ -355,27 +355,40 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
         control_mode: read_mode(),
         ..View::default()
     };
-    match ask_with_timeout(socket, r#"{"command":"status"}"#, timeout) {
-        Ok(status) => {
-            view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
-            view.mode = status["mode"].as_str().unwrap_or("?").to_owned();
-            view.spp = status["ppd"].as_str().unwrap_or("-").to_owned();
-            view.limits = status["limits"].as_object().and_then(|limits| {
-                Some((
-                    u8::try_from(limits["pl1"].as_u64()?).ok()?,
-                    u8::try_from(limits["pl2"].as_u64()?).ok()?,
-                ))
-            });
-            view.effective_tier = status["effective_tier"].as_str().unwrap_or("").to_owned();
-            view.reachable = true;
+    // ONE round trip (round-20 P5): `snapshot` carries both halves. An executor built before
+    // `Snapshot` is still supported by falling back to the two old requests, so a rolling
+    // deploy cannot blank the menu.
+    let (status, state) = match ask_with_timeout(socket, r#"{"command":"snapshot"}"#, timeout) {
+        Ok(value) if value.get("status").is_some() && value.get("state").is_some() => {
+            (value["status"].clone(), Some(value["state"].clone()))
         }
-        Err(err) => {
-            view.error = err;
-            return view;
+        _ => {
+            let status = match ask_with_timeout(socket, r#"{"command":"status"}"#, timeout) {
+                Ok(status) => status,
+                Err(err) => {
+                    view.error = err;
+                    return view;
+                }
+            };
+            let state = ask_with_timeout(socket, r#"{"command":"state"}"#, timeout)
+                .ok()
+                .and_then(|reply| reply.get("state").cloned());
+            (status, state)
         }
-    }
-    if let Ok(state) = ask_with_timeout(socket, r#"{"command":"state"}"#, timeout) {
-        let temps = &state["state"]["temperatures_c"];
+    };
+    view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
+    view.mode = status["mode"].as_str().unwrap_or("?").to_owned();
+    view.spp = status["ppd"].as_str().unwrap_or("-").to_owned();
+    view.limits = status["limits"].as_object().and_then(|limits| {
+        Some((
+            u8::try_from(limits["pl1"].as_u64()?).ok()?,
+            u8::try_from(limits["pl2"].as_u64()?).ok()?,
+        ))
+    });
+    view.effective_tier = status["effective_tier"].as_str().unwrap_or("").to_owned();
+    view.reachable = true;
+    if let Some(state) = state {
+        let temps = &state["temperatures_c"];
         view.t_max = temps
             .as_object()
             .map(|map| {
@@ -1332,15 +1345,25 @@ mod menu_refresh_tests {
                 if let Ok(clone) = stream.try_clone() {
                     let _ = BufReader::new(clone).read_line(&mut line);
                 }
-                let _ = stream.write_all(
-                    b"{\"reply\":\"status\",\"mode\":\"live\",\"authoritative\":true,\"ppd\":null,\
-                      \"ppd_error\":null,\"fan\":\"auto:quiet\",\"profile_config\":{},\
-                      \"limits\":null,\"power_mode\":null,\"power_watts\":4.0,\
-                      \"effective_tier\":null}\n",
-                );
+                let status = r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,"ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,"power_mode":null,"power_watts":4.0,"effective_tier":null}"#;
+                let reply = if line.contains("snapshot") {
+                    // The current wire: the status works, the state read leaves no temperature
+                    // (every register unknown), which is what this test needs to see.
+                    format!(
+                        r#"{{"reply":"snapshot","status":{status},"state":{{"temperatures_c":{{}},"aml":{{}},"platform":{{}}}}}}"#
+                    )
+                } else {
+                    status.to_owned()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(b"\n");
             }
+            // A second connection would mean the old two-request path. Give it a moment to
+            // show up, without blocking the join when the snapshot path is the one taken.
+            let _ = listener.set_nonblocking(true);
+            std::thread::sleep(Duration::from_millis(300));
             if let Ok((_stream, _)) = listener.accept() {
-                std::thread::sleep(Duration::from_millis(400));
+                // Nothing to answer: the test only cares that it should not happen.
             }
         });
         (path, server)

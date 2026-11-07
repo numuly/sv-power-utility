@@ -62,6 +62,7 @@ fn status_with_fan(fan: &str) -> Option<Reply> {
 fn state_fixture() -> EcState {
     let mut temperatures_c: BTreeMap<String, Option<f64>> = BTreeMap::new();
     temperatures_c.insert("memory".to_owned(), Some(40.05));
+    temperatures_c.insert("skin1".to_owned(), Some(36.4));
     temperatures_c.insert("skin2".to_owned(), None);
     let mut aml: BTreeMap<String, String> = BTreeMap::new();
     aml.insert("CEFM".to_owned(), "0x1".to_owned());
@@ -249,4 +250,48 @@ fn status_carries_the_profile_map_the_governor_checks() {
     let (covered, missing) = sv_ipc::observe::check_fan_profile_covers_profiles(&status);
     assert!(!covered);
     assert_eq!(missing, vec!["balanced"]);
+}
+
+/// §P5: the per-tick read is ONE `Snapshot` round trip, not `status` + `state`.
+#[test]
+fn telemetry_takes_one_snapshot_round_trip() {
+    let snapshot = Reply::Snapshot {
+        status: Box::new(status_with_fan("auto:cool").unwrap()),
+        state: state_fixture(),
+    };
+    let (transport, sent) = Scripted::new(vec![Some(snapshot)]);
+    let telemetry = Client::new(transport).telemetry().expect("telemetry");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1, "one request, not two: {sent:?}");
+    assert_eq!(sent[0], Request::Snapshot);
+    assert_eq!(telemetry.status.fan, "auto:cool");
+    assert_eq!(
+        telemetry.skin2, None,
+        "a null register is unknown, not zero"
+    );
+    assert_eq!(telemetry.skin1, Some(36));
+    assert_eq!(telemetry.aml.as_ref().unwrap().get("CEFM").unwrap(), "0x1");
+}
+
+/// A rolling deploy can leave the CLI talking to an executor that predates `Snapshot`; the
+/// old two requests must still work (and the fallback must not pretend to have skin data).
+#[test]
+fn telemetry_falls_back_to_status_and_state_on_an_old_executor() {
+    let (transport, sent) = Scripted::new(vec![
+        Some(Reply::Refused {
+            note: "unknown command".to_owned(),
+        }),
+        status_with_fan("auto:quiet"),
+        Some(Reply::State {
+            state: state_fixture(),
+        }),
+    ]);
+    let telemetry = Client::new(transport)
+        .telemetry()
+        .expect("fallback telemetry");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent[0], Request::Snapshot);
+    assert_eq!(sent[1], Request::Status);
+    assert_eq!(sent[2], Request::State);
+    assert_eq!(telemetry.status.fan, "auto:quiet");
 }

@@ -70,6 +70,12 @@ pub enum Request {
     /// Read-only EC telemetry (`ROADMAP §8`): `EC50` temperatures, the EC0 AML
     /// state variables, and the root-scope `\PWRS`/`\S0IX` flags.
     State,
+    /// **One instant, one round trip**: the status and the EC telemetry together (round-20 P5).
+    ///
+    /// `Status` and `State` remain separate, unchanged requests; this one only removes the
+    /// second round trip (and the torn read between the two) for clients that need both. The
+    /// reply's `status`/`state` fields have exactly the shapes of the old replies.
+    Snapshot,
     /// Guarded custom power limits (`ROADMAP §9`). Carried as raw watts on purpose:
     /// the privileged side re-validates the envelope and **refuses with a reason**
     /// rather than clamping, so an out-of-range pair must be representable in order
@@ -189,6 +195,10 @@ impl<'de> Deserialize<'de> for Request {
                 ensure_keys(obj, &[])?;
                 Request::State
             }
+            "snapshot" => {
+                ensure_keys(obj, &[])?;
+                Request::Snapshot
+            }
             "set-power-limits" => {
                 ensure_keys(obj, &["pl1", "pl2"])?;
                 Request::SetPowerLimits {
@@ -229,6 +239,14 @@ pub enum Reply {
     Shadow { planned: Vec<String> },
     /// Read-only telemetry, assembled from the read actions' results.
     State { state: crate::EcState },
+    /// **One instant, one round trip**: a `Status` reply and a `State` reply taken under the
+    /// same executor lock (round-20 P5). Both nested values keep their old wire shapes, so a
+    /// client that understands `Status`/`State` can read them unchanged; `Status` and `State`
+    /// themselves remain available to old clients.
+    Snapshot {
+        status: Box<Reply>,
+        state: crate::EcState,
+    },
     /// Who the responder is, and whether it owns the EC.
     ///
     /// During the shadow phase (DESIGN §13.5 step 1) this must answer
@@ -312,6 +330,10 @@ mod tests {
             r#"{"command":"clear-power-limits"}"#
         );
         assert_eq!(
+            serde_json::to_string(&Request::Snapshot).unwrap(),
+            r#"{"command":"snapshot"}"#
+        );
+        assert_eq!(
             serde_json::to_string(&Request::SetPowerLimits { pl1: 6, pl2: 8 }).unwrap(),
             r#"{"command":"set-power-limits","pl1":6,"pl2":8}"#
         );
@@ -331,6 +353,36 @@ mod tests {
         };
         let text = serde_json::to_string(&req).unwrap();
         assert_eq!(parse(&text).unwrap(), req);
+        assert_eq!(
+            parse(r#"{"command":"snapshot"}"#).unwrap(),
+            Request::Snapshot
+        );
+    }
+
+    #[test]
+    fn a_snapshot_reply_nests_the_old_shapes_unchanged() {
+        let reply = Reply::Snapshot {
+            status: Box::new(Reply::Status {
+                mode: "live".to_owned(),
+                authoritative: true,
+                ppd: None,
+                ppd_error: None,
+                fan: "auto:cool".to_owned(),
+                profile_config: std::collections::BTreeMap::new(),
+                limits: None,
+                power_mode: None,
+                power_watts: Some(3.5),
+                effective_tier: None,
+            }),
+            state: crate::EcState::default(),
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["reply"], "snapshot");
+        assert_eq!(value["status"]["reply"], "status");
+        assert_eq!(value["status"]["fan"], "auto:cool");
+        assert_eq!(value["state"]["temperatures_c"], serde_json::json!({}));
+        assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
     }
 
     #[test]
@@ -343,6 +395,7 @@ mod tests {
             r#"{"command":"set-fan-speed","value":60,"extra":1}"#,
             r#"{"command":"set-power-limits","pl1":6,"pl2":8,"extra":1}"#,
             r#"{"command":"reset","x":0}"#,
+            r#"{"command":"snapshot","extra":1}"#,
         ] {
             assert!(parse(bad).is_err(), "must reject {bad}");
         }

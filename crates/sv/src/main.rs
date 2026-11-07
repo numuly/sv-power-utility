@@ -261,13 +261,22 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 reply_outcome(&reply)?;
                 return Ok(ExitCode::from(EXIT_OK));
             }
-            let reply = read_status(&socket)?;
-            if !matches!(reply, Reply::Status { .. }) {
-                return Err(CliError::error("executor answered with a non-status reply"));
-            }
-            // Second read-only round trip: the temperatures live in `state`. A missing answer
-            // costs exactly one line, never the whole command.
-            let state = unix_client(&socket).state();
+            // ONE round trip (round-20 P5): `snapshot` returns the status and the EC telemetry
+            // from the same executor lock. The fallback keeps the old two-request path for an
+            // executor built before `Snapshot`; a healthy current pair never takes it.
+            let (reply, state) = match unix_client(&socket).snapshot() {
+                Some((reply, state)) if matches!(reply, Reply::Status { .. }) => {
+                    (reply, Some(state))
+                }
+                _ => {
+                    let reply = read_status(&socket)?;
+                    if !matches!(reply, Reply::Status { .. }) {
+                        return Err(CliError::error("executor answered with a non-status reply"));
+                    }
+                    // A missing `state` answer costs exactly one line, never the whole command.
+                    (reply, unix_client(&socket).state())
+                }
+            };
             let intent = cli::read_intent(&config);
             let fan_source = cli::read_fan_source();
             let control = cli::read_control_mode(&config);

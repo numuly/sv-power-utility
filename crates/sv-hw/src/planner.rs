@@ -22,6 +22,8 @@ pub enum ReadKind {
     State,
     /// The executor's own status (mode, fan claim) — no EC access needed.
     Status,
+    /// The status plus the EC telemetry, taken in one handling (round-20 P5).
+    Snapshot,
 }
 
 /// A decided plan: the ordered actions, plus how to answer.
@@ -124,6 +126,12 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         Request::State => Plan {
             actions: platform::state_actions(),
             reply: ReplyPlan::Read(ReadKind::State),
+        },
+        Request::Snapshot => Plan {
+            // The status needs no EC access; only the state half reads. Both replies are built
+            // from this one execution, under the same server lock, so they share an instant.
+            actions: platform::state_actions(),
+            reply: ReplyPlan::Read(ReadKind::Snapshot),
         },
         Request::SetFanProfile { name } => ack(platform::fan_profile_actions(*name)),
         Request::ReleaseFanSpeed => ack(platform::release_fan_speed_actions()),

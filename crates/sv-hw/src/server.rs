@@ -368,6 +368,40 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         )
     }
 
+    /// The executor's status reply, shared by `Status` and the `Snapshot` half.
+    fn status_reply(&mut self) -> Reply {
+        Reply::Status {
+            mode: match self.mode {
+                Mode::Shadow => "shadow".to_owned(),
+                Mode::Live => "live".to_owned(),
+            },
+            authoritative: self.mode == Mode::Live,
+            // `None` here means "PPD not enabled", a different statement from "PPD
+            // has no profile" -- hence the separate error field.
+            ppd: self
+                .ppd
+                .as_ref()
+                .and_then(|view| view.intent().map(|i| i.profile.as_str().to_owned())),
+            ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
+            fan: self.claim.clone(),
+            profile_config: self.profile_config.clone(),
+            // Reported from the executor's own context: it is the only place that knows
+            // what was actually written to 0xCA/0xCB (both registers are write-only).
+            limits: self
+                .applied_limits
+                .map(|limits| sv_ipc::typed::LimitsInForce {
+                    pl1: limits.pl1(),
+                    pl2: limits.pl2(),
+                }),
+            // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
+            // what the daemon reports and may disagree once a client applies a mode
+            // directly, so a UI needs this one to say what is in force.
+            power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
+            power_watts: self.sample_watts(),
+            effective_tier: self.effective_tier(),
+        }
+    }
+
     fn reply_for(&mut self, planned: &ReplyPlan, execution: &Execution) -> Reply {
         match planned {
             ReplyPlan::Fixed(Reply::Ack) => {
@@ -405,36 +439,18 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 self.journal.event(&format!("reply: {other:?}"));
                 other.clone()
             }
-            ReplyPlan::Read(ReadKind::Status) => Reply::Status {
-                mode: match self.mode {
-                    Mode::Shadow => "shadow".to_owned(),
-                    Mode::Live => "live".to_owned(),
-                },
-                authoritative: self.mode == Mode::Live,
-                // `None` here means "PPD not enabled", a different statement from "PPD
-                // has no profile" -- hence the separate error field.
-                ppd: self
-                    .ppd
-                    .as_ref()
-                    .and_then(|view| view.intent().map(|i| i.profile.as_str().to_owned())),
-                ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
-                fan: self.claim.clone(),
-                profile_config: self.profile_config.clone(),
-                // Reported from the executor's own context: it is the only place that knows
-                // what was actually written to 0xCA/0xCB (both registers are write-only).
-                limits: self
-                    .applied_limits
-                    .map(|limits| sv_ipc::typed::LimitsInForce {
-                        pl1: limits.pl1(),
-                        pl2: limits.pl2(),
-                    }),
-                // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
-                // what the daemon reports and may disagree once a client applies a mode
-                // directly, so a UI needs this one to say what is in force.
-                power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
-                power_watts: self.sample_watts(),
-                effective_tier: self.effective_tier(),
-            },
+            ReplyPlan::Read(ReadKind::Status) => self.status_reply(),
+            ReplyPlan::Read(ReadKind::Snapshot) => {
+                if let Some((expr, err)) = execution.failed.first() {
+                    self.journal.event(&format!(
+                        "state read: a register failed ({expr}: {err}); reporting it as a per-sensor unknown"
+                    ));
+                }
+                Reply::Snapshot {
+                    status: Box::new(self.status_reply()),
+                    state: state_from_readings(&execution.readings),
+                }
+            }
             ReplyPlan::Read(ReadKind::State) => {
                 if let Some((expr, err)) = execution.failed.first() {
                     self.journal.event(&format!(
@@ -1260,6 +1276,25 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(true));
         s.serve(&listener, &stop).expect("serve should stop");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_returns_the_status_and_the_state_from_one_read() {
+        let mut s = server(
+            Mode::Shadow,
+            &[
+                "0xc16", "0xbf5", "0xFFFF", "0x0aab", "0x1088", "0x1", "0x1", "0xa", "0x0", "0x1",
+                "0x0",
+            ],
+        );
+        let reply = s.handle_line(r#"{"command":"snapshot"}"#);
+        let value: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
+        assert_eq!(value["reply"], "snapshot");
+        assert_eq!(value["status"]["reply"], "status");
+        assert_eq!(value["status"]["mode"], "shadow");
+        assert_eq!(value["state"]["temperatures_c"]["memory"], 36.25);
+        assert_eq!(value["state"]["aml"]["PEN1"], "0xa");
+        assert_eq!(s.acpi.calls.len(), 11, "one state read, no second request");
     }
 
     #[test]

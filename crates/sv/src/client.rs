@@ -234,7 +234,24 @@ impl<T: Transport> Client<T> {
         ApplyOutcome { ok, warnings }
     }
 
+    /// One-instant status + EC telemetry (`Request::Snapshot`, round-20 P5).
+    ///
+    /// `None` when the executor did not answer, or predates `Snapshot`; callers that must
+    /// work across a rolling deploy can fall back to the two separate requests.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<(Reply, EcState)> {
+        match self.send(Request::Snapshot)? {
+            Reply::Snapshot { status, state } => Some((*status, state)),
+            _ => None,
+        }
+    }
+
     pub fn telemetry(&self) -> Option<Telemetry> {
+        if let Some((status, state)) = self.snapshot() {
+            return telemetry_from(status, state);
+        }
+        // Fallback for an executor built before `Snapshot` (the CLI may run against an older
+        // unit even though deploy restarts sv-hw first): two requests, same shapes as before.
         let (status, power_watts) = match self.send(Request::Status)? {
             Reply::Status {
                 fan,
@@ -244,23 +261,46 @@ impl<T: Transport> Client<T> {
             } => (StatusView::new(fan, profile_config), power_watts),
             _ => return None,
         };
-        let (temps, aml) = match self.send(Request::State) {
-            Some(Reply::State { state }) => (state.temperatures_c, Some(state.aml)),
-            _ => (std::collections::BTreeMap::new(), None),
+        let aml = match self.send(Request::State) {
+            Some(Reply::State { state }) => state.aml,
+            _ => return None,
         };
-        let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
-        let get_raw = |key: &str| temps.get(key).copied().flatten().map(|c| c as f32);
-        let skin_raw_c = sv_core::hottest(get_raw("skin1"), get_raw("skin2"));
         Some(Telemetry {
             status,
             power_watts,
-            skin1: get("skin1"),
-            skin2: get("skin2"),
-            skin_raw_c,
-            vr_c: get("vr"),
-            aml,
+            skin1: None,
+            skin2: None,
+            skin_raw_c: None,
+            vr_c: None,
+            aml: Some(aml),
         })
     }
+}
+
+/// Reduce a `Status` reply + `EcState` into the governor's per-tick snapshot.
+fn telemetry_from(status: Reply, state: EcState) -> Option<Telemetry> {
+    let Reply::Status {
+        fan,
+        profile_config,
+        power_watts,
+        ..
+    } = status
+    else {
+        return None;
+    };
+    let temps = state.temperatures_c;
+    let get = |key: &str| temps.get(key).copied().flatten().map(|c| c.round() as i32);
+    let get_raw = |key: &str| temps.get(key).copied().flatten().map(|c| c as f32);
+    let skin_raw_c = sv_core::hottest(get_raw("skin1"), get_raw("skin2"));
+    Some(Telemetry {
+        status: StatusView::new(fan, profile_config),
+        power_watts,
+        skin1: get("skin1"),
+        skin2: get("skin2"),
+        skin_raw_c,
+        vr_c: get("vr"),
+        aml: Some(state.aml),
+    })
 }
 
 impl<T: Transport> HwClient for Client<T> {
