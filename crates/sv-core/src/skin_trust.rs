@@ -193,6 +193,44 @@ impl FanSource {
     }
 }
 
+/// Classify where the fan's speed comes from this tick (2026-11-07 H3).
+///
+/// The executor's claim alone cannot tell the governor's own continuous duty from a manual
+/// `set-fan-speed` with the same value. `manual` is the CLI's marker file, so a manual override
+/// is `Manual` even when `claim == override:<fan_duty>`; without it the old rules apply.
+#[must_use]
+pub fn classify_fan_source(
+    fan_continuous: bool,
+    fan_release_pending: bool,
+    fan_duty: u8,
+    claim: &str,
+    manual: bool,
+) -> FanSource {
+    if manual {
+        return FanSource::Manual;
+    }
+    if fan_continuous {
+        if !fan_release_pending
+            && fan_duty > 0
+            && claim
+                .strip_prefix("override:")
+                .and_then(|raw| raw.parse::<u8>().ok())
+                == Some(fan_duty)
+        {
+            FanSource::Continuous
+        } else if !fan_release_pending && claim.starts_with("override:") && claim != "override:0" {
+            FanSource::Manual
+        } else {
+            FanSource::Released
+        }
+    } else if claim.starts_with("override:") && claim != "override:0" {
+        // Curve mode: the governor never writes `override:*`, so a positive one is manual.
+        FanSource::Manual
+    } else {
+        FanSource::Ec
+    }
+}
+
 /// One tick's inputs for the trust vote.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkinSample {
@@ -965,6 +1003,49 @@ mod tests {
             trusted,
             "a lagging die after a power step is not a fault: {}",
             tr.reason()
+        );
+    }
+
+    #[test]
+    fn a_manual_marker_wins_over_a_duty_that_matches_the_governor() {
+        // H3: the same claim/duty pair is Continuous without the marker and Manual with it.
+        assert_eq!(
+            classify_fan_source(true, false, 20, "override:20", false),
+            FanSource::Continuous
+        );
+        assert_eq!(
+            classify_fan_source(true, false, 20, "override:20", true),
+            FanSource::Manual
+        );
+        assert_eq!(
+            classify_fan_source(false, false, 0, "auto:quiet", true),
+            FanSource::Manual
+        );
+    }
+
+    #[test]
+    fn the_source_rules_keep_the_old_classification_without_the_marker() {
+        // A positive override the governor did not write is manual.
+        assert_eq!(
+            classify_fan_source(true, false, 20, "override:30", false),
+            FanSource::Manual
+        );
+        // While the release is pending the governor cannot claim the fan.
+        assert_eq!(
+            classify_fan_source(true, true, 20, "override:20", false),
+            FanSource::Released
+        );
+        assert_eq!(
+            classify_fan_source(true, false, 0, "auto:quiet", false),
+            FanSource::Released
+        );
+        assert_eq!(
+            classify_fan_source(false, false, 0, "auto:cool", false),
+            FanSource::Ec
+        );
+        assert_eq!(
+            classify_fan_source(false, false, 0, "override:50", false),
+            FanSource::Manual
         );
     }
 }
