@@ -80,9 +80,8 @@ active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 �
 | `../scripts/soak-sample.py` | `/usr/local/bin/sv-soak-sample` (755) |
 | `../scripts/soak-verdict.py` | `/usr/local/bin/sv-soak-verdict` (755) |
 | `../scripts/soak-drive.py` | `/usr/local/bin/sv-soak-drive` (755) |
-| `sv-soak-window-verdict.{service,timer}` | `/etc/systemd/system/`（安装但**不启用**；开窗时才 arm） |
-| `sv-soak-window.conf.example` | `/etc/sv-soak-window.conf`（若不存在） |
 
-`deploy.sh` 会 `enable --now` `sv-epp.timer` 与 `sv-soak.timer`；
-`sv-soak-window-verdict.timer` 保持 inert（`OnCalendar=2038`，无开放窗），仅当操作者声明
-一个 24h 窗口时才配置并启用。
+`deploy.sh` 会 `enable --now` `sv-epp.timer` 与 `sv-soak.timer`。
+`sv-soak-window-verdict.{service,timer}` 与 `sv-soak-window.conf.example` **已移除**（2026-11-07 C3）：
+`systemd/` 下没有这些文件，`deploy.sh` 也不再复制它们；verdict 只走手动
+`sv-soak-verdict --since <UTC>`，24 h 须 owner 明确批准，没有任何 timer 会触发。
