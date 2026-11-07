@@ -9,15 +9,9 @@ use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Metadata, Subscriber};
 
-/// Where the governor's audit trail goes.
-pub trait Journal: Send + Sync {
-    /// A routine, expected event (transitions, reconciles, bootstrap points).
-    fn event(&self, msg: &str);
-    /// Something surprising but survivable (protocol warnings, failed writes).
-    fn warn(&self, msg: &str);
-    /// A condition that stops the governor (protocol mismatch).
-    fn fatal(&self, msg: &str);
-}
+// The engine-side `Journal` port moved to `sv-core::port` (round-20 P1); re-exported so the
+// binary crate keeps its historical `crate::journal::Journal` path.
+pub use sv_core::port::Journal;
 
 /// Production sink: `tracing` -> stderr, which systemd writes to the journal.
 #[derive(Clone, Copy, Debug, Default)]

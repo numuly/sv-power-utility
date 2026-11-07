@@ -20,10 +20,9 @@ use sv_ipc::observe::{
     StatusView,
 };
 
-/// Temperature source (read-only).
-pub trait TempSource: Send + Sync {
-    fn read(&self) -> Option<i32>;
-}
+// The engine-side `TempSource` port moved to `sv-core::port` (round-20 P1); re-exported so
+// the binary crate keeps its historical `crate::daemon::TempSource` path.
+pub use sv_core::port::TempSource;
 
 /// Production temperature source: the sysfs sensors.
 #[derive(Clone, Copy, Debug, Default)]

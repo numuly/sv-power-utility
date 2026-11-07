@@ -1,0 +1,136 @@
+//! The engine's ports: every side effect the governor needs, as a trait.
+//!
+//! The governor loop lives in [`crate::engine`] and is deliberately I/O-free: it reads the
+//! time, the temperature and the executor, and it writes the journal and the policy files,
+//! only through these traits. `sv` supplies the production adapters (a `/proc/uptime` clock,
+//! the sysfs sensors, the UNIX-socket client, the journal and the file host); `sv-sim`
+//! supplies scripted fakes. This is what makes the whole loop replayable offline.
+//!
+//! These traits used to live in the `sv` binary crate (`clock.rs`, `journal.rs`,
+//! `client.rs`, `daemon.rs`); they moved here unchanged so `sv-core` can own the loop.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use crate::model::{BootTime, Curve, PowerLimits};
+use crate::observe::StatusView;
+
+/// Outcome of an attempted hardware write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    pub ok: bool,
+    /// Human-readable warnings to surface through the [`Journal`].
+    pub warnings: Vec<String>,
+}
+
+/// One consistent per-tick snapshot of the executor: its status plus the EC temperatures the
+/// governor reads (SKIN-THERMAL §9.1/§11.3). §10③: the loop used to make four round trips per
+/// tick (`status`, then `state` three times, the skin read twice); this is ONE `status` + ONE
+/// `state`, so every field comes from the same instant and the loop makes two calls, not four.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Telemetry {
+    /// The executor's status, reduced to what the governor consumes.
+    pub status: StatusView,
+    /// Package power in watts (RAPL), from the same status reply.
+    pub power_watts: Option<f64>,
+    /// First skin sensor (SEN2).
+    pub skin1: Option<i32>,
+    /// Second skin sensor (SEN3).
+    pub skin2: Option<i32>,
+    /// The RAW (unrounded) max of the two skin sensors, °C, for the continuous-fan controller
+    /// (v2.0.6). The rounded integers above stay for the curve decision and the journal; the fan
+    /// needs the sub-degree resolution because the rounded value put its release edge at
+    /// `target - 1.5` and self-locked the loop (see `[governor] fan_release_bleed_centi_pct`).
+    pub skin_raw_c: Option<f32>,
+    /// EC VR (SEN4).
+    pub vr_c: Option<i32>,
+    /// The EC0 AML state variables (`CEFM`/`EPLE`/`PEN1`/`PEN2`) from the same `state` reply,
+    /// or `None` when that `state` read FAILED. The governor tracks `CEFM`/`EPLE` to detect a
+    /// firmware re-derivation (OWNERSHIP.md §2.4); `None` means "unknown", never "moved"
+    /// (§7.1 #1).
+    pub aml: Option<BTreeMap<String, String>>,
+}
+
+/// A time source the daemon can be tested against.
+pub trait Clock: Send + Sync {
+    /// Seconds since boot, including suspended time (`CLOCK_BOOTTIME`).
+    fn boot_time(&self) -> BootTime;
+
+    /// Sleep for `d`. Test clocks may instead advance a fake timeline.
+    fn sleep(&self, d: Duration);
+
+    /// Test hook: when this returns `true` the main loop exits cleanly.
+    fn should_stop(&self) -> bool {
+        false
+    }
+}
+
+/// Temperature source (read-only).
+pub trait TempSource: Send + Sync {
+    fn read(&self) -> Option<i32>;
+}
+
+/// What the governor needs from the hardware side. Implemented by the real socket client and
+/// mocked in tests.
+pub trait HwClient: Send + Sync {
+    /// The executor's status, already reduced to what the governor consumes
+    /// ([`StatusView`]) — so a missing field is a compile error rather than a runtime
+    /// `Unknown`.
+    fn status(&self) -> Option<StatusView>;
+
+    /// One consistent per-tick snapshot of everything the governor reads (§10③).
+    ///
+    /// Defaulted to `None` so a mock that does not model the batched read leaves the loop
+    /// inert rather than inventing a snapshot.
+    fn telemetry(&self) -> Option<Telemetry> {
+        None
+    }
+
+    /// Release `_FSL` then select `curve`, then sanity-check the post-state.
+    fn apply_profile(&self, curve: Curve) -> ApplyOutcome;
+
+    /// Write guarded custom power limits (ROADMAP Stage A4).
+    ///
+    /// Required rather than defaulted: a mock that silently "succeeds" without
+    /// writing would let a PL test pass while asserting nothing.
+    fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome;
+
+    /// Set the fan-speed override in percent (0-100); `0` releases it back to the curve
+    /// (`0x77` / `_FSL`, SKIN-THERMAL §12 Stage 2). Defaulted to a refusal so a mock executor
+    /// cannot silently claim it moved the fan.
+    fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["set-fan-speed is not supported by this client".to_owned()],
+        }
+    }
+
+    /// Clear the custom power limits, re-deriving them from the firmware profile (TASKS A:
+    /// the `system` mode's PL release). Defaulted to a refusal so a mock cannot silently
+    /// claim it restored the firmware table.
+    fn clear_power_limits(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["clear-power-limits is not supported by this client".to_owned()],
+        }
+    }
+
+    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3). Defaulted to a refusal so a
+    /// mock cannot silently claim it pinned the firmware.
+    fn pin_durable_curve(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["pin-durable-curve is not supported by this client".to_owned()],
+        }
+    }
+}
+
+/// Where the governor's audit trail goes.
+pub trait Journal: Send + Sync {
+    /// A routine, expected event (transitions, reconciles, bootstrap points).
+    fn event(&self, msg: &str);
+    /// Something surprising but survivable (protocol warnings, failed writes).
+    fn warn(&self, msg: &str);
+    /// A condition that stops the governor (protocol mismatch).
+    fn fatal(&self, msg: &str);
+}

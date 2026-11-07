@@ -9,8 +9,8 @@ authors.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-
-[dev-dependencies]
+# `status_fingerprint` serializes the reduced status to a stable string. `serde_json` was
+# already a dev-dependency; the engine needs it on the production path too.
 serde_json = { workspace = true }
 
 [lints]

@@ -11,7 +11,7 @@
 //!
 //! Everything in this crate is a plain value type or a pure function so the
 //! whole governor can be replayed offline (DESIGN.md §4.2, §7). There is no
-//! filesystem, socket, clock or D-Bus access here, and no `unsafe` anywhere.
+//! filesystem, socket, clock or D-Bus access here, and no language escape hatch anywhere.
 //!
 //! The two load-bearing ideas from the design live in [`model`]:
 //!
@@ -27,6 +27,8 @@
 pub mod governor;
 pub mod ini;
 pub mod model;
+pub mod observe;
+pub mod port;
 pub mod skin_trust;
 
 pub use core::num::NonZeroU16;
@@ -43,6 +45,11 @@ pub use model::{
     BootTime, Curve, Observed, PowerLimitError, PowerLimitField, PowerLimits, Spp, Verdict,
     WriteCause,
 };
+pub use observe::{
+    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
+    ProfileFanConfig, StatusView,
+};
+pub use port::{ApplyOutcome, Clock, HwClient, Journal, Telemetry, TempSource};
 pub use skin_trust::{
     classify_fan_source, delta_hi_c, delta_lo_c, hottest, skin_hi_c, FanSource, SkinSample,
     SkinTrust, SKIN_DEBOUNCE_TICKS, SKIN_DUTY_NONE_TICKS, SKIN_FREEZE_DIE_DELTA_C, SKIN_FREEZE_S,

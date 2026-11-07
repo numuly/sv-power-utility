@@ -14,19 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use sv_core::BootTime;
 
-/// A time source the daemon can be tested against.
-pub trait Clock: Send + Sync {
-    /// Seconds since boot, including suspended time (`CLOCK_BOOTTIME`).
-    fn boot_time(&self) -> BootTime;
-
-    /// Sleep for `d`. Test clocks may instead advance a fake timeline.
-    fn sleep(&self, d: Duration);
-
-    /// Test hook: when this returns `true` the main loop exits cleanly.
-    fn should_stop(&self) -> bool {
-        false
-    }
-}
+// The engine-side `Clock` port moved to `sv-core::port` (round-20 P1); re-exported so the
+// binary crate keeps its historical `crate::clock::Clock` path.
+pub use sv_core::port::Clock;
 
 /// `/proc/uptime`'s first field = seconds since boot, suspended time included; `None` on any
 /// read/parse error.

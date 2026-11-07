@@ -94,13 +94,10 @@ pub enum Request {
 }
 
 /// One system power profile's fan configuration, as `Reply::Status` reports it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileFanConfig {
-    /// The curve this profile pins. `None`/empty is the dangerous case the governor warns
-    /// about: on a switch the firmware's REFM pass overwrites `0x79`.
-    #[serde(default)]
-    pub fan_profile: Option<String>,
-}
+///
+/// Defined in `sv-core::observe` beside [`sv_core::observe::StatusView`] (the governor's
+/// reduced view uses the same shape); re-exported here so the wire-type path is unchanged.
+pub use sv_core::observe::ProfileFanConfig;
 
 /// The custom power limits in force, as `Reply::Status` reports them.
 ///

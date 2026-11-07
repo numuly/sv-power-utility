@@ -17,96 +17,9 @@ use sv_ipc::observe::StatusView;
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
 
-/// Outcome of an attempted curve write.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ApplyOutcome {
-    pub ok: bool,
-    /// Human-readable warnings to surface through the [`crate::Journal`].
-    pub warnings: Vec<String>,
-}
-
-/// One consistent per-tick snapshot of the executor: its status plus the EC temperatures the
-/// governor reads (SKIN-THERMAL §9.1/§11.3). §10③: the loop used to make four round trips per
-/// tick (`status`, then `state` three times, the skin read twice); this is ONE `status` + ONE
-/// `state`, so every field comes from the same instant and the loop makes two calls, not four.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Telemetry {
-    /// The executor's status, reduced to what the governor consumes.
-    pub status: StatusView,
-    /// Package power in watts (RAPL), from the same status reply.
-    pub power_watts: Option<f64>,
-    /// First skin sensor (SEN2).
-    pub skin1: Option<i32>,
-    /// Second skin sensor (SEN3).
-    pub skin2: Option<i32>,
-    /// The RAW (unrounded) max of the two skin sensors, °C, for the continuous-fan controller
-    /// (v2.0.6). The rounded integers above stay for the curve decision and the journal; the fan
-    /// needs the sub-degree resolution because the rounded value put its release edge at
-    /// `target - 1.5` and self-locked the loop (see `[governor] fan_release_bleed_centi_pct`).
-    pub skin_raw_c: Option<f32>,
-    /// EC VR (SEN4).
-    pub vr_c: Option<i32>,
-    /// The EC0 AML state variables (`CEFM`/`EPLE`/`PEN1`/`PEN2`) from the same `state` reply,
-    /// or `None` when that `state` read FAILED. The governor tracks `CEFM`/`EPLE` to detect a
-    /// firmware re-derivation (OWNERSHIP.md §2.4); `None` means "unknown", never "moved"
-    /// (§7.1 #1).
-    pub aml: Option<std::collections::BTreeMap<String, String>>,
-}
-
-/// What the governor needs from the hardware side. Implemented by the real
-/// socket client and mocked in tests.
-pub trait HwClient: Send + Sync {
-    /// The executor's status, already reduced to what the governor consumes
-    /// (`sv_ipc::observe::StatusView`) — so a missing field is a compile error rather
-    /// than a runtime `Unknown`.
-    fn status(&self) -> Option<StatusView>;
-
-    /// One consistent per-tick snapshot of everything the governor reads (§10③).
-    ///
-    /// Defaulted to `None` so a mock that does not model the batched read leaves the loop
-    /// inert rather than inventing a snapshot.
-    fn telemetry(&self) -> Option<Telemetry> {
-        None
-    }
-
-    /// Release `_FSL` then select `curve`, then sanity-check the post-state.
-    fn apply_profile(&self, curve: Curve) -> ApplyOutcome;
-
-    /// Write guarded custom power limits (ROADMAP Stage A4).
-    ///
-    /// Required rather than defaulted: a mock that silently "succeeds" without
-    /// writing would let a PL test pass while asserting nothing.
-    fn set_power_limits(&self, limits: PowerLimits) -> ApplyOutcome;
-
-    /// Set the fan-speed override in percent (0-100); `0` releases it back to the curve
-    /// (`0x77` / `_FSL`, SKIN-THERMAL §12 Stage 2). Defaulted to a refusal so a mock executor
-    /// cannot silently claim it moved the fan.
-    fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
-        ApplyOutcome {
-            ok: false,
-            warnings: vec!["set-fan-speed is not supported by this client".to_owned()],
-        }
-    }
-
-    /// Clear the custom power limits, re-deriving them from the firmware profile (TASKS A:
-    /// the `system` mode's PL release). Defaulted to a refusal so a mock cannot silently
-    /// claim it restored the firmware table.
-    fn clear_power_limits(&self) -> ApplyOutcome {
-        ApplyOutcome {
-            ok: false,
-            warnings: vec!["clear-power-limits is not supported by this client".to_owned()],
-        }
-    }
-
-    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3). Defaulted to a refusal so a
-    /// mock cannot silently claim it pinned the firmware.
-    fn pin_durable_curve(&self) -> ApplyOutcome {
-        ApplyOutcome {
-            ok: false,
-            warnings: vec!["pin-durable-curve is not supported by this client".to_owned()],
-        }
-    }
-}
+// The engine-side ports moved to `sv-core::port` (round-20 P1); re-exported here so the
+// binary crate keeps its historical `crate::client::*` paths.
+pub use sv_core::port::{ApplyOutcome, HwClient, Telemetry};
 
 /// Raw request/response transport.
 pub trait Transport: Send + Sync {
