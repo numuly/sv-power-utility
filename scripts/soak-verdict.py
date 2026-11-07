@@ -100,77 +100,139 @@ def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int, int]:
     return target, deadband, die_target, die_scale
 
 
-def claim_verdict(
-    claims: set[str],
-    skin_peak: float | None,
-    die_peak: int | None,
-    action_skin: float,
-    die_near: int,
-) -> tuple[bool | None, str]:
-    """Three-state judgement of "was the governor actually called upon?" (TASKS S2/S4/S2-H2).
+def _row_kind(row: dict) -> tuple[str, bool]:
+    """(kind, legacy) for one row: an explicit fan_source wins, else infer from the claim."""
+    source = row.get("fan_source")
+    claim = row.get("claim")
+    if isinstance(source, str) and source in ("continuous", "manual", "released", "ec"):
+        return source, False
+    if isinstance(claim, str) and claim.startswith("override:"):
+        return "continuous", True
+    if isinstance(claim, str) and claim.startswith("auto:"):
+        return "ec", True
+    return "unknown", True
 
-    `True` = PASS, `False` = FAIL (the window got hot and the actuator should have moved),
-    `None` = NOT EXERCISED (steady/idle; not a stuck governor).
 
-    The continuous fan reports `override:<duty>` and has its own rules: a moved duty or a
-    saturated 100% is PASS even on a hot window (the fan is already at max), while a single
-    0..99 on a hot window is a real FAIL. Curve claims (`auto:*`) keep the original three
-    states. A window that switched modes (mixed `auto:*` + `override:*`) has moved by
-    definition.
+def _segments(rows: list[dict]) -> list[dict]:
+    """Split the window into consecutive source/claim-prefix runs (2026-11-07 R1)."""
+    segments: list[dict] = []
+    current: dict | None = None
+    for row in rows:
+        claim = row.get("claim")
+        if not isinstance(claim, str) or not claim:
+            continue
+        kind, legacy = _row_kind(row)
+        prefix = claim.split(":", 1)[0]
+        # With an explicit source, one segment is one source run. Legacy rows also split on
+        # the claim prefix, so one auto tick cannot blanket-PASS a long stuck override run.
+        key = (kind, prefix) if legacy else (kind,)
+        if current is None or current["key"] != key:
+            current = {
+                "key": key,
+                "kind": kind,
+                "legacy": legacy,
+                "claims": [],
+                "skins": [],
+                "dies": [],
+            }
+            segments.append(current)
+        current["claims"].append(claim)
+        temps = row.get("temps_c") or {}
+        for name in ("skin1", "skin2"):
+            value = temps.get(name)
+            if value is not None:
+                current["skins"].append(float(value))
+        if row.get("die_c") is not None:
+            current["dies"].append(row["die_c"])
+    return segments
 
-    The comparisons are strict: the governor HOLDS while the error is inside the dead band, so
-    exactly `target + deadband` (skin) or exactly `die_target + deadband * die_scale` (die) is
-    still a HOLD and must not count as "reached".
-    """
-    values = sorted({str(claim) for claim in claims if isinstance(claim, str) and claim})
-    if not values:
-        return None, "no claim samples"
+
+def _reached(
+    skins: list[float], dies: list[int], action_skin: float, die_near: int
+) -> tuple[bool, float | None, int | None]:
+    skin_peak = max(skins) if skins else None
+    die_peak = max(dies) if dies else None
     reached = (skin_peak is not None and skin_peak > action_skin) or (
         die_peak is not None and die_peak > die_near
     )
-    overrides = [claim for claim in values if claim.startswith("override:")]
-    autos = [claim for claim in values if claim.startswith("auto:")]
+    return reached, skin_peak, die_peak
 
-    if overrides and autos:
-        return True, f"mixed auto/override (mode switched): {values}"
-    if overrides:
-        duties = []
-        for claim in overrides:
-            try:
-                duties.append(int(claim.split(":", 1)[1]))
-            except ValueError:
-                continue
+
+def _segment_status(
+    segment: dict, action_skin: float, die_near: int
+) -> tuple[bool | None, str]:
+    kind = segment["kind"]
+    legacy = segment["legacy"]
+    claims = segment["claims"]
+    values = sorted(set(claims))
+    reached, skin_peak, die_peak = _reached(
+        segment["skins"], segment["dies"], action_skin, die_near
+    )
+    if kind == "manual":
+        return None, f"manual segment ({len(claims)} rows): user override, excluded"
+    if kind in ("released", "ec") and not legacy:
+        return None, f"{kind} segment ({len(claims)} rows): idle, not the governor's fan loop"
+    if legacy and values and values[0].startswith("auto:"):
+        # Curve claims keep the three states (R1).
         if len(values) > 1:
-            return True, f"fan duty moved: {values}"
-        duty = duties[0] if duties else None
-        if duty is not None and duty >= 100:
-            return True, f"saturated at {duty}% (fan already at max)"
+            return True, f"curve moved: {values}"
         if reached:
             return (
                 False,
-                f"stuck: one duty {values} but the window reached the action line "
+                f"stuck curve: one claim {values} but the window reached the action line "
                 f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
             )
-        return (
-            None,
-            f"steady duty {values}; the governor was never called upon "
-            f"(skin {skin_peak} <= {action_skin}, die {die_peak} <= {die_near})",
-        )
-
-    # Curve claims (`auto:*`): the original three states.
+        return None, f"curve steady {values}; never called upon"
+    # Continuous fan (or a legacy override run): fan-mode rules.
+    duties = []
+    for claim in values:
+        try:
+            duties.append(int(claim.split(":", 1)[1]))
+        except (IndexError, ValueError):
+            continue
     if len(values) > 1:
-        return True, f"claims seen: {values}"
+        return True, f"fan duty moved: {values}"
+    duty = duties[0] if duties else None
+    if duty is not None and duty >= 100:
+        return True, f"saturated at {duty}% (fan already at max)"
     if reached:
         return (
             False,
-            f"stuck: one claim {values} but the window reached the action line "
+            f"stuck fan: one duty {values} but the window reached the action line "
             f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
         )
-    return (
-        None,
-        f"idle window; the governor was never called upon (one claim {values}, "
-        f"skin {skin_peak} <= {action_skin}, die {die_peak} <= {die_near})",
-    )
+    return None, f"fan steady {values}; never called upon"
+
+
+def window_verdict(
+    rows: list[dict], action_skin: float, die_near: int
+) -> tuple[bool | None, str]:
+    """Judge every segment, not the whole window as one claim set (2026-11-07 R1/R2).
+
+    Any FAIL wins; a PASS in any governor-controlled segment makes the window PASS (it was
+    exercised and did not stick); otherwise it is NOT EXERCISED. Manual segments are excluded
+    from the governor judgement and reported separately.
+    """
+    segments = _segments(rows)
+    if not segments:
+        return None, "no claim samples"
+    statuses: list[bool | None] = []
+    details: list[str] = []
+    manual_rows = 0
+    for segment in segments:
+        status, detail = _segment_status(segment, action_skin, die_near)
+        statuses.append(status)
+        details.append(detail)
+        if segment["kind"] == "manual":
+            manual_rows += len(segment["claims"])
+    detail = "; ".join(details)
+    if manual_rows:
+        detail += f"; manual rows: {manual_rows} (excluded)"
+    if any(status is False for status in statuses):
+        return False, detail
+    if any(status is True for status in statuses):
+        return True, detail
+    return None, detail
 
 
 def verdict_label(statuses: list[str]) -> str:
@@ -232,21 +294,47 @@ def _self_test() -> int:
     picked = [row for row in utc_rows if in_window(row, since, None)]
     window_ok = len(picked) == 1 and picked[0]["at"] == "2026-01-01T00:30:00+00:00"
 
-    # TASKS S2/S4: the three-state judgement. An idle window is NOT EXERCISED (not stuck), one
-    # claim while the window reached the action line is a real FAIL, and a moved claim is PASS.
-    # The action line is strict: 35.00 / die 93 are still HOLD; 35.01 / die 94 are action.
-    idle = claim_verdict({"auto:quiet"}, 31.0, 37, 35.0, 93)
-    skin_edge = claim_verdict({"auto:quiet"}, 35.0, 37, 35.0, 93)
-    die_edge = claim_verdict({"auto:quiet"}, 31.0, 93, 35.0, 93)
-    skin_hot = claim_verdict({"auto:quiet"}, 35.01, 37, 35.0, 93)
-    die_hot = claim_verdict({"auto:quiet"}, 31.0, 94, 35.0, 93)
-    moved = claim_verdict({"auto:quiet", "auto:cool"}, 31.0, 37, 35.0, 93)
-    # H2: the continuous fan's rules. 100% is saturation, 50% on a hot window is a real FAIL,
-    # 50% on a cool window is steady (NOT EXERCISED), and a mode switch has moved by definition.
-    sat = claim_verdict({"override:100"}, 36.0, 60, 35.0, 93)
-    over_hot = claim_verdict({"override:50"}, 36.0, 60, 35.0, 93)
-    over_cool = claim_verdict({"override:50"}, 31.0, 37, 35.0, 93)
-    mixed = claim_verdict({"auto:quiet", "override:50"}, 31.0, 37, 35.0, 93)
+    # TASKS S2/S4/R1/R2: per-segment judgement. An idle window is NOT EXERCISED (not stuck),
+    # one claim/duty while the window reached the action line is a real FAIL, and a moved
+    # claim/duty is PASS. The action line is strict: 35.00 / die 93 are HOLD; 35.01 / die 94
+    # are action.
+    def row(claim, skin, die, source=None):
+        return {
+            "at": "2026-01-01T00:00:00+00:00",
+            "claim": claim,
+            "temps_c": {"skin1": skin, "skin2": skin},
+            "die_c": die,
+            "fan_source": source,
+        }
+
+    idle = window_verdict([row("auto:quiet", 31.0, 37)], 35.0, 93)
+    skin_edge = window_verdict([row("auto:quiet", 35.0, 37)], 35.0, 93)
+    die_edge = window_verdict([row("auto:quiet", 31, 93)], 35.0, 93)
+    skin_hot = window_verdict([row("auto:quiet", 35.01, 37)], 35.0, 93)
+    die_hot = window_verdict([row("auto:quiet", 31, 94)], 35.0, 93)
+    moved = window_verdict(
+        [row("auto:quiet", 31, 37), row("auto:cool", 31, 37)], 35.0, 93
+    )
+    # H2: continuous fan rules. 100% is saturation, 50% on a hot window is a real FAIL,
+    # 50% on a cool window is steady, and a manual segment is excluded.
+    sat = window_verdict([row("override:100", 36, 60, "continuous")], 35.0, 93)
+    over_hot = window_verdict([row("override:50", 36, 60, "continuous")], 35.0, 93)
+    over_cool = window_verdict([row("override:50", 31, 37, "continuous")], 35.0, 93)
+    manual = window_verdict([row("override:50", 36, 60, "manual")], 35.0, 93)
+    released = window_verdict([row("auto:quiet", 36, 60, "released")], 35.0, 93)
+    # R1: a single auto tick must not blanket-PASS a long stuck override run.
+    mixed_hot = window_verdict(
+        [
+            row("auto:quiet", 31, 37),
+            row("override:50", 36, 60),
+            row("override:50", 36, 60),
+        ],
+        35.0,
+        93,
+    )
+    mixed_sat = window_verdict(
+        [row("auto:quiet", 31, 37), row("override:100", 36, 60)], 35.0, 93
+    )
     tri_ok = (
         idle[0] is None
         and skin_edge[0] is None
@@ -257,7 +345,10 @@ def _self_test() -> int:
         and sat[0] is True
         and over_hot[0] is False
         and over_cool[0] is None
-        and mixed[0] is True
+        and manual[0] is None
+        and released[0] is None
+        and mixed_hot[0] is False
+        and mixed_sat[0] is True
     )
 
     all_ok = ok and window_ok and tri_ok
@@ -272,7 +363,9 @@ def _self_test() -> int:
         f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
         f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
         f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]} "
-        f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} mixed={mixed[0]})"
+        f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} "
+        f"manual={manual[0]} released={released[0]} mixed_hot={mixed_hot[0]} "
+        f"mixed_sat={mixed_sat[0]})"
     )
     return 0 if all_ok else 1
 
@@ -376,30 +469,17 @@ def main() -> int:
         for claim in (r.get("claim") for r in rows)
         if isinstance(claim, str) and claim
     }
-    # TASKS S2: one claim is not automatically "stuck". With `fan_continuous = true` the
-    # governor releases the fan (`auto:quiet` / `override:0`) while the skin is cool, so an
-    # idle window legitimately shows a single claim. Ask instead whether the window ever got
-    # hot enough to call for action.
-    skins: list[float] = []
-    for row in rows:
-        temps_c = row.get("temps_c") or {}
-        for key in ("skin1", "skin2"):
-            value = temps_c.get(key)
-            if value is not None:
-                skins.append(float(value))
-    skin_peak = max(skins) if skins else None
-    die_values = [row["die_c"] for row in rows if row.get("die_c") is not None]
-    die_peak = max(die_values) if die_values else None
+    # TASKS S2/R1/R2: judge every source/claim segment, not the whole window as one claim
+    # set. A manual override is excluded; released/ec is idle; continuous uses fan rules;
+    # legacy auto/override runs use the curve/fan rules by prefix.
     target_c, deadband_c, die_target_c, die_scale = fan_limits()
     action_skin = target_c + deadband_c
     # The governor HOLDS while the die error is inside the dead band: the first value that is
     # not a HOLD is die_target + deadband * die_scale (94 with the shipped 88/1/5), not 86.
     die_near = die_target_c + deadband_c * die_scale
-    claim_ok, claim_detail = claim_verdict(
-        claims, skin_peak, die_peak, action_skin, die_near
-    )
+    claim_ok, claim_detail = window_verdict(rows, action_skin, die_near)
     check(
-        "the governor moved the curve (or the window never called on it)",
+        "the governor moved the curve/fan when called upon",
         claim_ok,
         claim_detail,
     )
