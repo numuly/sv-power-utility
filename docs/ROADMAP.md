@@ -28,6 +28,9 @@
 
 ### soak 窗口与 freeze 投票（2026-11-07）
 
+> **历史**：以下窗口叙事保留作证据，不再是当前流程。当前 verdict 只走手动
+> `sv-soak-verdict --since`；24 h 须 owner 明确批准（见文首 2026-11-07 owner 决定）。
+
 - **05:41:53 窗口作废**：2026-11-07 **11:43:24** 部署了第一版 freeze 投票修复（部署 = 事件）。
   旧窗口（05:41:53 起，含 10:38:13 的假阳性 trip）**不做认证**，不与后面的窗口混算。
 - **11:43:24 窗口作废**：2026-11-07 **12:08:29** 部署了 H1/H3 修正（duty 范围限定最近
@@ -263,16 +266,16 @@ claim 在动、`t_max` mean 36.1 / **max 50.4 ℃**（<60）。**15/16 中所有
 不开 soak 窗；不改码；不加功能（沿既有原则「以后只修回归、不加功能」）。参数见 `SV-TASKS §1`（冻结）。
 **`sv-soak.timer` 继续每 5 min 采样**（`ec/evidence/soak.jsonl`，约 0.3 MB/天）——**保留理由**：它是唯一一条跨天温度/风扇轨迹记录（唯一可用的长期趋势证据），而停掉它本身就是一次改动，与本轮「不再改」的纪律冲突。历史证据一律不删。
 
-**6. 如何解封（给未来的自己）**
-**开窗五步**：① 写 `/etc/sv-soak-window.conf` 的 `SV_SOAK_WINDOW_SINCE=<UTC>`（**必须晚于任何 `sv` 重启**且晚于任何改码/部署）→
-② 改 `sv-soak-window-verdict.timer.d/override.conf` 的 `OnCalendar=<open + 24h + 10min>` → ③ `systemctl daemon-reload` →
-④ `systemctl reset-failed sv-soak-window-verdict.service`（若为 failed）→ ⑤ `systemctl restart sv-soak-window-verdict.timer`
-（**耗尽的一次性 timer 必须重启才会重装**，否则 `list-timers` 的 NEXT 仍是 `-`）并留 `ec/evidence/soak-window-open-<日期>.md`。
-**作废**：清 `SINCE` + `OnCalendar` 置 `2038-01-01 00:00:00` + `daemon-reload` + 重启 timer。
+**6. 如何解封（给未来的自己；2026-11-07 C3 更新）**
+**手动 verdict（当前唯一路径）**：`sv-soak-verdict --since <UTC>`（默认 `--min-hours 24`）。窗口必须晚于任何
+`sv` 重启、改码或部署；**24 h 须 owner 明确批准**。旧 `sv-soak-window-verdict.service/.timer` 和
+`/etc/sv-soak-window.conf.example` 已移除，deploy 不再安装。
+**作废（历史）**：旧的 `SINCE` + `OnCalendar` + timer 重启流程随 unit 一起移除；现在只需不运行 verdict，
+或换一个 `--since`。历史窗口的结论保留，不重算。
 **回退**：`skin_trust=false`（整层皮肤信任）；冷侧泄放 `fan_release_bleed_centi_pct=0`（逐位回 v2.0.5，再叠 `fan_ki_centi_pct_c=0` = 热修前纯 P）。
 
-> **活文档 = 5**：本文（状态 + 索引）、`SKIN-THERMAL.md`（热设计正本）、`OWNERSHIP.md`（EC 所有权协议）、
-> `sv-spec.md`（寄存器契约）、`FINDINGS.md`（EC 逆向实测）。其余（历史 / 基准 / 施工图 / 界面）在 `docs/archive/`。
+> **活文档 = 6**：本文（状态 + 索引）、`GLOSSARY.md`（当前词汇）、`SKIN-THERMAL.md`（热设计正本）、
+> `OWNERSHIP.md`（EC 所有权协议）、`sv-spec.md`（寄存器契约）、`FINDINGS.md`（EC 逆向实测）。其余（历史 / 基准 / 施工图 / 界面）在 `docs/archive/`。
 > 代码文档：`sv/DESIGN.md`（架构，被代码引用 39×）、`sv/{README,DEPLOYMENT,REPRODUCIBLE}.md`。
 >
 > **状态（2026-10-13）**：技术终点已达成（Rust 治理器 + Rust 执行器 + typed 契约 + 连续风扇 + 皮肤优先）。

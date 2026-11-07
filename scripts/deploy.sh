@@ -194,13 +194,9 @@ install -m 0755 "$ROOT/scripts/soak-drive.py" /usr/local/bin/sv-soak-drive
 install -m 0644 "$ROOT/systemd/sv-soak.service" /etc/systemd/system/sv-soak.service
 install -m 0644 "$ROOT/systemd/sv-soak.timer" /etc/systemd/system/sv-soak.timer
 
-# 4d) Soak-window verdict watch. Installed but NOT enabled here: it is armed only when the
-#     operator DECLARES a 24h window (set the timer's OnCalendar + /etc/sv-soak-window.conf).
-install -m 0644 "$ROOT/systemd/sv-soak-window-verdict.service" /etc/systemd/system/sv-soak-window-verdict.service
-install -m 0644 "$ROOT/systemd/sv-soak-window-verdict.timer" /etc/systemd/system/sv-soak-window-verdict.timer
-if [ ! -e /etc/sv-soak-window.conf ]; then
-  install -m 0644 "$ROOT/systemd/sv-soak-window.conf.example" /etc/sv-soak-window.conf
-fi
+# 4d) The soak-window verdict watch was removed (2026-11-07 C3): the verdict is now a
+#     manual `sv-soak-verdict --since`. Any legacy install is cleaned up by --uninstall;
+#     nothing is installed here, and no 24h window is armed.
 
 # 5) Executor patches: RETIRED (A8). The `panafanpwrd-{state,pl}-patch` scripts patched the
 #    Python executor; `sv-hw` serves `state`/`set-power-limits` natively, so installing or

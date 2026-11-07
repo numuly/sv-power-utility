@@ -1,18 +1,19 @@
-# docs/ — 设计文档（历史参考，代码为准）
+# docs/ — 设计文档（当前/历史标注，代码为准）
 
-这些文档来自 2026-10 的工作区仓（现合并进 `mint/sv-legacy` 的 `legacy/sv1/docs/`），
-**是设计与测量的历史记录，不是当前的规格说明**。代码与 README 的运行时状态表更新时，
-这里可能落后；冲突一律以代码为准（见 `AGENTS.md`「文档与真相来源」）。
+这些文档来自 2026-10 的工作区仓（现合并进 `mint/sv-legacy` 的 `legacy/sv1/docs/`）。
+**时效按下面“时效”列区分**：标“当前”的跟代码一起维护，标“历史”的只作参考；冲突一律以代码为准
+（见 `AGENTS.md`「文档与真相来源」）。
 
-| 文件 | 内容 |
-|---|---|
-| `FINDINGS.md` | EC 寄存器/读路径的现场实测与 `iasl` 反编译结论 |
-| `OWNERSHIP.md` | 外部写者（PPD、内核 `platform_profile`）的所有权协议 |
-| `ROADMAP.md` | 阶段计划、实验记录、项目完结说明 |
-| `SKIN-THERMAL.md` | 皮肤温度控制、风扇常数标定、硬线依据 |
-| `sv-spec.md` | 早期规格草案（部分已被 Rust 实现取代） |
-| `archive/` | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
-| `archive/upstream-patches/` | 上游 `panasonic-laptop` platform_profile 补丁系列（2026-10） |
+| 文件 | 时效 | 内容 |
+|---|---|---|
+| `GLOSSARY.md` | **当前** | 词汇表：两个 Mode、档位四个名字、三个风扇来源、四个“关”、两个 autostart、两套客户端的决定 |
+| `FINDINGS.md` | 半当前 | EC 寄存器/读路径的现场实测与 `iasl` 反编译结论 |
+| `OWNERSHIP.md` | 半当前 | 外部写者（PPD、内核 `platform_profile`）的所有权协议 |
+| `ROADMAP.md` | 当前（旧窗口段落是历史） | 阶段计划、实验记录、窗口叙事；新流程看当前任务书 |
+| `SKIN-THERMAL.md` | 半当前 | 皮肤温度控制、风扇常数标定、硬线依据 |
+| `sv-spec.md` | 历史 | 早期规格草案（部分已被 Rust 实现取代） |
+| `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
+| `archive/upstream-patches/` | 历史 | 上游 `panasonic-laptop` platform_profile 补丁系列（2026-10） |
 
 不在本目录的东西：
 

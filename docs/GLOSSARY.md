@@ -1,0 +1,71 @@
+# SV 词汇表（当前）
+
+> 2026-11-07 第八轮 C1 新增。代码位置按当前 HEAD 写；与代码冲突时以代码为准。
+> 目的只有一个：把“看起来一样、其实不是一个东西”的词分开，避免 help / 文档 / 托盘各说一套。
+
+## 1. 三个轴
+
+### 1.1 两个 `Mode`：控制模式 vs 执行器模式
+
+| 词 | 取值 | 在哪 | 是什么 |
+|---|---|---|---|
+| **控制模式** `Mode` | `system` / `sv` | `crates/sv/src/config.rs:104`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 治理器休眠、交还固件/PPD；`sv` = 闭环。 |
+| **执行器模式** `Mode` | `live` / `shadow` | `crates/sv-hw/src/executor.rs:15`；`sv status` 第一行（`executor live`）；`--json` 的 `mode` | 执行器是否真的写 EC。`shadow` = 只决策不写（调试/对拍）。 |
+
+- **别混**：`sv status` 的第一行现在叫 `executor ...`；`mode` 只留给控制模式。
+- `sv mode` 只认精确的 `system|sv`；`sys`/`s`/`off` 都是用法错误（故意的安全开关，不做模糊匹配）。
+
+### 1.2 一个档位四个名字
+
+| 名字 | 在哪 | 是什么 |
+|---|---|---|
+| `Spp` | `crates/sv-core/src/model.rs:181` | 代码里的枚举：`Performance` / `Balanced` / `PowerSaver`。 |
+| `intent` | CLI `sv intent`；文件 `/var/lib/sv/tier` | 用户的选择，治理器每拍读。 |
+| `tier` | `sv status` 的 `tier` 行；`--json` 的 `effective_tier` | 生效档位（电池上折叠成 `power-saver`）；与用户选择不同时 status 会括号注明。 |
+| 档位 | 托盘菜单标签 | 同一个轴的中文界面名。 |
+
+- **别混**：`intent` 是“我想要”，`tier`/`effective_tier` 是“实际生效”；两者在电池上可以不同。
+
+### 1.3 三个风扇来源
+
+| 名字 | 在哪 | 是什么 |
+|---|---|---|
+| `Observed` | `crates/sv-core/src/model.rs:263` | 执行器的 **claim**：`auto:<curve>` / `override:<n>`。0x79 只写不可读，所以它永远不是 EC 回读。 |
+| `FanSource` | `crates/sv-core/src/skin_trust.rs` | 治理器发布的来源：`continuous` / `manual` / `released` / `ec`（`/run/sv-sentinel/fan-source`）。 |
+| `fan` / `fan_source` | `sv status` / `--json` | `fan` 是执行器 claim；`fan_source` 是治理器对“谁在驱动风扇”的分类。 |
+
+- `manual` 由 `sv fan-speed N>0` 写的标记 `/run/sv-sentinel/manual-fan` 确认；即使 claim 与治理器自己的 duty 相同，也判 `manual`。
+- **别混**：`fan`（claim）回答“执行器最后说了什么”；`fan_source` 回答“治理器认为谁在驱动”。
+
+## 2. 四个“关”
+
+| 命令 | 关掉什么 | 进程/下次开机 |
+|---|---|---|
+| `sv off` | 治理器 + 执行器（本次开机） | 进程停；autostart 不变，下次开机照常 |
+| `sv mode system` | 只让治理器休眠，交还风扇/PL/EPP | 治理器进程仍在；下次开机仍按 autostart |
+| `sv autostart off` | 下次开机不启动五个系统单元 | 本次不动；下次开机才生效 |
+| `systemctl stop ...` | 单个 unit 的底层停止 | 与 `sv off` 类似，但一次只停一个 unit，顺序要自己保证 |
+
+- 日常归位用 `sv off`；只想交还硬件、保留治理器用 `sv mode system`；不想下次开机再起来用 `sv autostart off`。
+
+## 3. 两个 autostart
+
+| 命令 | 管什么 |
+|---|---|
+| `sv autostart on|off|status` | 五个**系统单元**（`sv-hw`、`sv`、哨兵、epp、soak），整组切换。 |
+| `sv-tray autostart on|off|status` | 当前桌面用户的**登录项**（`$XDG_CONFIG_HOME/autostart/sv-tray.desktop`），只管托盘图标。 |
+
+- 两者互不代管：`sv autostart off` 不会删托盘的登录项，`sv-tray autostart off` 也不会停系统单元。
+
+## 4. 两套客户端（C2 决定）
+
+- 托盘和 CLI 共用执行器协议（`/run/sv/control.sock` 的 `status`/`state`）和策略文件（`/var/lib/sv/{tier,mode}`），但托盘**不依赖 `sv` crate**，自己解析裸 JSON；CLI 用 typed `sv-ipc`。
+- **本轮决定：接受解析层重复**。不做整包 typed 重写，不让托盘 shell out `sv status --json`（多一个子进程/错误路径）。
+- 可选 E1（治理器发布完整 `Snapshot`）只在 A 的实测还不够时做；届时托盘改用 `sv-ipc` 的共享类型。
+
+## 5. 配置面（别当重复删）
+
+- `/etc/sv.conf`（治理器）、`/etc/sv-hw.conf`（执行器）、`/etc/sv-profiles.conf`（三档安全映射）。
+- `RETIRED_KEYS` 7 个：兼容旧配置，只警告、不静默删。
+- `sv-epp.timer` + udev 规则是“事件 + 后备”，不是重复；保留。
+- `/etc/sv-soak-window.conf` 与 `sv-soak-window-verdict.*` 属于旧 24 h 流程，已移除；verdict 改为手动 `sv-soak-verdict --since`。
