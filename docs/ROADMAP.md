@@ -72,7 +72,8 @@
   行）和 `--json` 都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh`
   有 `sv.service` 真实身份的探针。
 - **最终窗口**从 **2026-11-07 15:07:07** 起（部署的 `sv` sha256 `347b895b…`；此后不再改代码，
-  只跑一次 1 h 有界驱动 + 24 h verdict）。
+  只跑一次 1 h 有界驱动 + 24 h verdict）。**2026-11-07 owner 决定覆盖**：该窗口不再认证，
+  1 h 数据只作诊断；**24 h 须 owner 明确批准**。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 
@@ -340,8 +341,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
   **执行顺序**：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
   周期刷新，不能完全事件化）；②治理器发布最近快照——但 `system` 模式治理器休眠、
   `sv off` 时也没有快照，必须带新鲜度判断并回退执行器，且现在 `telemetry` 只留精简
-  `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 为一条请求，额外收益是
-  真正原子（现在两个请求是两次加锁）。**不做**：`status --follow`、托盘改 typed 客户端、
+  `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 可换真正原子（现在两个
+  请求是两次加锁），但属新增协议面，**本轮不做**（E1 快照已覆盖多客户端）。**不做**：
+  `status --follow`、托盘改 typed 客户端、
   D-Bus（单机/EOL 不值）。现场：15:07 部署后托盘仍是 13:33 启动的旧进程（旧 exe 已删），
   要实测先重启托盘；`sv-tray --status` 的令牌按用户隔离，root 跑会误报“未运行”。
 - `balanced` EPP 不可分（`balance_*` 与 `performance` 在高功率下不可区分）。
