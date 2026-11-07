@@ -34,6 +34,10 @@ pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 /// EPP back to the firmware/PPD; `sv` runs the closed loop. Written by the tray / `sv mode`.
 pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
 
+/// Where the governor publishes the read-only fan source (2026-11-07 R2). Under `/run`, which
+/// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
+pub const DEFAULT_FAN_SOURCE_FILE: &str = "/run/sv-sentinel/fan-source";
+
 /// Config keys accepted for compatibility but no longer stored or read (retired 2026-10-12).
 /// One list keeps the warning and the parser from drifting apart.
 const RETIRED_KEYS: [&str; 7] = [
@@ -135,6 +139,10 @@ pub struct GovernorConfig {
     /// Where the control mode (`system`/`sv`) is read from each tick (TASKS A). Missing or
     /// empty = `system` (dormant: the firmware keeps owning the fan/PL/EPP).
     pub mode_file: PathBuf,
+    /// Where the governor publishes its read-only fan source (`continuous|manual|released|ec`)
+    /// for `sv status` and the soak sampler (2026-11-07 R2). Not an INI key; tests override it
+    /// so a replay cannot write the production path.
+    pub fan_source_file: PathBuf,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
@@ -198,6 +206,7 @@ impl Default for GovernorConfig {
             socket: PathBuf::from(DEFAULT_SOCKET),
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
+            fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
             dry_run: false,
             max_ticks: None,
             heartbeat: None,

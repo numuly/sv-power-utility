@@ -27,6 +27,7 @@ from pathlib import Path
 
 CONF = Path("/etc/sv.conf")
 EVID = Path("/root/sv1/ec/evidence")
+FAN_SOURCE = Path("/run/sv-sentinel/fan-source")
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer", "panafanpwrd-ppd.service"]
 
 
@@ -61,20 +62,56 @@ def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
 
 
 def die_c() -> int | None:
-    """The kernel's package die temperature (coretemp), in °C.
+    """The kernel's package die temperature, in °C: max(coretemp, TCPU).
 
-    TASKS S9: the verdict used only the EC registers, but the die reflex and the fan's die
-    term act on this value -- a die-only hot spot would have passed unnoticed.
+    TASKS S9/R5: the verdict used only the EC registers, but the die reflex and the fan's die
+    term act on the governor's `read_temp_c`, which is the hottest of coretemp and TCPU. Use
+    the same two sources so a die-only hot spot cannot pass unnoticed.
     """
+    values: list[int] = []
     for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
         try:
             if (hwmon / "name").read_text().strip() != "coretemp":
                 continue
-            raw = int((hwmon / "temp1_input").read_text().strip())
+            values.append(int((hwmon / "temp1_input").read_text().strip()) // 1000)
         except (OSError, ValueError):
             continue
-        return raw // 1000
-    return None
+    for zone in Path("/sys/class/thermal").glob("thermal_zone*"):
+        try:
+            if (zone / "type").read_text().strip() != "TCPU":
+                continue
+            values.append(int((zone / "temp").read_text().strip()) // 1000)
+        except (OSError, ValueError):
+            continue
+    return max(values) if values else None
+
+
+def fan_source() -> str | None:
+    """The governor's published fan source (2026-11-07 R2), or `None` when unknown."""
+    try:
+        text = FAN_SOURCE.read_text()
+    except OSError:
+        return None
+    source = None
+    boottime = None
+    for line in text.splitlines():
+        if line.startswith("source="):
+            source = line.split("=", 1)[1].strip()
+        elif line.startswith("boottime="):
+            try:
+                boottime = int(line.split("=", 1)[1])
+            except ValueError:
+                boottime = None
+    if source not in ("continuous", "manual", "released", "ec"):
+        return None
+    if boottime is not None:
+        try:
+            uptime = int(float(Path("/proc/uptime").read_text().split()[0]))
+        except (OSError, ValueError):
+            uptime = None
+        if uptime is not None and boottime > uptime + 2:
+            return None
+    return source
 
 
 def main() -> int:
@@ -107,6 +144,7 @@ def main() -> int:
     row["boot_id"] = sh("cat /proc/sys/kernel/random/boot_id")
     row["sv_start"] = sh("systemctl show sv.service -p ExecMainStartTimestamp --value")
     row["die_c"] = die_c()
+    row["fan_source"] = fan_source()
     try:
         status = ask(sock, '{"command":"status"}')
         row["mode"] = status.get("mode")

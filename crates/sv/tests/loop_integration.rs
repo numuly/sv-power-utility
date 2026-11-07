@@ -64,6 +64,9 @@ enum EventKind {
     AmlDropCefm,
     /// TASKS S4: the register reads again.
     AmlRestore,
+    /// TASKS R3: switch the control mode file to `system` / back to `sv`.
+    ModeSystem,
+    ModeSv,
 }
 
 #[derive(Debug)]
@@ -117,6 +120,8 @@ struct State {
     /// Inclusive tick window where `telemetry()` reports the executor as down, so a test can
     /// model a restart/reconnect without a second mock.
     telemetry_down: Option<(u64, u64)>,
+    /// The hermetic control-mode file, so a test can switch `system` <-> `sv` (TASKS R3).
+    mode_file: std::path::PathBuf,
 }
 
 impl State {
@@ -157,6 +162,12 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::AmlRestore => {
             state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
             state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+        }
+        EventKind::ModeSystem => {
+            std::fs::write(&state.mode_file, "system\n").expect("write the mode file");
+        }
+        EventKind::ModeSv => {
+            std::fs::write(&state.mode_file, "sv\n").expect("write the mode file");
         }
     }
 }
@@ -349,6 +360,7 @@ fn setup(
         fan_calls: Vec::new(),
         fan_ok: true,
         telemetry_down: None,
+        mode_file: std::path::PathBuf::new(),
     }));
     let mut params = Params {
         interval,
@@ -369,6 +381,7 @@ fn setup(
         MODE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&mode_file, "sv\n").expect("write the hermetic mode file");
+    state.lock().unwrap().mode_file = mode_file.clone();
     let config = GovernorConfig {
         params,
         dry_run: false,
@@ -376,6 +389,7 @@ fn setup(
         // machine's tier (it changes under a soak). A path that does not exist leaves the tier
         // at its default `balanced`.
         intent_file: std::path::PathBuf::from("/nonexistent/sv-test-intent"),
+        fan_source_file: mode_file.with_extension("fan-source"),
         mode_file,
         ..GovernorConfig::default()
     };
@@ -523,6 +537,27 @@ fn a_single_failed_aml_register_is_not_a_firmware_move() {
     // Only the initial pin and the S3 reconcile; the failed read adds neither.
     assert_eq!(state.lock().unwrap().pin_calls, 1, "{log}");
     assert_eq!(applies(&state).len(), 1, "{log}");
+}
+
+/// R3: `system` -> `sv` must restart the trust settle window, or the first tick judges the
+/// skin/die against values from before the dormant period and can fake a freeze.
+#[test]
+fn a_mode_switch_back_to_sv_restarts_the_trust_settle_window() {
+    let mut events = BTreeMap::new();
+    events.insert(70, EventKind::ModeSystem);
+    events.insert(72, EventKind::ModeSv);
+    let mut temps = vec![44; 120];
+    for value in temps.iter_mut().skip(72) {
+        *value = 57;
+    }
+    let s = setup(temps, events, 120, None, None);
+    s.state.lock().unwrap().skin_c = Some(35);
+    let (_state, log) = drive(s);
+    assert!(log.contains("mode=sv: resuming the closed loop"), "{log}");
+    assert!(
+        !log.contains("skin trust lost"),
+        "R3: note_gap must suppress the first-tick false freeze: {log}"
+    );
 }
 
 /// Off by default: the governor must not touch `0xCA`/`0xCB` unless asked.

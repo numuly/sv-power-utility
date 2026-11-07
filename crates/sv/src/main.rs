@@ -249,8 +249,22 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             if json {
-                // The machine shape is the executor's reply, byte for byte: no summary.
-                return send_request(Request::Status, &socket, true);
+                // The executor's reply, plus the additive read-only `fan_source` the governor
+                // publishes (2026-11-07 R2). The wire protocol itself is unchanged.
+                let reply = read_status(&socket)?;
+                let source = cli::read_fan_source();
+                let mut value = serde_json::to_value(&reply).map_err(|err| {
+                    CliError::error(format!("cannot encode the status reply: {err}"))
+                })?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "fan_source".to_owned(),
+                        source.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                }
+                println!("{value}");
+                reply_outcome(&reply)?;
+                return Ok(ExitCode::from(EXIT_OK));
             }
             let reply = read_status(&socket)?;
             if !matches!(reply, Reply::Status { .. }) {
@@ -260,7 +274,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // costs exactly one line, never the whole command.
             let state = unix_client(&socket).state();
             let intent = cli::read_intent(&config);
-            if let Some(text) = cli::format_status(&reply, state.as_ref(), intent.as_deref()) {
+            let fan_source = cli::read_fan_source();
+            if let Some(text) = cli::format_status(
+                &reply,
+                state.as_ref(),
+                intent.as_deref(),
+                fan_source.as_deref(),
+            ) {
                 println!("{text}");
             }
             reply_outcome(&reply)?;

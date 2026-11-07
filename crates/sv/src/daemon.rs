@@ -102,6 +102,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     /// check (OWNERSHIP.md §2.4). `None` = nothing complete read yet; a partial read leaves the
     /// previous pair in place (TASKS S4).
     last_firmware: Option<(String, String)>,
+    /// The fan source last published, so the state file is rewritten only when it changes
+    /// (2026-11-07 R2).
+    last_fan_source: Option<sv_core::FanSource>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -159,6 +162,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             mode_raw: None,
             dormant: false,
             last_firmware: None,
+            last_fan_source: None,
         }
     }
 
@@ -256,6 +260,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             if !self.dormant {
                 self.dormant = true;
                 self.release_to_system();
+                self.publish_fan_source(sv_core::FanSource::Ec, now);
             }
             return Ok(());
         }
@@ -267,6 +272,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             self.fan_release_pending = true;
             self.checked = false;
             self.gov.ledger.bootstrap.reset(now);
+            // The skin/die moved while dormant; judging the first tick against the old
+            // last_skin/last_die could fake a freeze (2026-11-07 R3).
+            self.skin_trust.note_gap(now);
             self.journal.event("mode=sv: resuming the closed loop");
         }
         // §10③: ONE aligned snapshot per tick (a status + a state), so the trust vote, the
@@ -333,21 +341,40 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         if pin_now {
             self.pin_durable_curve();
         }
-        // The duty that was in force during the last interval, but only while the governor is
-        // actually controlling the fan. `system` is handled above; a manual override or a
-        // pending release leaves `fan_duty` stale, and reporting it would let an old actuator
-        // range excuse a real freeze (2026-11-07 H3).
-        let controlling_fan = self.config.fan_continuous
-            && !self.fan_release_pending
-            && self.fan_duty > 0
-            && telemetry.status.fan == format!("override:{}", self.fan_duty);
+        // The source is an OBSERVATION, not a control input (2026-11-07 R2): the executor's
+        // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
+        // governor publishes what it knows for `sv status` and the soak evidence.
+        let claim = telemetry.status.fan.as_str();
+        let fan_source = if self.config.fan_continuous {
+            if !self.fan_release_pending
+                && self.fan_duty > 0
+                && claim == format!("override:{}", self.fan_duty).as_str()
+            {
+                sv_core::FanSource::Continuous
+            } else if !self.fan_release_pending
+                && claim.starts_with("override:")
+                && claim != "override:0"
+            {
+                sv_core::FanSource::Manual
+            } else {
+                sv_core::FanSource::Released
+            }
+        } else if claim.starts_with("override:") && claim != "override:0" {
+            // Curve mode: the governor never writes `override:*`, so a positive one is manual.
+            sv_core::FanSource::Manual
+        } else {
+            sv_core::FanSource::Ec
+        };
+        self.publish_fan_source(fan_source, now);
         let skin_sample = sv_core::SkinSample {
             skin1,
             skin2,
             die_c: Some(t),
             vr_c: vr,
             power_w,
-            fan_duty_pct: controlling_fan.then_some(f64::from(self.fan_duty)),
+            fan_duty_pct: (fan_source == sv_core::FanSource::Continuous)
+                .then_some(f64::from(self.fan_duty)),
+            fan_source: Some(fan_source),
         };
         let was_trusted = self.skin_trust.trusted();
         let trusted = self.skin_trust.step(&skin_sample, now);
@@ -356,10 +383,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 self.journal
                     .event("skin trust restored: back on the measured skin path");
             } else {
-                self.journal.event(&format!(
-                    "skin trust lost ({}): driving the fan from the die envelope",
-                    self.skin_trust.reason()
-                ));
+                // The die-envelope fallback only exists when `skin_trust` is enabled; saying
+                // "driving the fan from the die envelope" with the vote off was a lie
+                // (2026-11-07 R5).
+                let reason = self.skin_trust.reason();
+                if self.config.skin_trust {
+                    self.journal.event(&format!(
+                        "skin trust lost ({reason}): driving the fan from the die envelope"
+                    ));
+                } else {
+                    self.journal.event(&format!(
+                        "skin trust lost ({reason}); skin_trust is off, keeping the measured path"
+                    ));
+                }
             }
         }
         let envelope = self.config.skin_trust && !trusted;
@@ -728,6 +764,27 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
         }
         false
+    }
+
+    /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
+    ///
+    /// Best-effort observation: a failed write is journalled but never stops the loop. The
+    /// file lives under `/run` (already writable by `sv.service`; no sandbox change), is
+    /// written atomically with the policy-file helper (no symlink follow, 0644), and carries
+    /// the boot time so a reader can reject a file from an earlier boot.
+    fn publish_fan_source(&mut self, source: sv_core::FanSource, now: sv_core::BootTime) {
+        if self.last_fan_source == Some(source) {
+            return;
+        }
+        self.last_fan_source = Some(source);
+        let path = self.config.fan_source_file.clone();
+        let text = format!("source={}\nboottime={}", source.as_str(), now.0);
+        if let Err(err) = crate::cli::write_policy_file(&path, &text) {
+            self.journal.warn(&format!(
+                "cannot publish fan source to {}: {err}",
+                path.display()
+            ));
+        }
     }
 
     /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3), so the firmware re-derives

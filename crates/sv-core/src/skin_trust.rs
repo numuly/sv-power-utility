@@ -107,6 +107,12 @@ pub const SKIN_FREEZE_DIE_DELTA_C: i32 = 10;
 /// closed-loop control, so the freeze vote must stand down.
 pub const SKIN_FREEZE_DUTY_DELTA_PCT: f64 = 5.0;
 
+/// Consecutive ticks without a duty sample before the history is dropped (2026-11-07 R4).
+///
+/// A single transient `None` (a claim read hiccup) must not erase the control evidence right
+/// before a freeze vote; ~15 s at the 5 s interval is long enough to be a real source loss.
+pub const SKIN_DUTY_NONE_TICKS: u32 = 3;
+
 fn interp(table: &[(f64, f64)], p: f64) -> f64 {
     let first = table[0];
     let last = table[table.len() - 1];
@@ -157,6 +163,36 @@ fn skin_lo_c(die_c: i32, power_w: Option<f64>) -> i32 {
     (f64::from(die_c) - delta_hi_c(p)).round() as i32
 }
 
+/// Where the fan's speed comes from this tick, as a read-only observation (2026-11-07 R2).
+///
+/// The executor only reports a claim (`auto:*` / `override:<n>`), which cannot tell a
+/// continuous-fan duty from a manual `set-fan-speed`. The governor knows both sides, so it
+/// publishes this and the soak evidence/`sv status` consume it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanSource {
+    /// The governor's continuous fan wrote a nonzero duty the executor confirms.
+    Continuous,
+    /// Someone else holds `_FSL` (a manual `set-fan-speed`).
+    Manual,
+    /// The governor released `_FSL`; the EC curve owns the fan.
+    Released,
+    /// The governor is not in continuous-fan mode (or is dormant in `system`).
+    Ec,
+}
+
+impl FanSource {
+    /// The wire/status word (`continuous|manual|released|ec`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Continuous => "continuous",
+            Self::Manual => "manual",
+            Self::Released => "released",
+            Self::Ec => "ec",
+        }
+    }
+}
+
 /// One tick's inputs for the trust vote.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkinSample {
@@ -176,6 +212,9 @@ pub struct SkinSample {
     /// falls back to the old skin-vs-die test. `Some` lets it tell "the controller is holding
     /// the skin" from "the sensor is stuck" (2026-11-07).
     pub fan_duty_pct: Option<f64>,
+    /// Where the fan speed came from this tick (2026-11-07 R2/R4). A source change clears the
+    /// duty history immediately; a single missing duty sample does not.
+    pub fan_source: Option<FanSource>,
 }
 
 /// The hottest of two optional readings; `None` only when both are absent. The ONE home of the
@@ -214,6 +253,11 @@ pub struct SkinTrust {
     /// freeze window**. A single min/max pair accumulated over the whole skin plateau would
     /// let a fan move at minute 1 excuse a real freeze at minute 30 (2026-11-07 H1).
     duty_hist: VecDeque<(BootTime, f64)>,
+    /// The source seen last tick, so a mode/manual change clears the duty history at once.
+    last_source: Option<FanSource>,
+    /// Consecutive ticks with no duty sample; one transient miss must not clear the history
+    /// (2026-11-07 R4).
+    duty_none_streak: u32,
     all_ok_since: Option<BootTime>,
     untrusted_since: Option<BootTime>,
     last_ts: Option<BootTime>,
@@ -241,6 +285,8 @@ impl SkinTrust {
             last_die: None,
             move_since: None,
             duty_hist: VecDeque::new(),
+            last_source: None,
+            duty_none_streak: 0,
             all_ok_since: None,
             untrusted_since: None,
             last_ts: None,
@@ -308,18 +354,29 @@ impl SkinTrust {
         self.last_die = None;
         self.move_since = None;
         self.duty_hist.clear();
+        self.last_source = None;
+        self.duty_none_streak = 0;
     }
 
     /// Record the fan duty and keep only the last [`SKIN_FREEZE_S`] seconds.
     ///
-    /// `None` means the continuous fan is not controlling the fan (off, `system`, manual, or a
-    /// pending release); the history is cleared so a stale range cannot excuse a later freeze
-    /// (2026-11-07 H3).
+    /// A source change (continuous -> manual/released/ec) clears the history at once; a missing
+    /// duty sample only clears after [`SKIN_DUTY_NONE_TICKS`] consecutive ticks (2026-11-07
+    /// R4), so one transient claim miss cannot erase the control evidence.
     fn track_duty(&mut self, s: &SkinSample, now: BootTime) {
-        let Some(duty) = s.fan_duty_pct else {
+        if s.fan_source != self.last_source {
             self.duty_hist.clear();
+            self.last_source = s.fan_source;
+            self.duty_none_streak = 0;
+        }
+        let Some(duty) = s.fan_duty_pct else {
+            self.duty_none_streak = self.duty_none_streak.saturating_add(1);
+            if self.duty_none_streak >= SKIN_DUTY_NONE_TICKS {
+                self.duty_hist.clear();
+            }
             return;
         };
+        self.duty_none_streak = 0;
         self.duty_hist.push_back((now, duty));
         while let Some(&(ts, _)) = self.duty_hist.front() {
             if now.saturating_since(ts) > SKIN_FREEZE_S {
@@ -470,6 +527,7 @@ mod tests {
             vr_c: vr,
             power_w: pw,
             fan_duty_pct: None,
+            fan_source: None,
         }
     }
 
@@ -477,6 +535,21 @@ mod tests {
     fn sd(skin: i32, die: i32, vr: i32, pw: f64, duty: f64) -> SkinSample {
         let mut sample = s(Some(skin), Some(skin), Some(die), Some(vr), Some(pw));
         sample.fan_duty_pct = Some(duty);
+        sample.fan_source = Some(FanSource::Continuous);
+        sample
+    }
+
+    /// A continuous-fan sample with no duty this tick (a transient claim miss).
+    fn sn(skin: i32, die: i32, vr: i32, pw: f64) -> SkinSample {
+        let mut sample = s(Some(skin), Some(skin), Some(die), Some(vr), Some(pw));
+        sample.fan_source = Some(FanSource::Continuous);
+        sample
+    }
+
+    /// A manual-override sample (the source changed, no duty is the governor's).
+    fn sm(skin: i32, die: i32, vr: i32, pw: f64) -> SkinSample {
+        let mut sample = s(Some(skin), Some(skin), Some(die), Some(vr), Some(pw));
+        sample.fan_source = Some(FanSource::Manual);
         sample
     }
 
@@ -654,12 +727,14 @@ mod tests {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
         tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
-        // No duty reported this tick: the 29..38 range must be dropped.
-        tr.step(
-            &s(Some(35), Some(35), Some(44), Some(45), Some(11.0)),
-            t(JUDGE + 200),
+        // Three consecutive ticks with no duty: the 29..38 range must be dropped.
+        drive(
+            &mut tr,
+            &sn(35, 44, 45, 11.0),
+            JUDGE + 110,
+            SKIN_DUTY_NONE_TICKS,
         );
-        let climbed = s(Some(35), Some(35), Some(57), Some(45), Some(11.0));
+        let climbed = sn(35, 57, 45, 11.0);
         drive(
             &mut tr,
             &climbed,
@@ -667,6 +742,47 @@ mod tests {
             SKIN_DEBOUNCE_TICKS,
         );
         assert!(!tr.trusted(), "a stale duty range must not excuse a freeze");
+    }
+
+    /// R4: one transient missing duty sample must NOT erase the control evidence.
+    #[test]
+    fn a_single_missing_duty_sample_keeps_the_range() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE + 20));
+        tr.step(&sn(35, 44, 45, 11.0), t(JUDGE + 100));
+        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 290));
+        let climbed = sd(35, 57, 45, 11.0, 38.0);
+        drive(
+            &mut tr,
+            &climbed,
+            JUDGE + SKIN_FREEZE_S + 10,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(
+            tr.trusted(),
+            "a single missing duty sample must not erase the control evidence"
+        );
+    }
+
+    /// R4: a source change (continuous -> manual) clears the range immediately.
+    #[test]
+    fn a_source_change_clears_the_range() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
+        tr.step(&sm(35, 44, 45, 11.0), t(JUDGE + 110));
+        let climbed = sm(35, 57, 45, 11.0);
+        drive(
+            &mut tr,
+            &climbed,
+            JUDGE + SKIN_FREEZE_S + 10,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(
+            !tr.trusted(),
+            "a source change must drop the old actuator range"
+        );
     }
 
     /// The true-freeze path stays: a still skin, a still fan, and a moving die must lose trust.

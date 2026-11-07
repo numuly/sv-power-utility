@@ -783,6 +783,7 @@ pub fn format_status(
     status: &Reply,
     state: Option<&EcState>,
     intent: Option<&str>,
+    fan_source: Option<&str>,
 ) -> Option<String> {
     let Reply::Status {
         mode,
@@ -811,6 +812,9 @@ pub fn format_status(
         "{:<8}{fan}  (executor claim; 0x79 is write-only, not a read-back)",
         "fan"
     ));
+    if let Some(source) = fan_source {
+        lines.push(format!("{:<8}{source}", "fan source"));
+    }
     lines.push(match limits {
         Some(limits) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
         None => format!("{:<8}firmware default", "PL"),
@@ -919,7 +923,7 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
     match reply {
         Reply::Refused { .. } => Ok(None),
         Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
-        Reply::Status { .. } => Ok(format_status(reply, None, None)),
+        Reply::Status { .. } => Ok(format_status(reply, None, None, None)),
         _ => Ok(format_reply(reply)),
     }
 }
@@ -1190,6 +1194,48 @@ pub fn format_policy_dry_run(path: &std::path::Path, value: &str, json: bool) ->
     } else {
         format!("[dry-run] would write {} = {value}", path.display())
     }
+}
+
+/// Where the governor publishes the fan source (2026-11-07 R2). Under `/run`, which
+/// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
+pub const FAN_SOURCE_PATH: &str = "/run/sv-sentinel/fan-source";
+
+/// Read the governor's published fan source (`continuous|manual|released|ec`).
+///
+/// Additive and read-only: a missing/unknown file returns `None`, never an error, so an old
+/// governor (or a one-shot CLI run without the daemon) keeps working.
+#[must_use]
+pub fn read_fan_source() -> Option<String> {
+    read_fan_source_at(std::path::Path::new(FAN_SOURCE_PATH))
+}
+
+fn read_fan_source_at(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut source = None;
+    let mut boottime = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("source=") {
+            source = Some(value.trim().to_owned());
+        } else if let Some(value) = line.strip_prefix("boottime=") {
+            boottime = value.trim().parse::<u64>().ok();
+        }
+    }
+    let source = source?;
+    if !matches!(source.as_str(), "continuous" | "manual" | "released" | "ec") {
+        return None;
+    }
+    // `/run` is cleared on reboot, but a stamp in the future means a stale writer from an
+    // earlier boot (or a clock oddity); do not report it as current.
+    if let Some(stamp) = boottime {
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|seconds| seconds as u64);
+        if uptime.is_some_and(|up| stamp > up.saturating_add(2)) {
+            return None;
+        }
+    }
+    Some(source)
 }
 
 /// The tier recorded in the intent file, as its short wire name, when it parses.
@@ -1629,7 +1675,7 @@ mod tests {
             assert!(format_reply(&reply).is_none());
         }
         assert!(format_reply(&status_reply()).is_none());
-        assert!(format_status(&status_reply(), None, None).is_some());
+        assert!(format_status(&status_reply(), None, None, None).is_some());
     }
 
     #[test]
@@ -1959,7 +2005,7 @@ mod tests {
             .insert("memory".to_owned(), Some(36.25));
         state.temperatures_c.insert("charger1".to_owned(), None);
 
-        let text = format_status(&status, Some(&state), None).expect("status renders");
+        let text = format_status(&status, Some(&state), None, None).expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             (5..=8).contains(&lines.len()),
@@ -1983,7 +2029,7 @@ mod tests {
         }
 
         // An executor that does not answer `state` costs exactly one line, not the command.
-        let text = format_status(&status, None, None).expect("status renders without state");
+        let text = format_status(&status, None, None, None).expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
         assert!(text.contains("firmware default"));
     }
@@ -2000,7 +2046,7 @@ mod tests {
         )
         .expect("a status reply");
 
-        let differs = format_status(&status, None, Some("performance")).expect("status");
+        let differs = format_status(&status, None, Some("performance"), None).expect("status");
         assert!(
             differs.contains("tier    power-saver (user intent: performance)"),
             "{differs}"
@@ -2008,10 +2054,10 @@ mod tests {
         let widest = differs.lines().map(str::len).max().unwrap_or(0);
         assert!(widest <= 80, "widest status line is {widest} columns");
 
-        let same = format_status(&status, None, Some("power-saver")).expect("status");
+        let same = format_status(&status, None, Some("power-saver"), None).expect("status");
         assert!(!same.contains("user intent"), "{same}");
 
-        let unknown = format_status(&status, None, None).expect("status");
+        let unknown = format_status(&status, None, None, None).expect("status");
         assert!(!unknown.contains("user intent"), "{unknown}");
     }
 
@@ -2132,6 +2178,36 @@ mod tests {
             "group must be able to read the policy file"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "balanced\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-11-07 R2: the governor's fan source is additive and read-only.
+    #[test]
+    fn the_status_shows_the_governor_fan_source_when_present() {
+        let text =
+            format_status(&status_reply(), None, None, Some("continuous")).expect("status renders");
+        assert!(text.contains("fan source"), "{text}");
+        assert!(text.contains("continuous"), "{text}");
+    }
+
+    #[test]
+    fn the_fan_source_reader_accepts_only_known_words_and_a_sane_stamp() {
+        let dir = scratch_dir("fan-source");
+        let path = dir.join("fan-source");
+
+        std::fs::write(&path, "source=manual\nboottime=1\n").unwrap();
+        assert_eq!(read_fan_source_at(&path).as_deref(), Some("manual"));
+
+        std::fs::write(&path, "source=bogus\n").unwrap();
+        assert_eq!(read_fan_source_at(&path), None);
+
+        std::fs::write(&path, "source=continuous\nboottime=999999999999\n").unwrap();
+        assert_eq!(
+            read_fan_source_at(&path),
+            None,
+            "a future boottime means a stale writer"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
