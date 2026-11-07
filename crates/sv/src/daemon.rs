@@ -333,18 +333,21 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         if pin_now {
             self.pin_durable_curve();
         }
+        // The duty that was in force during the last interval, but only while the governor is
+        // actually controlling the fan. `system` is handled above; a manual override or a
+        // pending release leaves `fan_duty` stale, and reporting it would let an old actuator
+        // range excuse a real freeze (2026-11-07 H3).
+        let controlling_fan = self.config.fan_continuous
+            && !self.fan_release_pending
+            && self.fan_duty > 0
+            && telemetry.status.fan == format!("override:{}", self.fan_duty);
         let skin_sample = sv_core::SkinSample {
             skin1,
             skin2,
             die_c: Some(t),
             vr_c: vr,
             power_w,
-            // The duty that was in force during the last interval. The freeze vote uses it to
-            // tell "the controller is holding the skin" from "the sensor is stuck" (2026-11-07).
-            fan_duty_pct: self
-                .config
-                .fan_continuous
-                .then_some(f64::from(self.fan_duty)),
+            fan_duty_pct: controlling_fan.then_some(f64::from(self.fan_duty)),
         };
         let was_trusted = self.skin_trust.trusted();
         let trusted = self.skin_trust.step(&skin_sample, now);

@@ -17,6 +17,7 @@
 //! monotone non-decreasing, linearly interpolated, held flat outside the sampled range.
 
 use crate::model::BootTime;
+use std::collections::VecDeque;
 
 /// Lower `Delta` envelope knots `(power_w, delta_c)`, monotone non-decreasing.
 ///
@@ -199,7 +200,7 @@ impl SkinSample {
 
 /// The trust state machine: gates on a settle window, debounces a failure, and requires a
 /// sustained all-pass before it hands control back to L0.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SkinTrust {
     trusted: bool,
     bad_streak: u32,
@@ -207,10 +208,12 @@ pub struct SkinTrust {
     last_skin: Option<i32>,
     last_die: Option<i32>,
     move_since: Option<BootTime>,
-    /// Fan duty range seen since `move_since`, so the freeze vote can tell a controlled skin
-    /// from a stuck one. `None` while the continuous fan is off or no duty was reported.
-    move_duty_min: Option<f64>,
-    move_duty_max: Option<f64>,
+    /// Recent `(timestamp, duty)` samples, kept for at most [`SKIN_FREEZE_S`] seconds.
+    ///
+    /// The freeze vote may only excuse a still skin when the actuator moved **inside the
+    /// freeze window**. A single min/max pair accumulated over the whole skin plateau would
+    /// let a fan move at minute 1 excuse a real freeze at minute 30 (2026-11-07 H1).
+    duty_hist: VecDeque<(BootTime, f64)>,
     all_ok_since: Option<BootTime>,
     untrusted_since: Option<BootTime>,
     last_ts: Option<BootTime>,
@@ -237,8 +240,7 @@ impl SkinTrust {
             last_skin: None,
             last_die: None,
             move_since: None,
-            move_duty_min: None,
-            move_duty_max: None,
+            duty_hist: VecDeque::new(),
             all_ok_since: None,
             untrusted_since: None,
             last_ts: None,
@@ -305,26 +307,41 @@ impl SkinTrust {
         self.last_skin = None;
         self.last_die = None;
         self.move_since = None;
-        self.move_duty_min = None;
-        self.move_duty_max = None;
+        self.duty_hist.clear();
     }
 
-    /// Record the fan duty in the current freeze window (called before the vote).
-    fn track_duty(&mut self, s: &SkinSample) {
-        let Some(duty) = s.fan_duty_pct else { return };
-        if self.move_since.is_some() {
-            self.move_duty_min = Some(self.move_duty_min.map_or(duty, |v| v.min(duty)));
-            self.move_duty_max = Some(self.move_duty_max.map_or(duty, |v| v.max(duty)));
+    /// Record the fan duty and keep only the last [`SKIN_FREEZE_S`] seconds.
+    ///
+    /// `None` means the continuous fan is not controlling the fan (off, `system`, manual, or a
+    /// pending release); the history is cleared so a stale range cannot excuse a later freeze
+    /// (2026-11-07 H3).
+    fn track_duty(&mut self, s: &SkinSample, now: BootTime) {
+        let Some(duty) = s.fan_duty_pct else {
+            self.duty_hist.clear();
+            return;
+        };
+        self.duty_hist.push_back((now, duty));
+        while let Some(&(ts, _)) = self.duty_hist.front() {
+            if now.saturating_since(ts) > SKIN_FREEZE_S {
+                self.duty_hist.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
-    /// True when the actuator moved enough inside the freeze window that a still skin is the
-    /// controller holding it, not a blind sensor.
+    /// True when the actuator moved enough **inside the freeze window** that a still skin is
+    /// the controller holding it, not a blind sensor.
     fn control_moved(&self) -> bool {
-        match (self.move_duty_min, self.move_duty_max) {
-            (Some(lo), Some(hi)) => hi - lo >= SKIN_FREEZE_DUTY_DELTA_PCT,
-            _ => false,
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        let mut any = false;
+        for &(_, duty) in &self.duty_hist {
+            any = true;
+            min = min.min(duty);
+            max = max.max(duty);
         }
+        any && max - min >= SKIN_FREEZE_DUTY_DELTA_PCT
     }
 
     fn vote(&self, s: &SkinSample, now: BootTime) -> Option<&'static str> {
@@ -376,7 +393,7 @@ impl SkinTrust {
     /// Vote on one sample and return the new trust state.
     pub fn step(&mut self, s: &SkinSample, now: BootTime) -> bool {
         self.observe(s, now);
-        self.track_duty(s);
+        self.track_duty(s, now);
 
         let settle_since = *self.settle_since.get_or_insert(now);
         if now.saturating_since(settle_since) < SKIN_SETTLE_S {
@@ -394,8 +411,10 @@ impl SkinTrust {
                 self.last_die = s.die_c;
                 // A new skin value starts a new freeze window; the actuator history must not
                 // carry over, or an old fan move would excuse a later real freeze.
-                self.move_duty_min = s.fan_duty_pct;
-                self.move_duty_max = s.fan_duty_pct;
+                self.duty_hist.clear();
+                if let Some(duty) = s.fan_duty_pct {
+                    self.duty_hist.push_back((now, duty));
+                }
             }
         }
 
@@ -594,6 +613,9 @@ mod tests {
     fn a_skin_held_by_a_moving_fan_is_not_frozen() {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        // Keep the 29% sample inside the 300 s window while the fan climbs to 38%.
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE + 20));
+        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 290));
         let climbed = sd(35, 57, 45, 11.0, 38.0);
         drive(
             &mut tr,
@@ -605,6 +627,46 @@ mod tests {
             tr.trusted(),
             "a still skin with a moving fan is the controller holding it, not a freeze"
         );
+    }
+
+    /// H1 (2026-11-07): only a move INSIDE the last 300 s may excuse a still skin. A fan that
+    /// moved at minute 1 and then held still must not excuse a real freeze at minute 5+.
+    #[test]
+    fn a_fan_move_older_than_the_freeze_window_does_not_excuse_a_freeze() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
+        // Hold the skin and the fan still until the early move is older than SKIN_FREEZE_S.
+        drive(&mut tr, &sd(35, 44, 45, 11.0, 38.0), JUDGE + 200, 80);
+        let climbed = sd(35, 57, 45, 11.0, 38.0);
+        drive(&mut tr, &climbed, JUDGE + 700, SKIN_DEBOUNCE_TICKS);
+        assert!(
+            !tr.trusted(),
+            "a fan move older than 300 s must not excuse a freeze"
+        );
+        assert_eq!(tr.reason(), "skin frozen while die moved");
+    }
+
+    /// H3 (2026-11-07): when the duty source disappears (system/manual/release), the old range
+    /// must be cleared, or it would excuse every later freeze forever.
+    #[test]
+    fn losing_the_duty_source_clears_the_range() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
+        // No duty reported this tick: the 29..38 range must be dropped.
+        tr.step(
+            &s(Some(35), Some(35), Some(44), Some(45), Some(11.0)),
+            t(JUDGE + 200),
+        );
+        let climbed = s(Some(35), Some(35), Some(57), Some(45), Some(11.0));
+        drive(
+            &mut tr,
+            &climbed,
+            JUDGE + SKIN_FREEZE_S + 10,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(!tr.trusted(), "a stale duty range must not excuse a freeze");
     }
 
     /// The true-freeze path stays: a still skin, a still fan, and a moving die must lose trust.
