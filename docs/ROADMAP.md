@@ -39,9 +39,16 @@
   `sv fan-speed N>0` 成功（`Ack`）后写 `/run/sv-sentinel/manual-fan`（source/speed/boottime/
   boot_id/unix，0644，不跟随符号链接），governor 每拍读它并发布 `manual`，即使 claim 与
   自己的 duty 相同；重启后旧 `boot_id` 的标记作废。`fan-speed 0`、`fan-profile`、`restore`、
-  `off` 都会清除标记。部署后 14:02–14:03 做过一次真机验收（`fan-speed 50` → `manual` →
-  `fan-profile cool` → `released` → `continuous`），该 manual 段会被 verdict 排除；除此之外
+  `off` 都会清除标记。旧窗口 14:02 与新窗口 14:24 各做过一次真机验收（`fan-speed 50` →
+  `manual` → `fan-profile cool` → `released`），该 manual 段会被 verdict 排除；除此之外
   最终窗口不手动调速。
+- **14:01:42 窗口作废**：2026-11-07 **14:22:26** 又部署了一次（手动标记从 `/var/lib/sv` 移到
+  `/run/sv-sentinel`）。原因：`sv.service` 的 `ExecStopPost` 以 `User=sv` 在
+  `ProtectSystem=strict` 下跑 `sv fan-profile cool`，清 `/var/lib/sv/manual-fan` 得到 EROFS，
+  记一条 `warning: cannot clear ... Read-only file system`；soak sampler 把它算作 journal
+  error（14:04 行 `journal_errors=1`），该窗口不能认证。`/run/sv-sentinel` 是
+  `sv:sv-ctl 0775`：CLI 和 ExecStopPost 都能写，`/run` 已由 sandbox 探针证明可写，重启自动
+  清空。旧窗口的数据只作诊断，不认证。
 - **freeze 投票修复**：控制动作期间（风扇 duty 在**最近 300 s** 内变化 ≥5 个百分点）皮肤恒定是
   闭环结果，不再算卡死；真卡死路径保留（duty 稳定或饱和、皮肤 5 min 不动、die 动 ≥10 ℃
   仍失票）。die/VR/双点/量程投票不变。
@@ -54,7 +61,7 @@
   （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出（`fan src`
   行）和 `--json` 都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh`
   有 `sv.service` 真实身份的探针。
-- **最终窗口**从 **2026-11-07 14:01:42** 起（部署的 `sv` sha256 `7a19bc92…`；此后不再改代码，
+- **最终窗口**从 **2026-11-07 14:22:26** 起（部署的 `sv` sha256 `85b058fb…`；此后不再改代码，
   只跑一次 1 h 有界驱动 + 24 h verdict）。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
