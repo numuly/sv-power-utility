@@ -352,13 +352,13 @@ release、verdict 记 unknown）保留并写进 GLOSSARY。E1 快照仍不做；
 ## 遗留（非阻塞）
 
 - **轮询效率（2026-11-07 审核评价；已并入任务书第八轮，按阶段 A–E 做）**：
-  托盘 `REFRESH=3 s` 每拍两次请求（`status`+`state`，`crates/sv-tray/src/main.rs`），
+  托盘 `REFRESH=5 s`（第八轮 A1 由 3 s 调到 5 s）每拍两次请求（`status`+`state`，`crates/sv-tray/src/main.rs`），
   治理器 5 s 一拍也是两次（`crates/sv/src/client.rs` `telemetry`），人类可读的 `sv status`
   再拉一次 `state`（`crates/sv/src/main.rs` `Action::Status`；`--json`、`sv pl`、
   `sv fan-profile` 都不拉）。一次 `state` = 11 个 ACPI 调用 = 5×`EC50` + 4×EC0
   （`CEFM/EPLE/PEN1/PEN2`）+ 2×根（`PWRS/S0IX`）；`status` 本身不读 EC。
   可见托盘 + 治理器 ≈ 5.9 次 ACPI 调用/s（往返算术，文档无实测；5–10 次毫秒级调用，
-  不是 CPU/续航问题）。注意：3 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
+  不是 CPU/续航问题）。注意：5 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
   ksni 0.3.6 的 `update` 已做 diff，没变不发信号。
   **执行顺序**：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
   周期刷新，不能完全事件化）——**已做，实测 22 connects/60 s**；②治理器发布最近快照——

@@ -70,7 +70,7 @@ if [ "$mode" = system ]; then
   [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ] && exit 0 # already handed back
   set_epp 1 balance_performance
   state_write system || exit 1
-  logger -t sv-epp -- "mode=system: EPP handed back to PPD (neutral once)"
+  logger -t sv-epp -- "mode=system: EPP handback applied (neutral once)"
   exit 0
 fi
 

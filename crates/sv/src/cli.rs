@@ -742,7 +742,8 @@ pub fn format_fan_claim(claim: &str) -> String {
     format!("{claim}  (executor claim; EC 0x79 is write-only, not a read-back)")
 }
 
-/// The human rendering of `sv status`: at most seven lines, 80 columns at most.
+/// The human rendering of `sv status`: at most eight lines (the `fan src` line is present
+/// whenever the governor published a source), 80 columns at most.
 ///
 /// The temperature line needs a second round trip (`state`); `state: None` means the
 /// executor did not answer it, and only that line says so. Every value is the executor's own

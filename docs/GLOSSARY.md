@@ -35,6 +35,9 @@
 | `fan` / `fan_source` | `sv status` / `--json` | `fan` 是执行器 claim；`fan_source` 是治理器对“谁在驱动风扇”的分类。 |
 
 - `manual` 由 `sv fan-speed N>0` 写的标记 `/run/sv-sentinel/manual-fan` 确认；即使 claim 与治理器自己的 duty 相同，也判 `manual`。
+- `released` + 正的 `override:<n>` 不是矛盾数据，而是 **pending/failed release**：治理器认为
+  `_FSL` 已释放，执行器的 claim 仍显示有人持有（`sv mode system` 的 hand-back 还没成功）。
+  `sv-soak-verdict` 把这种段记 `unknown`（不判 idle、也不判 manual）；看到 `released` 段先看 claim 前缀。
 - **别混**：`fan`（claim）回答“执行器最后说了什么”；`fan_source` 回答“治理器认为谁在驱动”。
 
 ## 2. 四个“关”

@@ -1088,7 +1088,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         persist_at(hidden_state, false);
     }
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
-    // already correct (it used to show the defaults until the first 3 s refresh).
+    // already correct (it used to show the defaults until the first refresh).
     let view = Arc::new(Mutex::new(read_view(&socket)));
 
     let handle = match spawn_tray(Arc::clone(&view), socket.clone(), signals) {
