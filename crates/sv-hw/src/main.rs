@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use sv_hw::acpi::ProcAcpi;
 use sv_hw::config::{self, Config, Overrides};
-use sv_hw::executor::Mode;
+use sv_hw::executor::RunMode;
 use sv_hw::planner::Context;
 use sv_hw::server::{FileJournal, Server};
 
@@ -82,8 +82,8 @@ fn main() -> ExitCode {
                 Some(v) => overrides.acpi = Some(PathBuf::from(v)),
                 None => return usage_error("--acpi needs a path"),
             },
-            "--shadow" => overrides.mode = Some(Mode::Shadow),
-            "--live" => overrides.mode = Some(Mode::Live),
+            "--shadow" => overrides.mode = Some(RunMode::Shadow),
+            "--live" => overrides.mode = Some(RunMode::Live),
             "--other-socket" => match args.next() {
                 Some(v) => overrides.other_socket = Some(PathBuf::from(v)),
                 None => return usage_error("--other-socket needs a path"),
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
     }
     // §7.1 #3: `--live` with no `run_as` would silently run the EC writer AS ROOT. Refuse
     // rather than quietly keep privileges; the deployed unit sets `run_as` in sv-hw.conf.
-    if cfg.mode == Mode::Live && cfg.run_as.is_none() {
+    if cfg.mode == RunMode::Live && cfg.run_as.is_none() {
         eprintln!(
             "sv-hw: refusing to start --live without `run_as`: set `run_as` in {} so the \
              serving process drops privileges (silently running the EC writer as root is \
@@ -137,7 +137,7 @@ fn main() -> ExitCode {
     // The single-accessor invariant, ENFORCED at startup (DESIGN §1.2-7): live mode writes,
     // so it must be the only writer. The other-executor guard is opt-in now that the Python
     // executor is retired -- with no `--other-socket` there is nothing else to check against.
-    if mode == Mode::Live && !other_socket.as_os_str().is_empty() {
+    if mode == RunMode::Live && !other_socket.as_os_str().is_empty() {
         if let Err(err) = sv_hw::server::ensure_single_writer(&other_socket) {
             eprintln!("sv-hw: {err}");
             return ExitCode::from(3);
@@ -302,7 +302,7 @@ fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<sv_hw::ppd::PpdView, Str
 
 fn journal_event_startup(
     journal: &FileJournal,
-    mode: Mode,
+    mode: RunMode,
     socket: &Path,
     acpi_path: &Path,
     log: Option<&Path>,
@@ -315,7 +315,7 @@ fn journal_event_startup(
     journal.event(&format!(
         "start: mode={} authoritative={} socket={} acpi={} log={}",
         mode.as_str(),
-        mode == Mode::Live,
+        mode == RunMode::Live,
         socket.display(),
         acpi_path.display(),
         log.map_or("<stderr>".to_owned(), |p| p.display().to_string())

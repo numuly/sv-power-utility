@@ -10,12 +10,11 @@ description = "SV1 Power Utility — tray icon (thin client over the executor's 
 # (async-io); disabling them left zbus unable to compile. "blocking" then gives the
 # non-async API this program wants.
 ksni = { version = "0.3", features = ["blocking"] }
-serde_json = { workspace = true }
 # The shared INI parser + vocabulary (sv_core::Ini, Tier), so the tray stays a policy client
 # over ONE parser while remaining a thin binary (no I/O in sv-core).
 sv-core = { workspace = true }
-# The one hardened policy-file writer (round 18 S2).
-sv-policy = { workspace = true }
+# The shared client layer: paths, the one policy writer, the typed socket and Snapshot.
+sv-client = { workspace = true }
 
 [lints]
 workspace = true

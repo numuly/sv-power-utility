@@ -48,16 +48,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sv_policy::write_policy_file;
+use sv_client::paths::{mode_index, socket_from_config, tier_index};
+use sv_client::paths::{
+    DEFAULT_GOVERNOR_CONFIG as CONF, DEFAULT_INTENT_FILE as INTENT, DEFAULT_MODE_FILE as MODE,
+};
+use sv_client::policy::write_policy_file;
+use sv_client::TIERS;
 
-const CONF: &str = "/etc/sv.conf";
-/// The user-tier intent file the governor reads (TASKS T3). The tray is a *policy client*:
-/// it expresses an intent here and the governor -- the single decision maker -- turns it into
-/// curves and limits. The tray never writes the executor's hardware directly.
-const INTENT: &str = "/var/lib/sv/tier";
-/// The control-mode file (TASKS A): `system` hands the fan/PL/EPP back to the firmware / PPD,
-/// `sv` runs the closed loop. The tray writes it; the governor reads it each tick.
-const MODE: &str = "/var/lib/sv/mode";
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
 /// this is the only thing that wakes it -- there is no polling tick. 5 s is the documented
 /// upper bound: ksni has no hover event, so the tooltip still needs a periodic refresh.
@@ -72,8 +69,6 @@ const MENU_REFRESH_TIMEOUT: Duration = Duration::from_millis(140);
 /// S1). The timestamp lives in the main loop, NOT in [`View`]: `View` equality drives the
 /// "no change, no update" A1 optimization and a per-tick timestamp would defeat it.
 const TEMP_STALE_AFTER: Duration = Duration::from_secs(30);
-/// The three tiers' wire names, in menu order.
-const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
 /// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
 /// `target/release/...` when `autostart on` is run from a development build.
 const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
@@ -269,48 +264,12 @@ impl View {
     }
 }
 
-fn socket_of() -> PathBuf {
-    // Use the shared INI parser (sv_core::Ini) so the [section] structure is honoured, not a
-    // section-blind "any line starting with socket" scan that could pick up a stray key (§7.1 #19).
-    let found = std::fs::read_to_string(CONF).ok().and_then(|text| {
-        sv_core::Ini::parse(&text)
-            .get("governor", "socket")
-            .map(str::to_owned)
-    });
-    PathBuf::from(found.unwrap_or_else(|| "/run/sv/control.sock".to_owned()))
-}
-
-/// One request with an explicit read deadline. The menu-open path passes
-/// [`MENU_REFRESH_TIMEOUT`]; the periodic path keeps the generous 8 s (a slow EC read must not
-/// be mistaken for an outage there).
-fn ask_with_timeout(
-    socket: &Path,
-    payload: &str,
-    timeout: Duration,
-) -> Result<serde_json::Value, String> {
-    let stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    {
-        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-        writer
-            .write_all(payload.as_bytes())
-            .map_err(|e| e.to_string())?;
-        writer.write_all(b"\n").map_err(|e| e.to_string())?;
-        let _ = writer.shutdown(std::net::Shutdown::Write);
-    }
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&line).map_err(|e| e.to_string())
+fn socket_path() -> PathBuf {
+    socket_from_config(Path::new(CONF))
 }
 
 fn read_intent() -> String {
-    std::fs::read_to_string(INTENT)
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_default()
+    sv_client::paths::read_policy(Path::new(INTENT)).unwrap_or_default()
 }
 
 /// Express the user's tier: write the intent file the governor reads (TASKS T3).
@@ -327,77 +286,35 @@ fn set_intent(tier: &str) {
 }
 
 fn read_mode() -> String {
-    std::fs::read_to_string(MODE)
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_default()
-}
-
-/// Menu index of the control mode: 0 = system default, 1 = smart (sv). Anything that is not
-/// exactly `sv` is the default `system` (TASKS T1).
-fn mode_index(mode: &str) -> usize {
-    usize::from(mode == "sv")
-}
-
-/// Menu index of the tier; an unrecorded intent falls back to balanced (index 1).
-fn tier_index(intent: &str) -> usize {
-    TIERS.iter().position(|&x| x == intent).unwrap_or(1)
+    sv_client::paths::read_policy(Path::new(MODE)).unwrap_or_default()
 }
 
 fn read_view(socket: &Path) -> View {
     read_view_with_timeout(socket, Duration::from_secs(8))
 }
 
-/// Read both requests with one deadline each. The periodic loop keeps the 8 s timeout; the
-/// menu-open path passes [`MENU_REFRESH_TIMEOUT`] so a wedged executor cannot delay the menu.
+/// Read one `Snapshot` with the caller's deadline. The typed decoder (and the fallback for an
+/// executor that predates `Snapshot`) lives in `sv-client`, so the tray never parses JSON.
 fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     let mut view = View {
         intent: read_intent(),
         control_mode: read_mode(),
         ..View::default()
     };
-    // ONE round trip (round-20 P5): `snapshot` carries both halves. An executor built before
-    // `Snapshot` is still supported by falling back to the two old requests, so a rolling
-    // deploy cannot blank the menu.
-    let (status, state) = match ask_with_timeout(socket, r#"{"command":"snapshot"}"#, timeout) {
-        Ok(value) if value.get("status").is_some() && value.get("state").is_some() => {
-            (value["status"].clone(), Some(value["state"].clone()))
-        }
-        _ => {
-            let status = match ask_with_timeout(socket, r#"{"command":"status"}"#, timeout) {
-                Ok(status) => status,
-                Err(err) => {
-                    view.error = err;
-                    return view;
-                }
-            };
-            let state = ask_with_timeout(socket, r#"{"command":"state"}"#, timeout)
-                .ok()
-                .and_then(|reply| reply.get("state").cloned());
-            (status, state)
+    let snapshot = match sv_client::snapshot::read(socket, timeout) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            view.error = err;
+            return view;
         }
     };
-    view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
-    view.mode = status["mode"].as_str().unwrap_or("?").to_owned();
-    view.spp = status["ppd"].as_str().unwrap_or("-").to_owned();
-    view.limits = status["limits"].as_object().and_then(|limits| {
-        Some((
-            u8::try_from(limits["pl1"].as_u64()?).ok()?,
-            u8::try_from(limits["pl2"].as_u64()?).ok()?,
-        ))
-    });
-    view.effective_tier = status["effective_tier"].as_str().unwrap_or("").to_owned();
+    view.claim = snapshot.claim().to_owned();
+    view.mode = snapshot.mode().to_owned();
+    view.spp = snapshot.ppd().unwrap_or("-").to_owned();
+    view.limits = snapshot.limits();
+    view.effective_tier = snapshot.effective_tier().unwrap_or("").to_owned();
+    view.t_max = snapshot.max_temp();
     view.reachable = true;
-    if let Some(state) = state {
-        let temps = &state["temperatures_c"];
-        view.t_max = temps
-            .as_object()
-            .map(|map| {
-                map.values()
-                    .filter_map(serde_json::Value::as_f64)
-                    .fold(f64::MIN, f64::max)
-            })
-            .filter(|value| *value > f64::MIN);
-    }
     view
 }
 
@@ -1088,7 +1005,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         }
     }
 
-    let socket = socket_of();
+    let socket = socket_path();
     if launch == Launch::Manual {
         // The user asked for the app: the remembered state must not fight the next login.
         persist_at(hidden_state, false);
@@ -1157,7 +1074,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
 #[cfg(test)]
 mod invocation_tests {
     use super::*;
-    use sv_policy::unique_suffix;
+    use sv_client::policy::unique_suffix;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -1312,7 +1229,7 @@ mod invocation_tests {
 mod menu_refresh_tests {
     use super::*;
     use ksni::Tray as _;
-    use sv_policy::unique_suffix;
+    use sv_client::policy::unique_suffix;
 
     /// A listener that accepts one connection and never answers: the "executor wedged" case.
     fn silent_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {

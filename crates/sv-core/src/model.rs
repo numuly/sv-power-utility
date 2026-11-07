@@ -525,3 +525,54 @@ mod tests {
         }
     }
 }
+
+/// Whether the executor may write (the runtime axis: `live` vs `shadow`).
+///
+/// Deliberately distinct from [`crate::ControlMode`] (`system`/`sv`, who owns the fan): the
+/// two used to share the word "mode", and conflating them is how a shadow run looks like a
+/// control-mode change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    /// Decide and read, never write (DESIGN §13.5 step 1: 影子).
+    Shadow,
+    /// Perform the planned writes (DESIGN §13.5 step 2: the live executor).
+    Live,
+}
+
+impl RunMode {
+    /// Parse a mode name from configuration.
+    ///
+    /// # Errors
+    /// Returns a message for anything but `shadow`/`live`; an unparsable mode must not
+    /// silently become `live`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "shadow" => Ok(Self::Shadow),
+            "live" => Ok(Self::Live),
+            other => Err(format!(
+                "mode={other:?} is not a mode (expected shadow or live)"
+            )),
+        }
+    }
+
+    /// The wire/display name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// One view of the fan: the executor's **claim**, where the speed came from, and the duty.
+///
+/// [`Observed`] and [`crate::FanSource`] stay separate fields on purpose: merging "claim" and
+/// "source" would let a claim masquerade as confirmation of the EC state (the write-only
+/// `0x79` makes that impossible by construction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanState {
+    pub claim: Observed,
+    pub source: crate::FanSource,
+    pub duty: Option<u8>,
+}

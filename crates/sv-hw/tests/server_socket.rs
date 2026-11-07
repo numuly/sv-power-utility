@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use sv_hw::acpi::MockAcpi;
-use sv_hw::executor::Mode;
+use sv_hw::executor::RunMode;
 use sv_hw::planner::Context;
 use sv_hw::server::{Server, VecJournal};
 
@@ -62,7 +62,7 @@ fn serves_requests_over_a_real_socket_and_stops_on_request() {
         let server = Server::new(
             MockAcpi::with_responses(&responses),
             Context::default(),
-            Mode::Shadow,
+            RunMode::Shadow,
             VecJournal::default(),
         );
         server.serve(&listener, &stop_thread).expect("serve");
@@ -124,7 +124,7 @@ fn an_idle_connection_does_not_block_another_client() {
         let server = Server::new(
             MockAcpi::new(),
             Context::default(),
-            Mode::Shadow,
+            RunMode::Shadow,
             VecJournal::default(),
         );
         server.serve(&listener, &stop_thread).expect("serve");

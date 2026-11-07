@@ -59,7 +59,7 @@ impl Host for FileHost {
 
     fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
         let text = format!("source={source}\nboottime={boot_time}");
-        sv_policy::write_policy_file(&self.fan_source_file, &text)
+        sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
     }
 

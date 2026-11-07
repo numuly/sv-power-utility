@@ -10,39 +10,7 @@ use crate::platform;
 use std::collections::BTreeMap;
 use sv_ipc::EcState;
 
-/// Whether the executor may write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Decide and read, never write (DESIGN §13.5 step 1: 影子).
-    Shadow,
-    /// Perform the planned writes (DESIGN §13.5 step 2: 双写对拍).
-    Live,
-}
-
-impl Mode {
-    /// Parse a mode name from configuration.
-    ///
-    /// # Errors
-    /// Returns a message for anything but `shadow`/`live`; an unparsable mode must not
-    /// silently become `live`.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "shadow" => Ok(Self::Shadow),
-            "live" => Ok(Self::Live),
-            other => Err(format!(
-                "mode={other:?} is not a mode (expected shadow or live)"
-            )),
-        }
-    }
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Shadow => "shadow",
-            Self::Live => "live",
-        }
-    }
-}
+pub use sv_core::RunMode;
 
 /// What one run did.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,10 +34,10 @@ pub struct Execution {
 /// Decide-and-act.
 ///
 /// Reads always execute (in both modes): reading is how the shadow phase compares
-/// against the live executor. Writes execute only in [`Mode::Live`]; in shadow they
+/// against the live executor. Writes execute only in [`RunMode::Live`]; in shadow they
 /// are recorded in [`Execution::skipped`] so the caller can report exactly what it
 /// would have written.
-pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: Mode) -> Execution {
+pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: RunMode) -> Execution {
     let mut readings = Vec::new();
     let mut executed = Vec::new();
     let mut skipped = Vec::new();
@@ -82,7 +50,7 @@ pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: Mode) -> Execution {
             executed.push(expr);
             continue;
         }
-        if mode == Mode::Live {
+        if mode == RunMode::Live {
             match acpi.call(&expr) {
                 Ok(_) => executed.push(expr),
                 Err(err) => failed.push((expr, err)),
@@ -188,7 +156,7 @@ mod tests {
             &Request::ApplySystemPowerProfile { spp: Spp::Balanced },
             &Context::default(),
         );
-        let ex = run(&mut acpi, &p, Mode::Shadow);
+        let ex = run(&mut acpi, &p, RunMode::Shadow);
         assert_eq!(acpi.calls.len(), ex.executed.len());
         assert!(ex.readings.is_empty(), "a mode change plans no reads");
         assert_eq!(ex.skipped.len(), 4, "release _FSL, SEFM, SEPL, curve");
@@ -205,7 +173,7 @@ mod tests {
             &Request::ApplySystemPowerProfile { spp: Spp::Balanced },
             &Context::default(),
         );
-        let ex = run(&mut acpi, &p, Mode::Live);
+        let ex = run(&mut acpi, &p, RunMode::Live);
         assert!(ex.skipped.is_empty());
         assert_eq!(ex.executed.len(), acpi.calls.len());
         assert_eq!(acpi.calls.len(), 4);
@@ -218,7 +186,7 @@ mod tests {
             "0x0",
         ]);
         let p = plan(&Request::State, &Context::default());
-        let ex = run(&mut acpi, &p, Mode::Shadow);
+        let ex = run(&mut acpi, &p, RunMode::Shadow);
         assert_eq!(ex.skipped.len(), 0, "a read plan has nothing to skip");
         let state = state_from_readings(&ex.readings);
         assert_eq!(state.temperatures_c["memory"], Some(36.25));
@@ -245,7 +213,7 @@ mod tests {
         let mut acpi = MockAcpi::new();
         acpi.fail = true;
         let p = plan(&Request::State, &Context::default());
-        let ex = run(&mut acpi, &p, Mode::Shadow);
+        let ex = run(&mut acpi, &p, RunMode::Shadow);
         assert!(
             ex.readings
                 .iter()
@@ -310,15 +278,15 @@ mod tests {
 
     #[test]
     fn mode_parses_only_the_two_names_and_never_defaults_to_live() {
-        assert_eq!(Mode::parse("shadow"), Ok(Mode::Shadow));
-        assert_eq!(Mode::parse("live"), Ok(Mode::Live));
-        assert_eq!(Mode::parse("  shadow "), Ok(Mode::Shadow));
+        assert_eq!(RunMode::parse("shadow"), Ok(RunMode::Shadow));
+        assert_eq!(RunMode::parse("live"), Ok(RunMode::Live));
+        assert_eq!(RunMode::parse("  shadow "), Ok(RunMode::Shadow));
         for bad in ["", "LIVE", "Live", "on", "true"] {
-            assert!(Mode::parse(bad).is_err(), "{bad:?} must not parse");
+            assert!(RunMode::parse(bad).is_err(), "{bad:?} must not parse");
         }
         // Round trip, so a config written from `as_str` always reads back.
-        for mode in [Mode::Shadow, Mode::Live] {
-            assert_eq!(Mode::parse(mode.as_str()), Ok(mode));
+        for mode in [RunMode::Shadow, RunMode::Live] {
+            assert_eq!(RunMode::parse(mode.as_str()), Ok(mode));
         }
     }
 

@@ -7,15 +7,16 @@
         clippy::manual_let_else
     )
 )]
-//! sv-policy — the one atomic writer for the small policy files (`/var/lib/sv/{tier,mode}`).
+//! The one atomic writer for the small policy files (`/var/lib/sv/{tier,mode}`).
 //!
 //! Both the CLI (`sv mode`, `sv intent`) and the tray (its tier/mode menu) write these files.
 //! They used to carry two near-identical implementations; the hardening (symlink refusal,
 //! `create_new`, explicit `0644`, temp cleanup) only had to drift once to become a bug, so it
 //! now lives here (round 18 S2).
 //!
-//! This crate is deliberately **not** `sv-core`: `sv-core` is the pure, I/O-free domain model.
-//! Policy-file I/O lives here, and only here.
+//! This module is deliberately **not** `sv-core`: `sv-core` is the pure, I/O-free domain
+//! model. Policy-file I/O lives in `sv-client` (round-20 P6 merged the old `sv-policy` crate
+//! in), and only here.
 //!
 //! Why write-through-rename: the target may be owned by root (the soak driver maintains it),
 //! so writing it in place needs permission the desktop user does not have -- the trap that

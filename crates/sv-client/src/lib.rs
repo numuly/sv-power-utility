@@ -1,0 +1,33 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::redundant_clone,
+        clippy::manual_let_else
+    )
+)]
+//! sv-client — the shared client layer (round-20 P6).
+//!
+//! * [`paths`] — the shared paths, tier order and menu indices; no binary spells
+//!   `/var/lib/sv/...` for itself any more.
+//! * [`policy`] — the one atomic policy-file writer (the old `sv-policy` crate).
+//! * [`rpc`] — the typed socket transport and `Client`, shared by the CLI and the tray.
+//! * [`snapshot`] — the one `Snapshot` decoder, with the old-executor fallback.
+//! * [`render`] — the formatting rules both surfaces must agree on.
+//!
+//! The tray is still a **policy client**: it reads snapshots and writes the intent/mode files.
+//! Nothing here sends an EC write on its own.
+#![forbid(unsafe_code)]
+#![deny(missing_debug_implementations)]
+
+pub mod paths;
+pub mod policy;
+pub mod render;
+pub mod rpc;
+pub mod snapshot;
+
+pub use paths::{mode_index, tier_index, TIERS};
+pub use policy::{unique_suffix, write_policy_file};
+pub use rpc::{unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport};
+pub use snapshot::Snapshot;

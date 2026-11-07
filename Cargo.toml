@@ -1,9 +1,10 @@
 # sv v2 workspace.
 #
 # Members:
-#   sv-core   pure domain model + governor state machine (no I/O, forbid(unsafe))
-#   sv-policy the one atomic policy-file writer shared by the CLI and the tray
-#   sv-ipc    serde types for the IPC contracts (the typed protocol + the observability shapes)
+#   sv-core   pure domain model + control law + ports + engine + config schema (no I/O)
+#   sv-ipc    serde types for the IPC contracts (typed protocol + observability shapes)
+#   sv-client the shared client layer: paths, policy writer, typed rpc, Snapshot
+#   sv-sim    plant model + scenarios + evidence replay (depends on sv-core only)
 #   sv        the unprivileged governor daemon + thin CLI
 #   sv-hw     the privileged EC executor: the single writer of 0x79/0x77/0xCA/0xCB
 #   sv-tray   the ksni status-notifier tray menu (the whole UI)
@@ -14,7 +15,6 @@
 resolver = "2"
 members = [
     "crates/sv-core",
-    "crates/sv-policy",
     "crates/sv-ipc",
     "crates/sv",
     "crates/sv-hw",
@@ -31,7 +31,7 @@ authors = ["sv v2"]
 
 [workspace.dependencies]
 sv-core = { path = "crates/sv-core" }
-sv-policy = { path = "crates/sv-policy" }
+sv-client = { path = "crates/sv-client" }
 sv-ipc = { path = "crates/sv-ipc" }
 sv-sim = { path = "crates/sv-sim" }
 serde = { version = "1.0.229", features = ["derive"] }

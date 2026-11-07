@@ -46,8 +46,8 @@ pub use governor::{
 };
 pub use ini::Ini;
 pub use model::{
-    BootTime, Curve, Observed, PowerLimitError, PowerLimitField, PowerLimits, Spp, Verdict,
-    WriteCause,
+    BootTime, Curve, FanState, Observed, PowerLimitError, PowerLimitField, PowerLimits, RunMode,
+    Spp, Verdict, WriteCause,
 };
 pub use observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,

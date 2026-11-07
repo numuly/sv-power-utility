@@ -11,7 +11,7 @@
 //! dropping them would let an operator believe they are in effect. Naming them in
 //! `warnings` is the honest middle, and the caller decides whether to care.
 
-use crate::executor::Mode;
+use crate::executor::RunMode;
 use std::path::{Path, PathBuf};
 use sv_core::Ini;
 use sv_ipc::typed::ProfileFanConfig;
@@ -39,7 +39,7 @@ pub struct Config {
     pub acpi: PathBuf,
     /// `None` means stderr.
     pub log: Option<PathBuf>,
-    pub mode: Mode,
+    pub mode: RunMode,
     pub ppd: bool,
     /// The OTHER executor's socket. In live mode this is checked at startup: if it
     /// answers, another writer is live and this process must not start (the
@@ -62,7 +62,7 @@ impl Default for Config {
             socket: PathBuf::from("/run/sv/control.sock"),
             acpi: PathBuf::from("/proc/acpi/call"),
             log: None,
-            mode: Mode::Shadow,
+            mode: RunMode::Shadow,
             ppd: false,
             // The single-writer guard (§7.1 #2) defaults to the LEGACY executor socket, so
             // live mode always checks it at startup. A leftover/foreign writer there touches
@@ -83,7 +83,7 @@ pub struct Overrides {
     pub socket: Option<PathBuf>,
     pub acpi: Option<PathBuf>,
     pub log: Option<PathBuf>,
-    pub mode: Option<Mode>,
+    pub mode: Option<RunMode>,
     pub ppd: Option<bool>,
     pub other_socket: Option<PathBuf>,
 }
@@ -137,7 +137,7 @@ impl Config {
             };
         }
         if let Some(v) = ini.get(SECTION, "mode") {
-            match Mode::parse(v) {
+            match RunMode::parse(v) {
                 Ok(mode) => cfg.mode = mode,
                 Err(err) => cfg.warnings.push(format!("[daemon] {err}")),
             }
@@ -308,7 +308,7 @@ mod tests {
     fn empty_or_missing_config_is_the_documented_default() {
         let c = cfg("");
         assert_eq!(c, Config::default());
-        assert_eq!(c.mode, Mode::Shadow, "shadow is the safe default");
+        assert_eq!(c.mode, RunMode::Shadow, "shadow is the safe default");
         assert!(!c.ppd, "PPD is opt-in");
         assert_eq!(c.socket, PathBuf::from("/run/sv/control.sock"));
         assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
         assert_eq!(c.acpi, PathBuf::from("/tmp/acpi"));
         assert_eq!(c.log, Some(PathBuf::from("/tmp/x.log")));
-        assert_eq!(c.mode, Mode::Live);
+        assert_eq!(c.mode, RunMode::Live);
         assert!(c.ppd);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
@@ -360,7 +360,7 @@ mod tests {
         let c = cfg("[daemon]\nmode = turbo\nppd = maybe\n");
         assert_eq!(
             c.mode,
-            Mode::Shadow,
+            RunMode::Shadow,
             "an unparsable mode must not become live"
         );
         assert!(!c.ppd);
@@ -393,7 +393,7 @@ mod tests {
 
         let overrides = Overrides {
             socket: Some(PathBuf::from("/run/from-cli.sock")),
-            mode: Some(Mode::Shadow),
+            mode: Some(RunMode::Shadow),
             ppd: Some(true),
             ..Overrides::default()
         };

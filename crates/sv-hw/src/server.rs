@@ -7,7 +7,7 @@
 //! [`crate::executor::run`] and the mode is consulted there.
 
 use crate::acpi::Acpi;
-use crate::executor::{run, state_from_readings, Execution, Mode};
+use crate::executor::{run, state_from_readings, Execution, RunMode};
 use crate::planner::{plan, Context, ReadKind, ReplyPlan};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -142,7 +142,7 @@ impl Journal for VecJournal {
 pub struct Server<A: Acpi, J: Journal> {
     acpi: A,
     ctx: Context,
-    mode: Mode,
+    mode: RunMode,
     journal: J,
     ppd: Option<crate::ppd::PpdView>,
     /// The executor's claim about the EC fan state, in the governor's vocabulary
@@ -197,7 +197,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
 
 impl<A: Acpi, J: Journal> Server<A, J> {
     #[must_use]
-    pub fn new(acpi: A, ctx: Context, mode: Mode, journal: J) -> Self {
+    pub fn new(acpi: A, ctx: Context, mode: RunMode, journal: J) -> Self {
         Self {
             acpi,
             ctx,
@@ -257,7 +257,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // The claim follows what was ACTUALLY written: shadow never reaches the EC, and a
         // failed write did not happen either -- adopting a claim for it would report
         // telemetry for something that never occurred.
-        if self.mode == Mode::Live && execution.failed.is_empty() {
+        if self.mode == RunMode::Live && execution.failed.is_empty() {
             if let Some(claim) = crate::planner::claim_for(&request, &self.ctx) {
                 self.claim = claim;
             }
@@ -372,10 +372,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     fn status_reply(&mut self) -> Reply {
         Reply::Status {
             mode: match self.mode {
-                Mode::Shadow => "shadow".to_owned(),
-                Mode::Live => "live".to_owned(),
+                RunMode::Shadow => "shadow".to_owned(),
+                RunMode::Live => "live".to_owned(),
             },
-            authoritative: self.mode == Mode::Live,
+            authoritative: self.mode == RunMode::Live,
             // `None` here means "PPD not enabled", a different statement from "PPD
             // has no profile" -- hence the separate error field.
             ppd: self
@@ -413,7 +413,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                     return Reply::Refused { note };
                 }
                 match self.mode {
-                    Mode::Shadow => {
+                    RunMode::Shadow => {
                         // The audit trail the shadow phase exists for: exactly what it
                         // would have written, in order.
                         self.journal.event(&format!(
@@ -425,7 +425,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                             planned: execution.skipped.clone(),
                         }
                     }
-                    Mode::Live => {
+                    RunMode::Live => {
                         self.journal.event(&format!(
                             "live: sent {} action(s): {}",
                             execution.executed.len(),
@@ -715,7 +715,7 @@ mod tests {
     use super::*;
     use crate::acpi::MockAcpi;
 
-    fn server(mode: Mode, responses: &[&str]) -> Server<MockAcpi, VecJournal> {
+    fn server(mode: RunMode, responses: &[&str]) -> Server<MockAcpi, VecJournal> {
         Server::new(
             MockAcpi::with_responses(responses),
             Context::default(),
@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn shadow_write_reply_carries_the_exact_payloads_and_sends_nothing() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
         assert_eq!(
             reply,
@@ -795,12 +795,12 @@ mod tests {
 
     #[test]
     fn status_never_claims_ownership_in_shadow() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
             r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null}"#
         );
-        let mut live = server(Mode::Live, &[]);
+        let mut live = server(RunMode::Live, &[]);
         assert!(live
             .handle_line(r#"{"command":"status"}"#)
             .contains(r#""authoritative":true"#));
@@ -814,7 +814,7 @@ mod tests {
     fn pinning_the_durable_curve_claims_cool_and_reset_writes_cool() {
         // TASKS S3: pin writes SEFM(0), so the EC curve is cool. A leftover `auto:quiet`
         // claim made the governor see claim==desired and never reconcile.
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         s.claim = "auto:quiet".to_owned();
         s.ctx.desired_curve = sv_core::Curve::Quiet;
 
@@ -861,11 +861,11 @@ mod tests {
         };
 
         std::fs::write(power_supply.join("AC").join("online"), "1\n").unwrap();
-        let mut on_ac = server(Mode::Live, &[]).with_power_state(paths.clone());
+        let mut on_ac = server(RunMode::Live, &[]).with_power_state(paths.clone());
         assert_eq!(tier_of(&mut on_ac), serde_json::json!("performance"));
 
         std::fs::write(power_supply.join("AC").join("online"), "0\n").unwrap();
-        let mut on_battery = server(Mode::Live, &[]).with_power_state(paths);
+        let mut on_battery = server(RunMode::Live, &[]).with_power_state(paths);
         assert_eq!(tier_of(&mut on_battery), serde_json::json!("power-saver"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -875,7 +875,7 @@ mod tests {
     /// is in force -- so the status has to report what the EXECUTOR applied.
     #[test]
     fn status_reports_the_mode_the_executor_applied() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         let mode_of = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);
             let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -892,7 +892,7 @@ mod tests {
     /// The inverse `set-power-limits` never had: handing the registers back to the firmware.
     #[test]
     fn clear_power_limits_drops_the_cap_reset_would_re_assert() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);
             let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -915,7 +915,7 @@ mod tests {
     /// set them again from memory.
     #[test]
     fn status_reports_the_limits_in_force() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);
             let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(limits_of(&mut s)["pl1"], 6, "reset re-asserts the cap");
 
         // A refused write must not be remembered as if it had happened.
-        let mut fresh = server(Mode::Live, &[]);
+        let mut fresh = server(RunMode::Live, &[]);
         fresh.handle_line(r#"{"command":"set-power-limits","pl1":99,"pl2":99}"#);
         assert!(limits_of(&mut fresh).is_null(), "a refusal is not a limit");
     }
@@ -947,7 +947,7 @@ mod tests {
     /// the old cap (claim != truth). The test above used a FRESH server, which hid this.
     #[test]
     fn a_refused_power_limit_does_not_clear_the_previous_cap() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         let limits_of = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);
             let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -966,7 +966,7 @@ mod tests {
     /// In shadow nothing reaches the EC, so nothing may be reported as in force.
     #[test]
     fn shadow_never_reports_limits_it_did_not_write() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(reply.contains(r#""limits":null"#), "{reply}");
@@ -975,7 +975,7 @@ mod tests {
     /// The claim must follow what was ACTUALLY written, in the governor's vocabulary.
     #[test]
     fn the_fan_claim_follows_each_write_in_live_mode() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         let claim = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);
             let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -1015,7 +1015,7 @@ mod tests {
     /// next `SEFM`/`SEPL` re-derive silently wrote `cool` back over the governor's `quiet`.
     #[test]
     fn set_fan_profile_updates_the_context_so_a_mode_change_re_asserts_it() {
-        let mut s = server(Mode::Live, &[]);
+        let mut s = server(RunMode::Live, &[]);
         // The last EC 0x79 write the transport saw: the curve that is actually in force.
         let last_curve_write = |s: &Server<MockAcpi, VecJournal>| {
             s.acpi
@@ -1052,7 +1052,7 @@ mod tests {
     /// write that never happened -- and the governor drives the fan on that telemetry.
     #[test]
     fn shadow_writes_never_move_the_fan_claim() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         for request in [
             r#"{"command":"set-fan-profile","name":"quiet"}"#,
             r#"{"command":"set-fan-speed","value":60}"#,
@@ -1084,7 +1084,7 @@ mod tests {
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
 
-        let mut s = server(Mode::Shadow, &[]).with_profile_config(map);
+        let mut s = server(RunMode::Shadow, &[]).with_profile_config(map);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(
             reply.contains(r#""performance":{"fan_profile":"cool"}"#),
@@ -1101,20 +1101,20 @@ mod tests {
         use crate::ppd::{intent_for, PpdView, Profile};
 
         // Attached but nothing read yet: enabled, pending.
-        let mut s = server(Mode::Shadow, &[]).with_ppd(PpdView::default());
+        let mut s = server(RunMode::Shadow, &[]).with_ppd(PpdView::default());
         let pending = s.handle_line(r#"{"command":"status"}"#);
         assert!(pending.contains(r#""ppd":null"#), "{pending}");
 
         let view = PpdView::default();
         view.set_intent(intent_for(Profile::PowerSaver));
-        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(reply.contains(r#""ppd":"power-saver""#), "{reply}");
 
         // A broken bus must be visible, not silently absent.
         let view = PpdView::default();
         view.set_error("system bus: not available");
-        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(reply.contains("not available"), "{reply}");
     }
@@ -1128,7 +1128,7 @@ mod tests {
 
         let view = PpdView::default();
         view.set_intent(intent_for(Profile::PowerSaver));
-        let mut s = server(Mode::Shadow, &[]).with_ppd(view);
+        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
         assert!(s
             .handle_line(r#"{"command":"status"}"#)
             .contains(r#""ppd":"power-saver""#));
@@ -1147,7 +1147,7 @@ mod tests {
 
     #[test]
     fn malformed_and_unknown_requests_are_refused_not_fatal() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         for bad in [
             "not json at all",
             r#"{"command":"nope"}"#,
@@ -1164,14 +1164,14 @@ mod tests {
             "a malformed request must not reach the EC"
         );
         // ... and the server is still usable.
-        let mut s2 = server(Mode::Shadow, &["0x1"]);
+        let mut s2 = server(RunMode::Shadow, &["0x1"]);
         assert!(s2.handle_line("bad").contains("refused"));
         assert!(s2.handle_line(r#"{"command":"status"}"#).contains("shadow"));
     }
 
     #[test]
     fn an_oversized_line_is_refused_and_reported() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         let huge = "x".repeat(MAX_LINE + 1);
         let (reply, close) = s.handle_line_with_close(&huge);
         assert!(reply.contains("too long"), "{reply}");
@@ -1197,7 +1197,7 @@ mod tests {
 
     #[test]
     fn a_normal_line_does_not_close_the_connection() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         let (_, close) = s.handle_line_with_close(r#"{"command":"status"}"#);
         assert!(!close);
     }
@@ -1245,7 +1245,7 @@ mod tests {
             .expect("half-close");
         drop(client);
 
-        let s = server(Mode::Shadow, &[]);
+        let s = server(RunMode::Shadow, &[]);
         let server = Arc::new(Mutex::new(s));
         let stop = AtomicBool::new(false);
         handle_connection(Arc::clone(&server), server_stream, &stop);
@@ -1272,7 +1272,7 @@ mod tests {
         let path = dir.join("s.sock");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).expect("bind");
-        let s = server(Mode::Shadow, &[]);
+        let s = server(RunMode::Shadow, &[]);
         let stop = Arc::new(AtomicBool::new(true));
         s.serve(&listener, &stop).expect("serve should stop");
         let _ = std::fs::remove_file(&path);
@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn snapshot_returns_the_status_and_the_state_from_one_read() {
         let mut s = server(
-            Mode::Shadow,
+            RunMode::Shadow,
             &[
                 "0xc16", "0xbf5", "0xFFFF", "0x0aab", "0x1088", "0x1", "0x1", "0xa", "0x0", "0x1",
                 "0x0",
@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     fn state_over_the_wire_is_the_typed_telemetry() {
         let mut s = server(
-            Mode::Shadow,
+            RunMode::Shadow,
             &[
                 "0xc16", "0xbf5", "0xFFFF", "0x0aab", "0x1088", "0x1", "0x1", "0xa", "0x0", "0x1",
                 "0x0",
@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn an_out_of_range_limit_is_refused_with_the_deployed_wording() {
-        let mut s = server(Mode::Shadow, &[]);
+        let mut s = server(RunMode::Shadow, &[]);
         let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":2,"pl2":2}"#);
         let value: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
         assert_eq!(value["reply"], "refused");

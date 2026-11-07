@@ -21,10 +21,10 @@
 //! retry the wrong one.
 
 use crate::config::{ControlMode, GovernorConfig};
+pub use sv_client::policy::write_policy_file;
 use sv_core::{Curve, PowerLimits, Spp};
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
-pub use sv_policy::write_policy_file;
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -1306,7 +1306,7 @@ pub fn read_intent(config: &GovernorConfig) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use sv_policy::unique_suffix;
+    use sv_client::policy::unique_suffix;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
