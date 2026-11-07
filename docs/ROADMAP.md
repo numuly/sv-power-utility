@@ -353,10 +353,13 @@ verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）；
 deployed==built `sv ea5d435c…`；21 min 冒烟 19:33–19:54：`NRestarts=0`、`doctor 8 ok`、
 journal 无 warning、soak 行 `journal_errors=0`、`sv_start=19:33:00`；门禁 `ALL GATES PASSED`）。
 `sv` 19:33 日志 `durable curve pinned: CEFM=0 (ok=true)`；`manual-fan` 标记不存在。
-**S1 仍有一个未覆盖的 corner**（不阻塞收尾，见第十三轮 S1b）：`mode=system` 的 fan release
-还没确认时人手动 `sv fan-speed N`，300 s 重试会释放风扇但不清 marker，切回 `sv` 会报
-`manual` 而 `_FSL=0`；`dry-run` 也会删 marker。S4 可选未做（`t_max` 全传感器/status 控制行/
-state 短暂失败显示 `-`），接受/延后。E1 快照仍不做；24 h 仍未开。
+**第十三轮 S1b 已验收**（`5939164`；`f976a76` 部署记录；21:00:39 部署，deployed==built
+`sv 77969ffa…`；21 min 冒烟 21:01–21:37：`NRestarts=0`、`doctor 8 ok`、journal 无 warning、
+soak 行 `journal_errors=0`、`sv_start=21:00:39`；门禁 `ALL GATES PASSED`）。S1 的 manual
+corner 已修：未确认的 fan 半遇到 live `manual-fan` 标记时跳过 `set_fan_speed(0)`、发布
+`manual`、只重试 PL；dry-run 也不删 marker。真机未切 `mode=system`（FakeHw 覆盖）。
+S4 可选未做（`t_max` 全传感器 / `sv status` 控制行 / state 短暂失败显示 `-`），**接受/延后**。
+**当前无开放代码任务**；E1 快照仍不做；24 h 仍未开，5 min 长期采样继续。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
