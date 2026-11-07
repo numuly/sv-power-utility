@@ -107,33 +107,79 @@ def claim_verdict(
     action_skin: float,
     die_near: int,
 ) -> tuple[bool | None, str]:
-    """Three-state judgement of "was the governor actually called upon?" (TASKS S2/S4).
+    """Three-state judgement of "was the governor actually called upon?" (TASKS S2/S4/S2-H2).
 
-    `True` = PASS (the claim moved), `False` = FAIL (one claim while the window reached the
-    action line: the governor should have moved), `None` = NOT EXERCISED (one claim and the
-    window never got hot enough -- idle is not a stuck governor).
+    `True` = PASS, `False` = FAIL (the window got hot and the actuator should have moved),
+    `None` = NOT EXERCISED (steady/idle; not a stuck governor).
+
+    The continuous fan reports `override:<duty>` and has its own rules: a moved duty or a
+    saturated 100% is PASS even on a hot window (the fan is already at max), while a single
+    0..99 on a hot window is a real FAIL. Curve claims (`auto:*`) keep the original three
+    states. A window that switched modes (mixed `auto:*` + `override:*`) has moved by
+    definition.
 
     The comparisons are strict: the governor HOLDS while the error is inside the dead band, so
     exactly `target + deadband` (skin) or exactly `die_target + deadband * die_scale` (die) is
     still a HOLD and must not count as "reached".
     """
-    seen = sorted(str(claim) for claim in claims)
-    if len(claims) > 1:
-        return True, f"claims seen: {seen}"
+    values = sorted({str(claim) for claim in claims if isinstance(claim, str) and claim})
+    if not values:
+        return None, "no claim samples"
     reached = (skin_peak is not None and skin_peak > action_skin) or (
         die_peak is not None and die_peak > die_near
     )
+    overrides = [claim for claim in values if claim.startswith("override:")]
+    autos = [claim for claim in values if claim.startswith("auto:")]
+
+    if overrides and autos:
+        return True, f"mixed auto/override (mode switched): {values}"
+    if overrides:
+        duties = []
+        for claim in overrides:
+            try:
+                duties.append(int(claim.split(":", 1)[1]))
+            except ValueError:
+                continue
+        if len(values) > 1:
+            return True, f"fan duty moved: {values}"
+        duty = duties[0] if duties else None
+        if duty is not None and duty >= 100:
+            return True, f"saturated at {duty}% (fan already at max)"
+        if reached:
+            return (
+                False,
+                f"stuck: one duty {values} but the window reached the action line "
+                f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
+            )
+        return (
+            None,
+            f"steady duty {values}; the governor was never called upon "
+            f"(skin {skin_peak} <= {action_skin}, die {die_peak} <= {die_near})",
+        )
+
+    # Curve claims (`auto:*`): the original three states.
+    if len(values) > 1:
+        return True, f"claims seen: {values}"
     if reached:
         return (
             False,
-            f"stuck: one claim {seen} but the window reached the action line "
+            f"stuck: one claim {values} but the window reached the action line "
             f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
         )
     return (
         None,
-        f"idle window; the governor was never called upon (one claim {seen}, "
+        f"idle window; the governor was never called upon (one claim {values}, "
         f"skin {skin_peak} <= {action_skin}, die {die_peak} <= {die_near})",
     )
+
+
+def verdict_label(statuses: list[str]) -> str:
+    """PASS only when every check passed; a not-exercised window is INCONCLUSIVE, not PASS."""
+    if any(status == "FAIL" for status in statuses):
+        return "FAIL"
+    if any(status == "NOT EXERCISED" for status in statuses):
+        return "INCONCLUSIVE"
+    return "PASS"
 
 
 def load_rows(path: Path) -> tuple[list[dict], int]:
@@ -195,6 +241,12 @@ def _self_test() -> int:
     skin_hot = claim_verdict({"auto:quiet"}, 35.01, 37, 35.0, 93)
     die_hot = claim_verdict({"auto:quiet"}, 31.0, 94, 35.0, 93)
     moved = claim_verdict({"auto:quiet", "auto:cool"}, 31.0, 37, 35.0, 93)
+    # H2: the continuous fan's rules. 100% is saturation, 50% on a hot window is a real FAIL,
+    # 50% on a cool window is steady (NOT EXERCISED), and a mode switch has moved by definition.
+    sat = claim_verdict({"override:100"}, 36.0, 60, 35.0, 93)
+    over_hot = claim_verdict({"override:50"}, 36.0, 60, 35.0, 93)
+    over_cool = claim_verdict({"override:50"}, 31.0, 37, 35.0, 93)
+    mixed = claim_verdict({"auto:quiet", "override:50"}, 31.0, 37, 35.0, 93)
     tri_ok = (
         idle[0] is None
         and skin_edge[0] is None
@@ -202,14 +254,25 @@ def _self_test() -> int:
         and skin_hot[0] is False
         and die_hot[0] is False
         and moved[0] is True
+        and sat[0] is True
+        and over_hot[0] is False
+        and over_cool[0] is None
+        and mixed[0] is True
     )
 
     all_ok = ok and window_ok and tri_ok
+    label_ok = (
+        verdict_label(["PASS", "PASS"]) == "PASS"
+        and verdict_label(["PASS", "NOT EXERCISED"]) == "INCONCLUSIVE"
+        and verdict_label(["NOT EXERCISED", "FAIL"]) == "FAIL"
+    )
+    all_ok = all_ok and label_ok
     print(
         f"soak-verdict self-test: {'PASS' if all_ok else 'FAIL'} "
         f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
         f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
-        f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]})"
+        f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]} "
+        f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} mixed={mixed[0]})"
     )
     return 0 if all_ok else 1
 
@@ -308,7 +371,11 @@ def main() -> int:
         + ("" if all(starts) else f"; {sum(1 for s in starts if not s)} row(s) lack sv_start"),
     )
 
-    claims = {r.get("claim") for r in rows}
+    claims = {
+        str(claim)
+        for claim in (r.get("claim") for r in rows)
+        if isinstance(claim, str) and claim
+    }
     # TASKS S2: one claim is not automatically "stuck". With `fan_continuous = true` the
     # governor releases the fan (`auto:quiet` / `override:0`) while the skin is cool, so an
     # idle window legitimately shows a single claim. Ask instead whether the window ever got
@@ -395,10 +462,16 @@ def main() -> int:
     print()
     for label, status, detail in checks:
         print(f"  {status}  {label}{'  -- ' + detail if detail else ''}")
-    failed = [c for c in checks if c[1] != "PASS"]
+    failures = [c for c in checks if c[1] == "FAIL"]
+    not_exercised = [c for c in checks if c[1] == "NOT EXERCISED"]
+    verdict = verdict_label([c[1] for c in checks])
+    passed = len(checks) - len(failures) - len(not_exercised)
     print()
-    print(f"SOAK VERDICT: {'PASS' if not failed else 'FAIL'} ({len(checks) - len(failed)}/{len(checks)})")
-    return 0 if not failed else 1
+    print(
+        f"SOAK VERDICT: {verdict} ({passed} pass, {len(failures)} fail, "
+        f"{len(not_exercised)} not exercised)"
+    )
+    return 0 if verdict == "PASS" else 1
 
 
 if __name__ == "__main__":
