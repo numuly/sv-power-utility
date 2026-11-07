@@ -330,7 +330,10 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 下一步
 
-见任务书 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；**每轮覆盖重写**）。当前第八轮：CLI 减法 + 轮询效率；24 h 须 owner 批准。
+见任务书 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；**每轮覆盖重写**）。
+第八轮已验收（2026-11-07 16:46 部署：CLI 12 可见 + 2 隐藏、托盘 5 s + 菜单打开即刷新、
+verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）。第九轮只收尾
+`systemd/README.md` 里残留的旧 `soak-window` unit 表。
 
 ## 遗留（非阻塞）
 
@@ -344,7 +347,8 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
   不是 CPU/续航问题）。注意：3 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
   ksni 0.3.6 的 `update` 已做 diff，没变不发信号。
   **执行顺序**：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
-  周期刷新，不能完全事件化）；②治理器发布最近快照——但 `system` 模式治理器休眠、
+  周期刷新，不能完全事件化）——**已做，实测 22 connects/60 s**；②治理器发布最近快照——
+  但 `system` 模式治理器休眠、
   `sv off` 时也没有快照，必须带新鲜度判断并回退执行器，且现在 `telemetry` 只留精简
   `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 可换真正原子（现在两个
   请求是两次加锁），但属新增协议面，**本轮不做**（E1 快照已覆盖多客户端）。**不做**：
