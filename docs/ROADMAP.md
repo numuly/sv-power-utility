@@ -36,7 +36,7 @@
 - **H1–H3**：`sv status` 的 fan 来源行标签改为 `fan src`（`fan source` 是 10 个字符，塞进
   `{:<8}` 会黏成 `fan sourcereleased`）。`released`/`ec` 段里的 `auto:*` 仍按曲线三态判，
   只有显式 `manual` 段排除；`released`/`ec` + 正 `override` 记 unknown（来源与 claim 矛盾）。
-  `sv fan-speed N>0` 成功（`Ack`）后写 `/var/lib/sv/manual-fan`（source/speed/boottime/
+  `sv fan-speed N>0` 成功（`Ack`）后写 `/run/sv-sentinel/manual-fan`（source/speed/boottime/
   boot_id/unix，0644，不跟随符号链接），governor 每拍读它并发布 `manual`，即使 claim 与
   自己的 duty 相同；重启后旧 `boot_id` 的标记作废。`fan-speed 0`、`fan-profile`、`restore`、
   `off` 都会清除标记。部署后 14:02–14:03 做过一次真机验收（`fan-speed 50` → `manual` →

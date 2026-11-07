@@ -41,9 +41,13 @@ pub const DEFAULT_FAN_SOURCE_FILE: &str = "/run/sv-sentinel/fan-source";
 /// Where `sv fan-speed` records a manual override (2026-11-07 H3).
 ///
 /// The executor's claim cannot tell a manual duty from the governor's own continuous duty when
-/// the two numbers match, so the CLI leaves this marker and the governor reads it. `/var/lib/sv`
-/// is `sv:sv-ctl 0775`, so the unprivileged CLI can write it while the governor only reads it.
-pub const DEFAULT_MANUAL_FAN_FILE: &str = "/var/lib/sv/manual-fan";
+/// the two numbers match, so the CLI leaves this marker and the governor reads it. It lives in
+/// `/run/sv-sentinel` (`sv:sv-ctl 0775`, the same directory as the heartbeat and fan source):
+/// the unprivileged CLI can write it, and the governor's `ExecStopPost` (`fan-profile cool`,
+/// `User=sv`) can clear it. `/var/lib/sv` is on `/`, which `ProtectSystem=strict` makes
+/// read-only for the governor, so a clear there failed with EROFS and logged a journal warning
+/// (2026-11-07). `/run` is also cleared on reboot, so no marker survives a power cycle.
+pub const DEFAULT_MANUAL_FAN_FILE: &str = "/run/sv-sentinel/manual-fan";
 
 /// Config keys accepted for compatibility but no longer stored or read (retired 2026-10-12).
 /// One list keeps the warning and the parser from drifting apart.

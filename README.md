@@ -84,7 +84,7 @@ sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件�
 sv fan-profile             # 只读：executor 的 fan 声明（claim），不是 EC 回读
 sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）；并清除手动风扇标记
 sv fan-profiles            # 别名 fan-curves；低层协议镜像，平时不用
-                           # sv fan-speed N>0 会在 /var/lib/sv/manual-fan 留标记，governor
+                           # sv fan-speed N>0 会在 /run/sv-sentinel/manual-fan 留标记，governor
                            # 据此把 fan src 报成 manual（N=0、fan-profile、restore、off 清除）
 
 # 机器可读（默认给人读，--json 给机器读；位置随意：sv --json mode / sv mode --json）
