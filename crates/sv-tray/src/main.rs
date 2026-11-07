@@ -58,8 +58,12 @@ const INTENT: &str = "/var/lib/sv/tier";
 /// `sv` runs the closed loop. The tray writes it; the governor reads it each tick.
 const MODE: &str = "/var/lib/sv/mode";
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
-/// this is the only thing that wakes it -- there is no polling tick.
-const REFRESH: Duration = Duration::from_secs(3);
+/// this is the only thing that wakes it -- there is no polling tick. 5 s is the documented
+/// upper bound: ksni has no hover event, so the tooltip still needs a periodic refresh.
+const REFRESH: Duration = Duration::from_secs(5);
+/// Per-request deadline for the menu-open refresh (2026-11-07 A1). Two requests at most
+/// (status + state), so a silent executor costs <= 280 ms and the menu still opens.
+const MENU_REFRESH_TIMEOUT: Duration = Duration::from_millis(140);
 /// The three tiers' wire names, in menu order.
 const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
 /// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
@@ -208,7 +212,7 @@ mod tests {
 }
 
 /// What the tray displays. One struct, so the tooltip and the menu cannot disagree.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct View {
     claim: String,
     mode: String,
@@ -268,10 +272,17 @@ fn socket_of() -> PathBuf {
     PathBuf::from(found.unwrap_or_else(|| "/run/sv/control.sock".to_owned()))
 }
 
-fn ask(socket: &Path, payload: &str) -> Result<serde_json::Value, String> {
+/// One request with an explicit read deadline. The menu-open path passes
+/// [`MENU_REFRESH_TIMEOUT`]; the periodic path keeps the generous 8 s (a slow EC read must not
+/// be mistaken for an outage there).
+fn ask_with_timeout(
+    socket: &Path,
+    payload: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(8)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     {
         let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
@@ -378,12 +389,18 @@ fn tier_index(intent: &str) -> usize {
 }
 
 fn read_view(socket: &Path) -> View {
+    read_view_with_timeout(socket, Duration::from_secs(8))
+}
+
+/// Read both requests with one deadline each. The periodic loop keeps the 8 s timeout; the
+/// menu-open path passes [`MENU_REFRESH_TIMEOUT`] so a wedged executor cannot delay the menu.
+fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     let mut view = View {
         intent: read_intent(),
         control_mode: read_mode(),
         ..View::default()
     };
-    match ask(socket, r#"{"command":"status"}"#) {
+    match ask_with_timeout(socket, r#"{"command":"status"}"#, timeout) {
         Ok(status) => {
             view.claim = status["fan"].as_str().unwrap_or("?").to_owned();
             view.mode = status["mode"].as_str().unwrap_or("?").to_owned();
@@ -402,7 +419,7 @@ fn read_view(socket: &Path) -> View {
             return view;
         }
     }
-    if let Ok(state) = ask(socket, r#"{"command":"state"}"#) {
+    if let Ok(state) = ask_with_timeout(socket, r#"{"command":"state"}"#, timeout) {
         let temps = &state["state"]["temperatures_c"];
         view.t_max = temps
             .as_object()
@@ -414,6 +431,15 @@ fn read_view(socket: &Path) -> View {
             .filter(|value| *value > f64::MIN);
     }
     view
+}
+
+/// A complete refresh for the menu-open hook: `None` means "keep the cached view".
+///
+/// A status answer without a state answer is not enough for the menu (the temperature line
+/// would go blank), and a timeout is exactly the "executor wedged" case the hook must survive.
+fn read_view_fresh(socket: &Path, timeout: Duration) -> Option<View> {
+    let view = read_view_with_timeout(socket, timeout);
+    (view.reachable && view.t_max.is_some()).then_some(view)
 }
 
 /// Cross-thread requests. The menu callback and the IPC listener **send** one of these; the
@@ -484,6 +510,17 @@ impl ksni::Tray for Tray {
     // A left click opens the menu rather than doing something invisible: the tray's whole
     // job is to make the state and the actions reachable in one gesture.
     const MENU_ON_ACTIVATE: bool = true;
+
+    /// Refresh right before the menu opens (2026-11-07 A1), with a deadline short enough that
+    /// a wedged executor cannot delay the menu. On any timeout/incomplete answer the cached
+    /// view stays, so the menu still opens in <= 300 ms.
+    fn menu_about_to_show(&mut self) {
+        if let Some(fresh) = read_view_fresh(&self.socket, MENU_REFRESH_TIMEOUT) {
+            if let Ok(mut view) = self.view.lock() {
+                *view = fresh;
+            }
+        }
+    }
 
     fn id(&self) -> String {
         "sv-tray".to_owned()
@@ -1069,14 +1106,24 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
             Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 let fresh = read_view(&socket);
-                if let Ok(mut view) = view.lock() {
-                    *view = fresh;
+                // Recompute/update only when something visible changed (2026-11-07 A1).
+                // ksni already diffs the D-Bus signal; this saves the view replacement and
+                // the handle call on an idle machine.
+                let changed = view.lock().is_ok_and(|mut cached| {
+                    if *cached == fresh {
+                        false
+                    } else {
+                        *cached = fresh;
+                        true
+                    }
+                });
+                // The SNI service closing must still end the process even when the view did
+                // not change (there would be no `update` call to notice it otherwise).
+                if handle.is_closed() {
+                    println!("sv-tray: SNI host went away; exiting");
+                    break;
                 }
-                // `update` returns `None` once the SNI service has been shut down (the host
-                // or session bus went away). Keeping the loop alive would leave a resident
-                // process with no icon, still reading the EC and holding the token, so
-                // `--show` would only say "already running" (2026-11-07).
-                if handle.update(|_tray| {}).is_none() {
+                if changed && handle.update(|_tray| {}).is_none() {
                     println!("sv-tray: SNI host went away; exiting");
                     break;
                 }
@@ -1276,5 +1323,77 @@ mod invocation_tests {
 
         assert!(!token.exists(), "no token means no process was spawned");
         assert!(read_hidden(&state), "the remembered state is unchanged");
+    }
+}
+
+#[cfg(test)]
+mod menu_refresh_tests {
+    use super::*;
+    use ksni::Tray as _;
+    use std::time::Instant;
+
+    /// A listener that accepts one connection and never answers: the "executor wedged" case.
+    fn silent_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!(
+            "sv-tray-silent-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let listener = UnixListener::bind(&path).expect("bind the silent socket");
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+        (path, server)
+    }
+
+    #[test]
+    fn a_silent_executor_costs_at_most_the_menu_deadline() {
+        let (path, server) = silent_socket("view");
+        let start = Instant::now();
+        let view = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
+        let elapsed = start.elapsed();
+        assert!(!view.reachable, "a silent executor is unreachable");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "read_view took {elapsed:?}, the menu would be delayed"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_menu_hook_keeps_the_cached_view_when_the_refresh_times_out() {
+        let (path, server) = silent_socket("menu");
+        let cached = View {
+            claim: "auto:quiet".to_owned(),
+            reachable: true,
+            t_max: Some(42.0),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached.clone()));
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            socket: path.clone(),
+            signals,
+        };
+
+        let start = Instant::now();
+        tray.menu_about_to_show();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "the menu hook took {elapsed:?}"
+        );
+        assert_eq!(
+            *view.lock().unwrap(),
+            cached,
+            "a timed-out refresh must not replace the cached view"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
