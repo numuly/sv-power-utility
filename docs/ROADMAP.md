@@ -343,11 +343,14 @@ verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）；
 且 journal 无 `error`；18:18 起的采样 `journal_errors=0`；20 分钟短冒烟 18:19–18:39
 干净：5 个单元 active、`NRestarts=0`、journal `error|panic|failed` = 0、soak 行全 0；
 门禁 `ALL GATES PASSED`）。
-**收尾审查（2026-11-07）又发现 2 个 latent 代码缺陷**，第十二轮处理：
-① `mode=system` 的 hand-back 在 fan/PL 失败时仍 `publish Ec`、不重试、不清
-`/run/sv-sentinel/manual-fan`；② `pin_durable_curve` 失败后不重试（`last_firmware` 已推进）。
-其余（两套客户端、两个 autostart、协议镜像、`released`+正 `override`=pending/failed
-release、verdict 记 unknown）保留并写进 GLOSSARY。E1 快照仍不做；24 h 仍未开。
+**第十二轮已验收**（`552c679` S1/S2、`4f8300d` S3、`037623f` 部署记录；19:32:58 部署，
+deployed==built `sv ea5d435c…`；21 min 冒烟 19:33–19:54：`NRestarts=0`、`doctor 8 ok`、
+journal 无 warning、soak 行 `journal_errors=0`、`sv_start=19:33:00`；门禁 `ALL GATES PASSED`）。
+`sv` 19:33 日志 `durable curve pinned: CEFM=0 (ok=true)`；`manual-fan` 标记不存在。
+**S1 仍有一个未覆盖的 corner**（不阻塞收尾，见第十三轮 S1b）：`mode=system` 的 fan release
+还没确认时人手动 `sv fan-speed N`，300 s 重试会释放风扇但不清 marker，切回 `sv` 会报
+`manual` 而 `_FSL=0`；`dry-run` 也会删 marker。S4 可选未做（`t_max` 全传感器/status 控制行/
+state 短暂失败显示 `-`），接受/延后。E1 快照仍不做；24 h 仍未开。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
