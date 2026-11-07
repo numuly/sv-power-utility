@@ -72,6 +72,8 @@ enum EventKind {
     ClearOk,
     /// TASKS S2: the executor starts accepting the durable-curve pin.
     PinOk,
+    /// TASKS S1b: a human runs `sv fan-speed 50` while `system` is dormant.
+    ManualMarker,
 }
 
 #[derive(Debug)]
@@ -135,6 +137,9 @@ struct State {
     telemetry_down: Option<(u64, u64)>,
     /// The hermetic control-mode file, so a test can switch `system` <-> `sv` (TASKS R3).
     mode_file: std::path::PathBuf,
+    /// The hermetic manual-fan marker, so an event can simulate `sv fan-speed N` mid-run
+    /// (TASKS S1b).
+    manual_fan_file: std::path::PathBuf,
 }
 
 impl State {
@@ -185,6 +190,19 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::FanOk => state.fan_ok = true,
         EventKind::ClearOk => state.clear_ok = true,
         EventKind::PinOk => state.pin_ok = true,
+        EventKind::ManualMarker => {
+            // What `sv fan-speed 50` leaves behind. The write was accepted, so the executor is
+            // accepting fan writes again -- exactly the moment a blind retry would release the
+            // human's fan (TASKS S1b).
+            std::fs::write(
+                &state.manual_fan_file,
+                format!("source=fan-speed\nspeed=50\nboottime={}\n", state.clock_t),
+            )
+            .expect("write the manual marker");
+            state.fan = "override:50".to_owned();
+            state.fan_duty = Some(50);
+            state.fan_ok = true;
+        }
     }
 }
 
@@ -406,6 +424,7 @@ fn setup(
         clear_at: Vec::new(),
         telemetry_down: None,
         mode_file: std::path::PathBuf::new(),
+        manual_fan_file: std::path::PathBuf::new(),
     }));
     let mut params = Params {
         interval,
@@ -426,7 +445,12 @@ fn setup(
         MODE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&mode_file, "sv\n").expect("write the hermetic mode file");
-    state.lock().unwrap().mode_file = mode_file.clone();
+    let manual_fan_file = mode_file.with_extension("manual-fan");
+    {
+        let mut state = state.lock().unwrap();
+        state.mode_file = mode_file.clone();
+        state.manual_fan_file = manual_fan_file.clone();
+    }
     let config = GovernorConfig {
         params,
         dry_run: false,
@@ -435,7 +459,7 @@ fn setup(
         // at its default `balanced`.
         intent_file: std::path::PathBuf::from("/nonexistent/sv-test-intent"),
         fan_source_file: mode_file.with_extension("fan-source"),
-        manual_fan_file: mode_file.with_extension("manual-fan"),
+        manual_fan_file,
         mode_file,
         ..GovernorConfig::default()
     };
@@ -693,7 +717,8 @@ fn a_system_hand_back_retries_until_both_halves_land() {
 }
 
 /// Dry-run writes no EC register, so it cannot confirm a release: it logs the intent and
-/// publishes `released`, never `ec` (TASKS S1).
+/// publishes `released`, never `ec` (TASKS S1). It also leaves the manual marker alone: a dry
+/// run must not change any state, local ones included (TASKS S1b).
 #[test]
 fn a_system_hand_back_dry_run_never_claims_ec() {
     let mut s = setup(vec![35], BTreeMap::new(), 4, None, None);
@@ -710,8 +735,48 @@ fn a_system_hand_back_dry_run_never_claims_ec() {
         "source=released",
         "{log}"
     );
-    assert!(!marker.exists(), "the local marker is still cleared: {log}");
+    assert!(
+        marker.exists(),
+        "a dry run must not delete the marker: {log}"
+    );
     assert!(log.contains("[dry-run] would release"), "{log}");
+}
+
+/// TASKS S1b: if a human sets a speed while our own release is still unconfirmed, THEY own the
+/// fan. The retry must leave it alone, keep the marker, and publish `manual` -- releasing it
+/// would both overwrite their speed and leave `manual` + `_FSL=0` (a status lie).
+#[test]
+fn a_manual_fan_set_while_the_release_is_pending_is_left_alone() {
+    let mut events = BTreeMap::new();
+    events.insert(2, EventKind::ManualMarker);
+    let s = setup(vec![35], events, 8, Some(10), None);
+    let marker = s.config.manual_fan_file.clone();
+    let source_file = s.config.fan_source_file.clone();
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan_ok = false;
+        state.clear_ok = true; // the PL half landed; only the fan release is pending
+        state.fan_duty = Some(20);
+    }
+    let (state, log) = drive(s);
+    assert_eq!(
+        fan_calls(&state),
+        vec![(0, 0)],
+        "the retry must not release a human-owned fan: {log}"
+    );
+    assert_eq!(
+        state.lock().unwrap().fan_duty,
+        Some(50),
+        "the human's speed stays in force: {log}"
+    );
+    assert!(marker.exists(), "the marker is preserved: {log}");
+    assert_eq!(
+        published_fan_source(&source_file),
+        "source=manual",
+        "manual and _FSL agree; never ec/released: {log}"
+    );
+    assert!(log.contains("fan manual (left alone)"), "{log}");
 }
 
 // ---------------------------------------------------------------------------

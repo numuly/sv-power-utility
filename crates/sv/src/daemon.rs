@@ -280,7 +280,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 // governor stops driving, so leaving it behind would make `fan src manual` look
                 // alive after the return to `sv` even though the fan was released (TASKS S1).
                 self.clear_manual_marker();
-                self.release_to_system(now, true, true);
+                self.release_to_system(now, true, true, false);
             } else if self.system_release_pending() {
                 // A refused release is retried on the cool heartbeat, NEVER per tick: `0x77` is
                 // an EC write and a refusing executor must not see a 5 s storm (TASKS S1).
@@ -290,11 +290,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
                 if due {
                     self.journal
                         .event("mode=system: retrying the hand-back (fan/PL not confirmed)");
-                    // Retry only the half that did not land: re-releasing an already free fan
-                    // would clobber a manual speed a human set while the governor was dormant.
-                    let fan = !self.system_fan_released;
+                    // TASKS S1b: a human who sets a speed while our release is still pending OWNS
+                    // the fan. Releasing it here would silently override them AND leave the marker
+                    // claiming a manual fan that no longer exists (`manual` + `_FSL=0` is a lie),
+                    // so leave their half alone and keep retrying only the PL. The marker stays;
+                    // switching back to `sv` finds `manual` and `_FSL` in agreement.
+                    let manual = crate::cli::manual_fan_active(&self.config.manual_fan_file, now.0);
+                    let fan = !self.system_fan_released && !manual;
                     let pl = !self.system_pl_released;
-                    self.release_to_system(now, fan, pl);
+                    self.release_to_system(now, fan, pl, manual);
                 }
             }
             return Ok(());
@@ -925,7 +929,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     ///
     /// `release_fan`/`release_pl` let a retry touch only the half that did not land: re-releasing
     /// an already free fan would overwrite a manual speed set while the governor was dormant.
-    fn release_to_system(&mut self, now: sv_core::BootTime, release_fan: bool, release_pl: bool) {
+    /// `manual_fan` says the CLI's live marker owns the fan, so no release is sent and the
+    /// published source must say `manual`, never `ec`/`released` (TASKS S1b).
+    fn release_to_system(
+        &mut self,
+        now: sv_core::BootTime,
+        release_fan: bool,
+        release_pl: bool,
+        manual_fan: bool,
+    ) {
         self.last_system_release = Some(now);
         if self.config.dry_run {
             // Nothing is written, so no EC state can be confirmed: publish `released`, never
@@ -966,15 +978,25 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             }
             self.system_pl_released = pl.ok;
         }
+        let fan_note = if manual_fan {
+            "manual (left alone)"
+        } else if self.system_fan_released {
+            "released"
+        } else {
+            "pending"
+        };
         self.journal.event(&format!(
-            "mode=system: released the fan (ok={}) and the PL (ok={}); EPP handback requested \
-             (sv-epp applies)",
-            self.system_fan_released, self.system_pl_released
+            "mode=system: fan {fan_note}, PL ok={}; EPP handback requested (sv-epp applies)",
+            self.system_pl_released
         ));
         // Only a confirmed release is evidence that the EC curve owns the fan again. Otherwise
         // the claim may still be a positive override, so `released` is the truthful (pending)
-        // source; the verdict treats `released` + positive override as unknown.
-        let source = if self.system_fan_released {
+        // source; the verdict treats `released` + positive override as unknown. A live manual
+        // marker outranks both: the human owns the fan, and saying `ec`/`released` would be the
+        // `manual` + `_FSL=0` lie (TASKS S1b).
+        let source = if manual_fan {
+            sv_core::FanSource::Manual
+        } else if self.system_fan_released {
             sv_core::FanSource::Ec
         } else {
             sv_core::FanSource::Released
@@ -991,7 +1013,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     ///
     /// Best-effort: a failure is a warning, never a reason to leave the dormant state. Both
     /// the CLI and the tray only write the mode file, so doing this here covers both paths.
+    /// A dry run touches no state at all, not even this local marker (TASKS S1b).
     fn clear_manual_marker(&self) {
+        if self.config.dry_run {
+            return;
+        }
         if let Err(err) = crate::cli::clear_manual_fan(&self.config.manual_fan_file) {
             self.journal.warn(&format!(
                 "cannot clear the manual-fan marker {}: {err}",
