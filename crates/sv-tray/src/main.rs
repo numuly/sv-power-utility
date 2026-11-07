@@ -104,7 +104,7 @@ const EN: Text = Text {
     power: "power",
     tier: "tier",
     effective: "effective",
-    max_temp: "max temp",
+    max_temp: "max (all)",
     pl_cap: "PL cap",
     firmware_default: "firmware default",
     tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
@@ -123,7 +123,7 @@ const ZH: Text = Text {
     power: "电源",
     tier: "档位",
     effective: "实际",
-    max_temp: "最高温",
+    max_temp: "最高（全部）",
     pl_cap: "功耗上限",
     firmware_default: "固件默认",
     tier_labels: ["最佳能效", "平衡", "最佳性能"],
@@ -439,6 +439,16 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
 fn read_view_fresh(socket: &Path, timeout: Duration) -> Option<View> {
     let view = read_view_with_timeout(socket, timeout);
     (view.reachable && view.t_max.is_some()).then_some(view)
+}
+
+/// Keep the last good temperature when one `state` read fails (TASKS S2, round 16).
+///
+/// Only a REACHABLE view with no temperature inherits the cache: an unreachable executor must
+/// keep saying so instead of showing a number from before the outage.
+fn carry_last_temp(fresh: &mut View, cached: Option<f64>) {
+    if fresh.reachable && fresh.t_max.is_none() {
+        fresh.t_max = cached;
+    }
 }
 
 /// Cross-thread requests. The menu callback and the IPC listener **send** one of these; the
@@ -1110,7 +1120,11 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         match requests.recv_timeout(REFRESH) {
             Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                let fresh = read_view(&socket);
+                let mut fresh = read_view(&socket);
+                // A single silent `state` answer used to blank the temperature (`-`) even
+                // though the executor had just answered `status` (TASKS S2, round 16).
+                let cached_temp = view.lock().ok().and_then(|cached| cached.t_max);
+                carry_last_temp(&mut fresh, cached_temp);
                 // Recompute/update only when something visible changed (2026-11-07 A1).
                 // ksni already diffs the D-Bus signal; this saves the view replacement and
                 // the handle call on an idle machine.
@@ -1351,6 +1365,106 @@ mod menu_refresh_tests {
             }
         });
         (path, server)
+    }
+
+    /// A listener that answers `status` but never answers `state`: the single failed read that
+    /// must not blank the temperature (TASKS S2, round 16).
+    fn status_only_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!(
+            "sv-tray-status-only-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let listener = UnixListener::bind(&path).expect("bind the status-only socket");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut line = String::new();
+                if let Ok(clone) = stream.try_clone() {
+                    let _ = BufReader::new(clone).read_line(&mut line);
+                }
+                let _ = stream.write_all(
+                    b"{\"reply\":\"status\",\"mode\":\"live\",\"authoritative\":true,\"ppd\":null,\
+                      \"ppd_error\":null,\"fan\":\"auto:quiet\",\"profile_config\":{},\
+                      \"limits\":null,\"power_mode\":null,\"power_watts\":4.0,\
+                      \"effective_tier\":null}\n",
+                );
+            }
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        (path, server)
+    }
+
+    #[test]
+    fn a_single_missing_state_read_keeps_the_last_temperature() {
+        let (path, server) = status_only_socket("temp");
+        let mut fresh = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
+        assert!(
+            fresh.reachable,
+            "status answered, so the executor is reachable"
+        );
+        assert!(
+            fresh.t_max.is_none(),
+            "the silent state read leaves no temperature"
+        );
+
+        let cached = View {
+            t_max: Some(41.5),
+            ..View::default()
+        };
+        carry_last_temp(&mut fresh, cached.t_max);
+        assert_eq!(
+            fresh.t_max,
+            Some(41.5),
+            "one failed state read must not blank the temperature"
+        );
+
+        // The menu shows the cached value, not `-`.
+        let (signals, _rx) = mpsc::channel();
+        let tray = Tray {
+            view: Arc::new(Mutex::new(fresh)),
+            socket: path.clone(),
+            signals,
+        };
+        let labels: Vec<String> = tray
+            .menu()
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.ends_with("41.5 C")),
+            "{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label.ends_with(": -")),
+            "a single failed read must not show a dash: {labels:?}"
+        );
+
+        // The next tick that answers `state` replaces the cached value immediately.
+        let mut next = View {
+            reachable: true,
+            t_max: Some(32.0),
+            ..View::default()
+        };
+        carry_last_temp(&mut next, Some(41.5));
+        assert_eq!(
+            next.t_max,
+            Some(32.0),
+            "a fresh reading wins over the cache"
+        );
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_max_temp_label_says_what_it_is() {
+        assert_eq!(EN.max_temp, "max (all)");
+        assert_eq!(ZH.max_temp, "最高（全部）");
     }
 
     #[test]

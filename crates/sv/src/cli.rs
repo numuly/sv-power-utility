@@ -208,10 +208,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         args: "",
-        summary: "show the executor's status (executor, fan, limits, power)",
-        notes: "This is the executor's view, rendered for people: mode, the fan claim, PL, \
-                power, PPD, tier and the skin/VR/memory/charger temperatures. `--json` prints \
-                the complete reply envelope instead (unchanged). `tier` is the effective tier; \
+        summary: "show the executor's status (control, fan, limits, power)",
+        notes: "This is the executor's view, rendered for people: control mode (`system|sv`, \
+                the same axis as `sv mode`), executor mode, the fan claim, PL, power, PPD, tier \
+                and the skin/VR/memory/charger temperatures. `--json` prints the complete reply \
+                envelope plus the additive read-only `control` and `fan_source` fields \
+                (unchanged wire protocol). `tier` is the effective tier; \
                 `(user intent: <tier>)` is added only when the policy file differs (on battery \
                 it folds to power-saver). The temperature line needs the executor's `state` \
                 answer; when it does not come, that one line says `unavailable` and the rest \
@@ -742,8 +744,8 @@ pub fn format_fan_claim(claim: &str) -> String {
     format!("{claim}  (executor claim; EC 0x79 is write-only, not a read-back)")
 }
 
-/// The human rendering of `sv status`: at most eight lines (the `fan src` line is present
-/// whenever the governor published a source), 80 columns at most.
+/// The human rendering of `sv status`: at most nine lines (the `control` and `fan src` lines
+/// are present whenever the CLI/governor can supply them), 80 columns at most.
 ///
 /// The temperature line needs a second round trip (`state`); `state: None` means the
 /// executor did not answer it, and only that line says so. Every value is the executor's own
@@ -758,6 +760,7 @@ pub fn format_status(
     state: Option<&EcState>,
     intent: Option<&str>,
     fan_source: Option<&str>,
+    control: Option<&str>,
 ) -> Option<String> {
     let Reply::Status {
         mode,
@@ -780,6 +783,11 @@ pub fn format_status(
         lines.push(format!(
             "executor {mode} (authoritative=false; not the EC writer)"
         ));
+    }
+    if let Some(control) = control {
+        // The OTHER mode axis (control mode, `/var/lib/sv/mode`), never the executor's
+        // `live`/`shadow`: keeping them adjacent makes the two explicit (TASKS S2, round 16).
+        lines.push(format!("{:<8}{control}", "control"));
     }
     lines.push(format!(
         "{:<8}{fan}  (executor claim; 0x79 is write-only, not a read-back)",
@@ -898,7 +906,7 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
     match reply {
         Reply::Refused { .. } => Ok(None),
         Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
-        Reply::Status { .. } => Ok(format_status(reply, None, None, None)),
+        Reply::Status { .. } => Ok(format_status(reply, None, None, None, None)),
         _ => Ok(format_reply(reply)),
     }
 }
@@ -1258,6 +1266,20 @@ pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
         }
     }
     true
+}
+
+/// The control mode recorded in `/var/lib/sv/mode`, as `system|sv` (round 16 S2).
+///
+/// The same axis and default as `sv mode`: a missing/empty/unparseable file means `system`
+/// (the governor's own default), so `sv status` cannot invent a third word for a typo.
+#[must_use]
+pub fn read_control_mode(config: &GovernorConfig) -> String {
+    std::fs::read_to_string(&config.mode_file)
+        .ok()
+        .and_then(|raw| Mode::parse(&raw))
+        .unwrap_or_default()
+        .name()
+        .to_owned()
 }
 
 /// The tier recorded in the intent file, as its short wire name, when it parses.
@@ -1727,7 +1749,7 @@ mod tests {
             assert!(format_reply(&reply).is_none());
         }
         assert!(format_reply(&status_reply()).is_none());
-        assert!(format_status(&status_reply(), None, None, None).is_some());
+        assert!(format_status(&status_reply(), None, None, None, None).is_some());
     }
 
     #[test]
@@ -2038,8 +2060,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `sv status` for people: at most eight lines of 80 columns, and the fan line never
-    /// pretends to be an EC read-back.
+    /// Round 16 S2: `sv status` reads the same control axis as `sv mode`, including its safe
+    /// default, so the new line can never invent a third word.
+    #[test]
+    fn read_control_mode_matches_sv_mode_and_defaults_to_system() {
+        let dir = std::env::temp_dir().join(format!("sv-control-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            mode_file: dir.join("mode"),
+            ..GovernorConfig::default()
+        };
+        assert_eq!(
+            read_control_mode(&config),
+            "system",
+            "absent file = default"
+        );
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        assert_eq!(read_control_mode(&config), "sv");
+        std::fs::write(&config.mode_file, "typo\n").unwrap();
+        assert_eq!(
+            read_control_mode(&config),
+            "system",
+            "unknown text takes the same default as `sv mode`"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sv status` for people: at most nine lines of 80 columns, the control mode is named,
+    /// and the fan line never pretends to be an EC read-back.
     #[test]
     fn status_renders_for_people_and_says_the_fan_is_a_claim() {
         let status: Reply = serde_json::from_str(
@@ -2057,16 +2105,18 @@ mod tests {
             .insert("memory".to_owned(), Some(36.25));
         state.temperatures_c.insert("charger1".to_owned(), None);
 
-        let text = format_status(&status, Some(&state), None, None).expect("status renders");
+        let text =
+            format_status(&status, Some(&state), None, None, Some("sv")).expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            (5..=8).contains(&lines.len()),
+            (5..=9).contains(&lines.len()),
             "status has {} lines",
             lines.len()
         );
         let widest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
         assert!(widest <= 80, "widest status line is {widest} columns");
         for needle in [
+            "control sv",
             "fan",
             "claim",
             "not a read-back",
@@ -2081,7 +2131,8 @@ mod tests {
         }
 
         // An executor that does not answer `state` costs exactly one line, not the command.
-        let text = format_status(&status, None, None, None).expect("status renders without state");
+        let text = format_status(&status, None, None, None, Some("sv"))
+            .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
         assert!(text.contains("firmware default"));
     }
@@ -2098,7 +2149,8 @@ mod tests {
         )
         .expect("a status reply");
 
-        let differs = format_status(&status, None, Some("performance"), None).expect("status");
+        let differs =
+            format_status(&status, None, Some("performance"), None, Some("sv")).expect("status");
         assert!(
             differs.contains("tier    power-saver (user intent: performance)"),
             "{differs}"
@@ -2106,10 +2158,11 @@ mod tests {
         let widest = differs.lines().map(str::len).max().unwrap_or(0);
         assert!(widest <= 80, "widest status line is {widest} columns");
 
-        let same = format_status(&status, None, Some("power-saver"), None).expect("status");
+        let same =
+            format_status(&status, None, Some("power-saver"), None, Some("sv")).expect("status");
         assert!(!same.contains("user intent"), "{same}");
 
-        let unknown = format_status(&status, None, None, None).expect("status");
+        let unknown = format_status(&status, None, None, None, Some("sv")).expect("status");
         assert!(!unknown.contains("user intent"), "{unknown}");
     }
 
@@ -2224,8 +2277,8 @@ mod tests {
     /// 2026-11-07 R2: the governor's fan source is additive and read-only.
     #[test]
     fn the_status_shows_the_governor_fan_source_when_present() {
-        let text =
-            format_status(&status_reply(), None, None, Some("continuous")).expect("status renders");
+        let text = format_status(&status_reply(), None, None, Some("continuous"), Some("sv"))
+            .expect("status renders");
         assert!(text.contains("fan src continuous"), "{text}");
     }
 
@@ -2233,8 +2286,8 @@ mod tests {
     /// the label (`fan sourcereleased`). Every label must end before the value starts.
     #[test]
     fn every_status_label_is_separated_from_its_value() {
-        let text =
-            format_status(&status_reply(), None, None, Some("released")).expect("status renders");
+        let text = format_status(&status_reply(), None, None, Some("released"), Some("sv"))
+            .expect("status renders");
         assert!(
             text.starts_with("executor live"),
             "the first line names the executor: {text}"

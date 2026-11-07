@@ -246,6 +246,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 // publishes (2026-11-07 R2). The wire protocol itself is unchanged.
                 let reply = read_status(&socket)?;
                 let source = cli::read_fan_source();
+                let control = cli::read_control_mode(&config);
                 let mut value = serde_json::to_value(&reply).map_err(|err| {
                     CliError::error(format!("cannot encode the status reply: {err}"))
                 })?;
@@ -254,6 +255,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         "fan_source".to_owned(),
                         source.map_or(serde_json::Value::Null, serde_json::Value::String),
                     );
+                    object.insert("control".to_owned(), serde_json::Value::String(control));
                 }
                 println!("{value}");
                 reply_outcome(&reply)?;
@@ -268,11 +270,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             let state = unix_client(&socket).state();
             let intent = cli::read_intent(&config);
             let fan_source = cli::read_fan_source();
+            let control = cli::read_control_mode(&config);
             if let Some(text) = cli::format_status(
                 &reply,
                 state.as_ref(),
                 intent.as_deref(),
                 fan_source.as_deref(),
+                Some(control.as_str()),
             ) {
                 println!("{text}");
             }

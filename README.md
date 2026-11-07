@@ -71,7 +71,8 @@ sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
-sv status                  # 人话摘要：executor/fan claim/fan src/PL/power/ppd/tier/temps（--json 是完整回包）
+sv status                  # 人话摘要：control/executor/fan claim/fan src/PL/power/ppd/tier/temps
+                           # control 是控制方式（system|sv，与 sv mode 同轴；--json 同名字段）
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
