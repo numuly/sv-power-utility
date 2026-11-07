@@ -490,6 +490,7 @@ dependencies = [
  "serde_json",
  "sv-core",
  "sv-ipc",
+ "sv-policy",
  "thiserror",
  "tracing",
 ]
@@ -526,12 +527,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sv-policy"
+version = "2.0.0"
+
+[[package]]
 name = "sv-tray"
 version = "2.0.0"
 dependencies = [
  "ksni",
  "serde_json",
  "sv-core",
+ "sv-policy",
 ]
 
 [[package]]

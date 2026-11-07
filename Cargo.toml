@@ -1,17 +1,25 @@
 # sv v2 workspace.
 #
 # Members:
-#   sv-core  pure domain model + governor state machine (no I/O, forbid(unsafe))
-#   sv-ipc   serde types for the IPC contracts (the typed protocol + the observability shapes)
-#   sv       the unprivileged governor daemon + thin CLI
-#   sv-hw    the privileged EC executor: the single writer of 0x79/0x77/0xCA/0xCB
-#   sv-tray  the ksni status-notifier tray menu (the whole UI)
+#   sv-core   pure domain model + governor state machine (no I/O, forbid(unsafe))
+#   sv-policy the one atomic policy-file writer shared by the CLI and the tray
+#   sv-ipc    serde types for the IPC contracts (the typed protocol + the observability shapes)
+#   sv        the unprivileged governor daemon + thin CLI
+#   sv-hw     the privileged EC executor: the single writer of 0x79/0x77/0xCA/0xCB
+#   sv-tray   the ksni status-notifier tray menu (the whole UI)
 #
 # `sv` speaks the typed protocol to `sv-hw` over /run/sv/control.sock. `sv-hw` is the
 # deployed, authoritative EC executor; the Python `panafanpwrd` it replaced is retired.
 [workspace]
 resolver = "2"
-members = ["crates/sv-core", "crates/sv-ipc", "crates/sv", "crates/sv-hw", "crates/sv-tray"]
+members = [
+    "crates/sv-core",
+    "crates/sv-policy",
+    "crates/sv-ipc",
+    "crates/sv",
+    "crates/sv-hw",
+    "crates/sv-tray",
+]
 
 [workspace.package]
 version = "2.0.0"
@@ -22,6 +30,7 @@ authors = ["sv v2"]
 
 [workspace.dependencies]
 sv-core = { path = "crates/sv-core" }
+sv-policy = { path = "crates/sv-policy" }
 sv-ipc = { path = "crates/sv-ipc" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

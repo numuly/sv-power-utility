@@ -14,6 +14,8 @@ serde_json = { workspace = true }
 # The shared INI parser + vocabulary (sv_core::Ini, Tier), so the tray stays a policy client
 # over ONE parser while remaining a thin binary (no I/O in sv-core).
 sv-core = { workspace = true }
+# The one hardened policy-file writer (round 18 S2).
+sv-policy = { workspace = true }
 
 [lints]
 workspace = true

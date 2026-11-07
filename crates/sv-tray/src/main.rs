@@ -47,7 +47,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use sv_policy::write_policy_file;
 
 const CONF: &str = "/etc/sv.conf";
 /// The user-tier intent file the governor reads (TASKS T3). The tray is a *policy client*:
@@ -64,6 +65,13 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// Per-request deadline for the menu-open refresh (2026-11-07 A1). Two requests at most
 /// (status + state), so a silent executor costs <= 280 ms and the menu still opens.
 const MENU_REFRESH_TIMEOUT: Duration = Duration::from_millis(140);
+/// How long the tray may keep showing the last temperature while `state` keeps failing.
+///
+/// 30 s is six 5 s refreshes: enough to ride out a single transient, short enough that a
+/// permanently broken `state` path stops the temperature from being a status lie (round 18
+/// S1). The timestamp lives in the main loop, NOT in [`View`]: `View` equality drives the
+/// "no change, no update" A1 optimization and a per-tick timestamp would defeat it.
+const TEMP_STALE_AFTER: Duration = Duration::from_secs(30);
 /// The three tiers' wire names, in menu order.
 const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
 /// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
@@ -318,58 +326,6 @@ fn set_intent(tier: &str) {
     }
 }
 
-/// Write one policy file (the tier or the control mode) with write-then-rename.
-///
-/// **Write-then-rename**, not in place: the target may be owned by root (the soak driver
-/// maintains it), and an in-place write then needs write permission on THAT FILE, which the
-/// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
-/// group-writable (sv-ctl), so creating our own temp file there and renaming over the
-/// target needs only directory write, and the rename is atomic for the governor reading it.
-fn write_policy_file(path: &std::path::Path, value: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    // TASKS S2: the directory is group-writable, so a symlink can be planted at the target.
-    // Refuse it instead of letting the rename (or an in-place write) decide what happens.
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to replace symlink {}", path.display()),
-        ));
-    }
-
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = dir.join(format!(
-        ".policy.{}.{}.tmp",
-        std::process::id(),
-        unique_suffix()
-    ));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)?;
-        file.write_all(format!("{value}\n").as_bytes())?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Per-process unique temp suffix; `create_new` is what defeats a planted path.
-fn unique_suffix() -> u128 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    nanos ^ u128::from(COUNTER.fetch_add(1, Ordering::Relaxed))
-}
-
 fn read_mode() -> String {
     std::fs::read_to_string(MODE)
         .map(|text| text.trim().to_owned())
@@ -441,13 +397,40 @@ fn read_view_fresh(socket: &Path, timeout: Duration) -> Option<View> {
     (view.reachable && view.t_max.is_some()).then_some(view)
 }
 
-/// Keep the last good temperature when one `state` read fails (TASKS S2, round 16).
+/// Keep the last good temperature for a BOUNDED time when one `state` read fails (TASKS S2
+/// round 16; bounded in round 18 S1).
 ///
 /// Only a REACHABLE view with no temperature inherits the cache: an unreachable executor must
-/// keep saying so instead of showing a number from before the outage.
-fn carry_last_temp(fresh: &mut View, cached: Option<f64>) {
+/// keep saying so instead of showing a number from before the outage. The cache expires after
+/// [`TEMP_STALE_AFTER`] without a successful read, so a permanently broken `state` path ends
+/// up rendering `-` rather than an ever-older number. `last_temp_at` is owned by the caller
+/// (the main loop) precisely so it never enters the [`View`] equality used by A1.
+fn carry_last_temp(
+    fresh: &mut View,
+    cached: Option<f64>,
+    last_temp_at: Option<Instant>,
+    now: Instant,
+) {
     if fresh.reachable && fresh.t_max.is_none() {
-        fresh.t_max = cached;
+        let still_fresh =
+            last_temp_at.is_some_and(|at| now.saturating_duration_since(at) < TEMP_STALE_AFTER);
+        if still_fresh {
+            fresh.t_max = cached;
+        }
+    }
+}
+
+/// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal.
+///
+/// [`View`] deliberately carries no timestamp (round 18 S1), so a carried temperature is
+/// identical on the next tick and this returns `false`: the "no change, no update" property
+/// survives the stale bound.
+fn replace_if_changed(cached: &mut View, fresh: View) -> bool {
+    if *cached == fresh {
+        false
+    } else {
+        *cached = fresh;
+        true
     }
 }
 
@@ -1099,7 +1082,10 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
     }
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
     // already correct (it used to show the defaults until the first refresh).
-    let view = Arc::new(Mutex::new(read_view(&socket)));
+    let initial = read_view(&socket);
+    // The last successful temperature timestamp lives here, not in `View` (round 18 S1).
+    let mut last_temp_at = initial.t_max.is_some().then(Instant::now);
+    let view = Arc::new(Mutex::new(initial));
 
     let handle = match spawn_tray(Arc::clone(&view), socket.clone(), signals) {
         Ok(handle) => handle,
@@ -1120,22 +1106,23 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         match requests.recv_timeout(REFRESH) {
             Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
                 let mut fresh = read_view(&socket);
+                if fresh.t_max.is_some() {
+                    last_temp_at = Some(now);
+                }
                 // A single silent `state` answer used to blank the temperature (`-`) even
-                // though the executor had just answered `status` (TASKS S2, round 16).
+                // though the executor had just answered `status` (TASKS S2, round 16). It is
+                // carried only while the last success is younger than TEMP_STALE_AFTER
+                // (round 18 S1): a permanently broken `state` must end at `-`, not an old lie.
                 let cached_temp = view.lock().ok().and_then(|cached| cached.t_max);
-                carry_last_temp(&mut fresh, cached_temp);
+                carry_last_temp(&mut fresh, cached_temp, last_temp_at, now);
                 // Recompute/update only when something visible changed (2026-11-07 A1).
                 // ksni already diffs the D-Bus signal; this saves the view replacement and
                 // the handle call on an idle machine.
-                let changed = view.lock().is_ok_and(|mut cached| {
-                    if *cached == fresh {
-                        false
-                    } else {
-                        *cached = fresh;
-                        true
-                    }
-                });
+                let changed = view
+                    .lock()
+                    .is_ok_and(|mut cached| replace_if_changed(&mut cached, fresh));
                 // The SNI service closing must still end the process even when the view did
                 // not change (there would be no `update` call to notice it otherwise).
                 if handle.is_closed() {
@@ -1157,6 +1144,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
 #[cfg(test)]
 mod invocation_tests {
     use super::*;
+    use sv_policy::unique_suffix;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -1252,44 +1240,6 @@ mod invocation_tests {
         dir
     }
 
-    #[test]
-    fn intent_writes_refuse_a_symlink_and_leave_its_target_alone() {
-        // TASKS S2: /var/lib/sv is group-writable, so the intent path can be swapped for a link.
-        use std::os::unix::fs::symlink;
-
-        let dir = scratch_dir("symlink");
-        let outside = dir.join("outside");
-        std::fs::write(&outside, "keep me\n").unwrap();
-        let link = dir.join("tier");
-        symlink(&outside, &link).unwrap();
-
-        let err = write_policy_file(&link, "power-saver").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn intent_writes_are_group_readable_regardless_of_umask() {
-        // TASKS S7: the governor runs as another user; a 0600 temp file made the intent dead.
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = scratch_dir("mode");
-        let path = dir.join("tier");
-        write_policy_file(&path, "balanced").unwrap();
-
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_ne!(
-            mode & 0o040,
-            0,
-            "group must be able to read the intent file"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "balanced\n");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// 2026-11-07: `--hide` remembers hidden and asks the tray to quit; `--quit` must not
     /// touch the remembered state.
     #[test]
@@ -1349,7 +1299,7 @@ mod invocation_tests {
 mod menu_refresh_tests {
     use super::*;
     use ksni::Tray as _;
-    use std::time::Instant;
+    use sv_policy::unique_suffix;
 
     /// A listener that accepts one connection and never answers: the "executor wedged" case.
     fn silent_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
@@ -1396,10 +1346,30 @@ mod menu_refresh_tests {
         (path, server)
     }
 
+    /// Menu labels from a view, without needing a session bus (ksni's menu types are plain).
+    fn menu_labels(view: View, socket: &Path) -> Vec<String> {
+        let (signals, _rx) = mpsc::channel();
+        let tray = Tray {
+            view: Arc::new(Mutex::new(view)),
+            socket: socket.to_path_buf(),
+            signals,
+        };
+        tray.menu()
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Round 16: one failed `state` read keeps the last temperature. Round 18 S1: only for
+    /// TEMP_STALE_AFTER (30 s); after that the menu must render `-`, and a recovery shows at
+    /// once. The timestamp stays outside `View`, so the A1 no-change suppression still works.
     #[test]
-    fn a_single_missing_state_read_keeps_the_last_temperature() {
+    fn a_missing_state_read_carries_temperature_only_for_a_bounded_time() {
         let (path, server) = status_only_socket("temp");
-        let mut fresh = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
+        let fresh = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
         assert!(
             fresh.reachable,
             "status answered, so the executor is reachable"
@@ -1409,32 +1379,26 @@ mod menu_refresh_tests {
             "the silent state read leaves no temperature"
         );
 
-        let cached = View {
-            t_max: Some(41.5),
-            ..View::default()
-        };
-        carry_last_temp(&mut fresh, cached.t_max);
-        assert_eq!(
-            fresh.t_max,
-            Some(41.5),
-            "one failed state read must not blank the temperature"
-        );
+        // The last SUCCESSFUL temperature read was 29 s ago.
+        let now = Instant::now();
+        let last = now - Duration::from_secs(29);
+        let mut cached = fresh.clone();
+        cached.t_max = Some(41.5);
 
-        // The menu shows the cached value, not `-`.
-        let (signals, _rx) = mpsc::channel();
-        let tray = Tray {
-            view: Arc::new(Mutex::new(fresh)),
-            socket: path.clone(),
-            signals,
-        };
-        let labels: Vec<String> = tray
-            .menu()
-            .into_iter()
-            .filter_map(|item| match item {
-                MenuItem::Standard(item) => Some(item.label),
-                _ => None,
-            })
-            .collect();
+        // < 30 s: carry the value, and the carried view equals the cache, so the A1
+        // "no change -> no handle update" path still sees equality.
+        let mut within = fresh.clone();
+        carry_last_temp(&mut within, cached.t_max, Some(last), now);
+        assert_eq!(
+            within, cached,
+            "inside the bound the carried view must equal the cache"
+        );
+        let mut store = cached.clone();
+        assert!(
+            !replace_if_changed(&mut store, within.clone()),
+            "A1: an unchanged view must not trigger a handle update"
+        );
+        let labels = menu_labels(within, &path);
         assert!(
             labels.iter().any(|label| label.ends_with("41.5 C")),
             "{labels:?}"
@@ -1444,17 +1408,35 @@ mod menu_refresh_tests {
             "a single failed read must not show a dash: {labels:?}"
         );
 
-        // The next tick that answers `state` replaces the cached value immediately.
-        let mut next = View {
-            reachable: true,
-            t_max: Some(32.0),
-            ..View::default()
-        };
-        carry_last_temp(&mut next, Some(41.5));
-        assert_eq!(
-            next.t_max,
-            Some(32.0),
-            "a fresh reading wins over the cache"
+        // > 30 s: the cache expires; the menu shows `-` instead of an old number.
+        let stale_at = last + TEMP_STALE_AFTER + Duration::from_secs(1);
+        let mut stale = fresh.clone();
+        carry_last_temp(&mut stale, cached.t_max, Some(last), stale_at);
+        assert_eq!(stale.t_max, None, "a stale value must be dropped");
+        let labels = menu_labels(stale.clone(), &path);
+        assert!(
+            labels.iter().any(|label| label.ends_with(": -")),
+            "a stale temperature must render a dash: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label.ends_with("41.5 C")),
+            "{labels:?}"
+        );
+
+        // Recovery: a real reading wins immediately, no waiting for more ticks.
+        let recovered_at = stale_at + Duration::from_secs(5);
+        let mut recovered = stale;
+        recovered.t_max = Some(32.0);
+        carry_last_temp(&mut recovered, Some(41.5), Some(recovered_at), recovered_at);
+        assert_eq!(recovered.t_max, Some(32.0));
+        let labels = menu_labels(recovered, &path);
+        assert!(
+            labels.iter().any(|label| label.ends_with("32.0 C")),
+            "{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label.ends_with(": -")),
+            "{labels:?}"
         );
 
         server.join().unwrap();

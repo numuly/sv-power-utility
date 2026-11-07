@@ -1,0 +1,11 @@
+[package]
+name = "sv-policy"
+description = "sv v2 — the one atomic policy-file writer shared by the CLI and the tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
