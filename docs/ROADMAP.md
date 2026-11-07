@@ -341,25 +341,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 下一步
 
-见任务书 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；**每轮覆盖重写**）。
-第八轮已验收（2026-11-07 16:46 部署：CLI 12 可见 + 2 隐藏、托盘 5 s + 菜单打开即刷新、
-verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）；第九轮已交付
-`a6b9c5c`（`systemd/README` 去掉旧 `soak-window` unit 表）。第十轮已验收
-（`b67c937`；deployed == built `sv-hw fcff5207…`；18:13:39 探针记 `client went away`
-且 journal 无 `error`；18:18 起的采样 `journal_errors=0`；20 分钟短冒烟 18:19–18:39
-干净：5 个单元 active、`NRestarts=0`、journal `error|panic|failed` = 0、soak 行全 0；
-门禁 `ALL GATES PASSED`）。
-**第十二轮已验收**（`552c679` S1/S2、`4f8300d` S3、`037623f` 部署记录；19:32:58 部署，
-deployed==built `sv ea5d435c…`；21 min 冒烟 19:33–19:54：`NRestarts=0`、`doctor 8 ok`、
-journal 无 warning、soak 行 `journal_errors=0`、`sv_start=19:33:00`；门禁 `ALL GATES PASSED`）。
-`sv` 19:33 日志 `durable curve pinned: CEFM=0 (ok=true)`；`manual-fan` 标记不存在。
-**第十三轮 S1b 已验收**（`5939164`；`f976a76` 部署记录；21:00:39 部署，deployed==built
-`sv 77969ffa…`；21 min 冒烟 21:01–21:37：`NRestarts=0`、`doctor 8 ok`、journal 无 warning、
-soak 行 `journal_errors=0`、`sv_start=21:00:39`；门禁 `ALL GATES PASSED`）。S1 的 manual
-corner 已修：未确认的 fan 半遇到 live `manual-fan` 标记时跳过 `set_fan_speed(0)`、发布
-`manual`、只重试 PL；dry-run 也不删 marker。真机未切 `mode=system`（FakeHw 覆盖）。
-S4 可选未做（`t_max` 全传感器 / `sv status` 控制行 / state 短暂失败显示 `-`），**接受/延后**。
-**当前无开放代码任务**；E1 快照仍不做；24 h 仍未开，5 min 长期采样继续。
+任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
+本文件只留历史、证据与遗留，不写任务。当前任务书：第十五轮（S4 UX + 24 h 决策）。
+24 h 未开；5 min 长期采样继续。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
@@ -368,24 +352,9 @@ S4 可选未做（`t_max` 全传感器 / `sv status` 控制行 / state 短暂失
 
 ## 遗留（非阻塞）
 
-- **轮询效率（2026-11-07 审核评价；已并入任务书第八轮，按阶段 A–E 做）**：
-  托盘 `REFRESH=5 s`（第八轮 A1 由 3 s 调到 5 s）每拍两次请求（`status`+`state`，`crates/sv-tray/src/main.rs`），
-  治理器 5 s 一拍也是两次（`crates/sv/src/client.rs` `telemetry`），人类可读的 `sv status`
-  再拉一次 `state`（`crates/sv/src/main.rs` `Action::Status`；`--json`、`sv pl`、
-  `sv fan-profile` 都不拉）。一次 `state` = 11 个 ACPI 调用 = 5×`EC50` + 4×EC0
-  （`CEFM/EPLE/PEN1/PEN2`）+ 2×根（`PWRS/S0IX`）；`status` 本身不读 EC。
-  可见托盘 + 治理器 ≈ 5.9 次 ACPI 调用/s（往返算术，文档无实测；5–10 次毫秒级调用，
-  不是 CPU/续航问题）。注意：5 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
-  ksni 0.3.6 的 `update` 已做 diff，没变不发信号。
-  **执行顺序**：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
-  周期刷新，不能完全事件化）——**已做，实测 22 connects/60 s**；②治理器发布最近快照——
-  但 `system` 模式治理器休眠、
-  `sv off` 时也没有快照，必须带新鲜度判断并回退执行器，且现在 `telemetry` 只留精简
-  `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 可换真正原子（现在两个
-  请求是两次加锁），但属新增协议面，**本轮不做**（E1 快照已覆盖多客户端）。**不做**：
-  `status --follow`、托盘改 typed 客户端、
-  D-Bus（单机/EOL 不值）。现场：15:07 部署后托盘仍是 13:33 启动的旧进程（旧 exe 已删），
-  要实测先重启托盘；`sv-tray --status` 的令牌按用户隔离，root 跑会误报“未运行”。
+- **E1 治理器快照（可选，未做）**：A1 已把托盘从 3 s 调到 5 s；若还要再降 EC 读，
+  另开一轮做 `/run` 快照（`system` 休眠 / `sv off` 时回退执行器）。不是当前任务；
+  历史与验收见任务书/commit。
 - `balanced` EPP 不可分（`balance_*` 与 `performance` 在高功率下不可区分）。
 - `status.limits` 电池态 claim（固件把功耗压 ~7 W，非缺陷）。
 - 启动 durable 曲线钉是 `CEFM=0`(cool)，唤醒后 ≤1 tick 被治理器纠回（`OWNERSHIP §2.1`）。
