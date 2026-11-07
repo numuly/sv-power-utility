@@ -84,6 +84,12 @@
   **15:07:07 窗口作废**（部署 = 事件），旧数据只作诊断；**24 h 仍未开**。部署后 21 min
   冒烟：`sv`/`sv-hw` `NRestarts=0`、deployed==built、`doctor 8 ok`、journal 无 warning；
   soak 行 `journal_errors=0`、`sv_start=19:33:00`。
+- **21:00:39 部署（第十三轮 S1b）**：2026-11-07 **21:00:39** 部署了 `mode=system`
+  hand-back 的“人工优先”（待确认的风扇半遇到 `manual-fan` 标记时不再 `set_fan_speed(0)`，
+  发布 `manual`，只继续重试 PL；dry-run 不删标记）。**19:32:58 窗口作废**（部署 = 事件），
+  旧数据只作诊断；**24 h 仍未开**。部署后 21 min 冒烟：`sv`/`sv-hw` `NRestarts=0`、
+  deployed==built、`doctor 8 ok`、journal 无 warning；soak 行 `journal_errors=0`、
+  `sv_start=21:00:39`。真机仍未切 `mode=system`（按任务书用 FakeHw 验证）。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 
