@@ -97,6 +97,15 @@ pub const SKIN_LATCH_MAX_S: u64 = 60;
 /// 2026-10-10, 18 minutes into a smoke run with the old 2 C delta.
 pub const SKIN_FREEZE_DIE_DELTA_C: i32 = 10;
 
+/// How much the fan duty must move inside a freeze window for a still skin to count as a
+/// CONTROL result rather than a frozen sensor, in percentage points.
+///
+/// 2026-11-07: skin held at 35.35 C while the fan moved 29% -> 38% and die climbed 44 -> 57 was
+/// reported as "skin frozen while die moved". The skin was the controlled variable, not a dead
+/// sensor (it fell 6.2 C within 5 min once the fan pinned). A moving actuator is evidence of
+/// closed-loop control, so the freeze vote must stand down.
+pub const SKIN_FREEZE_DUTY_DELTA_PCT: f64 = 5.0;
+
 fn interp(table: &[(f64, f64)], p: f64) -> f64 {
     let first = table[0];
     let last = table[table.len() - 1];
@@ -160,6 +169,12 @@ pub struct SkinSample {
     pub vr_c: Option<i32>,
     /// Package power in watts from the executor's RAPL sampling, if available.
     pub power_w: Option<f64>,
+    /// The continuous fan's duty in percent that was in force during this tick.
+    ///
+    /// `None` when the continuous fan is off (the EC curve owns the fan), so the freeze vote
+    /// falls back to the old skin-vs-die test. `Some` lets it tell "the controller is holding
+    /// the skin" from "the sensor is stuck" (2026-11-07).
+    pub fan_duty_pct: Option<f64>,
 }
 
 /// The hottest of two optional readings; `None` only when both are absent. The ONE home of the
@@ -192,6 +207,10 @@ pub struct SkinTrust {
     last_skin: Option<i32>,
     last_die: Option<i32>,
     move_since: Option<BootTime>,
+    /// Fan duty range seen since `move_since`, so the freeze vote can tell a controlled skin
+    /// from a stuck one. `None` while the continuous fan is off or no duty was reported.
+    move_duty_min: Option<f64>,
+    move_duty_max: Option<f64>,
     all_ok_since: Option<BootTime>,
     untrusted_since: Option<BootTime>,
     last_ts: Option<BootTime>,
@@ -218,6 +237,8 @@ impl SkinTrust {
             last_skin: None,
             last_die: None,
             move_since: None,
+            move_duty_min: None,
+            move_duty_max: None,
             all_ok_since: None,
             untrusted_since: None,
             last_ts: None,
@@ -284,6 +305,26 @@ impl SkinTrust {
         self.last_skin = None;
         self.last_die = None;
         self.move_since = None;
+        self.move_duty_min = None;
+        self.move_duty_max = None;
+    }
+
+    /// Record the fan duty in the current freeze window (called before the vote).
+    fn track_duty(&mut self, s: &SkinSample) {
+        let Some(duty) = s.fan_duty_pct else { return };
+        if self.move_since.is_some() {
+            self.move_duty_min = Some(self.move_duty_min.map_or(duty, |v| v.min(duty)));
+            self.move_duty_max = Some(self.move_duty_max.map_or(duty, |v| v.max(duty)));
+        }
+    }
+
+    /// True when the actuator moved enough inside the freeze window that a still skin is the
+    /// controller holding it, not a blind sensor.
+    fn control_moved(&self) -> bool {
+        match (self.move_duty_min, self.move_duty_max) {
+            (Some(lo), Some(hi)) => hi - lo >= SKIN_FREEZE_DUTY_DELTA_PCT,
+            _ => false,
+        }
     }
 
     fn vote(&self, s: &SkinSample, now: BootTime) -> Option<&'static str> {
@@ -325,6 +366,7 @@ impl SkinTrust {
             && self
                 .move_since
                 .is_some_and(|s0| now.saturating_since(s0) >= SKIN_FREEZE_S)
+            && !self.control_moved()
         {
             return Some("skin frozen while die moved");
         }
@@ -334,6 +376,7 @@ impl SkinTrust {
     /// Vote on one sample and return the new trust state.
     pub fn step(&mut self, s: &SkinSample, now: BootTime) -> bool {
         self.observe(s, now);
+        self.track_duty(s);
 
         let settle_since = *self.settle_since.get_or_insert(now);
         if now.saturating_since(settle_since) < SKIN_SETTLE_S {
@@ -349,6 +392,10 @@ impl SkinTrust {
                 self.last_skin = Some(v);
                 self.move_since = Some(now);
                 self.last_die = s.die_c;
+                // A new skin value starts a new freeze window; the actuator history must not
+                // carry over, or an old fan move would excuse a later real freeze.
+                self.move_duty_min = s.fan_duty_pct;
+                self.move_duty_max = s.fan_duty_pct;
             }
         }
 
@@ -403,7 +450,15 @@ mod tests {
             die_c: die,
             vr_c: vr,
             power_w: pw,
+            fan_duty_pct: None,
         }
+    }
+
+    /// A sample that also carries the continuous fan's duty (2026-11-07 freeze-vote fix).
+    fn sd(skin: i32, die: i32, vr: i32, pw: f64, duty: f64) -> SkinSample {
+        let mut sample = s(Some(skin), Some(skin), Some(die), Some(vr), Some(pw));
+        sample.fan_duty_pct = Some(duty);
+        sample
     }
 
     fn t(secs: u64) -> BootTime {
@@ -531,6 +586,44 @@ mod tests {
             tr.trusted(),
             "hotter than VR implies means more cooling, not a fault"
         );
+    }
+
+    /// 2026-11-07 regression (10:38): skin held at 35 while die climbed 44 -> 57 and the fan
+    /// moved 29% -> 38%. That is closed-loop control, not a frozen sensor, so trust must hold.
+    #[test]
+    fn a_skin_held_by_a_moving_fan_is_not_frozen() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        let climbed = sd(35, 57, 45, 11.0, 38.0);
+        drive(
+            &mut tr,
+            &climbed,
+            JUDGE + SKIN_FREEZE_S + 10,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(
+            tr.trusted(),
+            "a still skin with a moving fan is the controller holding it, not a freeze"
+        );
+    }
+
+    /// The true-freeze path stays: a still skin, a still fan, and a moving die must lose trust.
+    #[test]
+    fn a_frozen_skin_with_a_still_fan_still_drops_trust() {
+        let mut tr = primed();
+        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
+        let climbed = sd(35, 57, 45, 11.0, 29.0);
+        drive(
+            &mut tr,
+            &climbed,
+            JUDGE + SKIN_FREEZE_S + 10,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(
+            !tr.trusted(),
+            "a still fan plus a still skin plus a moving die is a blind sensor"
+        );
+        assert_eq!(tr.reason(), "skin frozen while die moved");
     }
 
     #[test]
