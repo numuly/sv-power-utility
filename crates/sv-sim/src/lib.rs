@@ -19,11 +19,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod open;
 pub mod plant;
 pub mod replay;
 pub mod scenario;
 pub mod world;
 
+pub use open::{replay_decisions, DecisionReport};
 pub use plant::Plant;
 pub use replay::{
     parse_hotfix, parse_soak, summarise_soak, HotfixRow, SoakRow, SoakSummary, TrackingReport,
