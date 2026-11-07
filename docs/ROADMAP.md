@@ -31,18 +31,29 @@
   **只作诊断**，不认证。
 - **12:08:29 窗口作废**：2026-11-07 **12:56:07** 部署了 R1–R5（verdict 分段、`fan_source`
   观测、`note_gap`、单拍 None 容忍、die 口径/日志修正）。该窗口的数据只作诊断，不认证。
+- **12:56:07 窗口作废**：2026-11-07 **14:01:42** 部署了 H1–H3（状态行分隔、released/ec 曲线
+  三态、手动风扇标记）。该窗口的驱动在 13:31 左右停掉，数据只作诊断，不认证。
+- **H1–H3**：`sv status` 的 fan 来源行标签改为 `fan src`（`fan source` 是 10 个字符，塞进
+  `{:<8}` 会黏成 `fan sourcereleased`）。`released`/`ec` 段里的 `auto:*` 仍按曲线三态判，
+  只有显式 `manual` 段排除；`released`/`ec` + 正 `override` 记 unknown（来源与 claim 矛盾）。
+  `sv fan-speed N>0` 成功（`Ack`）后写 `/var/lib/sv/manual-fan`（source/speed/boottime/
+  boot_id/unix，0644，不跟随符号链接），governor 每拍读它并发布 `manual`，即使 claim 与
+  自己的 duty 相同；重启后旧 `boot_id` 的标记作废。`fan-speed 0`、`fan-profile`、`restore`、
+  `off` 都会清除标记。
 - **freeze 投票修复**：控制动作期间（风扇 duty 在**最近 300 s** 内变化 ≥5 个百分点）皮肤恒定是
   闭环结果，不再算卡死；真卡死路径保留（duty 稳定或饱和、皮肤 5 min 不动、die 动 ≥10 ℃
   仍失票）。die/VR/双点/量程投票不变。
-- **verdict 判据**：按 `fan_source`/claim 分段判——`manual` 段排除（用户手动），`released`/`ec`
-  按空闲，`continuous` 套 fan-mode 规则（多值/100% PASS，单一 0..99 热 FAIL，冷 NOT EXERCISED）；
-  混合模式不再 blanket PASS；只有 NOT EXERCISED、无 FAIL 时打印 `SOAK VERDICT: INCONCLUSIVE`
-  （退出码非 0）。
+- **verdict 判据**：按 `fan_source`/claim 分段判——`manual` 段排除（用户手动）；`released`/`ec`
+  的 `auto:*` 仍按曲线三态（多值 PASS；单一 + 到动作线 FAIL；单一 + 冷 NOT EXERCISED），
+  正 `override` 与来源矛盾记 unknown；`continuous` 套 fan-mode 规则（多值/100% PASS，单一
+  0..99 热 FAIL，冷 NOT EXERCISED）；混合前缀按前缀再切，不再 blanket PASS。只有 NOT
+  EXERCISED、无 FAIL 时打印 `SOAK VERDICT: INCONCLUSIVE`（退出码非 0）。
 - **fan_source 观测**：governor 在变化/启动时原子写 `/run/sv-sentinel/fan-source`
-  （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出和 `--json`
-  都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh` 有 `sv.service`
-  真实身份的探针。
-- **最终窗口**从 **2026-11-07 12:56:07** 起（此后不再改代码，只跑驱动 + 24 h verdict）。
+  （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出（`fan src`
+  行）和 `--json` 都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh`
+  有 `sv.service` 真实身份的探针。
+- **最终窗口**从 **2026-11-07 14:01:42** 起（部署的 `sv` sha256 `7a19bc92…`；此后不再改代码，
+  只跑一次 1 h 有界驱动 + 24 h verdict）。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 

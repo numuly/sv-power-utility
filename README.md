@@ -71,7 +71,8 @@ sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
-sv status                  # 人话摘要：mode/fan claim/PL/power/ppd/tier/temps（--json 是完整回包）
+sv status                  # 人话摘要：mode/fan claim/fan src/PL/power/ppd/tier/temps（--json 是完整回包）
+                           # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
@@ -81,8 +82,10 @@ sv pl --reset              # 重应用系统功率档，由固件重新推导限
 sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件，闭环继续跑
                            # （pl_per_tier=true 时治理器每步会重推自己的包络，手动上限是临时的）
 sv fan-profile             # 只读：executor 的 fan 声明（claim），不是 EC 回读
-sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）
+sv fan-profile cool        # 选曲线（list 等价于 fan-profiles）；并清除手动风扇标记
 sv fan-profiles            # 别名 fan-curves；低层协议镜像，平时不用
+                           # sv fan-speed N>0 会在 /var/lib/sv/manual-fan 留标记，governor
+                           # 据此把 fan src 报成 manual（N=0、fan-profile、restore、off 清除）
 
 # 机器可读（默认给人读，--json 给机器读；位置随意：sv --json mode / sv mode --json）
 # status 默认是人话摘要、--json 是执行器完整回包；sensors 两种模式都是原始 JSON。
