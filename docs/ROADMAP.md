@@ -71,8 +71,10 @@
   （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出（`fan src`
   行）和 `--json` 都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh`
   有 `sv.service` 真实身份的探针。
-- **最终窗口**从 **2026-11-07 15:07:07** 起（部署的 `sv` sha256 `347b895b…`；此后不再改代码，
-  只跑一次 1 h 有界驱动 + 24 h verdict）。**2026-11-07 owner 决定覆盖**：该窗口不再认证，
+- **最终窗口（已暂停，交付）**：从 **2026-11-07 15:07:07** 起（部署的 `sv` sha256
+  `347b895b…`）。1 h 有界驱动跑到 16:05 被手动暂停（3 次 load；24 h **未启动**）；窗口内
+  11 行采样 `trust_lost=0`、`journal_errors=0`、`reachable` 全 true、无 `pair diverged`。
+  下一轮再决定继续/重开窗口；暂停期间不再改代码。**2026-11-07 owner 决定覆盖**：该窗口不再认证，
   1 h 数据只作诊断；**24 h 须 owner 明确批准**。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
