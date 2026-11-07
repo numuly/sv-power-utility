@@ -333,12 +333,15 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 见任务书 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；**每轮覆盖重写**）。
 第八轮已验收（2026-11-07 16:46 部署：CLI 12 可见 + 2 隐藏、托盘 5 s + 菜单打开即刷新、
 verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）；第九轮已交付
-`a6b9c5c`（`systemd/README` 去掉旧 `soak-window` unit 表）。第十轮：客户端在回包前断开
-（Broken pipe）不再算 `error`，并做证据注记；24 h 仍未开。
+`a6b9c5c`（`systemd/README` 去掉旧 `soak-window` unit 表）。第十轮已验收
+（`b67c937`；deployed == built `sv-hw fcff5207…`；18:13:39 探针记 `client went away`
+且 journal 无 `error`；18:18 起的采样 `journal_errors=0`；门禁 `ALL GATES PASSED`）。
+**当前无开放代码任务**；E1 快照按之前决定不做；24 h 仍未开，等 owner 指定下一方向。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
-  `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类。
-  **不重写证据**；任何 verdict 窗口从最后一次 benign 断开 + 5 min 之后起算（≥17:22）。
+  `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
+  17:17:27 的采样行因此也是 1。**不重写证据**；任何 verdict 窗口从最后一次 benign 断开
+  + 5 min 之后起算（≥17:22）。
 
 ## 遗留（非阻塞）
 
