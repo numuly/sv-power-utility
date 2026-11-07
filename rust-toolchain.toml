@@ -1,11 +1,14 @@
 # Pinned toolchain for reproducible builds (DESIGN.md §11.3(c)).
 #
-# NOTE: this machine has NO rustup — rustc/cargo come from the Ubuntu packages
-# (/usr/lib/rust-1.93, version 1.93.1). `rust-toolchain.toml` is therefore
-# inert here; it only takes effect under rustup. The effective pin is the
-# installed rustc version plus Cargo.lock, enforced by `--locked` in every
-# build/test invocation. lint tooling (rustfmt/clippy) is installed from the
-# matching apt packages — see REPRODUCIBLE.md.
+# NOTE: this machine has NO rustup — rustc/cargo come from the Fedora packages
+# (Fedora 45, rustc 1.99.1, package 1.99.1-2.fc45). `rust-toolchain.toml` is
+# therefore inert here; it only takes effect under rustup, where `channel` is
+# the pin. The effective pin on this machine is the installed rustc version plus
+# Cargo.lock, enforced by `--locked` in every build/test invocation. Lint tooling
+# (rustfmt/clippy) is installed from the matching RPM packages — see REPRODUCIBLE.md.
+#
+# The 1.93.1 channel is kept as the declared MSRV/reproducibility floor; changing
+# it is a separate decision (ask the user), not a comment fix.
 [toolchain]
 channel = "1.93.1"
 profile = "minimal"
