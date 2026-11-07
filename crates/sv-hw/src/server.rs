@@ -504,6 +504,39 @@ fn log_event<A: Acpi, J: Journal>(server: &Arc<Mutex<Server<A, J>>>, message: St
     lock_server(server).journal.event(&message);
 }
 
+/// A client that closes before the reply is a normal connection lifecycle event, not a daemon
+/// error (2026-11-07 T1): the tray's short menu deadline, a one-shot CLI killed by `timeout`,
+/// and a pipe closed by the caller all look like this. Only these two kinds are benign.
+fn client_went_away(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// The diagnostic for a benign disconnect. It must NOT contain `error`/`panic`/`failed`: the
+/// soak sampler counts those words as journal errors, and a benign disconnect must not turn a
+/// future verdict into FAIL.
+fn client_went_away_text(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::ConnectionReset => {
+            "client went away before the reply (connection reset); not a fault"
+        }
+        _ => "client went away before the reply (broken pipe); not a fault",
+    }
+}
+
+fn log_connection_error<A: Acpi, J: Journal>(
+    server: &Arc<Mutex<Server<A, J>>>,
+    err: &std::io::Error,
+) {
+    if client_went_away(err.kind()) {
+        log_event(server, client_went_away_text(err.kind()).to_owned());
+    } else {
+        log_event(server, format!("connection error: {err}"));
+    }
+}
+
 /// One connection's read loop. Reads outside the lock; the whole request (plan + ACPI
 /// sequence + claim update) runs inside it, so the EC stays single-accessor (TASKS S8).
 fn handle_connection<A: Acpi, J: Journal>(
@@ -531,7 +564,7 @@ fn handle_connection<A: Acpi, J: Journal>(
         let read = match read_capped_line(&mut reader, &mut line) {
             Ok(read) => read,
             Err(err) => {
-                log_event(&server, format!("connection error: {err}"));
+                log_connection_error(&server, &err);
                 return;
             }
         };
@@ -547,7 +580,7 @@ fn handle_connection<A: Acpi, J: Journal>(
             .and_then(|()| stream.write_all(b"\n"))
             .and_then(|()| stream.flush());
         if let Err(err) = written {
-            log_event(&server, format!("connection error: {err}"));
+            log_connection_error(&server, &err);
             return;
         }
         if close {
@@ -1151,6 +1184,67 @@ mod tests {
         let mut s = server(Mode::Shadow, &[]);
         let (_, close) = s.handle_line_with_close(r#"{"command":"status"}"#);
         assert!(!close);
+    }
+
+    #[test]
+    fn only_broken_pipe_and_reset_are_client_disconnects() {
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(client_went_away(kind), "{kind:?} is a client disconnect");
+        }
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(!client_went_away(kind), "{kind:?} is a real error");
+        }
+        // The benign text must never match the soak sampler's `error|panic|failed` grep.
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let text = client_went_away_text(kind);
+            assert!(
+                !text.contains("error") && !text.contains("panic") && !text.contains("failed"),
+                "{text}"
+            );
+        }
+    }
+
+    /// T1: a client that sends a request and closes before reading the reply must produce a
+    /// benign event, not `connection error`.
+    #[test]
+    fn a_client_that_closes_before_the_reply_is_not_an_error() {
+        let (server_stream, mut client) = UnixStream::pair().expect("socket pair");
+        client
+            .write_all(b"{\"command\":\"status\"}\n")
+            .expect("write the request");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
+        drop(client);
+
+        let s = server(Mode::Shadow, &[]);
+        let server = Arc::new(Mutex::new(s));
+        let stop = AtomicBool::new(false);
+        handle_connection(Arc::clone(&server), server_stream, &stop);
+
+        let lines = lock_server(&server).journal.lines();
+        assert!(
+            lines.iter().any(|line| line.contains("client went away")),
+            "the benign event is missing: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                !line.contains("error") && !line.contains("panic") && !line.contains("failed"),
+                "a benign disconnect must not look like a daemon error: {line}"
+            );
+        }
     }
 
     #[test]
