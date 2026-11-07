@@ -1,0 +1,671 @@
+//! The scripted world: ports over a [`Plant`] and a scenario's events, plus assertion checks.
+//!
+//! The engine under test is the real `sv_core::engine::run`; this module only supplies the
+//! adapters. Every decision, journal line and write is therefore the production code path
+//! (task book §3, "sim 只调用 sv-core 的同一批函数").
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use sv_core::observe::{ProfileFanConfig, StatusView};
+use sv_core::{
+    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, Params,
+    Telemetry, TempSource,
+};
+
+use crate::plant::Plant;
+use crate::scenario::{Assert, Event, Scenario};
+
+/// The firmware's own power limit, used when the governor clears its custom limits.
+pub const FIRMWARE_PL_W: u8 = 15;
+
+/// One recorded tick, for the assertions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    pub at: u64,
+    pub duty: u8,
+    pub pl_w: u8,
+    pub skin1_c: f64,
+    pub skin2_c: f64,
+    pub die_c: f64,
+    pub claim: String,
+    pub ec_curve: Curve,
+    pub mode: String,
+}
+
+impl Sample {
+    #[must_use]
+    pub fn skin_c(&self) -> f64 {
+        self.skin1_c.max(self.skin2_c)
+    }
+}
+
+/// What a scenario run produced.
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    pub journal: String,
+    pub samples: Vec<Sample>,
+    /// Curves the engine asked the executor to apply, in order.
+    pub applies: Vec<Curve>,
+    /// Power limits the engine wrote, in order.
+    pub pl_writes: Vec<u8>,
+    /// Fan duties the engine set, in order.
+    pub fan_calls: Vec<u8>,
+    /// The last published fan source (`continuous`/`manual`/`released`/`ec`).
+    pub fan_source: Option<String>,
+    /// Assertions that failed; empty means the scenario passed.
+    pub failures: Vec<String>,
+}
+
+impl Outcome {
+    /// Whether every assertion passed.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct World {
+    now: u64,
+    interval: u64,
+    duration: u64,
+    plant: Plant,
+    claim: String,
+    ec_curve: Curve,
+    duty: u8,
+    pl_w: u8,
+    mode: String,
+    tier: String,
+    manual_marker: bool,
+    refuse_until: u64,
+    sensor_down_until: u64,
+    events: Vec<Event>,
+    next_event: usize,
+    aml: BTreeMap<String, String>,
+    profile_config: BTreeMap<String, ProfileFanConfig>,
+    applies: Vec<Curve>,
+    pl_writes: Vec<u8>,
+    fan_calls: Vec<u8>,
+    journal: Vec<String>,
+    samples: Vec<Sample>,
+    fan_source: Option<String>,
+    heartbeat_writes: u64,
+}
+
+impl World {
+    fn new(scenario: &Scenario) -> Self {
+        let profile_config = ["performance", "balanced", "power-saver"]
+            .into_iter()
+            .map(|spp| {
+                (
+                    spp.to_owned(),
+                    ProfileFanConfig {
+                        fan_profile: Some("cool".to_owned()),
+                    },
+                )
+            })
+            .collect();
+        let mut world = Self {
+            now: 0,
+            interval: 5,
+            duration: scenario.duration,
+            plant: Plant::new(scenario.ambient_c, scenario.init.ac),
+            claim: "auto:cool".to_owned(),
+            ec_curve: Curve::Cool,
+            duty: 0,
+            pl_w: FIRMWARE_PL_W,
+            mode: scenario.init.mode.clone(),
+            tier: scenario.init.tier.clone(),
+            manual_marker: false,
+            refuse_until: 0,
+            sensor_down_until: 0,
+            events: scenario.events.clone(),
+            next_event: 0,
+            aml: BTreeMap::from([
+                ("CEFM".to_owned(), "0x0".to_owned()),
+                ("EPLE".to_owned(), "0x1".to_owned()),
+            ]),
+            profile_config,
+            applies: Vec::new(),
+            pl_writes: Vec::new(),
+            fan_calls: Vec::new(),
+            journal: Vec::new(),
+            samples: Vec::new(),
+            fan_source: None,
+            heartbeat_writes: 0,
+        };
+        world.plant.pl_w = world.pl_w;
+        world.sample();
+        world
+    }
+
+    fn sample(&mut self) {
+        self.samples.push(Sample {
+            at: self.now,
+            duty: self.duty,
+            pl_w: self.pl_w,
+            skin1_c: self.plant.skin1_c,
+            skin2_c: self.plant.skin2_c,
+            die_c: self.plant.die_c,
+            claim: self.claim.clone(),
+            ec_curve: self.ec_curve,
+            mode: self.mode.clone(),
+        });
+    }
+
+    fn refused(&self) -> bool {
+        self.now < self.refuse_until
+    }
+
+    fn advance(&mut self, seconds: u64) {
+        self.now += seconds;
+        while let Some(event) = self.events.get(self.next_event).cloned() {
+            if event.at.unwrap_or(0) > self.now {
+                break;
+            }
+            self.next_event += 1;
+            self.apply_event(event);
+        }
+        self.plant.step(seconds as f64);
+        self.sample();
+    }
+
+    fn apply_event(&mut self, event: Event) {
+        let seconds = event.seconds.unwrap_or(60);
+        match event.kind.as_str() {
+            "load" => self.plant.load_w = event.watts.unwrap_or(0.0),
+            "sensor_loss" => self.sensor_down_until = self.now.saturating_add(seconds),
+            "ec_refuse" => self.refuse_until = self.now.saturating_add(seconds),
+            // A suspend is a BOOTTIME jump with no ticks in between; the plant is carried over
+            // unchanged (the machine was asleep, not cooled by the loop).
+            "suspend" => self.now = self.now.saturating_add(seconds.max(120)),
+            "ac_off" => self.plant.on_ac = false,
+            "ac_on" => {
+                self.plant.on_ac = true;
+                self.claim = "auto:quiet".to_owned();
+                self.ec_curve = Curve::Quiet;
+            }
+            // A PPD/profile switch: REFM re-derives 0x79 to the profile's curve (quiet).
+            "ppd" => {
+                self.claim = "auto:quiet".to_owned();
+                self.ec_curve = Curve::Quiet;
+            }
+            // An external writer moved the policy layer, but the executor's claim is stale:
+            // this is the claim != truth case (task book §4.4 #2).
+            "firmware_move" => {
+                self.ec_curve = Curve::Quiet;
+                self.aml.insert("CEFM".to_owned(), "0x1".to_owned());
+                self.aml.insert("EPLE".to_owned(), "0x0".to_owned());
+            }
+            // A human ran `sv fan-speed 50`.
+            "manual_fan" => {
+                self.manual_marker = true;
+                self.duty = 50;
+                self.plant.duty = 50;
+                self.claim = "override:50".to_owned();
+            }
+            "manual_clear" => {
+                self.manual_marker = false;
+                self.duty = 0;
+                self.plant.duty = 0;
+                self.claim = format!("auto:{}", self.ec_curve.name());
+            }
+            _ => {} // validated before the run
+        }
+    }
+}
+
+/// The simulated world handed to the engine, plus the scenario's assertions.
+pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
+    for event in &scenario.events {
+        if !matches!(
+            event.kind.as_str(),
+            "load"
+                | "sensor_loss"
+                | "ec_refuse"
+                | "suspend"
+                | "ac_off"
+                | "ac_on"
+                | "ppd"
+                | "firmware_move"
+                | "manual_fan"
+                | "manual_clear"
+        ) {
+            return Err(format!("unknown event kind {:?}", event.kind));
+        }
+    }
+    let world = Arc::new(Mutex::new(World::new(scenario)));
+    let ticks = scenario.duration / world.lock().map_err(lock_err)?.interval;
+    // Mirror the deployed /etc/sv.conf (2026-11-08): a scenario that used bare defaults would
+    // replay a control law nobody runs. Scenario knobs override the actuator mode only.
+    let config = GovernorConfig {
+        params: Params {
+            interval: world.lock().map_err(lock_err)?.interval,
+            low: 40,
+            reassert_cool: 300,
+            reassert_quiet: 1800,
+            bootstrap_at: vec![45, 180],
+            ..Params::default()
+        },
+        fan_continuous: scenario.init.fan_continuous,
+        pl_per_tier: scenario.init.pl_per_tier,
+        fan_target_c: 34,
+        fan_deadband_c: 1,
+        fan_die_target_c: 88,
+        fan_die_scale: 5,
+        fan_kp_pct_c: 6,
+        fan_ki_centi_pct_c: 20,
+        fan_release_bleed_centi_pct: 500,
+        fan_rate_pct: 5,
+        fan_duty_min: 0,
+        fan_duty_max: 100,
+        skin_trust: true,
+        max_ticks: Some(ticks),
+        // The sim host serves these from memory; the paths exist only so the config is complete.
+        mode_file: PathBuf::from("/sim/mode"),
+        intent_file: PathBuf::from("/sim/tier"),
+        manual_fan_file: PathBuf::from("/sim/manual-fan"),
+        fan_source_file: PathBuf::from("/sim/fan-source"),
+        heartbeat: Some(PathBuf::from("/sim/heartbeat")),
+        ..GovernorConfig::default()
+    };
+
+    let clock = SimClock(world.clone());
+    let temps = SimTemps(world.clone());
+    let hw = SimHw(world.clone());
+    let journal = SimJournal(world.clone());
+    let host = SimHost(world.clone());
+    // A protocol mismatch is a legitimate scenario outcome; the journal/assertions decide.
+    let _ = run(clock, temps, hw, journal, host, config);
+
+    let mut world = world.lock().map_err(lock_err)?;
+    let journal = std::mem::take(&mut world.journal).join("\n");
+    let outcome = Outcome {
+        journal,
+        samples: world.samples.clone(),
+        applies: world.applies.clone(),
+        pl_writes: world.pl_writes.clone(),
+        fan_calls: world.fan_calls.clone(),
+        fan_source: world.fan_source.clone(),
+        failures: Vec::new(),
+    };
+    Ok(evaluate(scenario, &outcome))
+}
+
+fn lock_err<T>(err: std::sync::PoisonError<T>) -> String {
+    format!("sim world lock poisoned: {err}")
+}
+
+fn evaluate(scenario: &Scenario, outcome: &Outcome) -> Outcome {
+    let mut result = outcome.clone();
+    for assert in &scenario.asserts {
+        if let Err(failure) = check(assert, outcome) {
+            result
+                .failures
+                .push(format!("{}: {failure}", description(assert)));
+        }
+    }
+    result
+}
+
+fn description(assert: &Assert) -> String {
+    match assert.at {
+        Some(at) => format!("{} at {at}s", assert.kind),
+        None => assert.kind.clone(),
+    }
+}
+
+fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
+    let sample_at = |at: u64| {
+        outcome
+            .samples
+            .iter()
+            .find(|sample| sample.at >= at)
+            .ok_or_else(|| format!("no sample at/after {at}s (run was shorter)"))
+    };
+    match assert.kind.as_str() {
+        "duty_between" => {
+            let sample = sample_at(assert.at.unwrap_or(0))?;
+            between("duty", f64::from(sample.duty), assert.min, assert.max)
+        }
+        "pl_between" => {
+            let sample = sample_at(assert.at.unwrap_or(0))?;
+            between("pl", f64::from(sample.pl_w), assert.min, assert.max)
+        }
+        "skin_between" => {
+            let sample = sample_at(assert.at.unwrap_or(0))?;
+            between("skin", sample.skin_c(), assert.min, assert.max)
+        }
+        "die_between" => {
+            let sample = sample_at(assert.at.unwrap_or(0))?;
+            between("die", sample.die_c, assert.min, assert.max)
+        }
+        "journal_contains" => {
+            let text = assert
+                .text
+                .as_deref()
+                .ok_or("journal_contains needs text")?;
+            if outcome.journal.contains(text) {
+                Ok(())
+            } else {
+                Err(format!("journal does not contain {text:?}"))
+            }
+        }
+        "journal_not_contains" => {
+            let text = assert
+                .text
+                .as_deref()
+                .ok_or("journal_not_contains needs text")?;
+            if outcome.journal.contains(text) {
+                Err(format!("journal contains {text:?}"))
+            } else {
+                Ok(())
+            }
+        }
+        "no_fatal" => {
+            if outcome.journal.contains("FATAL") {
+                Err("journal has a FATAL entry".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        "released_after" => {
+            let at = assert.at.unwrap_or(0);
+            let mut released = outcome.samples.iter().filter(|s| s.at >= at);
+            if released.clone().next().is_none() {
+                return Err(format!("no sample at/after {at}s"));
+            }
+            match released.find(|s| s.duty != 0) {
+                Some(sample) => Err(format!(
+                    "duty is {} at {}s, not released",
+                    sample.duty, sample.at
+                )),
+                None => Ok(()),
+            }
+        }
+        "mode_unchanged" => {
+            if outcome
+                .samples
+                .iter()
+                .all(|s| s.mode == outcome.samples[0].mode)
+            {
+                Ok(())
+            } else {
+                Err("the control mode changed".to_owned())
+            }
+        }
+        "applied_after" => {
+            let at = assert.at.unwrap_or(0);
+            let curve = assert.text.as_deref().ok_or("applied_after needs text")?;
+            let applied = outcome
+                .samples
+                .iter()
+                .filter(|s| s.at >= at)
+                .any(|s| s.ec_curve.name() == curve);
+            // `ec_curve` is the executor's truth, so this also catches a write that was
+            // refused or never requested.
+            if applied {
+                Ok(())
+            } else {
+                Err(format!("the EC curve was never {curve} after {at}s"))
+            }
+        }
+        "ec_curve_is" => {
+            let sample = sample_at(assert.at.unwrap_or(0))?;
+            let want = assert.text.as_deref().ok_or("ec_curve_is needs text")?;
+            if sample.ec_curve.name() == want {
+                Ok(())
+            } else {
+                Err(format!(
+                    "EC curve is {}, expected {want}",
+                    sample.ec_curve.name()
+                ))
+            }
+        }
+        "applied_count_between" => between(
+            "applied count",
+            outcome.applies.len() as f64,
+            assert.min,
+            assert.max,
+        ),
+        "fan_source_is" => {
+            let want = assert.text.as_deref().ok_or("fan_source_is needs text")?;
+            match outcome.fan_source.as_deref() {
+                Some(got) if got == want => Ok(()),
+                other => Err(format!("fan source is {other:?}, expected {want:?}")),
+            }
+        }
+        other => Err(format!("unknown assertion kind {other:?}")),
+    }
+}
+
+fn between(what: &str, value: f64, min: Option<f64>, max: Option<f64>) -> Result<(), String> {
+    if let Some(min) = min {
+        if value < min {
+            return Err(format!("{what} {value:.1} is below {min:.1}"));
+        }
+    }
+    if let Some(max) = max {
+        if value > max {
+            return Err(format!("{what} {value:.1} is above {max:.1}"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct SimClock(Arc<Mutex<World>>);
+
+impl Clock for SimClock {
+    fn boot_time(&self) -> BootTime {
+        match self.0.lock() {
+            Ok(world) => BootTime(world.now),
+            Err(_) => BootTime(0),
+        }
+    }
+
+    fn sleep(&self, _d: std::time::Duration) {
+        if let Ok(mut world) = self.0.lock() {
+            let interval = world.interval;
+            world.advance(interval);
+        }
+    }
+
+    fn should_stop(&self) -> bool {
+        match self.0.lock() {
+            Ok(world) => world.now >= world.duration,
+            Err(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimTemps(Arc<Mutex<World>>);
+
+impl TempSource for SimTemps {
+    fn read(&self) -> Option<i32> {
+        let world = self.0.lock().ok()?;
+        if world.now < world.sensor_down_until {
+            return None;
+        }
+        Some(world.plant.die_c.round() as i32)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimHw(Arc<Mutex<World>>);
+
+impl SimHw {
+    fn outcome(ok: bool, warning: &str) -> ApplyOutcome {
+        ApplyOutcome {
+            ok,
+            warnings: if ok {
+                Vec::new()
+            } else {
+                vec![format!("{warning} refused (sim)")]
+            },
+        }
+    }
+}
+
+impl HwClient for SimHw {
+    fn status(&self) -> Option<StatusView> {
+        let world = self.0.lock().ok()?;
+        Some(StatusView::new(
+            world.claim.clone(),
+            world.profile_config.clone(),
+        ))
+    }
+
+    fn telemetry(&self) -> Option<Telemetry> {
+        let world = self.0.lock().ok()?;
+        if world.refused() {
+            return None;
+        }
+        let skin1 = world.plant.skin1_c.round() as i32;
+        let skin2 = world.plant.skin2_c.round() as i32;
+        Some(Telemetry {
+            status: StatusView::new(world.claim.clone(), world.profile_config.clone()),
+            power_watts: Some(world.plant.power_w()),
+            skin1: Some(skin1),
+            skin2: Some(skin2),
+            skin_raw_c: Some(world.plant.skin1_c.max(world.plant.skin2_c) as f32),
+            vr_c: Some(world.plant.vr_c.round() as i32),
+            aml: Some(world.aml.clone()),
+        })
+    }
+
+    fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "apply-profile");
+        };
+        if world.refused() {
+            return Self::outcome(false, "apply-profile");
+        }
+        world.ec_curve = curve;
+        world.claim = format!("auto:{}", curve.name());
+        world.applies.push(curve);
+        Self::outcome(true, "apply-profile")
+    }
+
+    fn set_power_limits(&self, limits: sv_core::PowerLimits) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "set-power-limits");
+        };
+        if world.refused() {
+            return Self::outcome(false, "set-power-limits");
+        }
+        world.pl_w = limits.pl1();
+        world.plant.pl_w = limits.pl1();
+        world.pl_writes.push(limits.pl1());
+        Self::outcome(true, "set-power-limits")
+    }
+
+    fn clear_power_limits(&self) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "clear-power-limits");
+        };
+        if world.refused() {
+            return Self::outcome(false, "clear-power-limits");
+        }
+        world.pl_w = FIRMWARE_PL_W;
+        world.plant.pl_w = FIRMWARE_PL_W;
+        Self::outcome(true, "clear-power-limits")
+    }
+
+    fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "set-fan-speed");
+        };
+        if world.refused() {
+            return Self::outcome(false, "set-fan-speed");
+        }
+        world.duty = pct;
+        world.plant.duty = pct;
+        world.fan_calls.push(pct);
+        world.claim = if pct == 0 {
+            format!("auto:{}", world.ec_curve.name())
+        } else {
+            format!("override:{pct}")
+        };
+        Self::outcome(true, "set-fan-speed")
+    }
+
+    fn pin_durable_curve(&self) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "pin-durable-curve");
+        };
+        if world.refused() {
+            return Self::outcome(false, "pin-durable-curve");
+        }
+        world.ec_curve = Curve::Cool;
+        world.claim = "auto:cool".to_owned();
+        world.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        Self::outcome(true, "pin-durable-curve")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimJournal(Arc<Mutex<World>>);
+
+impl Journal for SimJournal {
+    fn event(&self, msg: &str) {
+        if let Ok(mut world) = self.0.lock() {
+            world.journal.push(msg.to_owned());
+        }
+    }
+
+    fn warn(&self, msg: &str) {
+        if let Ok(mut world) = self.0.lock() {
+            world.journal.push(format!("warn: {msg}"));
+        }
+    }
+
+    fn fatal(&self, msg: &str) {
+        if let Ok(mut world) = self.0.lock() {
+            world.journal.push(format!("FATAL: {msg}"));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimHost(Arc<Mutex<World>>);
+
+impl Host for SimHost {
+    fn read_mode(&self) -> Option<String> {
+        self.0.lock().ok().map(|world| world.mode.clone())
+    }
+
+    fn read_intent(&self) -> Option<String> {
+        self.0.lock().ok().map(|world| world.tier.clone())
+    }
+
+    fn manual_fan(&self, _now: u64) -> bool {
+        self.0.lock().is_ok_and(|world| world.manual_marker)
+    }
+
+    fn clear_manual_fan(&self) -> Result<bool, String> {
+        let mut world = self.0.lock().map_err(|err| err.to_string())?;
+        let had = world.manual_marker;
+        world.manual_marker = false;
+        Ok(had)
+    }
+
+    fn write_fan_source(&self, source: &str, _boot_time: u64) -> Result<(), String> {
+        let mut world = self.0.lock().map_err(|err| err.to_string())?;
+        world.fan_source = Some(source.to_owned());
+        Ok(())
+    }
+
+    fn heartbeat(&self, _boot_time: u64) {
+        if let Ok(mut world) = self.0.lock() {
+            world.heartbeat_writes += 1;
+        }
+    }
+
+    fn on_battery(&self) -> Option<bool> {
+        self.0.lock().ok().map(|world| !world.plant.on_ac)
+    }
+}

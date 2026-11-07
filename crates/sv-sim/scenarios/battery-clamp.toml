@@ -1,0 +1,36 @@
+# §4.4 #9 — on battery the PL envelope is clamped even when the user picked performance:
+# the loop must never command more than BATTERY_PL_CAP_W.
+duration = 900
+ambient_c = 25
+[init]
+ac = false
+mode = "sv"
+tier = "performance"
+fan_continuous = true
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 30
+
+[[assert]]
+kind = "no_fatal"
+
+[[assert]]
+at = 300
+kind = "pl_between"
+min = 0
+max = 10
+
+[[assert]]
+at = 600
+kind = "pl_between"
+min = 0
+max = 10
+
+[[assert]]
+at = 600
+kind = "duty_between"
+min = 0
+max = 100

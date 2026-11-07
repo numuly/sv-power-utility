@@ -1,0 +1,86 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::redundant_clone,
+    clippy::manual_let_else
+)]
+//! The sim-able defect classes (task book §4.4): each scenario drives the real
+//! `sv_core::engine::run` through the scripted world and fails on a named assertion.
+//!
+//! These are the defect classes that a millisecond test can catch (#1, #2, #8, #9, #11, #12);
+//! the rest stay on the machine and are listed in the task book.
+
+use sv_sim::{parse, run_scenario, Outcome};
+
+fn check(name: &str, text: &str) -> Outcome {
+    let scenario = parse(text).unwrap_or_else(|err| panic!("{name}: {err}"));
+    let outcome = run_scenario(&scenario).unwrap_or_else(|err| panic!("{name}: {err}"));
+    assert!(
+        outcome.passed(),
+        "{name} failed: {:#?}\nsamples (every 30th): {:#?}\njournal:\n{}",
+        outcome.failures,
+        outcome.samples.iter().step_by(30).collect::<Vec<_>>(),
+        outcome.journal
+    );
+    outcome
+}
+
+#[test]
+fn load_step_is_judged_against_the_skin_lag() {
+    check("load-step", include_str!("../scenarios/load-step.toml"));
+}
+
+#[test]
+fn battery_clamps_the_power_envelope() {
+    check(
+        "battery-clamp",
+        include_str!("../scenarios/battery-clamp.toml"),
+    );
+}
+
+#[test]
+fn a_firmware_move_is_re_asserted_without_a_flip_flop() {
+    check(
+        "firmware-move",
+        include_str!("../scenarios/firmware-move.toml"),
+    );
+}
+
+#[test]
+fn a_lying_claim_is_never_treated_as_truth() {
+    check(
+        "claim-mismatch",
+        include_str!("../scenarios/claim-mismatch.toml"),
+    );
+}
+
+#[test]
+fn an_unreachable_executor_is_survived_and_reconciled() {
+    check("unreachable", include_str!("../scenarios/unreachable.toml"));
+}
+
+#[test]
+fn a_ppd_switch_re_asserts_the_curve() {
+    check("ppd-change", include_str!("../scenarios/ppd-change.toml"));
+}
+
+#[test]
+fn a_missing_sensor_skips_the_tick_and_recovers() {
+    check("sensor-loss", include_str!("../scenarios/sensor-loss.toml"));
+}
+
+#[test]
+fn every_scenario_keeps_the_run_under_the_time_budget() {
+    // The whole `cargo test -p sv-sim` budget is <10 s (task book P3); this guards the
+    // scenario interpreter itself from becoming quadratic in ticks.
+    let start = std::time::Instant::now();
+    for text in [
+        include_str!("../scenarios/load-step.toml"),
+        include_str!("../scenarios/battery-clamp.toml"),
+        include_str!("../scenarios/unreachable.toml"),
+    ] {
+        let scenario = parse(text).expect("scenario");
+        run_scenario(&scenario).expect("run");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}

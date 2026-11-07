@@ -18,3 +18,15 @@
 //! could leave the binary crate; the plant model and scenarios arrive in P3.
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
+
+pub mod plant;
+pub mod replay;
+pub mod scenario;
+pub mod world;
+
+pub use plant::Plant;
+pub use replay::{
+    parse_hotfix, parse_soak, summarise_soak, HotfixRow, SoakRow, SoakSummary, TrackingReport,
+};
+pub use scenario::{parse, Assert, Event, Init, ParseError, Scenario};
+pub use world::{run_scenario, Outcome, Sample};

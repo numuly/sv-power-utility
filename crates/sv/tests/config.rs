@@ -338,3 +338,14 @@ fn empty_bootstrap_at_disables_bootstrap() {
     assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     assert!(cfg.validate().is_ok());
 }
+
+/// §4.4 #4: a CLI that defaults to a stale socket silently reads nothing. Pin the default to
+/// the deployed executor path, so a rename cannot leave the CLI talking to a dead socket.
+#[test]
+fn the_cli_default_socket_is_the_deployed_one() {
+    assert_eq!(sv::config::DEFAULT_SOCKET, "/run/sv/control.sock");
+    assert_eq!(
+        GovernorConfig::default().socket,
+        PathBuf::from("/run/sv/control.sock")
+    );
+}

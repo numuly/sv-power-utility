@@ -1,0 +1,33 @@
+# §4.4 #2 — state lies: the executor's claim says cool while the EC was moved to quiet.
+# No code may treat the claim as truth; only the actual write restores the EC curve.
+duration = 900
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = false
+
+[[events]]
+at = 30
+kind = "load"
+watts = 25
+
+[[events]]
+at = 300
+kind = "firmware_move"
+
+[[assert]]
+kind = "no_fatal"
+# The scenario really contains the mismatch: before the reconcile the EC is quiet.
+[[assert]]
+at = 300
+kind = "ec_curve_is"
+text = "quiet"
+[[assert]]
+at = 305
+kind = "applied_after"
+text = "cool"
+[[assert]]
+kind = "journal_contains"
+text = "firmware policy moved"

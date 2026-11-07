@@ -1,0 +1,29 @@
+# §4.4 #11 — a PPD/profile switch re-derives the EC curve behind the governor's back. The
+# claim changes (quiet), so the loop must notice and re-assert the desired cool curve.
+duration = 900
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = false
+
+[[events]]
+at = 30
+kind = "load"
+watts = 25
+
+[[events]]
+at = 300
+kind = "ppd"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+at = 300
+kind = "ec_curve_is"
+text = "quiet"
+[[assert]]
+at = 305
+kind = "applied_after"
+text = "cool"

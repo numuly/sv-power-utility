@@ -1,0 +1,23 @@
+# §4.4 #8 (sensor half) — a missing temperature must skip the tick, be journalled once,
+# and recover without a fatal stop.
+duration = 720
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = true
+
+[[events]]
+at = 300
+kind = "sensor_loss"
+seconds = 60
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "no temperature sensor; skip"
+[[assert]]
+kind = "journal_contains"
+text = "temperature sensor back"

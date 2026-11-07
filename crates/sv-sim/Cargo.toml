@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 sv-core = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

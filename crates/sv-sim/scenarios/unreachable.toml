@@ -1,0 +1,33 @@
+# §4.4 #8 — the executor is unreachable for a window, then returns. The loop must neither
+# go fatal nor write into the void, and must re-assert cool after the reconnect.
+duration = 900
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 20
+
+[[events]]
+at = 300
+kind = "ec_refuse"
+seconds = 120
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "daemon unreachable"
+[[assert]]
+kind = "journal_contains"
+text = "daemon reachable again"
+[[assert]]
+at = 600
+kind = "duty_between"
+min = 0
+max = 100

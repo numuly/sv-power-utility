@@ -1,0 +1,53 @@
+# §4.4 #12 — a load step is judged against the SKIN's 137 s lag, not the steady-state
+# relation: the duty must not jump, then must follow the skin within the run.
+duration = 1500
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+
+[[events]]
+at = 800
+kind = "load"
+watts = 0
+
+[[assert]]
+kind = "no_fatal"
+
+# 10 s after the step the skin has barely moved, so the fan must still be low.
+[[assert]]
+at = 70
+kind = "duty_between"
+min = 0
+max = 40
+
+# By 10 min the loop has had 4+ skin time constants to respond.
+[[assert]]
+at = 600
+kind = "duty_between"
+min = 10
+max = 100
+
+[[assert]]
+at = 600
+kind = "die_between"
+min = 0
+max = 92
+
+[[assert]]
+at = 600
+kind = "skin_between"
+min = 0
+max = 43
+
+# After the load stops, the fan is handed back to the EC curve.
+[[assert]]
+at = 1450
+kind = "released_after"

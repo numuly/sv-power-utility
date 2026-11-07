@@ -1,0 +1,32 @@
+# §4.4 #1 — an external writer (REFM/SEPM) moves the EC curve; the claim stays stale. The
+# governor must re-assert cool once per move and must not enter a write loop.
+duration = 900
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = false
+
+[[events]]
+at = 30
+kind = "load"
+watts = 25
+
+[[events]]
+at = 300
+kind = "firmware_move"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "firmware policy moved"
+[[assert]]
+at = 301
+kind = "applied_after"
+text = "cool"
+[[assert]]
+kind = "applied_count_between"
+min = 1
+max = 8
