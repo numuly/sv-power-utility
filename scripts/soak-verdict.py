@@ -123,9 +123,10 @@ def _segments(rows: list[dict]) -> list[dict]:
             continue
         kind, legacy = _row_kind(row)
         prefix = claim.split(":", 1)[0]
-        # With an explicit source, one segment is one source run. Legacy rows also split on
-        # the claim prefix, so one auto tick cannot blanket-PASS a long stuck override run.
-        key = (kind, prefix) if legacy else (kind,)
+        # Split on the claim prefix for every row, not only legacy ones: a `released`/`ec` run
+        # can still carry an `override` tick, and the two must not be judged as one claim set
+        # (2026-11-07 H2).
+        key = (kind, prefix)
         if current is None or current["key"] != key:
             current = {
                 "key": key,
@@ -162,7 +163,6 @@ def _segment_status(
     segment: dict, action_skin: float, die_near: int
 ) -> tuple[bool | None, str]:
     kind = segment["kind"]
-    legacy = segment["legacy"]
     claims = segment["claims"]
     values = sorted(set(claims))
     reached, skin_peak, die_peak = _reached(
@@ -170,9 +170,10 @@ def _segment_status(
     )
     if kind == "manual":
         return None, f"manual segment ({len(claims)} rows): user override, excluded"
-    if kind in ("released", "ec") and not legacy:
-        return None, f"{kind} segment ({len(claims)} rows): idle, not the governor's fan loop"
-    if legacy and values and values[0].startswith("auto:"):
+    # H2: `released`/`ec` says only that the EC owns the fan, not that the governor's curve
+    # choice was right. An `auto:*` claim in such a segment is still the curve and gets the
+    # three-state judgement; only an explicit `manual` segment is excluded.
+    if values and values[0].startswith("auto:"):
         # Curve claims keep the three states (R1).
         if len(values) > 1:
             return True, f"curve moved: {values}"
@@ -183,6 +184,14 @@ def _segment_status(
                 f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
             )
         return None, f"curve steady {values}; never called upon"
+    if kind in ("released", "ec"):
+        # A positive override under `released`/`ec` contradicts the published source. Do not
+        # quietly call it idle: report it as unknown and judge nothing.
+        return (
+            None,
+            f"{kind} segment ({len(claims)} rows) carries {values}: "
+            "source and claim disagree, unknown",
+        )
     # Continuous fan (or a legacy override run): fan-mode rules.
     duties = []
     for claim in values:
@@ -210,8 +219,9 @@ def window_verdict(
     """Judge every segment, not the whole window as one claim set (2026-11-07 R1/R2).
 
     Any FAIL wins; a PASS in any governor-controlled segment makes the window PASS (it was
-    exercised and did not stick); otherwise it is NOT EXERCISED. Manual segments are excluded
-    from the governor judgement and reported separately.
+    exercised and did not stick); otherwise it is NOT EXERCISED. Only explicit manual segments
+    are excluded. A `released`/`ec` segment still judges its `auto:*` curve claims (H2), while
+    a positive override under those sources is reported as an inconsistent/unknown segment.
     """
     segments = _segments(rows)
     if not segments:
@@ -321,7 +331,27 @@ def _self_test() -> int:
     over_hot = window_verdict([row("override:50", 36, 60, "continuous")], 35.0, 93)
     over_cool = window_verdict([row("override:50", 31, 37, "continuous")], 35.0, 93)
     manual = window_verdict([row("override:50", 36, 60, "manual")], 35.0, 93)
+    # H2: a released/ec segment still carries the governor's curve choice. Hot + one
+    # `auto:quiet` is stuck even though the EC owns the fan; cold is honestly idle.
     released = window_verdict([row("auto:quiet", 36, 60, "released")], 35.0, 93)
+    released_idle = window_verdict([row("auto:quiet", 31, 37, "released")], 35.0, 93)
+    released_moved = window_verdict(
+        [row("auto:quiet", 31, 37, "released"), row("auto:cool", 31, 37, "released")],
+        35.0,
+        93,
+    )
+    ec_hot = window_verdict([row("auto:quiet", 36, 60, "ec")], 35.0, 93)
+    # A positive override under `released`/`ec` is not idle and not silently ignored.
+    released_override = window_verdict([row("override:50", 36, 60, "released")], 35.0, 93)
+    # Same source, mixed prefixes: split by prefix, the auto run still fails.
+    released_mixed = window_verdict(
+        [
+            row("auto:quiet", 36, 60, "released"),
+            row("override:50", 36, 60, "released"),
+        ],
+        35.0,
+        93,
+    )
     # R1: a single auto tick must not blanket-PASS a long stuck override run.
     mixed_hot = window_verdict(
         [
@@ -346,7 +376,12 @@ def _self_test() -> int:
         and over_hot[0] is False
         and over_cool[0] is None
         and manual[0] is None
-        and released[0] is None
+        and released[0] is False
+        and released_idle[0] is None
+        and released_moved[0] is True
+        and ec_hot[0] is False
+        and released_override[0] is None
+        and released_mixed[0] is False
         and mixed_hot[0] is False
         and mixed_sat[0] is True
     )
@@ -364,8 +399,10 @@ def _self_test() -> int:
         f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
         f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]} "
         f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} "
-        f"manual={manual[0]} released={released[0]} mixed_hot={mixed_hot[0]} "
-        f"mixed_sat={mixed_sat[0]})"
+        f"manual={manual[0]} released={released[0]} released_idle={released_idle[0]} "
+        f"released_moved={released_moved[0]} ec_hot={ec_hot[0]} "
+        f"released_override={released_override[0]} released_mixed={released_mixed[0]} "
+        f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]})"
     )
     return 0 if all_ok else 1
 
