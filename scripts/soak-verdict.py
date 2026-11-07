@@ -66,18 +66,20 @@ def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool
     return (since is None or at >= since) and (until is None or at <= until)
 
 
-def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int]:
-    """Read `(fan_target_c, fan_deadband_c, fan_die_target_c)` from the governor config.
+def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int, int]:
+    """Read `(fan_target_c, fan_deadband_c, fan_die_target_c, fan_die_scale)`.
 
     The verdict must use the machine's real action line, not a hard-coded 34: the target has
-    moved during tuning, and a stale constant would judge the wrong window (TASKS S2). Missing
-    or unreadable values fall back to the shipped defaults.
+    moved during tuning, and a stale constant would judge the wrong window (TASKS S2/S4). The
+    die arm is `(die - die_target) * 100 / die_scale > deadband * 100`, i.e. the same line the
+    governor's dead band uses; `die_target + deadband * die_scale` is the first value that is
+    NOT a HOLD. Missing or unreadable values fall back to the shipped defaults.
     """
-    target, deadband, die_target = 41, 1, 88
+    target, deadband, die_target, die_scale = 41, 1, 88, 5
     try:
         text = conf.read_text()
     except OSError:
-        return target, deadband, die_target
+        return target, deadband, die_target, die_scale
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].split(";", 1)[0].strip()
         if "=" not in line:
@@ -93,7 +95,9 @@ def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int]:
             deadband = number
         elif key.lower() == "fan_die_target_c":
             die_target = number
-    return target, deadband, die_target
+        elif key.lower() == "fan_die_scale":
+            die_scale = number
+    return target, deadband, die_target, die_scale
 
 
 def claim_verdict(
@@ -103,28 +107,32 @@ def claim_verdict(
     action_skin: float,
     die_near: int,
 ) -> tuple[bool | None, str]:
-    """Three-state judgement of "was the governor actually called upon?" (TASKS S2).
+    """Three-state judgement of "was the governor actually called upon?" (TASKS S2/S4).
 
     `True` = PASS (the claim moved), `False` = FAIL (one claim while the window reached the
     action line: the governor should have moved), `None` = NOT EXERCISED (one claim and the
     window never got hot enough -- idle is not a stuck governor).
+
+    The comparisons are strict: the governor HOLDS while the error is inside the dead band, so
+    exactly `target + deadband` (skin) or exactly `die_target + deadband * die_scale` (die) is
+    still a HOLD and must not count as "reached".
     """
     seen = sorted(str(claim) for claim in claims)
     if len(claims) > 1:
         return True, f"claims seen: {seen}"
-    reached = (skin_peak is not None and skin_peak >= action_skin) or (
-        die_peak is not None and die_peak >= die_near
+    reached = (skin_peak is not None and skin_peak > action_skin) or (
+        die_peak is not None and die_peak > die_near
     )
     if reached:
         return (
             False,
             f"stuck: one claim {seen} but the window reached the action line "
-            f"(skin {skin_peak} >= {action_skin} or die {die_peak} >= {die_near})",
+            f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
         )
     return (
         None,
         f"idle window; the governor was never called upon (one claim {seen}, "
-        f"skin {skin_peak} < {action_skin}, die {die_peak} < {die_near})",
+        f"skin {skin_peak} <= {action_skin}, die {die_peak} <= {die_near})",
     )
 
 
@@ -178,18 +186,30 @@ def _self_test() -> int:
     picked = [row for row in utc_rows if in_window(row, since, None)]
     window_ok = len(picked) == 1 and picked[0]["at"] == "2026-01-01T00:30:00+00:00"
 
-    # TASKS S2: the three-state judgement. An idle window is NOT EXERCISED (not stuck), one
+    # TASKS S2/S4: the three-state judgement. An idle window is NOT EXERCISED (not stuck), one
     # claim while the window reached the action line is a real FAIL, and a moved claim is PASS.
-    idle = claim_verdict({"auto:quiet"}, 31.0, 37, 35.0, 86)
-    stuck = claim_verdict({"auto:quiet"}, 35.5, 37, 35.0, 86)
-    moved = claim_verdict({"auto:quiet", "auto:cool"}, 31.0, 37, 35.0, 86)
-    tri_ok = idle[0] is None and stuck[0] is False and moved[0] is True
+    # The action line is strict: 35.00 / die 93 are still HOLD; 35.01 / die 94 are action.
+    idle = claim_verdict({"auto:quiet"}, 31.0, 37, 35.0, 93)
+    skin_edge = claim_verdict({"auto:quiet"}, 35.0, 37, 35.0, 93)
+    die_edge = claim_verdict({"auto:quiet"}, 31.0, 93, 35.0, 93)
+    skin_hot = claim_verdict({"auto:quiet"}, 35.01, 37, 35.0, 93)
+    die_hot = claim_verdict({"auto:quiet"}, 31.0, 94, 35.0, 93)
+    moved = claim_verdict({"auto:quiet", "auto:cool"}, 31.0, 37, 35.0, 93)
+    tri_ok = (
+        idle[0] is None
+        and skin_edge[0] is None
+        and die_edge[0] is None
+        and skin_hot[0] is False
+        and die_hot[0] is False
+        and moved[0] is True
+    )
 
     all_ok = ok and window_ok and tri_ok
     print(
         f"soak-verdict self-test: {'PASS' if all_ok else 'FAIL'} "
         f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
-        f"idle={idle[0]} stuck={stuck[0]} moved={moved[0]})"
+        f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
+        f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]})"
     )
     return 0 if all_ok else 1
 
@@ -303,9 +323,11 @@ def main() -> int:
     skin_peak = max(skins) if skins else None
     die_values = [row["die_c"] for row in rows if row.get("die_c") is not None]
     die_peak = max(die_values) if die_values else None
-    target_c, deadband_c, die_target_c = fan_limits()
+    target_c, deadband_c, die_target_c, die_scale = fan_limits()
     action_skin = target_c + deadband_c
-    die_near = die_target_c - 2
+    # The governor HOLDS while the die error is inside the dead band: the first value that is
+    # not a HOLD is die_target + deadband * die_scale (94 with the shipped 88/1/5), not 86.
+    die_near = die_target_c + deadband_c * die_scale
     claim_ok, claim_detail = claim_verdict(
         claims, skin_peak, die_peak, action_skin, die_near
     )
