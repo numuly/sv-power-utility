@@ -87,7 +87,7 @@ pub struct Report {
 /// # Errors
 /// Returns a runtime error when a unit fails to stop or the post-stop verification still
 /// finds it active. The caller has already been told what was attempted.
-pub fn stop(socket: &Path, dry_run: bool) -> Result<Report, CliError> {
+pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Report, CliError> {
     let mut report = Report::default();
 
     // 1. Disarm the sentinel before anything else: while it is armed it restarts a dead
@@ -119,6 +119,18 @@ pub fn stop(socket: &Path, dry_run: bool) -> Result<Report, CliError> {
             .push("would release the fan override and clear the custom PL".to_owned());
     } else {
         release(socket, &mut report);
+        // The override is gone, so a marker left behind would make the governor (on the next
+        // `sv on`) report a manual fan that no longer exists (2026-11-07 H3).
+        match cli::clear_manual_fan(&config.manual_fan_file) {
+            Ok(true) => report
+                .lines
+                .push("cleared the manual fan marker".to_owned()),
+            Ok(false) => {}
+            Err(err) => report.warnings.push(format!(
+                "cannot clear the manual fan marker {}: {err}",
+                config.manual_fan_file.display()
+            )),
+        }
     }
 
     // 5. The executor, last.
@@ -287,6 +299,18 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     let Reply::Status { fan, limits, .. } = reply else {
         return Err(CliError::error("executor answered with a non-status reply"));
     };
+
+    // H3: `restore` hands the fan back, so the manual marker must not outlive it.
+    match cli::clear_manual_fan(&config.manual_fan_file) {
+        Ok(true) => report
+            .lines
+            .push("cleared the manual fan marker".to_owned()),
+        Ok(false) => {}
+        Err(err) => report.warnings.push(format!(
+            "cannot clear the manual fan marker {}: {err}",
+            config.manual_fan_file.display()
+        )),
+    }
 
     let mut failures: Vec<String> = Vec::new();
 

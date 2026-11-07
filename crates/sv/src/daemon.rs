@@ -345,26 +345,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
         // governor publishes what it knows for `sv status` and the soak evidence.
         let claim = telemetry.status.fan.as_str();
-        let fan_source = if self.config.fan_continuous {
-            if !self.fan_release_pending
-                && self.fan_duty > 0
-                && claim == format!("override:{}", self.fan_duty).as_str()
-            {
-                sv_core::FanSource::Continuous
-            } else if !self.fan_release_pending
-                && claim.starts_with("override:")
-                && claim != "override:0"
-            {
-                sv_core::FanSource::Manual
-            } else {
-                sv_core::FanSource::Released
-            }
-        } else if claim.starts_with("override:") && claim != "override:0" {
-            // Curve mode: the governor never writes `override:*`, so a positive one is manual.
-            sv_core::FanSource::Manual
-        } else {
-            sv_core::FanSource::Ec
-        };
+        // H3: a manual `fan-speed` with the same number as our continuous duty is
+        // indistinguishable from our own claim, so the CLI leaves a marker. The governor only
+        // reads it (the file lives on `/`, which `ProtectSystem=strict` keeps read-only here).
+        let manual = crate::cli::manual_fan_active(&self.config.manual_fan_file, now.0);
+        let fan_source = sv_core::classify_fan_source(
+            self.config.fan_continuous,
+            self.fan_release_pending,
+            self.fan_duty,
+            claim,
+            manual,
+        );
         self.publish_fan_source(fan_source, now);
         let skin_sample = sv_core::SkinSample {
             skin1,

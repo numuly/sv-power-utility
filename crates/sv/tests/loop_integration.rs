@@ -390,6 +390,7 @@ fn setup(
         // at its default `balanced`.
         intent_file: std::path::PathBuf::from("/nonexistent/sv-test-intent"),
         fan_source_file: mode_file.with_extension("fan-source"),
+        manual_fan_file: mode_file.with_extension("manual-fan"),
         mode_file,
         ..GovernorConfig::default()
     };
@@ -774,6 +775,36 @@ fn shadow_mode_never_writes() {
     let (state, log) = drive(setup);
     assert!(applies(&state).is_empty(), "dry-run must not write");
     assert!(log.contains("would apply"), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// H3: the CLI's manual marker owns the fan_source classification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_manual_marker_publishes_manual_even_with_an_auto_claim() {
+    let s = setup(vec![35], BTreeMap::new(), 10, None, None);
+    std::fs::write(&s.config.manual_fan_file, "source=fan-speed\nspeed=50\n")
+        .expect("write the manual marker");
+    let source_file = s.config.fan_source_file.clone();
+    let (_, _log) = drive(s);
+    let text = std::fs::read_to_string(source_file).expect("the governor publishes a source");
+    assert!(
+        text.contains("source=manual"),
+        "a live marker must win over the claim: {text}"
+    );
+}
+
+#[test]
+fn without_the_marker_the_auto_claim_stays_ec() {
+    let s = setup(vec![35], BTreeMap::new(), 10, None, None);
+    let source_file = s.config.fan_source_file.clone();
+    let (_, _log) = drive(s);
+    let text = std::fs::read_to_string(source_file).expect("the governor publishes a source");
+    assert!(
+        text.contains("source=ec"),
+        "no marker, no continuous fan: the EC owns it: {text}"
+    );
 }
 
 // ---------------------------------------------------------------------------

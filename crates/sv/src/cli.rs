@@ -813,7 +813,9 @@ pub fn format_status(
         "fan"
     ));
     if let Some(source) = fan_source {
-        lines.push(format!("{:<8}{source}", "fan source"));
+        // `fan src` (7 chars) fits the {:<8} column; `fan source` (10) used to swallow the
+        // separating space and print `fan sourcereleased` (2026-11-07 H1).
+        lines.push(format!("{:<8}{source}", "fan src"));
     }
     lines.push(match limits {
         Some(limits) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
@@ -1227,15 +1229,91 @@ fn read_fan_source_at(path: &std::path::Path) -> Option<String> {
     // `/run` is cleared on reboot, but a stamp in the future means a stale writer from an
     // earlier boot (or a clock oddity); do not report it as current.
     if let Some(stamp) = boottime {
-        let uptime = std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
-            .map(|seconds| seconds as u64);
-        if uptime.is_some_and(|up| stamp > up.saturating_add(2)) {
+        if read_uptime_seconds().is_some_and(|up| stamp > up.saturating_add(2)) {
             return None;
         }
     }
     Some(source)
+}
+
+/// `CLOCK_BOOTTIME` in whole seconds, the same source as [`crate::clock::SystemClock`].
+fn read_uptime_seconds() -> Option<u64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|seconds| seconds as u64)
+}
+
+/// The kernel's random boot id: the only cheap way to tell a marker from an earlier boot.
+fn read_boot_id() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = text.trim();
+    (!id.is_empty()).then_some(id.to_owned())
+}
+
+/// `sv fan-speed N` records a manual override here (2026-11-07 H3).
+///
+/// The content is for people and for the stale check: `boot_id` rejects a marker left over
+/// from an earlier boot (BOOTTIME alone cannot: it restarts at zero but can overtake an old
+/// stamp), and `boottime`/`unix` say when it was written. `0644` + no symlink follow is
+/// [`write_policy_file`]'s hardening, which is why the marker reuses it.
+///
+/// # Errors
+/// I/O error when the marker cannot be written; the caller warns but does not undo the fan
+/// write that already landed.
+pub fn write_manual_fan(path: &std::path::Path, speed: u8) -> std::io::Result<()> {
+    let boottime = read_uptime_seconds().unwrap_or(0);
+    let boot_id = read_boot_id().unwrap_or_default();
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let text = format!(
+        "source=fan-speed\nspeed={speed}\nboottime={boottime}\nboot_id={boot_id}\nunix={unix}"
+    );
+    write_policy_file(path, &text)
+}
+
+/// Remove the manual marker, returning whether one was there. A missing file is success: the
+/// intent is "no manual override".
+///
+/// # Errors
+/// I/O error other than not-found (the caller warns; the fan state is unchanged).
+pub fn clear_manual_fan(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether `sv fan-speed` left a live manual marker (2026-11-07 H3).
+///
+/// Existence is the signal; the boot identity and the BOOTTIME stamp only reject a marker from
+/// an earlier boot. A malformed marker still counts as manual: the safe reading is "a human
+/// pinned this", not "the governor owns it".
+#[must_use]
+pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut boottime = None;
+    let mut boot_id = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("boottime=") {
+            boottime = value.trim().parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("boot_id=") {
+            boot_id = (!value.trim().is_empty()).then_some(value.trim().to_owned());
+        }
+    }
+    if boottime.is_some_and(|stamp| stamp > now.saturating_add(2)) {
+        return false;
+    }
+    if let (Some(stamp), Some(current)) = (boot_id, read_boot_id()) {
+        if stamp != current {
+            return false;
+        }
+    }
+    true
 }
 
 /// The tier recorded in the intent file, as its short wire name, when it parses.
@@ -2187,8 +2265,67 @@ mod tests {
     fn the_status_shows_the_governor_fan_source_when_present() {
         let text =
             format_status(&status_reply(), None, None, Some("continuous")).expect("status renders");
-        assert!(text.contains("fan source"), "{text}");
-        assert!(text.contains("continuous"), "{text}");
+        assert!(text.contains("fan src continuous"), "{text}");
+    }
+
+    /// H1: `fan source` was 10 characters in a `{:<8}` field, so the value came out glued to
+    /// the label (`fan sourcereleased`). Every label must end before the value starts.
+    #[test]
+    fn every_status_label_is_separated_from_its_value() {
+        let text =
+            format_status(&status_reply(), None, None, Some("released")).expect("status renders");
+        assert!(text.contains("fan src released"), "{text}");
+        for line in text.lines() {
+            assert_eq!(
+                line.as_bytes().get(7),
+                Some(&b' '),
+                "label and value are glued on {line:?}"
+            );
+            assert!(
+                !line.get(8..).unwrap_or("").trim().is_empty(),
+                "value is empty on {line:?}"
+            );
+            assert!(
+                line.len() <= 80,
+                "widest status line is {} columns",
+                line.len()
+            );
+        }
+    }
+
+    /// H3: the marker records its origin and a boot identity, and a marker from an earlier
+    /// boot (or a fake future stamp) does not count.
+    #[test]
+    fn the_manual_fan_marker_is_written_and_expires_with_the_boot() {
+        let dir = scratch_dir("manual-fan");
+        let path = dir.join("manual-fan");
+
+        assert!(
+            !manual_fan_active(&path, 100),
+            "a missing file is not manual"
+        );
+        write_manual_fan(&path, 50).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for needle in ["source=fan-speed", "speed=50", "boottime=", "boot_id="] {
+            assert!(text.contains(needle), "marker lost {needle:?}: {text}");
+        }
+        assert!(manual_fan_active(&path, u64::MAX));
+
+        std::fs::write(&path, "source=fan-speed\nboot_id=not-this-boot\n").unwrap();
+        assert!(!manual_fan_active(&path, u64::MAX), "another boot's marker");
+
+        std::fs::write(&path, "source=fan-speed\nboottime=999999999999\n").unwrap();
+        assert!(!manual_fan_active(&path, 100), "a future stamp is stale");
+
+        // No boot stamp at all still means "a human pinned this" (the safe reading).
+        std::fs::write(&path, "source=fan-speed\nspeed=40\n").unwrap();
+        assert!(manual_fan_active(&path, 100));
+
+        assert!(clear_manual_fan(&path).unwrap());
+        assert!(!clear_manual_fan(&path).unwrap());
+        assert!(!manual_fan_active(&path, 100));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

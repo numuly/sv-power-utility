@@ -38,6 +38,13 @@ pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
 /// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
 pub const DEFAULT_FAN_SOURCE_FILE: &str = "/run/sv-sentinel/fan-source";
 
+/// Where `sv fan-speed` records a manual override (2026-11-07 H3).
+///
+/// The executor's claim cannot tell a manual duty from the governor's own continuous duty when
+/// the two numbers match, so the CLI leaves this marker and the governor reads it. `/var/lib/sv`
+/// is `sv:sv-ctl 0775`, so the unprivileged CLI can write it while the governor only reads it.
+pub const DEFAULT_MANUAL_FAN_FILE: &str = "/var/lib/sv/manual-fan";
+
 /// Config keys accepted for compatibility but no longer stored or read (retired 2026-10-12).
 /// One list keeps the warning and the parser from drifting apart.
 const RETIRED_KEYS: [&str; 7] = [
@@ -143,6 +150,9 @@ pub struct GovernorConfig {
     /// for `sv status` and the soak sampler (2026-11-07 R2). Not an INI key; tests override it
     /// so a replay cannot write the production path.
     pub fan_source_file: PathBuf,
+    /// Where `sv fan-speed` records a manual override (2026-11-07 H3). Not an INI key; tests
+    /// override it so a replay can never pick up (or clear) the production marker.
+    pub manual_fan_file: PathBuf,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
     /// Optional cap on ticks, for `--once`/tests.
@@ -207,6 +217,7 @@ impl Default for GovernorConfig {
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
             fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
+            manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
             dry_run: false,
             max_ticks: None,
             heartbeat: None,

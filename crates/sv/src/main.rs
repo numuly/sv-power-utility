@@ -292,7 +292,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if config.dry_run && cli::is_write(&request) {
                 return dry_run_request(command.name, &extra, json);
             }
-            send_request(request, &socket, json)
+            let marker = manual_marker_for(&request);
+            let reply = send_request_reply(request, &socket, json)?;
+            apply_manual_marker(&config, marker, &reply);
+            Ok(ExitCode::from(EXIT_OK))
         }
         Action::Pl => {
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
@@ -335,7 +338,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     if config.dry_run && cli::is_write(&request) {
                         return dry_run_request("fan-profile", &extra, json);
                     }
-                    send_request(request, &socket, json)
+                    let reply = send_request_reply(request, &socket, json)?;
+                    apply_manual_marker(&config, Some(ManualMarker::Clear), &reply);
+                    Ok(ExitCode::from(EXIT_OK))
                 }
             }
         }
@@ -380,7 +385,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 return Err(CliError::usage("off takes no arguments"));
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
-            match service::stop(&socket, config.dry_run) {
+            match service::stop(&config, &socket, config.dry_run) {
                 Ok(report) => {
                     if json {
                         println!("{}", service_json(&report, config.dry_run));
@@ -505,12 +510,72 @@ fn dry_run_request(name: &str, args: &[String], json: bool) -> Result<ExitCode, 
     Ok(ExitCode::from(EXIT_OK))
 }
 
+/// What a write request means for the manual-fan marker (2026-11-07 H3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualMarker {
+    /// A positive `fan-speed N`: record the manual override.
+    Speed(u8),
+    /// `fan-speed 0` / `fan-profile`: the governor may own the fan again.
+    Clear,
+}
+
+/// The marker effect of one request, if any. Only the two fan writes that change ownership
+/// are relevant; `--json`/`--dry-run` shapes are unchanged.
+fn manual_marker_for(request: &Request) -> Option<ManualMarker> {
+    match request {
+        Request::SetFanSpeed { value } => Some(if value.get() == 0 {
+            ManualMarker::Clear
+        } else {
+            ManualMarker::Speed(value.get())
+        }),
+        Request::SetFanProfile { .. } => Some(ManualMarker::Clear),
+        _ => None,
+    }
+}
+
+/// Record or clear the marker only after the executor actually ACKed the write.
+///
+/// A `Refused` never gets here (it is an error), and a `Shadow` reply means nothing was
+/// executed, so it must not fabricate a manual override. A marker write failure is a warning:
+/// the fan write already landed, and turning that into a failed command would be a lie.
+fn apply_manual_marker(config: &GovernorConfig, marker: Option<ManualMarker>, reply: &Reply) {
+    if !matches!(reply, Reply::Ack) {
+        return;
+    }
+    match marker {
+        Some(ManualMarker::Speed(pct)) => {
+            if let Err(err) = cli::write_manual_fan(&config.manual_fan_file, pct) {
+                eprintln!(
+                    "sv: warning: fan {pct}% applied, but the manual marker {} could not be \
+                     written: {err}",
+                    config.manual_fan_file.display()
+                );
+            }
+        }
+        Some(ManualMarker::Clear) => {
+            if let Err(err) = cli::clear_manual_fan(&config.manual_fan_file) {
+                eprintln!(
+                    "sv: warning: cannot clear the manual marker {}: {err}",
+                    config.manual_fan_file.display()
+                );
+            }
+        }
+        None => {}
+    }
+}
+
 /// Send one typed request and print the reply.
 ///
 /// The default rendering is for people (`ok`, a two-column table, the shadow plan);
 /// `--json` prints the complete reply envelope, transport tag included. A refusal is printed
 /// first and then still becomes exit 4.
 fn send_request(request: Request, socket: &Path, json: bool) -> Result<ExitCode, CliError> {
+    send_request_reply(request, socket, json).map(|_| ExitCode::from(EXIT_OK))
+}
+
+/// [`send_request`], but handing the reply back for callers that must see an `Ack` (the
+/// manual-fan marker). Printing and the refusal exit code are identical.
+fn send_request_reply(request: Request, socket: &Path, json: bool) -> Result<Reply, CliError> {
     let client = unix_client(socket);
     let reply = client.send(request).ok_or_else(|| {
         CliError::unreachable(format!(
@@ -521,7 +586,7 @@ fn send_request(request: Request, socket: &Path, json: bool) -> Result<ExitCode,
         println!("{text}");
     }
     reply_outcome(&reply)?;
-    Ok(ExitCode::from(EXIT_OK))
+    Ok(reply)
 }
 
 /// A refusal is an answer, not an outage: it gets its own exit code so a script does not
@@ -720,5 +785,77 @@ mod tests {
             assert!(reply_outcome(&reply).is_ok());
         }
         assert_eq!(EXIT_OK, 0);
+    }
+
+    /// H3: only a real `Ack` of a positive fan-speed leaves the marker, and `fan-speed 0`,
+    /// `fan-profile` and `restore` take it away again.
+    #[test]
+    fn the_manual_marker_follows_only_an_acked_fan_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-manual-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            manual_fan_file: dir.join("manual-fan"),
+            ..GovernorConfig::default()
+        };
+        let path = &config.manual_fan_file;
+        let speed = Request::SetFanSpeed {
+            value: sv_ipc::typed::FanSpeed::try_from(50).unwrap(),
+        };
+        assert_eq!(manual_marker_for(&speed), Some(ManualMarker::Speed(50)));
+
+        // Shadow means "planned, not executed": no marker may be fabricated.
+        apply_manual_marker(
+            &config,
+            manual_marker_for(&speed),
+            &Reply::Shadow {
+                planned: vec!["EC88".to_owned()],
+            },
+        );
+        assert!(!path.exists(), "a shadow reply must not write the marker");
+
+        apply_manual_marker(&config, manual_marker_for(&speed), &Reply::Ack);
+        assert!(
+            cli::manual_fan_active(path, u64::MAX),
+            "an acked fan-speed must leave a live marker"
+        );
+
+        // A shadow clear must not erase an existing marker either.
+        apply_manual_marker(
+            &config,
+            Some(ManualMarker::Clear),
+            &Reply::Shadow {
+                planned: vec!["EC88".to_owned()],
+            },
+        );
+        assert!(path.exists(), "a shadow reply must not clear the marker");
+
+        let release = Request::SetFanSpeed {
+            value: sv_ipc::typed::FanSpeed::try_from(0).unwrap(),
+        };
+        assert_eq!(manual_marker_for(&release), Some(ManualMarker::Clear));
+        apply_manual_marker(&config, manual_marker_for(&release), &Reply::Ack);
+        assert!(!path.exists(), "fan-speed 0 releases the manual override");
+
+        cli::write_manual_fan(path, 40).unwrap();
+        let profile = Request::SetFanProfile {
+            name: sv_core::Curve::Cool,
+        };
+        assert_eq!(manual_marker_for(&profile), Some(ManualMarker::Clear));
+        apply_manual_marker(&config, manual_marker_for(&profile), &Reply::Ack);
+        assert!(!path.exists(), "fan-profile must clear the marker");
+
+        // Requests that change nothing about fan ownership leave the marker alone.
+        assert_eq!(manual_marker_for(&Request::Status), None);
+        cli::write_manual_fan(path, 40).unwrap();
+        apply_manual_marker(&config, manual_marker_for(&Request::Status), &Reply::Ack);
+        assert!(path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
