@@ -79,6 +79,11 @@
   11 行采样 `trust_lost=0`、`journal_errors=0`、`reachable` 全 true、无 `pair diverged`。
   下一轮再决定继续/重开窗口；暂停期间不再改代码。**2026-11-07 owner 决定覆盖**：该窗口不再认证，
   1 h 数据只作诊断；**24 h 须 owner 明确批准**。
+- **19:32:58 部署（第十二轮 S1–S3）**：2026-11-07 **19:32:58** 部署了 `mode=system`
+  hand-back 的真实性/清理/重试（S1）、`pin_durable_curve` 失败重试（S2）与文档对齐（S3）。
+  **15:07:07 窗口作废**（部署 = 事件），旧数据只作诊断；**24 h 仍未开**。部署后 21 min
+  冒烟：`sv`/`sv-hw` `NRestarts=0`、deployed==built、`doctor 8 ok`、journal 无 warning；
+  soak 行 `journal_errors=0`、`sv_start=19:33:00`。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
 
