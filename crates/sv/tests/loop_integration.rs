@@ -67,6 +67,11 @@ enum EventKind {
     /// TASKS R3: switch the control mode file to `system` / back to `sv`.
     ModeSystem,
     ModeSv,
+    /// TASKS S1: the executor starts accepting the hand-back writes again.
+    FanOk,
+    ClearOk,
+    /// TASKS S2: the executor starts accepting the durable-curve pin.
+    PinOk,
 }
 
 #[derive(Debug)]
@@ -109,6 +114,10 @@ struct State {
     state_read_fails: bool,
     /// How many times the fake executor was asked to pin the durable curve (§7.1 #1).
     pin_calls: usize,
+    /// When false, `pin_durable_curve` refuses (TASKS S2: a refusal must be retried).
+    pin_ok: bool,
+    /// Boot time of every pin attempt, so a test can assert the retry spacing (TASKS S2).
+    pin_at: Vec<u64>,
     /// Last CONFIRMED fan override; `None` = released (`_FSL` 0). A refused write must not
     /// change this (2026-11-05).
     fan_duty: Option<u8>,
@@ -117,6 +126,10 @@ struct State {
     fan_calls: Vec<(u64, u8)>,
     /// When false, `set_fan_speed` refuses (models a refused or unreachable write).
     fan_ok: bool,
+    /// When false, `clear_power_limits` refuses (TASKS S1: a failed PL hand-back).
+    clear_ok: bool,
+    /// Boot time of every `clear_power_limits` attempt (TASKS S1).
+    clear_at: Vec<u64>,
     /// Inclusive tick window where `telemetry()` reports the executor as down, so a test can
     /// model a restart/reconnect without a second mock.
     telemetry_down: Option<(u64, u64)>,
@@ -169,6 +182,9 @@ fn apply_event(state: &mut State, kind: EventKind) {
         EventKind::ModeSv => {
             std::fs::write(&state.mode_file, "sv\n").expect("write the mode file");
         }
+        EventKind::FanOk => state.fan_ok = true,
+        EventKind::ClearOk => state.clear_ok = true,
+        EventKind::PinOk => state.pin_ok = true,
     }
 }
 
@@ -276,6 +292,14 @@ impl HwClient for FakeHw {
     fn pin_durable_curve(&self) -> ApplyOutcome {
         let mut state = self.0.lock().unwrap();
         state.pin_calls += 1;
+        let at = state.clock_t;
+        state.pin_at.push(at);
+        if !state.pin_ok {
+            return ApplyOutcome {
+                ok: false,
+                warnings: vec!["pin-durable-curve refused (fake)".to_owned()],
+            };
+        }
         // TASKS S3: pinning writes SEFM(0), so the EC curve really becomes cool. The fake
         // must model that or it would hide claim!=truth.
         state.fan = "auto:cool".to_owned();
@@ -283,6 +307,23 @@ impl HwClient for FakeHw {
         ApplyOutcome {
             ok: true,
             warnings: Vec::new(),
+        }
+    }
+
+    fn clear_power_limits(&self) -> ApplyOutcome {
+        let mut state = self.0.lock().unwrap();
+        let at = state.clock_t;
+        state.clear_at.push(at);
+        if state.clear_ok {
+            ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            ApplyOutcome {
+                ok: false,
+                warnings: vec!["clear-power-limits refused (fake)".to_owned()],
+            }
         }
     }
 
@@ -356,9 +397,13 @@ fn setup(
         aml: BTreeMap::new(),
         state_read_fails: false,
         pin_calls: 0,
+        pin_ok: true,
+        pin_at: Vec::new(),
         fan_duty: None,
         fan_calls: Vec::new(),
         fan_ok: true,
+        clear_ok: true,
+        clear_at: Vec::new(),
         telemetry_down: None,
         mode_file: std::path::PathBuf::new(),
     }));
@@ -439,6 +484,16 @@ fn fan_calls(state: &Arc<Mutex<State>>) -> Vec<(u64, u8)> {
 
 fn fan_duty(state: &Arc<Mutex<State>>) -> Option<u8> {
     state.lock().unwrap().fan_duty
+}
+
+/// The governor's published fan source (`source=...`), or an empty string when absent.
+fn published_fan_source(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +614,145 @@ fn a_mode_switch_back_to_sv_restarts_the_trust_settle_window() {
         !log.contains("skin trust lost"),
         "R3: note_gap must suppress the first-tick false freeze: {log}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// TASKS S1: `mode=system` hand-back truthfulness, cleanup and retry
+// ---------------------------------------------------------------------------
+
+/// A refused fan release must NOT be published as `ec`: the claim may still be a positive
+/// override, so `released` is the truthful (pending) source. The CLI's manual marker is a
+/// claim about this boot, not the EC, so entering `system` clears it either way.
+#[test]
+fn a_refused_system_hand_back_is_not_reported_as_ec() {
+    let s = setup(vec![35], BTreeMap::new(), 3, None, None);
+    let marker = s.config.manual_fan_file.clone();
+    let source_file = s.config.fan_source_file.clone();
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    std::fs::write(&marker, "source=fan-speed\nspeed=50\n").expect("write the manual marker");
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan_ok = false;
+        state.clear_ok = false;
+        state.fan_duty = Some(50);
+        state.fan = "override:50".to_owned();
+    }
+    let (state, log) = drive(s);
+    assert!(!marker.exists(), "entering system must clear it: {log}");
+    assert_eq!(
+        published_fan_source(&source_file),
+        "source=released",
+        "a refused release must not be reported as ec: {log}"
+    );
+    assert_eq!(
+        fan_calls(&state),
+        vec![(0, 0)],
+        "one attempt in a 15 s window; retry is heartbeat-bound: {log}"
+    );
+    assert_eq!(state.lock().unwrap().clear_at.len(), 1, "{log}");
+    assert!(log.contains("fan release was REFUSED"), "{log}");
+}
+
+/// A refused half is retried on the cool heartbeat, never every tick, until BOTH land; the
+/// source follows the fan half only (`ec` once the release is confirmed).
+#[test]
+fn a_system_hand_back_retries_until_both_halves_land() {
+    let mut events = BTreeMap::new();
+    events.insert(2, EventKind::FanOk);
+    events.insert(4, EventKind::ClearOk);
+    let s = setup(vec![35], events, 12, Some(10), None);
+    let source_file = s.config.fan_source_file.clone();
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan_ok = false;
+        state.clear_ok = false;
+        state.fan_duty = Some(50);
+    }
+    let (state, log) = drive(s);
+    assert_eq!(
+        published_fan_source(&source_file),
+        "source=ec",
+        "a confirmed release must publish ec: {log}"
+    );
+    let clear_at = state.lock().unwrap().clear_at.clone();
+    assert_eq!(
+        clear_at,
+        vec![1000, 1010, 1020],
+        "attempts 10 s apart (no 5 s storm): {log}"
+    );
+    assert_eq!(
+        fan_calls(&state)
+            .into_iter()
+            .map(|(_, pct)| pct)
+            .collect::<Vec<_>>(),
+        vec![0, 0],
+        "the fan half is not re-released once confirmed: {log}"
+    );
+    assert!(log.contains("retrying the hand-back"), "{log}");
+}
+
+/// Dry-run writes no EC register, so it cannot confirm a release: it logs the intent and
+/// publishes `released`, never `ec` (TASKS S1).
+#[test]
+fn a_system_hand_back_dry_run_never_claims_ec() {
+    let mut s = setup(vec![35], BTreeMap::new(), 4, None, None);
+    s.config.dry_run = true;
+    let marker = s.config.manual_fan_file.clone();
+    let source_file = s.config.fan_source_file.clone();
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    std::fs::write(&marker, "source=fan-speed\nspeed=50\n").expect("write the manual marker");
+    let (state, log) = drive(s);
+    assert!(state.lock().unwrap().fan_calls.is_empty(), "{log}");
+    assert!(state.lock().unwrap().clear_at.is_empty(), "{log}");
+    assert_eq!(
+        published_fan_source(&source_file),
+        "source=released",
+        "{log}"
+    );
+    assert!(!marker.exists(), "the local marker is still cleared: {log}");
+    assert!(log.contains("[dry-run] would release"), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// TASKS S2: a refused durable-curve pin is retried on the cool heartbeat
+// ---------------------------------------------------------------------------
+
+/// One refused pin must not be final: `last_firmware` advancing is not evidence that the pin
+/// landed, so the loop retries once the cool heartbeat is due (and then stops on success).
+#[test]
+fn a_failed_pin_is_retried_on_the_cool_heartbeat() {
+    let mut events = BTreeMap::new();
+    events.insert(2, EventKind::PinOk);
+    let s = setup(vec![35], events, 12, Some(10), None);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.pin_ok = false;
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(s);
+    assert!(log.contains("pin_failed"), "{log}");
+    assert!(log.contains("durable curve pinned"), "{log}");
+    let state = state.lock().unwrap();
+    assert_eq!(state.pin_at, vec![1000, 1010], "{log}");
+}
+
+/// A persistent refusal is retried at the heartbeat period, not per tick: the attempt time is
+/// what bounds the rate, so the journal records one `pin_failed` per attempt.
+#[test]
+fn a_persistent_pin_failure_waits_between_attempts() {
+    let s = setup(vec![35], BTreeMap::new(), 9, Some(10), None);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.pin_ok = false;
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(s);
+    let state = state.lock().unwrap();
+    assert_eq!(state.pin_at, vec![1000, 1010, 1020, 1030, 1040], "{log}");
+    assert_eq!(log.matches("pin_failed").count(), 5, "{log}");
 }
 
 /// Off by default: the governor must not touch `0xCA`/`0xCB` unless asked.

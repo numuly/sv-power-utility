@@ -105,6 +105,18 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal> {
     /// The fan source last published, so the state file is rewritten only when it changes
     /// (2026-11-07 R2).
     last_fan_source: Option<sv_core::FanSource>,
+    /// `mode=system` hand-back: whether the fan release / PL clear actually landed, so a
+    /// refusal is retried on the cool heartbeat until both succeed (TASKS S1).
+    system_fan_released: bool,
+    system_pl_released: bool,
+    /// When the hand-back was last attempted; this is what bounds the retry rate so a
+    /// permanently refusing executor cannot become a per-tick write storm (TASKS S1).
+    last_system_release: Option<sv_core::BootTime>,
+    /// Whether the last durable-curve pin failed; a failure is retried on the cool heartbeat
+    /// rather than skipped until the firmware drifts (TASKS S2).
+    pin_failed: bool,
+    /// When the durable curve was last pinned or attempted, for the same retry bound.
+    last_pin_attempt: Option<sv_core::BootTime>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal> std::fmt::Debug for Daemon<C, T, H, J> {
@@ -163,6 +175,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             dormant: false,
             last_firmware: None,
             last_fan_source: None,
+            system_fan_released: false,
+            system_pl_released: false,
+            last_system_release: None,
+            pin_failed: false,
+            last_pin_attempt: None,
         }
     }
 
@@ -259,8 +276,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         if self.mode == Mode::System {
             if !self.dormant {
                 self.dormant = true;
-                self.release_to_system();
-                self.publish_fan_source(sv_core::FanSource::Ec, now);
+                // The manual marker is the CLI's claim, not the EC's: entering `system` means the
+                // governor stops driving, so leaving it behind would make `fan src manual` look
+                // alive after the return to `sv` even though the fan was released (TASKS S1).
+                self.clear_manual_marker();
+                self.release_to_system(now, true, true);
+            } else if self.system_release_pending() {
+                // A refused release is retried on the cool heartbeat, NEVER per tick: `0x77` is
+                // an EC write and a refusing executor must not see a 5 s storm (TASKS S1).
+                let due = self
+                    .last_system_release
+                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+                if due {
+                    self.journal
+                        .event("mode=system: retrying the hand-back (fan/PL not confirmed)");
+                    // Retry only the half that did not land: re-releasing an already free fan
+                    // would clobber a manual speed a human set while the governor was dormant.
+                    let fan = !self.system_fan_released;
+                    let pl = !self.system_pl_released;
+                    self.release_to_system(now, fan, pl);
+                }
             }
             return Ok(());
         }
@@ -338,8 +373,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
             pin_now = self.last_firmware.is_none() || firmware_drift;
             self.last_firmware = Some(cur);
         }
+        // A pin that was REFUSED is retried on the cool heartbeat (TASKS S2). Advancing
+        // `last_firmware` above must not turn one refusal into "never pinned": the retry is
+        // throttled by the attempt time, so it is neither per-tick nor silent.
+        if self.pin_failed
+            && !pin_now
+            && self
+                .last_pin_attempt
+                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool)
+        {
+            pin_now = true;
+        }
         if pin_now {
-            self.pin_durable_curve();
+            self.pin_durable_curve(now);
         }
         // The source is an OBSERVATION, not a control input (2026-11-07 R2): the executor's
         // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
@@ -780,8 +826,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
 
     /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3), so the firmware re-derives
     /// `0x79` to the safe `cool` curve on any `WAK`/`SEFM`. Best-effort: a refusal is journalled,
-    /// not fatal -- the closed loop still runs on its own curve writes.
-    fn pin_durable_curve(&mut self) {
+    /// not fatal -- the closed loop still runs on its own curve writes -- but it is remembered
+    /// (`pin_failed`) so the caller retries on the cool heartbeat (TASKS S2).
+    fn pin_durable_curve(&mut self, now: sv_core::BootTime) {
+        self.last_pin_attempt = Some(now);
         if self.config.dry_run {
             self.journal
                 .event("[dry-run] would pin CEFM=0 (durable cool)");
@@ -791,8 +839,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
         for warning in &outcome.warnings {
             self.journal.warn(warning);
         }
-        self.journal
-            .event(&format!("durable curve pinned: CEFM=0 (ok={})", outcome.ok));
+        if outcome.ok {
+            self.pin_failed = false;
+            self.journal.event("durable curve pinned: CEFM=0 (ok=true)");
+        } else {
+            self.pin_failed = true;
+            self.journal.event(&format!(
+                "pin_failed: CEFM=0 was refused (ok=false); retrying in {}s",
+                self.gov.params.reassert_cool
+            ));
+        }
     }
 
     /// Send custom PL, honouring dry-run, and remember the attempt.
@@ -861,36 +917,87 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal> Daemon<C, T, H, J> {
     /// `set-fan-speed 0` (`_FSL` -> 0, back to the EC curve) and the custom PL is cleared with
     /// `clear-power-limits` (a SEPL re-derive restores the firmware table). `fan_duty` is reset
     /// so the closed loop re-asserts the fan on resume.
-    fn release_to_system(&mut self) {
+    ///
+    /// TASKS S1: a refusal is recorded per half and retried by the caller on the cool
+    /// heartbeat. The published source reflects only a CONFIRMED fan release (`ec`), never a
+    /// request; a failed PL clear leaves the executor's applied limits in place, which is
+    /// exactly what `sv status` reports (we do not pretend the firmware table came back).
+    ///
+    /// `release_fan`/`release_pl` let a retry touch only the half that did not land: re-releasing
+    /// an already free fan would overwrite a manual speed set while the governor was dormant.
+    fn release_to_system(&mut self, now: sv_core::BootTime, release_fan: bool, release_pl: bool) {
+        self.last_system_release = Some(now);
         if self.config.dry_run {
-            self.journal
-                .event("[dry-run] would release the fan and the PL, and hand EPP back to PPD");
+            // Nothing is written, so no EC state can be confirmed: publish `released`, never
+            // `ec` (TASKS S1). There is nothing to retry in a dry run either.
+            self.system_fan_released = true;
+            self.system_pl_released = true;
+            self.journal.event(
+                "[dry-run] would release the fan and the PL; EPP handback requested (sv-epp applies)",
+            );
+            self.publish_fan_source(sv_core::FanSource::Released, now);
             return;
         }
-        let fan = self.hw.set_fan_speed(0);
-        for warning in &fan.warnings {
-            self.journal.warn(warning);
+        if release_fan {
+            let fan = self.hw.set_fan_speed(0);
+            for warning in &fan.warnings {
+                self.journal.warn(warning);
+            }
+            if fan.ok {
+                self.fan_duty = 0;
+                self.fan_integral = 0;
+                self.fan_release_pending = false;
+                self.system_fan_released = true;
+            } else {
+                // The release did NOT land: keep what we believe the EC holds (so re-entering
+                // `sv` mode releases it) instead of recording a free fan that is still
+                // overridden.
+                self.journal.warn(
+                    "fan release was REFUSED; the EC may still hold _FSL -- will retry on the cool heartbeat",
+                );
+                self.fan_release_pending = true;
+                self.system_fan_released = false;
+            }
         }
-        if fan.ok {
-            self.fan_duty = 0;
-            self.fan_integral = 0;
-            self.fan_release_pending = false;
-        } else {
-            // The release did NOT land: keep what we believe the EC holds (so re-entering `sv`
-            // mode releases it) instead of recording a free fan that is still overridden.
-            self.journal.warn(
-                "fan release was REFUSED; the EC may still hold _FSL -- will retry on re-entry",
-            );
-            self.fan_release_pending = true;
-        }
-        let pl = self.hw.clear_power_limits();
-        for warning in &pl.warnings {
-            self.journal.warn(warning);
+        if release_pl {
+            let pl = self.hw.clear_power_limits();
+            for warning in &pl.warnings {
+                self.journal.warn(warning);
+            }
+            self.system_pl_released = pl.ok;
         }
         self.journal.event(&format!(
-            "mode=system: released the fan (ok={}) and the PL (ok={}); EPP handed back to PPD",
-            fan.ok, pl.ok
+            "mode=system: released the fan (ok={}) and the PL (ok={}); EPP handback requested \
+             (sv-epp applies)",
+            self.system_fan_released, self.system_pl_released
         ));
+        // Only a confirmed release is evidence that the EC curve owns the fan again. Otherwise
+        // the claim may still be a positive override, so `released` is the truthful (pending)
+        // source; the verdict treats `released` + positive override as unknown.
+        let source = if self.system_fan_released {
+            sv_core::FanSource::Ec
+        } else {
+            sv_core::FanSource::Released
+        };
+        self.publish_fan_source(source, now);
+    }
+
+    /// Whether the `system` hand-back still has an unconfirmed half (TASKS S1).
+    fn system_release_pending(&self) -> bool {
+        !self.system_fan_released || !self.system_pl_released
+    }
+
+    /// Drop the CLI's manual-fan marker on entering `system` (TASKS S1).
+    ///
+    /// Best-effort: a failure is a warning, never a reason to leave the dormant state. Both
+    /// the CLI and the tray only write the mode file, so doing this here covers both paths.
+    fn clear_manual_marker(&self) {
+        if let Err(err) = crate::cli::clear_manual_fan(&self.config.manual_fan_file) {
+            self.journal.warn(&format!(
+                "cannot clear the manual-fan marker {}: {err}",
+                self.config.manual_fan_file.display()
+            ));
+        }
     }
 
     /// Read the user's tier from the intent file (TASKS T3).
