@@ -125,6 +125,46 @@ pub trait HwClient: Send + Sync {
     }
 }
 
+/// Everything the engine needs from the machine that is neither the EC nor the clock: the
+/// policy/intent files, the manual-fan marker, the heartbeat, the published fan source and the
+/// AC/battery state. `sv`'s `FileHost` implements this over the real paths; `sv-sim` implements
+/// it over a scripted world (round-20 P2).
+///
+/// Every method is best-effort by design: a missing or unreadable file is "no intent"/"the
+/// default mode", never a reason to stop the loop (`Option`/`Result` keep the distinction so a
+/// warning can still be journalled).
+pub trait Host: Send + Sync {
+    /// The control-mode file's trimmed text (`system`/`sv`); `None` when absent/unreadable.
+    fn read_mode(&self) -> Option<String>;
+
+    /// The user's tier file's trimmed text; `None` when absent/unreadable.
+    fn read_intent(&self) -> Option<String>;
+
+    /// Whether the CLI left a live manual-fan marker that still belongs to this boot at `now`
+    /// (BOOTTIME seconds).
+    fn manual_fan(&self, now: u64) -> bool;
+
+    /// Remove the manual-fan marker. `Ok(true)` = removed, `Ok(false)` = there was none.
+    ///
+    /// # Errors
+    /// The marker exists but could not be removed (the caller journals a warning).
+    fn clear_manual_fan(&self) -> Result<bool, String>;
+
+    /// Publish the read-only fan source (`continuous|manual|released|ec`) with the boot time,
+    /// so a reader can reject a file from an earlier boot.
+    ///
+    /// # Errors
+    /// The file could not be written (the caller journals a warning).
+    fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String>;
+
+    /// Touch the liveness beacon with the current BOOTTIME, when one is configured.
+    fn heartbeat(&self, boot_time: u64);
+
+    /// Whether the machine is on battery. `None` = the supply state could not be read; the
+    /// caller treats that as AC (no battery cap) rather than guessing a cap.
+    fn on_battery(&self) -> Option<bool>;
+}
+
 /// Where the governor's audit trail goes.
 pub trait Journal: Send + Sync {
     /// A routine, expected event (transitions, reconciles, bootstrap points).

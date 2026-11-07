@@ -22,6 +22,7 @@ pub mod clock;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod host;
 pub mod journal;
 pub mod sensors;
 pub mod service;
@@ -32,4 +33,5 @@ pub use client::{
 pub use clock::{Clock, SystemClock};
 pub use config::GovernorConfig;
 pub use daemon::{run, Daemon, DaemonError, SysfsTemps, TempSource};
+pub use host::FileHost;
 pub use journal::{init_logging, Journal, StderrJournal};

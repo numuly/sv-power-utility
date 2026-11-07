@@ -531,6 +531,13 @@ name = "sv-policy"
 version = "2.0.0"
 
 [[package]]
+name = "sv-sim"
+version = "2.0.0"
+dependencies = [
+ "sv-core",
+]
+
+[[package]]
 name = "sv-tray"
 version = "2.0.0"
 dependencies = [

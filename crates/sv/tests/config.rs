@@ -15,7 +15,7 @@ use sv_core::Params;
 #[test]
 fn example_config_parses_to_defaults() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../systemd/sv.conf.example");
-    let cfg = GovernorConfig::load(&path);
+    let cfg = sv::config::load(&path);
     let default = Params::default();
     assert_eq!(
         cfg.params, default,
@@ -48,7 +48,7 @@ fn cli_overrides_file() {
 
 #[test]
 fn missing_file_is_all_defaults() {
-    let cfg = GovernorConfig::load(PathBuf::from("/nonexistent/sv.conf").as_path());
+    let cfg = sv::config::load(PathBuf::from("/nonexistent/sv.conf").as_path());
     assert_eq!(cfg, GovernorConfig::default());
     assert!(cfg.warnings.is_empty());
 }
@@ -58,7 +58,7 @@ fn missing_file_is_all_defaults() {
 fn unreadable_file_warns_instead_of_silently_defaulting() {
     let dir = std::env::temp_dir().join(format!("sv-cfg-eisdir-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = GovernorConfig::load(&dir);
+    let cfg = sv::config::load(&dir);
     assert!(
         cfg.warnings.iter().any(|w| w.contains("cannot read")),
         "{:?}",
@@ -270,7 +270,7 @@ fn parse(text: &str) -> GovernorConfig {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sv.conf");
     std::fs::write(&path, text).unwrap();
-    let cfg = GovernorConfig::load(&path);
+    let cfg = sv::config::load(&path);
     let _ = std::fs::remove_dir_all(&dir);
     cfg
 }

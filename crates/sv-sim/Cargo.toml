@@ -1,0 +1,14 @@
+[package]
+name = "sv-sim"
+description = "sv v2 — scripted world, plant model and evidence replay (offline, no I/O ports of its own)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sv-core = { workspace = true }
+
+[lints]
+workspace = true

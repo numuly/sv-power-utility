@@ -46,7 +46,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     // the control socket lives in `[governor] socket`, so a bare `sv status`/`sv sensors`
     // must read it (TASKS T4). A missing file degrades to the documented defaults.
     let mut config_path = PathBuf::from(DEFAULT_GOVERNOR_CONFIG);
-    let mut config = GovernorConfig::load(&config_path);
+    let mut config = sv::config::load(&config_path);
     let mut once = false;
     let mut dry_run = false;
     let mut socket_override: Option<PathBuf> = None;
@@ -88,7 +88,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     }
                 };
                 config_path = PathBuf::from(path);
-                config = GovernorConfig::load(&config_path);
+                config = sv::config::load(&config_path);
                 idx += 1;
             }
             "--socket" => {
@@ -485,11 +485,13 @@ fn run_daemon(
         ));
     }
     let client = unix_client(&config.socket);
+    let host = sv::FileHost::new(&config);
     match run(
         SystemClock::new(),
         SysfsTemps,
         client,
         StderrJournal::new(),
+        host,
         config,
     ) {
         Ok(()) => Ok(ExitCode::from(EXIT_OK)),

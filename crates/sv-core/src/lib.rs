@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod config;
+pub mod engine;
 pub mod governor;
 pub mod ini;
 pub mod model;
@@ -31,7 +33,9 @@ pub mod observe;
 pub mod port;
 pub mod skin_trust;
 
+pub use config::{ControlMode, GovernorConfig};
 pub use core::num::NonZeroU16;
+pub use engine::{run, Daemon, DaemonError};
 pub use governor::{
     applied_pl_limits, battery_envelope, due_bootstrap, effective_tier, fan_duty, pl_envelope_step,
     pl_loop_ceiling, pl_skin_backstop, plan_action, reassert_period, skin_desired, Bootstrap,
@@ -49,7 +53,7 @@ pub use observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
     ProfileFanConfig, StatusView,
 };
-pub use port::{ApplyOutcome, Clock, HwClient, Journal, Telemetry, TempSource};
+pub use port::{ApplyOutcome, Clock, Host, HwClient, Journal, Telemetry, TempSource};
 pub use skin_trust::{
     classify_fan_source, delta_hi_c, delta_lo_c, hottest, skin_hi_c, FanSource, SkinSample,
     SkinTrust, SKIN_DEBOUNCE_TICKS, SKIN_DUTY_NONE_TICKS, SKIN_FREEZE_DIE_DELTA_C, SKIN_FREEZE_S,

@@ -20,7 +20,7 @@
 //! said no", the other means "nobody answered". A script that cannot tell them apart will
 //! retry the wrong one.
 
-use crate::config::{GovernorConfig, Mode};
+use crate::config::{ControlMode, GovernorConfig};
 use sv_core::{Curve, PowerLimits, Spp};
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
@@ -1067,10 +1067,10 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
     let mode = match args {
         [] => std::fs::read_to_string(&config.mode_file)
             .ok()
-            .and_then(|raw| Mode::parse(&raw))
+            .and_then(|raw| ControlMode::parse(&raw))
             .unwrap_or_default(), // nothing recorded = the default (system)
         [name] => {
-            let mode = Mode::parse(name)
+            let mode = ControlMode::parse(name)
                 .ok_or_else(|| CliError::usage(format!("mode must be system|sv, got {name:?}")))?;
             if config.dry_run {
                 return Ok(format_policy_dry_run(&config.mode_file, mode.name(), json));
@@ -1277,7 +1277,7 @@ pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
 pub fn read_control_mode(config: &GovernorConfig) -> String {
     std::fs::read_to_string(&config.mode_file)
         .ok()
-        .and_then(|raw| Mode::parse(&raw))
+        .and_then(|raw| ControlMode::parse(&raw))
         .unwrap_or_default()
         .name()
         .to_owned()

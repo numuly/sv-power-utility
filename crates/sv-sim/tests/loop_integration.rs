@@ -12,14 +12,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use sv::client::{ApplyOutcome, HwClient, Telemetry};
-use sv::clock::Clock;
-use sv::config::GovernorConfig;
-use sv::daemon::{run, TempSource};
-use sv::journal::Journal;
-use sv_core::{BootTime, Curve, Params, PowerLimits};
-use sv_ipc::observe::StatusView;
-use sv_ipc::typed::ProfileFanConfig;
+use sv_core::observe::{ProfileFanConfig, StatusView};
+use sv_core::{
+    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, Params,
+    PowerLimits, Telemetry, TempSource,
+};
 
 // ---------------------------------------------------------------------------
 // Capturing journal
@@ -140,6 +137,8 @@ struct State {
     /// The hermetic manual-fan marker, so an event can simulate `sv fan-speed N` mid-run
     /// (TASKS S1b).
     manual_fan_file: std::path::PathBuf,
+    /// How many times the host published the fan source (the engine dedupes by value).
+    fan_source_writes: u64,
 }
 
 impl State {
@@ -239,6 +238,65 @@ impl TempSource for FakeTemps {
         } else {
             Some(state.current_temp())
         }
+    }
+}
+
+/// The test's `Host` port: the same hermetic files the world already uses.
+///
+/// `read_intent` is deliberately `None`: the harness points `intent_file` at a nonexistent
+/// path so a test can never pick up the machine's live tier.
+#[derive(Clone, Debug)]
+struct FakeHost(Arc<Mutex<State>>);
+
+impl Host for FakeHost {
+    fn read_mode(&self) -> Option<String> {
+        let path = self.0.lock().unwrap().mode_file.clone();
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+    }
+
+    fn read_intent(&self) -> Option<String> {
+        None
+    }
+
+    fn manual_fan(&self, now: u64) -> bool {
+        let path = self.0.lock().unwrap().manual_fan_file.clone();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let mut boottime = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("boottime=") {
+                boottime = value.trim().parse::<u64>().ok();
+            }
+        }
+        // Same rule as `sv::cli::manual_fan_active`: a marker dated in the future is stale.
+        !boottime.is_some_and(|stamp| stamp > now.saturating_add(2))
+    }
+
+    fn clear_manual_fan(&self) -> Result<bool, String> {
+        let path = self.0.lock().unwrap().manual_fan_file.clone();
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        let path = state.mode_file.with_extension("fan-source");
+        std::fs::write(path, format!("source={source}\nboottime={boot_time}"))
+            .map_err(|err| err.to_string())?;
+        state.fan_source_writes += 1;
+        Ok(())
+    }
+
+    fn heartbeat(&self, _boot_time: u64) {}
+
+    fn on_battery(&self) -> Option<bool> {
+        Some(false)
     }
 }
 
@@ -425,6 +483,7 @@ fn setup(
         telemetry_down: None,
         mode_file: std::path::PathBuf::new(),
         manual_fan_file: std::path::PathBuf::new(),
+        fan_source_writes: 0,
     }));
     let mut params = Params {
         interval,
@@ -479,7 +538,15 @@ fn drive(setup: Setup) -> (Arc<Mutex<State>>, String) {
     let clock = FakeClock(state.clone());
     let temps = FakeTemps(state.clone());
     let hw = FakeHw(state.clone());
-    run(clock, temps, hw, journal.clone(), config).expect("loop should not fail");
+    run(
+        clock,
+        temps,
+        hw,
+        journal.clone(),
+        FakeHost(state.clone()),
+        config,
+    )
+    .expect("loop should not fail");
     let log = journal.joined();
     (state, log)
 }
@@ -1263,12 +1330,10 @@ fn a_protocol_mismatch_is_fatal_and_logged() {
         FakeTemps(state.clone()),
         FakeHw(state.clone()),
         journal.clone(),
+        FakeHost(state.clone()),
         config,
     )
     .expect_err("a protocol mismatch must stop the loop");
-    assert!(
-        matches!(err, sv::daemon::DaemonError::Protocol(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, sv_core::DaemonError::Protocol(_)), "{err:?}");
     assert!(journal.joined().contains("FATAL"), "{}", journal.joined());
 }
