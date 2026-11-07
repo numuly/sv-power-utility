@@ -1072,7 +1072,14 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
                 if let Ok(mut view) = view.lock() {
                     *view = fresh;
                 }
-                let _ = handle.update(|_tray| {});
+                // `update` returns `None` once the SNI service has been shut down (the host
+                // or session bus went away). Keeping the loop alive would leave a resident
+                // process with no icon, still reading the EC and holding the token, so
+                // `--show` would only say "already running" (2026-11-07).
+                if handle.update(|_tray| {}).is_none() {
+                    println!("sv-tray: SNI host went away; exiting");
+                    break;
+                }
             }
         }
     }
