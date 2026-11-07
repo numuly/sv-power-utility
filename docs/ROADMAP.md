@@ -2,6 +2,10 @@
 
 ## 冻结声明（v2.0.0，2026-10-13）
 
+> **2026-11-07 owner 决定（覆盖本文件的冻结 / 最终窗口结论）**：项目**仍在快速迭代**，
+> 不进入冻结；**24 h 窗口 / verdict 未经 owner 明确允许不得启动**；15:07:07 起的窗口
+> 不再作为认证窗口，1 h 驱动的数据只作诊断。执行面见 `/root/sv1/tasks/TASKS.md`。
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
@@ -320,11 +324,11 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 下一步
 
-见任务书 `/root/.opencode/plan/SV-TASKS.md`（**每轮覆盖重写**，不在仓库里）。无开放 feature。
+见任务书 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；**每轮覆盖重写**）。当前第八轮：CLI 减法 + 轮询效率；24 h 须 owner 批准。
 
 ## 遗留（非阻塞）
 
-- **轮询效率（2026-11-07 审核评价，冻结后再说；最终窗口内只记录、不改代码）**：
+- **轮询效率（2026-11-07 审核评价；已并入任务书第八轮，按阶段 A–E 做）**：
   托盘 `REFRESH=3 s` 每拍两次请求（`status`+`state`，`crates/sv-tray/src/main.rs`），
   治理器 5 s 一拍也是两次（`crates/sv/src/client.rs` `telemetry`），人类可读的 `sv status`
   再拉一次 `state`（`crates/sv/src/main.rs` `Action::Status`；`--json`、`sv pl`、
@@ -333,7 +337,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
   可见托盘 + 治理器 ≈ 5.9 次 ACPI 调用/s（往返算术，文档无实测；5–10 次毫秒级调用，
   不是 CPU/续航问题）。注意：3 s 仍在 `UI-DESIGN` 的 2–5 s 区间内，缺的是退避/事件优先；
   ksni 0.3.6 的 `update` 已做 diff，没变不发信号。
-  **若重开**，顺序：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
+  **执行顺序**：①托盘 3→5 s + `menu_about_to_show` 打开菜单时立即刷新（tooltip 仍需
   周期刷新，不能完全事件化）；②治理器发布最近快照——但 `system` 模式治理器休眠、
   `sv off` 时也没有快照，必须带新鲜度判断并回退执行器，且现在 `telemetry` 只留精简
   `StatusView`，要先把完整 status 留住；③合并 `status`+`state` 为一条请求，额外收益是
