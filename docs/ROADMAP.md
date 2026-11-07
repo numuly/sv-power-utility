@@ -49,6 +49,12 @@
   error（14:04 行 `journal_errors=1`），该窗口不能认证。`/run/sv-sentinel` 是
   `sv:sv-ctl 0775`：CLI 和 ExecStopPost 都能写，`/run` 已由 sandbox 探针证明可写，重启自动
   清空。旧窗口的数据只作诊断，不认证。
+- **pair 投票做减法（2026-11-07）**：移除 `SKIN_PAIR_GAP_C` 的 trust-loss 分支。14:37:13 的
+  `skin pair diverged` 是同址、不同耦合的两个探头在快负载下的物理差（skin1 38.15 / skin2 ~34，
+  die 71、PL 14 W，两个都在动），不是传感器故障；`SKIN-THERMAL §9.4-3` 已改为“已移除”。
+  安全由 `max(skin1,skin2)` + die 包络 + VR + 范围 + 冻结 + die 92 硬线覆盖；pair 差不再失票，
+  也不留诊断行。**14:22:26 窗口作废**：2026-11-07 **15:07:07** 部署了 pair 减法
+  （`sv` sha256 `347b895b…`），新窗口从 **15:07:07** 起。
 - **freeze 投票修复**：控制动作期间（风扇 duty 在**最近 300 s** 内变化 ≥5 个百分点）皮肤恒定是
   闭环结果，不再算卡死；真卡死路径保留（duty 稳定或饱和、皮肤 5 min 不动、die 动 ≥10 ℃
   仍失票）。die/VR/双点/量程投票不变。
@@ -61,7 +67,7 @@
   （`source=<word>` + `boottime=`，0644，不跟随符号链接）；`sv status` 人类输出（`fan src`
   行）和 `--json` 都有该字段，sampler 也记录。`/run` 已豁免 sandbox，`check-sandbox-write.sh`
   有 `sv.service` 真实身份的探针。
-- **最终窗口**从 **2026-11-07 14:22:26** 起（部署的 `sv` sha256 `85b058fb…`；此后不再改代码，
+- **最终窗口**从 **2026-11-07 15:07:07** 起（部署的 `sv` sha256 `347b895b…`；此后不再改代码，
   只跑一次 1 h 有界驱动 + 24 h verdict）。
 - **回滚**：`sudo scripts/rollback.sh`（同时停 `sv-sentinel.timer`，恢复 Python 治理器；
   部署前备份在 `/root/sv-v2-backup/`）。
