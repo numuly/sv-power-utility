@@ -73,7 +73,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
         }
         match arg {
-            "daemon" | "run" if subcommand.is_none() => {
+            "daemon" if subcommand.is_none() => {
                 subcommand = Some(arg.to_owned());
                 idx += 1;
             }
@@ -234,13 +234,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 [name] => print!("{}", cli::help_for(Some(name), false)?),
                 _ => return Err(CliError::usage("help takes one command name, or --all")),
             }
-            Ok(ExitCode::from(EXIT_OK))
-        }
-        Action::Version => {
-            if !extra.is_empty() {
-                return Err(CliError::usage("version takes no arguments"));
-            }
-            println!("sv {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Status => {

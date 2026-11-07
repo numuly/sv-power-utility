@@ -16,7 +16,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 
 | 层 | 载体 | 跨唤醒？ | 谁写 |
 |---|---|---|---|
-| **策略层** | `CEFM`/`EPLE`（`SEFM`/`SEPL`） | ✅ durable（是 `REPL`/`REFM` 的**输入**） | 固件 `_OSC`；**PPD / `platform_profile`**；本项目 CLI `reset`/`resume` |
+| **策略层** | `CEFM`/`EPLE`（`SEFM`/`SEPL`） | ✅ durable（是 `REPL`/`REFM` 的**输入**） | 固件 `_OSC`；**PPD / `platform_profile`**；协议请求 `reset`/`resume`（CLI 入口已删，内部/测试仍可调用） |
 | **覆盖层** | `_FSL`（`0x77`） | ✅ durable，且 **`_FSL≠0` 时 EC 忽略 `0x79`** | `sv-hw`（唯一 EC 写者） |
 | **推导层** | `0x79`/`0xCA`/`0xCB` | ❌ 每次 `WAK`/`SEFM`/`SEPL` 被 `REFM`/`REPL` 重写 | `sv-hw` 直写 → **必被 clobber** |
 
@@ -46,7 +46,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 - **行为变更**：sv 在 `sv` 模式下**确保 `CEFM=0`**（durable cool），并在**检测到漂移**时重钉。
 - **不改变**：稳态仍用 sv 直写 `0x79` 表达 `quiet`（挥发性叠加）——只是在任何重推导后**先回到安全的 cool，再重贴**。
 - **不改变**：档位不驱动风扇（`SKIN-THERMAL §5.4`）——tier 仍只影响 PL 包络与 EPP；durable 曲线恒 cool。
-- **注意**：`mode_for()` 的 `MODE_ECO={sefm:1}` 是固件"eco→quiet"映射；**稳态路径不写 `SEFM(1)`**（钉 `CEFM=0` 只把现有事实显式化）。例外是 `reset`/`resume`/`apply-system-power-profile` 这些 legacy 镜像，它们按当前档位重放（`mode_for`），会写 `SEFM(1)`；释放/交还路径（`pl --clear`、`sv restore`、`mode=system`）不在此列，恒留 `SEFM(0)` + 有界 eco PL。
+- **注意**：`mode_for()` 的 `MODE_ECO={sefm:1}` 是固件"eco→quiet"映射；**稳态路径不写 `SEFM(1)`**（钉 `CEFM=0` 只把现有事实显式化）。例外是协议请求 `reset`/`resume`/`apply-system-power-profile` 这些 legacy 镜像（CLI 入口已删），它们按当前档位重放（`mode_for`），会写 `SEFM(1)`；释放/交还路径（`pl --clear`、`sv restore`、`mode=system`）不在此列，恒留 `SEFM(0)` + 有界 eco PL。
 
 ### 2.4 PL = 串行化（+ 漂移检测）
 

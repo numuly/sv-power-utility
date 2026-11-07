@@ -187,8 +187,6 @@ pub enum Action {
     Restore,
     /// `sv help [command]`.
     Help,
-    /// `sv version`.
-    Version,
 }
 
 /// One row of the command table. `args` is appended to the name in help; keep it short.
@@ -231,7 +229,7 @@ pub const COMMANDS: &[Command] = &[
                 The output is already JSON.",
         action: Action::Sensors,
         group: Group::Telemetry,
-        hidden: false,
+        hidden: true,
     },
     Command {
         name: "doctor",
@@ -272,8 +270,8 @@ pub const COMMANDS: &[Command] = &[
         summary: "read the executor's fan claim, list the curves, or select one",
         notes: "With no argument it prints the executor's CLAIM: what the executor last \
                 told the EC to do. EC 0x79 (the curve) is write-only, so this is NOT an EC \
-                read-back and must never be presented as one. `list` is an alias of \
-                `fan-profiles`. `cool` is the fail-safe baseline; the governor re-asserts \
+                read-back and must never be presented as one. `list` prints the firmware \
+                curves. `cool` is the fail-safe baseline; the governor re-asserts \
                 its own curve every tick while it owns the fan.",
         action: Action::FanProfile,
         group: Group::Control,
@@ -289,16 +287,6 @@ pub const COMMANDS: &[Command] = &[
         hidden: false,
     },
     Command {
-        name: "reset",
-        args: "",
-        summary: "re-apply the current system power profile",
-        notes: "Useful after a firmware re-derivation. Unlike `pl --clear`, it re-asserts the \
-                current custom limits, so it is not an undo.",
-        action: Action::Request(reset_request),
-        group: Group::Control,
-        hidden: false,
-    },
-    Command {
         name: "restore",
         args: "",
         summary: "hand every knob back to the firmware (fan, PL, curve, tier, mode)",
@@ -308,55 +296,6 @@ pub const COMMANDS: &[Command] = &[
                 `sv autostart off`). To come back to the closed loop, run `sv mode sv`.",
         action: Action::Restore,
         group: Group::Control,
-        hidden: false,
-    },
-    // The word people reach for when they mean "put it back"; same command, no second row.
-    Command {
-        name: "defaults",
-        args: "",
-        summary: "alias of `restore`",
-        notes: "Same command as `restore`; `restore` is the primary name.",
-        action: Action::Restore,
-        group: Group::Control,
-        hidden: true,
-    },
-    Command {
-        name: "power-modes",
-        args: "",
-        summary: "list the executor's power modes (perf/eco)",
-        notes: "A protocol mirror: these are the executor's DPTF modes, NOT the governor's \
-                `mode` (system/sv) and not the PPD tier. Rarely needed by people.",
-        action: Action::Request(power_modes_request),
-        group: Group::Debug,
-        hidden: false,
-    },
-    Command {
-        name: "fan-profiles",
-        args: "",
-        summary: "list the firmware fan curves",
-        notes: "Alias: `fan-curves`, and `fan-profile list`. A protocol mirror; the normal \
-                way to change the curve is `fan-profile quiet|cool`.",
-        action: Action::Request(fan_profiles_request),
-        group: Group::Debug,
-        hidden: false,
-    },
-    Command {
-        name: "fan-curves",
-        args: "",
-        summary: "alias of `fan-profiles`",
-        notes: "Same table, same fields; the primary name stays `fan-profiles`.",
-        action: Action::Request(fan_profiles_request),
-        group: Group::Debug,
-        hidden: true,
-    },
-    Command {
-        name: "resume",
-        args: "",
-        summary: "re-apply the current profile after a resume",
-        notes: "A protocol mirror. The governor normally handles resume itself; \
-                this exists for scripts and debugging.",
-        action: Action::Request(resume_request),
-        group: Group::Debug,
         hidden: false,
     },
     Command {
@@ -390,7 +329,7 @@ pub const COMMANDS: &[Command] = &[
         notes: "",
         action: Action::Daemon,
         group: Group::Governor,
-        hidden: false,
+        hidden: true,
     },
     Command {
         name: "off",
@@ -437,24 +376,6 @@ pub const COMMANDS: &[Command] = &[
         action: Action::Help,
         group: Group::Meta,
         hidden: false,
-    },
-    Command {
-        name: "version",
-        args: "",
-        summary: "print the version",
-        notes: "",
-        action: Action::Version,
-        group: Group::Meta,
-        hidden: false,
-    },
-    Command {
-        name: "run",
-        args: "",
-        summary: "alias of `daemon`",
-        notes: "",
-        action: Action::Daemon,
-        group: Group::Governor,
-        hidden: true,
     },
 ];
 
@@ -578,7 +499,7 @@ const JSON_SHAPES: &str =
     the switchable verbs print the executor's reply, the read-only forms print a flat
     object, and status/sensors are JSON either way.
       {\"reply\":\"ack\"}                        sv --json pl 12
-      {\"reply\":\"table\",\"entries\":{...}}      sv --json power-modes
+      {\"reply\":\"table\",\"entries\":{...}}      sv --json fan-profile list
       {\"reply\":\"shadow\",\"planned\":[...]}     sv --json fan-speed 0 (executor in shadow mode)
       {\"pl1\":10,\"pl2\":10}                    sv --json pl
       {\"pl1\":null,\"pl2\":null}                sv --json pl (firmware default)
@@ -686,6 +607,32 @@ fn command_rows(syntax: bool) -> String {
     out
 }
 
+/// The hidden verbs, listed only on `--all` (2026-11-07 B1): `sensors` and `daemon` stay
+/// runnable, but the short page must not advertise them. `ctl` is a dispatcher alias, not a
+/// `COMMANDS` row, so it is not listed here either.
+fn hidden_rows() -> String {
+    let rows: Vec<&Command> = COMMANDS.iter().filter(|command| command.hidden).collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let width = rows
+        .iter()
+        .map(|command| invocation(command, true).len())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let mut out = String::from("\nHIDDEN (still runnable)\n");
+    for command in rows {
+        out.push_str(&format!(
+            "    {:<width$}{}\n",
+            invocation(command, true),
+            command.summary,
+            width = width
+        ));
+    }
+    out
+}
+
 /// The short page: one screen, one table, one detail column.
 fn full_help() -> String {
     let mut out = String::new();
@@ -721,6 +668,7 @@ fn full_help_all() -> String {
     out.push('\n');
     out.push_str("\nCOMMANDS\n");
     out.push_str(&command_rows(true));
+    out.push_str(&hidden_rows());
     out.push_str("\n\nEXAMPLES\n");
     out.push_str(EXAMPLES);
     out.push_str("\n\nGLOSSARY\n");
@@ -1014,15 +962,6 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 // usage error and never reaches the executor.
 // ---------------------------------------------------------------------------
 
-fn no_args(args: &[String], what: &str) -> Result<(), CliError> {
-    match args {
-        [] => Ok(()),
-        [extra, ..] => Err(CliError::usage(format!(
-            "{what} takes no arguments (got {extra:?})"
-        ))),
-    }
-}
-
 pub fn pl_request(args: &[String]) -> Result<Request, CliError> {
     match args {
         [flag] if flag == "--reset" => Ok(Request::Reset),
@@ -1080,26 +1019,6 @@ fn fan_speed_request(args: &[String]) -> Result<Request, CliError> {
     // represented, so the bound is structural rather than a check here.
     let value = FanSpeed::try_from(value).map_err(|err| CliError::usage(err.to_string()))?;
     Ok(Request::SetFanSpeed { value })
-}
-
-fn power_modes_request(args: &[String]) -> Result<Request, CliError> {
-    no_args(args, "power-modes")?;
-    Ok(Request::PowerModes)
-}
-
-fn fan_profiles_request(args: &[String]) -> Result<Request, CliError> {
-    no_args(args, "fan-profiles")?;
-    Ok(Request::FanProfiles)
-}
-
-fn reset_request(args: &[String]) -> Result<Request, CliError> {
-    no_args(args, "reset")?;
-    Ok(Request::Reset)
-}
-
-fn resume_request(args: &[String]) -> Result<Request, CliError> {
-    no_args(args, "resume")?;
-    Ok(Request::Resume)
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,7 +1416,12 @@ mod tests {
                 !title.contains('(') && !title.contains(')'),
                 "group title {title:?} carries an explanation"
             );
-            assert!(help.contains(title), "missing group {title:?}");
+            let has_rows = COMMANDS
+                .iter()
+                .any(|command| !command.hidden && command.group == *group);
+            if has_rows {
+                assert!(help.contains(title), "missing group {title:?}");
+            }
         }
     }
 
@@ -1603,18 +1527,22 @@ mod tests {
         assert!(has(|action| matches!(action, Action::Autostart)));
         assert!(has(|action| matches!(action, Action::Restore)));
         assert!(has(|action| matches!(action, Action::Help)));
-        assert!(has(|action| matches!(action, Action::Version)));
     }
 
     #[test]
     fn the_help_is_grouped_and_keeps_the_claim_caveat() {
         let help = full_help();
         for group in Group::ALL {
-            assert!(
-                help.contains(group.title()),
-                "missing group header {:?}",
-                group.title()
-            );
+            let has_rows = COMMANDS
+                .iter()
+                .any(|command| !command.hidden && command.group == *group);
+            if has_rows {
+                assert!(
+                    help.contains(group.title()),
+                    "missing group header {:?}",
+                    group.title()
+                );
+            }
         }
         // This sentence is part of the contract: fan-profile is a claim, never an EC fact.
         // The short page compresses it, the long page and `sv help fan-profile` keep it whole.
@@ -1633,36 +1561,29 @@ mod tests {
         assert!(flat.contains("the executor's CLAIM, not an EC read-back"));
     }
 
-    /// The low-level protocol mirrors belong to one group; the user-facing verbs must not be
-    /// buried there.
+    /// The 2026-11-07 subtraction: exactly two hidden verbs remain, and the deleted aliases
+    /// are really gone (the protocol request types stay in `sv-ipc`/`sv-hw`).
     #[test]
-    fn protocol_mirrors_live_in_the_debug_group() {
-        for name in ["power-modes", "fan-profiles", "resume"] {
-            assert_eq!(find(name).unwrap().group, Group::Debug, "{name}");
-        }
+    fn only_sensors_and_daemon_are_hidden_and_the_old_aliases_are_gone() {
+        let hidden: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|command| command.hidden)
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(hidden, ["sensors", "daemon"]);
         for name in [
-            "status",
-            "sensors",
-            "pl",
-            "fan-profile",
-            "off",
-            "on",
-            "autostart",
+            "defaults",
+            "power-modes",
+            "fan-profiles",
+            "fan-curves",
+            "resume",
+            "reset",
+            "version",
+            "run",
         ] {
-            assert_ne!(find(name).unwrap().group, Group::Debug, "{name}");
+            assert!(find(name).is_none(), "{name} must be gone");
         }
-    }
-
-    #[test]
-    fn fan_curves_is_an_alias_of_fan_profiles() {
-        let primary = find("fan-profiles").unwrap();
-        let alias = find("fan-curves").unwrap();
-        assert!(alias.hidden, "the alias stays out of the main listing");
-        assert_eq!(
-            std::mem::discriminant(&alias.action),
-            std::mem::discriminant(&primary.action)
-        );
-        assert!(command_help(primary).contains("fan-curves"));
+        assert!(find("fan-profile").is_some());
     }
 
     #[test]
@@ -1693,7 +1614,7 @@ mod tests {
         .expect("a status reply")
     }
 
-    /// The two-column table is the human face of `power-modes` / `fan-profiles`.
+    /// The two-column table is the human face of `fan-profile list`.
     #[test]
     fn a_table_renders_as_two_aligned_columns() {
         let rendered = format_reply(&table(&[
@@ -2185,19 +2106,6 @@ mod tests {
             EXIT_USAGE
         );
         assert_eq!(fan_speed_request(&[]).unwrap_err().code(), EXIT_USAGE);
-    }
-
-    #[test]
-    fn read_only_commands_refuse_surplus_arguments() {
-        // Silently ignoring a typo (`sv status foo`) would hide it from an agent.
-        for build in [
-            power_modes_request as fn(&[String]) -> Result<Request, CliError>,
-            fan_profiles_request,
-            reset_request,
-            resume_request,
-        ] {
-            assert_eq!(build(&args(&["extra"])).unwrap_err().code(), EXIT_USAGE);
-        }
     }
 
     #[test]
