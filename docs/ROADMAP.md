@@ -335,7 +335,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 verdict 改手动；A1 实测 22 connects/60 s；doctor 8 ok；24 h 未开）；第九轮已交付
 `a6b9c5c`（`systemd/README` 去掉旧 `soak-window` unit 表）。第十轮已验收
 （`b67c937`；deployed == built `sv-hw fcff5207…`；18:13:39 探针记 `client went away`
-且 journal 无 `error`；18:18 起的采样 `journal_errors=0`；门禁 `ALL GATES PASSED`）。
+且 journal 无 `error`；18:18 起的采样 `journal_errors=0`；20 分钟短冒烟 18:19–18:39
+干净：5 个单元 active、`NRestarts=0`、journal `error|panic|failed` = 0、soak 行全 0；
+门禁 `ALL GATES PASSED`）。
 **当前无开放代码任务**；E1 快照按之前决定不做；24 h 仍未开，等 owner 指定下一方向。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
