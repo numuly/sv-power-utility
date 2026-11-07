@@ -49,6 +49,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 | crate | 职责 | 能碰硬件吗 |
 |---|---|---|
 | `sv-core` | 纯领域模型 + 状态机；无 I/O、无时钟、无 socket | 否，纯函数、可离线重放 |
+| `sv-policy` | 策略文件（`/var/lib/sv/{tier,mode}`）的唯一原子写入，CLI/托盘共用 | 否，只写策略文件 |
 | `sv-ipc` | 协议类型：强类型控制协议 + 观测词表 | 否 |
 | `sv` | 非特权治理器 + CLI | 只读 sysfs |
 | `sv-hw` | 特权执行层，唯一 EC 写者 | **是，只有它** |

@@ -103,6 +103,15 @@
     15:03:37–15:23:16Z，duty 0→44 %，die ≤ 57 ℃、skin ≤ 37.25 ℃、RAPL **8.81 W**；
     journal 无 warning；soak 5 行全 `journal_errors=0`、`trust_lost=0`、`reachable` 全真；
     停载后 15 s 回到 `released`；`doctor 8 ok`、`NRestarts=0`。
+- **2026-11-07 22:29:50Z 部署（第十八轮 S1/S2）**：托盘温度加了 30 s（6 拍）陈旧界限
+  （超时回 `-`，时间戳不进 `View`，A1 不更新性质保留）；`write_policy_file`/`unique_suffix`
+  合并到新 `sv-policy`（`fn` 计数各 1，行为与测试断言不变）。**23:01:57 窗口作废**
+  （部署 = 事件）；**24 h 仍未开**。部署后带载（AC、`stress-ng --cpu 8 --cpu-method
+  matrixprod`，**22:30:11–22:56:20Z**）：`fan src` 22:32:27–22:51:13Z 为 `continuous`，
+  duty 0→41 %（57 次变化），die ≤ 57 ℃、skin ≤ 37.25 ℃、RAPL **8.82 W**；journal 无
+  `trust lost`/`FATAL`/warning；soak 5 行 `journal_errors=0`、`trust_lost=0`、
+  `reachable` 全真；停载 15 s 回到 `released`；`doctor 8 ok`、`NRestarts=0`。`sv status`
+  有 `control sv`；`sv-tray --at-login` 能启动，仅因本机无 SNI 宿主报错（预期）。
 - **S3 挂起/恢复（2026-11-07 23:28:58→23:30:30 +08）**：`rtcwake -m mem -s 90` 后
   `boot_id` 不变、心跳 67826→67937；journal `gap 95s > 30s (suspend/resume?), resetting
   cold timer` + `resume: forcing desired=quiet`；无 `trust lost`/`FATAL`/warning；
@@ -364,9 +373,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：第十六轮（S1 带载、S2 UX、S3 回归抽查
-已完成；S4 的 24 h **未获 owner 批准 → 未认证**）。
-**第十六轮关闭（2026-11-08）**：任务书暂无开放项；`sv-soak.timer` 5 min 采样继续，
+本文件只留历史、证据与遗留，不写任务。当前任务书：第十八轮（S1 托盘温度界限、S2 共享
+policy writer 已完成；S3 的 24 h **未获 owner 批准 → 未认证**）。
+**第十八轮关闭（2026-11-08）**：任务书暂无开放项；`sv-soak.timer` 5 min 采样继续，
 24 h 窗口仍未开。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）

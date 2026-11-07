@@ -24,9 +24,11 @@
 sv-v2/
 ├── crates/
 │   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
+│   ├── sv-policy/ # 策略文件（tier/mode）的唯一原子写入，CLI/托盘共用
 │   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + observe(观测词表)
 │   ├── sv/        # 治理器二进制 + CLI
-│   └── sv-hw/     # 特权执行层：唯一 EC 写者
+│   ├── sv-hw/     # 特权执行层：唯一 EC 写者
+│   └── sv-tray/   # 托盘（ksni）：只读状态 + 写意图文件
 ├── scripts/
 │   ├── deploy.sh / rollback.sh        # 上线 / 秒级回滚
 │   ├── repro-build.sh                 # 复现构建 + 校验和
