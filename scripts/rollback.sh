@@ -66,7 +66,7 @@ rm -f /etc/udev/rules.d/64-sv-epp-power.rules
 udevadm control --reload-rules 2>/dev/null || true
 
 restore() {
-  local dest="$1" rel="$2"
+  local dest="$1"
   local src="$BACKUP$dest"
   [ -e "$src" ] || src="$AUTHORITATIVE/${dest#/}"
   if [ -e "$src" ]; then
@@ -77,11 +77,11 @@ restore() {
   fi
 }
 
-restore /usr/local/bin/sv.py usr/local/bin/sv.py
-restore /etc/systemd/system/sv.service etc/systemd/system/sv.service
-restore /etc/systemd/system/sv.service.d/10-hardening.conf etc/systemd/system/sv.service.d/10-hardening.conf
-restore /etc/systemd/system/sv.service.d/20-restart-policy.conf etc/systemd/system/sv.service.d/20-restart-policy.conf
-restore /etc/systemd/system/sv.service.d/30-log-filter.conf etc/systemd/system/sv.service.d/30-log-filter.conf
+restore /usr/local/bin/sv.py
+restore /etc/systemd/system/sv.service
+restore /etc/systemd/system/sv.service.d/10-hardening.conf
+restore /etc/systemd/system/sv.service.d/20-restart-policy.conf
+restore /etc/systemd/system/sv.service.d/30-log-filter.conf
 
 # If the authoritative snapshot has the file but the v2 drop-in naming differs,
 # drop any extra v2-only drop-ins so the old unit is byte-exact.

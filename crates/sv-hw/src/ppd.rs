@@ -69,7 +69,6 @@ impl From<Profile> for Spp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub profile: Profile,
-    pub spp: Spp,
 }
 
 /// The pure decision: which system profile implies which intent.
@@ -77,10 +76,7 @@ pub struct Intent {
 /// PPD does not choose the curve; it only names the profile.
 #[must_use]
 pub fn intent_for(profile: Profile) -> Intent {
-    Intent {
-        profile,
-        spp: Spp::from(profile),
-    }
+    Intent { profile }
 }
 
 /// Where the active profile comes from. A trait so the observer is testable without a bus.
@@ -363,7 +359,6 @@ mod tests {
         // (sv-spec §20 constraint 3).
         for profile in [Profile::PowerSaver, Profile::Balanced, Profile::Performance] {
             let intent = intent_for(profile);
-            assert_eq!(intent.spp, Spp::from(profile));
             assert_eq!(intent.profile, profile);
         }
     }

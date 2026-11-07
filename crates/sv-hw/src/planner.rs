@@ -61,22 +61,12 @@ fn ack(actions: Vec<AcpiAction>) -> Plan {
     }
 }
 
-/// The curve's name in the wire vocabulary (`observe::parse_observed` parses `auto:quiet`
-/// and `auto:cool`).
-#[must_use]
-fn curve_name(curve: Curve) -> &'static str {
-    match curve {
-        Curve::Quiet => "quiet",
-        Curve::Cool => "cool",
-    }
-}
-
 /// The claim a curve write produces: `auto:<curve>`.
 ///
 /// Erratum B1/B3: only `auto:<curve>` is a curve claim; bare `auto` is `Unknown`.
 #[must_use]
 fn curve_claim(curve: Curve) -> String {
-    format!("auto:{}", curve_name(curve))
+    format!("auto:{}", curve.name())
 }
 
 /// The executor's **claim** about the EC fan state once `request` has run, in the exact

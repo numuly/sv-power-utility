@@ -63,8 +63,6 @@ pub struct Execution {
     pub failed: Vec<(String, AcpiError)>,
 }
 
-impl Execution {}
-
 /// Decide-and-act.
 ///
 /// Reads always execute (in both modes): reading is how the shadow phase compares

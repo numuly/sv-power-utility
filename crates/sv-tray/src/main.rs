@@ -313,12 +313,19 @@ fn read_intent() -> String {
 /// group-writable (sv-ctl), so creating our own temp file there and renaming over the
 /// target needs only directory write, and the rename is atomic for the governor reading it.
 fn set_intent(tier: &str) {
-    if let Err(err) = write_intent(std::path::Path::new(INTENT), tier) {
+    if let Err(err) = write_policy_file(std::path::Path::new(INTENT), tier) {
         eprintln!("sv-tray: cannot set intent {INTENT}: {err}");
     }
 }
 
-fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
+/// Write one policy file (the tier or the control mode) with write-then-rename.
+///
+/// **Write-then-rename**, not in place: the target may be owned by root (the soak driver
+/// maintains it), and an in-place write then needs write permission on THAT FILE, which the
+/// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
+/// group-writable (sv-ctl), so creating our own temp file there and renaming over the
+/// target needs only directory write, and the rename is atomic for the governor reading it.
+fn write_policy_file(path: &std::path::Path, value: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -333,7 +340,7 @@ fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
 
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let tmp = dir.join(format!(
-        ".intent.{}.{}.tmp",
+        ".policy.{}.{}.tmp",
         std::process::id(),
         unique_suffix()
     ));
@@ -343,7 +350,7 @@ fn write_intent(path: &std::path::Path, tier: &str) -> std::io::Result<()> {
             .create_new(true)
             .mode(0o644)
             .open(&tmp)?;
-        file.write_all(format!("{tier}\n").as_bytes())?;
+        file.write_all(format!("{value}\n").as_bytes())?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
@@ -367,14 +374,6 @@ fn read_mode() -> String {
     std::fs::read_to_string(MODE)
         .map(|text| text.trim().to_owned())
         .unwrap_or_default()
-}
-
-/// Express the control mode (TASKS A): a policy input the governor reads, never a hardware
-/// write. Same write-then-rename as the intent, for the same directory-permission reason.
-fn write_mode(mode: &str) {
-    if let Err(err) = write_intent(std::path::Path::new(MODE), mode) {
-        eprintln!("sv-tray: cannot set mode {MODE}: {err}");
-    }
 }
 
 /// Menu index of the control mode: 0 = system default, 1 = smart (sv). Anything that is not
@@ -478,7 +477,9 @@ impl Tray {
 
     /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
     fn set_mode(&mut self, mode: &str) {
-        write_mode(mode);
+        if let Err(err) = write_policy_file(std::path::Path::new(MODE), mode) {
+            eprintln!("sv-tray: cannot set mode {MODE}: {err}");
+        }
         self.refresh();
     }
 
@@ -619,7 +620,11 @@ impl ksni::Tray for Tray {
             item(format!("{}: {}", t.tier, view.tier_line(&t)), false, |_| {}),
             RadioGroup {
                 selected: tier_index(&view.intent),
-                select: Box::new(|tray: &mut Tray, i: usize| tray.set_tier(TIERS[i])),
+                select: Box::new(|tray: &mut Tray, i: usize| {
+                    if let Some(tier) = TIERS.get(i) {
+                        tray.set_tier(tier);
+                    }
+                }),
                 options: TIERS
                     .iter()
                     .zip(t.tier_labels.iter())
@@ -1244,7 +1249,7 @@ mod invocation_tests {
         let link = dir.join("tier");
         symlink(&outside, &link).unwrap();
 
-        let err = write_intent(&link, "power-saver").unwrap_err();
+        let err = write_policy_file(&link, "power-saver").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
 
@@ -1258,7 +1263,7 @@ mod invocation_tests {
 
         let dir = scratch_dir("mode");
         let path = dir.join("tier");
-        write_intent(&path, "balanced").unwrap();
+        write_policy_file(&path, "balanced").unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_ne!(

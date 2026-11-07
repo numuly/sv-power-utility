@@ -112,6 +112,15 @@ pub fn status_fingerprint(status: &StatusView) -> String {
 mod tests {
     use super::*;
 
+    /// Test-only: the production `state` path deserializes `EcState` directly from the
+    /// executor reply; this keeps the drift cases pinned without a public parser nobody calls.
+    fn parse_state(value: &serde_json::Value) -> Option<EcState> {
+        value
+            .is_object()
+            .then(|| serde_json::from_value(value.clone()).ok())
+            .flatten()
+    }
+
     fn view(fan: &str) -> StatusView {
         StatusView::new(fan, BTreeMap::new())
     }
@@ -254,16 +263,4 @@ pub struct EcState {
     pub aml: BTreeMap<String, String>,
     #[serde(default)]
     pub platform: BTreeMap<String, String>,
-}
-
-/// Parse a `state` response's `value` object.
-///
-/// Returns `None` for a non-object or a type-drifted payload, so a protocol change surfaces as
-/// "telemetry unavailable" and never as a panic.
-#[must_use]
-pub fn parse_state(value: &serde_json::Value) -> Option<EcState> {
-    if !value.is_object() {
-        return None;
-    }
-    serde_json::from_value(value.clone()).ok()
 }
