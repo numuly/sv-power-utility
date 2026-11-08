@@ -36,6 +36,14 @@ fn run(args: &[String]) -> Result<(), String> {
     if command != "replay" {
         return usage();
     }
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        print_help();
+        return Ok(());
+    }
     let mut jsonl: Option<&str> = None;
     let mut mode: Option<&str> = None;
     let mut ambient = 25.0_f64;
@@ -187,7 +195,26 @@ fn replay_soak(
     Ok(())
 }
 
+fn print_help() {
+    println!("{}", HELP);
+}
+
+const HELP: &str = "\
+usage: sv-sim replay --jsonl <file> --mode open|closed [--ambient C] [--since ISO] [--until ISO]
+
+Replay an execution-evidence file offline. No production path is read or written.
+
+  --jsonl <file>   hotfix-*.jsonl (closed plant fit / open decision replay) or soak.jsonl
+  --mode closed    drive the plant from the recorded actuators (model fit; hotfix only)
+  --mode open      feed the recorded sensors to the real governor (decision match)
+  --ambient C      ambient temperature for the closed plant model (default 25)
+  --since ISO      keep soak rows at/after this timestamp
+  --until ISO      keep soak rows at/before this timestamp
+  --help, -h       print this help
+
+A 5 min soak sample cannot reconstruct per-tick decisions; its output is a counter audit.";
+
 fn usage() -> Result<(), String> {
-    Err("usage: sv-sim replay --jsonl <file> --mode open|closed [--ambient C] [--since ISO] [--until ISO]"
+    Err("usage: sv-sim replay --jsonl <file> --mode open|closed [--ambient C] [--since ISO] [--until ISO] (see --help)"
         .to_owned())
 }

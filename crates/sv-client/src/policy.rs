@@ -78,6 +78,49 @@ pub fn write_policy_file(path: &Path, value: &str) -> std::io::Result<()> {
     result
 }
 
+/// Write a **user-owned** XDG file atomically, creating its parent directories.
+///
+/// This is a deliberate sibling of [`write_policy_file`], not a duplicate: policy files are
+/// system state (root/`sv-ctl`-owned, `0644`, never a symlink swap), while these are the
+/// user's desktop entries (the parent directory may not exist yet, and the content is not a
+/// policy value). It keeps the same rename discipline so a reader never sees a half-written
+/// file, and it refuses a symlink at the target for the same reason.
+///
+/// # Errors
+/// - `InvalidInput` when `path` itself is a symlink.
+/// - Any I/O error creating the parent, the temp file, writing or renaming.
+pub fn write_user_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to replace symlink {}", path.display()),
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".sv-user.{}.{}.tmp",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// A per-process unique suffix for temp file names.
 ///
 /// Predictability is fine: `create_new` is what makes a planted path fail. This only avoids
@@ -180,5 +223,46 @@ mod tests {
     #[test]
     fn suffixes_do_not_repeat() {
         assert_ne!(unique_suffix(), unique_suffix());
+    }
+
+    #[test]
+    fn a_user_file_creates_its_parent_and_replaces_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-client-user-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let path = dir.join("nested/entry.desktop");
+        write_user_file(&path, "[Desktop Entry]\nName=x\n").expect("write");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "[Desktop Entry]\nName=x\n"
+        );
+        write_user_file(&path, "replaced\n").expect("replace");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "replaced\n");
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().expect("dir"))
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_file_refuses_a_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-client-user-link-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("target");
+        std::fs::write(&target, "keep").expect("target");
+        let link = dir.join("entry");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(write_user_file(&link, "nope").is_err());
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

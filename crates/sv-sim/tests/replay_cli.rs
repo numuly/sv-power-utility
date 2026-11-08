@@ -66,3 +66,28 @@ fn closed_soak_says_why_it_cannot_close_the_loop() {
     let text = replay(&path, "closed");
     assert!(text.contains("not applicable"), "{text}");
 }
+
+#[test]
+fn replay_help_prints_usage_and_succeeds() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sv-sim"))
+        .args(["replay", "--help"])
+        .output()
+        .expect("run sv-sim --help");
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    for needle in ["--jsonl", "--mode", "--ambient", "--since", "--until"] {
+        assert!(text.contains(needle), "help missing {needle}: {text}");
+    }
+    assert!(text.contains("usage:"), "{text}");
+}
+
+#[test]
+fn replay_without_arguments_still_fails_loudly() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sv-sim"))
+        .arg("replay")
+        .output()
+        .expect("run sv-sim replay");
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("--jsonl"), "{text}");
+}

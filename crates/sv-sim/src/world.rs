@@ -41,10 +41,18 @@ impl Sample {
     }
 }
 
+/// One journal line with the tick it was emitted on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JournalEvent {
+    pub at: u64,
+    pub text: String,
+}
+
 /// What a scenario run produced.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
     pub journal: String,
+    pub journal_events: Vec<JournalEvent>,
     pub samples: Vec<Sample>,
     /// Curves the engine asked the executor to apply, in order.
     pub applies: Vec<Curve>,
@@ -89,6 +97,7 @@ struct World {
     pl_writes: Vec<u8>,
     fan_calls: Vec<u8>,
     journal: Vec<String>,
+    journal_events: Vec<JournalEvent>,
     samples: Vec<Sample>,
     fan_source: Option<String>,
     heartbeat_writes: u64,
@@ -132,6 +141,7 @@ impl World {
             pl_writes: Vec::new(),
             fan_calls: Vec::new(),
             journal: Vec::new(),
+            journal_events: Vec::new(),
             samples: Vec::new(),
             fan_source: None,
             heartbeat_writes: 0,
@@ -284,6 +294,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
     let journal = std::mem::take(&mut world.journal).join("\n");
     let outcome = Outcome {
         journal,
+        journal_events: world.journal_events.clone(),
         samples: world.samples.clone(),
         applies: world.applies.clone(),
         pl_writes: world.pl_writes.clone(),
@@ -410,6 +421,47 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
                 Ok(())
             } else {
                 Err(format!("the EC curve was never {curve} after {at}s"))
+            }
+        }
+        "trust_lost_at_most" => {
+            let lost = outcome
+                .journal_events
+                .iter()
+                .filter(|event| event.text.contains("skin trust lost"))
+                .count();
+            between(
+                "trust_lost count",
+                lost as f64,
+                assert.min,
+                assert.max.or(Some(1.0)),
+            )
+        }
+        "trust_recovered_by" => {
+            let at = assert.at.ok_or("trust_recovered_by needs at")?;
+            let recovered = outcome
+                .journal_events
+                .iter()
+                .any(|event| event.text.contains("skin trust restored") && event.at <= at);
+            if recovered {
+                Ok(())
+            } else {
+                Err(format!("no skin-trust recovery at/after {at}s"))
+            }
+        }
+        "duty_never_above" => {
+            let at = assert.at.unwrap_or(0);
+            let max = assert.max.ok_or("duty_never_above needs max")?;
+            match outcome
+                .samples
+                .iter()
+                .filter(|sample| sample.at >= at)
+                .find(|sample| f64::from(sample.duty) > max)
+            {
+                Some(sample) => Err(format!(
+                    "duty is {} at {}s (above {max:.0})",
+                    sample.duty, sample.at
+                )),
+                None => Ok(()),
             }
         }
         "ec_curve_is" => {
@@ -610,22 +662,32 @@ impl HwClient for SimHw {
 #[derive(Clone, Debug)]
 struct SimJournal(Arc<Mutex<World>>);
 
+impl SimJournal {
+    fn push(world: &mut World, text: String) {
+        world.journal_events.push(JournalEvent {
+            at: world.now,
+            text: text.clone(),
+        });
+        world.journal.push(text);
+    }
+}
+
 impl Journal for SimJournal {
     fn event(&self, msg: &str) {
         if let Ok(mut world) = self.0.lock() {
-            world.journal.push(msg.to_owned());
+            Self::push(&mut world, msg.to_owned());
         }
     }
 
     fn warn(&self, msg: &str) {
         if let Ok(mut world) = self.0.lock() {
-            world.journal.push(format!("warn: {msg}"));
+            Self::push(&mut world, format!("warn: {msg}"));
         }
     }
 
     fn fatal(&self, msg: &str) {
         if let Ok(mut world) = self.0.lock() {
-            world.journal.push(format!("FATAL: {msg}"));
+            Self::push(&mut world, format!("FATAL: {msg}"));
         }
     }
 }

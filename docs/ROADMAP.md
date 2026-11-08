@@ -373,15 +373,42 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：第十八轮（S1 托盘温度界限、S2 共享
-policy writer 已完成；S3 的 24 h **未获 owner 批准 → 未认证**）。
-**第十八轮关闭（2026-11-08）**：任务书暂无开放项；`sv-soak.timer` 5 min 采样继续，
-24 h 窗口仍未开。
+本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十一轮**（S1 重载 trip 归类、
+S2 P7 证据、S3 客户端尾巴、S4 replay help 已完成；S5 的 24 h **未获 owner 批准 → 未认证**）。
+`sv-soak.timer` 5 min 采样继续；第二十轮部署已重开窗口（起点 2026-11-08T07:53:53+08:00）。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
   17:17:27 的采样行因此也是 1。**不重写证据**；任何 verdict 窗口从最后一次 benign 断开
   + 5 min 之后起算（≥17:22）。
+
+## 第二十轮（2026-11-08）— 引擎 / 模拟器 / 客户端
+
+- 引擎、配置、端口下沉 `sv-core`；`sv-sim`（植物模型 + 7 个缺陷场景 + `replay`）；
+  `Snapshot` 单次往返协议；`sv-client` 合并（`sv-policy` 删除）。
+- 门禁 **354 passed / 0 failed**；tag `pre-engine-sim`；基线见
+  `/root/sv1/ec/evidence/refactor-baseline-20261108.txt`。
+
+### P7 部署 + 15 min 带载（新窗口起点）
+
+- 部署 **2026-11-08T07:53:53+08:00**（sv-hw 先、sv 后）；窗口起点同上，**24 h 未批准、未认证**。
+- sha256：`sv 4933ee1c…`、`sv-hw a2b0d563…`、`sv-tray ea550e3b…`（deployed == built）。
+- `NRestarts=0`、`sv-hw CapEff=0`、`doctor 8 ok`、单 EC 写者、`sv status` 9 行。
+- 带载 07:54:45–08:10:49（920 s，8 线程，AC，performance）：RAPL 均值 **12.0 W**
+  （峰 15.6）、皮肤最大 **38.6 ℃**、die 最大 **64 ℃**；风扇 12 %→78 %；
+- **`trust_lost=1`**：08:05:00 `skin below the VR envelope`，08:16:40 恢复；release 08:17:16
+  （6 m 27 s）。判据按 `SKIN-THERMAL §9.1` 2026-11-08 复核改为“安全方向 trip ≤1 次且恢复、不粘 100 %”。
+- 原始 txt：`/root/sv1/ec/evidence/p7-smoke-20261108.txt`（不入 git；`soak.jsonl` 不改写）。
+
+## 第二十一轮（2026-11-08）— 收尾
+
+- **S1**：新增 `load-step-heavy.toml`；模拟器复现单次 trip（870 s → 1370 s）、duty 峰值 97 %、
+  停载释放。归类为**已知限制**（安全方向），不改正控制律；重载窗判据同步修订（见上）。
+- **S2**：P7 数字入本文件（上）。
+- **S3**：CLI 策略读统一走 `sv_client::paths::read_policy`；托盘原子写合并为
+  `sv_client::policy::write_user_file`（与策略写有意区分：建父目录、不追加换行）。
+- **S4**：`sv-sim replay --help`。
+- 24 h 认证仍未获 owner 批准（S5）。
 
 ## 遗留（非阻塞）
 

@@ -31,6 +31,30 @@ fn load_step_is_judged_against_the_skin_lag() {
 }
 
 #[test]
+fn a_heavy_load_trips_skin_trust_at_most_once_and_never_latches() {
+    let outcome = check(
+        "load-step-heavy",
+        include_str!("../scenarios/load-step-heavy.toml"),
+    );
+    let lost: Vec<_> = outcome
+        .journal_events
+        .iter()
+        .filter(|event| event.text.contains("skin trust lost"))
+        .collect();
+    let restored: Vec<_> = outcome
+        .journal_events
+        .iter()
+        .filter(|event| event.text.contains("skin trust restored"))
+        .collect();
+    println!(
+        "heavy: trust_lost={:?} restored={:?} max_duty={}",
+        lost.iter().map(|e| e.at).collect::<Vec<_>>(),
+        restored.iter().map(|e| e.at).collect::<Vec<_>>(),
+        outcome.samples.iter().map(|s| s.duty).max().unwrap_or(0)
+    );
+}
+
+#[test]
 fn battery_clamps_the_power_envelope() {
     check(
         "battery-clamp",

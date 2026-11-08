@@ -1,0 +1,64 @@
+# S1 (round 21) — the deployed 15 min 8-thread window, replayed: AC, performance tier,
+# ~12 W package power, load from 60 s to 980 s, then stop.
+#
+# The point is the skin-trust trip, not the temperature numbers: does the model reproduce
+# `skin below the VR envelope`, does the fan latch at 100 %, and does it release afterwards?
+duration = 1500
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = true
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 15
+
+[[events]]
+at = 980
+kind = "load"
+watts = 0
+
+[[assert]]
+kind = "no_fatal"
+
+# The real window peaked at skin 38.6 C / die 64 C; the safety lines are 43 / 92.
+[[assert]]
+at = 900
+kind = "skin_between"
+min = 0
+max = 43
+[[assert]]
+at = 900
+kind = "die_between"
+min = 0
+max = 92
+
+# The historical latch defect pinned the duty at 100 %; the real run held ~78 %.
+[[assert]]
+kind = "duty_never_above"
+max = 99
+[[assert]]
+at = 600
+kind = "duty_between"
+min = 20
+max = 99
+
+# A safe-direction trip is acceptable at most once (S1 classification), never a loop.
+[[assert]]
+kind = "trust_lost_at_most"
+min = 1
+max = 1
+
+# ... and it must recover (the heavy window recovered after the load stopped).
+[[assert]]
+at = 1400
+kind = "trust_recovered_by"
+
+# The fan must hand back to the EC curve after the load stops.
+[[assert]]
+at = 1490
+kind = "released_after"

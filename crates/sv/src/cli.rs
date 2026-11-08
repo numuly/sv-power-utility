@@ -1072,8 +1072,7 @@ fn fan_speed_request(args: &[String]) -> Result<Request, CliError> {
 /// Usage error for a bad value; I/O error when the mode file cannot be written.
 pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
     let mode = match args {
-        [] => std::fs::read_to_string(&config.mode_file)
-            .ok()
+        [] => sv_client::paths::read_policy(&config.mode_file)
             .and_then(|raw| ControlMode::parse(&raw))
             .unwrap_or_default(), // nothing recorded = the default (system)
         [name] => {
@@ -1105,9 +1104,8 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
 /// Usage error for a bad tier; I/O error when the intent file cannot be written.
 pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
     let tier = match args {
-        [] => std::fs::read_to_string(&config.intent_file)
-            .ok()
-            .and_then(|raw| Spp::parse(raw.trim()).ok())
+        [] => sv_client::paths::read_policy(&config.intent_file)
+            .and_then(|raw| Spp::parse(&raw).ok())
             .unwrap_or(Spp::Balanced), // nothing recorded = the governor's own default
         [tier] => {
             let parsed = Spp::parse(tier).map_err(CliError::usage)?;
@@ -1282,8 +1280,7 @@ pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
 /// (the governor's own default), so `sv status` cannot invent a third word for a typo.
 #[must_use]
 pub fn read_control_mode(config: &GovernorConfig) -> String {
-    std::fs::read_to_string(&config.mode_file)
-        .ok()
+    sv_client::paths::read_policy(&config.mode_file)
         .and_then(|raw| ControlMode::parse(&raw))
         .unwrap_or_default()
         .name()
@@ -1296,9 +1293,8 @@ pub fn read_control_mode(config: &GovernorConfig) -> String {
 /// `power-saver` on battery (`effective_tier`), and `sv status` prints both when they differ.
 #[must_use]
 pub fn read_intent(config: &GovernorConfig) -> Option<String> {
-    std::fs::read_to_string(&config.intent_file)
-        .ok()
-        .and_then(|raw| Spp::parse(raw.trim()).ok())
+    sv_client::paths::read_policy(&config.intent_file)
+        .and_then(|raw| Spp::parse(&raw).ok())
         .map(|tier| tier.name().to_owned())
 }
 
@@ -1825,7 +1821,7 @@ mod tests {
             r#"{"intent":"performance"}"#
         );
         assert_eq!(
-            std::fs::read_to_string(&config.intent_file).unwrap(),
+            std::fs::read_to_string(config.intent_file.as_path()).unwrap(),
             "performance\n"
         );
 
@@ -1834,7 +1830,10 @@ mod tests {
             mode(&config, &args(&["sv"]), true).unwrap(),
             r#"{"mode":"sv"}"#
         );
-        assert_eq!(std::fs::read_to_string(&config.mode_file).unwrap(), "sv\n");
+        assert_eq!(
+            std::fs::read_to_string(config.mode_file.as_path()).unwrap(),
+            "sv\n"
+        );
 
         // The human forms keep the short wire tier name and the bare mode token.
         assert_eq!(intent(&config, &[], false).unwrap(), "performance");
@@ -1850,7 +1849,7 @@ mod tests {
             "power-saver"
         );
         assert_eq!(
-            std::fs::read_to_string(&config.intent_file).unwrap(),
+            std::fs::read_to_string(config.intent_file.as_path()).unwrap(),
             "power-saver\n"
         );
 
@@ -2003,7 +2002,10 @@ mod tests {
             ..config
         };
         assert_eq!(mode(&config, &args(&["sv"]), false).unwrap(), "sv");
-        assert_eq!(std::fs::read_to_string(&config.mode_file).unwrap(), "sv\n");
+        assert_eq!(
+            std::fs::read_to_string(config.mode_file.as_path()).unwrap(),
+            "sv\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

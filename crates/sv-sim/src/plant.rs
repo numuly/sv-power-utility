@@ -101,15 +101,15 @@ impl Plant {
         // Skin: measured anchor + a small power term, with the low-power correction that keeps
         // an idle machine near ambient instead of extrapolating the anchor below its range.
         //
-        // Airflow saturates: the anchor was measured at 20-52 % duty, and extrapolating its
-        // -0.19 C/% slope to 100 % would put the skin *below* the VR envelope (which the trust
-        // vote rightly rejects). Real skin cooling flattens above ~55 %, so the model does too.
-        let skin_duty = duty.min(55.0);
+        // The anchor runs from ~20 % to ~52 % duty; the 2026-11-08 heavy window measured
+        // 31-36 C at 76-78 %, which the raw slope reproduces (33.9 C). Extrapolating it to
+        // 100 % is still a model assumption, but it is the one the evidence supports.
+        let skin_duty = duty;
         let idle = 1.5 * (10.0 - power).max(0.0);
         let skin1_ss = 48.73 - 0.190 * skin_duty + 0.15 * (power - 10.0) - idle + (ambient - 25.0);
         let skin2_ss = 47.20 - 0.190 * skin_duty + 0.12 * (power - 10.0) - idle + (ambient - 25.0);
         // VR: fitted intercept plus a power term (duty has no measurable direct effect).
-        let vr_ss = ambient + 15.0 + 0.85 * power;
+        let vr_ss = ambient + 10.0 + 0.85 * power;
         // Die: the fitted plane, with the ambient dependence kept explicit. The same low-power
         // correction keeps idle near ambient instead of the fitted intercept.
         let die_ss = ambient + DIE_OFFSET_C + 1.20 * power - 0.097 * duty - idle;

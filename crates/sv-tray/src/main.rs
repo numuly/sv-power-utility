@@ -768,18 +768,6 @@ fn app_entry() -> String {
     )
 }
 
-fn write_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, contents)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-}
-
 /// `sv-tray autostart on|off|status`: the per-user login entry, plus an app-menu entry.
 ///
 /// `off` removes only the login entry; the app-menu entry stays, because starting the tray by
@@ -806,8 +794,8 @@ fn autostart(verb: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         "on" => {
-            write_file_atomic(&autostart_path(), &login_entry())
-                .and_then(|()| write_file_atomic(&app_menu_path(), &app_entry()))
+            sv_client::policy::write_user_file(&autostart_path(), &login_entry())
+                .and_then(|()| sv_client::policy::write_user_file(&app_menu_path(), &app_entry()))
                 .map_err(|err| format!("cannot write the autostart entries: {err}"))?;
             println!("autostart enabled ({})", autostart_path().display());
             Ok(())
