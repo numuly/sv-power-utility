@@ -52,6 +52,23 @@ const DELTA_HI: [(f64, f64); 9] = [
 /// The margin added to the L1 upper bound, in °C (SKIN-THERMAL §9.1(b), user-confirmed).
 pub const SKIN_HI_MARGIN_C: i32 = 2;
 
+/// Allowance on the VR-envelope vote, in °C (round 24, same class as [`DIE_VOTE_MARGIN_C`]).
+///
+/// The 15 s "still" corroboration from round 23 was necessary but not sufficient: the fan
+/// HOLDS the skin as the controlled variable, and the EC reports in whole degrees, so a
+/// perfectly healthy skin sits on one value for over a minute (2026-11-08 15:40-15:42:
+/// `skin=35.35` for 83 s, then `skin=34`; the vote fired at 15:42:36 with `vr=47`).
+///
+/// Measured over that 20 min load window (80 samples, vr-lag EMA): the worst distance below
+/// the VR line was 2.27 C, i.e. the fit is systematically 2+ C high at this load -- exactly
+/// what the historical residual table says for the 48-52 vr band (median -2.63 C).
+///
+/// 3 C keeps the vote useful where it is strong (a stuck sensor at idle reads 10+ C below the
+/// line) and stops pretending it is precise where the fit is known to be wrong (vr >= 52,
+/// residual up to -11.7 C). `VR_TOL_C` keeps its original meaning (the open-loop fit's
+/// tolerance); this is the closed-loop residual allowance on top.
+pub const VR_VOTE_MARGIN_C: i32 = 3;
+
 /// How long the skin must be COMPLETELY still before a lone VR-envelope disagreement counts
 /// (TASKS S0). The VR line is a steady-state fit (`skin ~= VR_A + VR_B*vr`) measured with the
 /// fan already holding the skin as the controlled variable, so under load the skin is
@@ -487,7 +504,7 @@ impl SkinTrust {
 
         if let Some(vr_lag) = self.vr_lag {
             let expect = VR_A + VR_B * vr_lag;
-            if f64::from(v) < expect - f64::from(VR_TOL_C) {
+            if f64::from(v) < expect - f64::from(VR_TOL_C) - f64::from(VR_VOTE_MARGIN_C) {
                 // TASKS S0: a lone VR disagreement is NOT a fault. The line is a steady-state
                 // fit of a variable our own fan controls, so a load window crosses it
                 // legitimately (3/3 heavy smokes on 2026-11-08 lost trust this way). It counts
@@ -796,6 +813,25 @@ mod tests {
         );
         assert_eq!(tr.reason(), "skin below the VR envelope");
         assert!(!tr.trusted());
+    }
+
+    /// Round 24: the same live window, but with the skin HELD (not moving) at the controlled
+    /// value for a minute -- the shape the 15 s still-window let through on 2026-11-08 15:42.
+    #[test]
+    fn a_held_skin_below_the_vr_line_keeps_trust() {
+        // 13 W, die 58, vr 47: expect = 39.3, tolerance 6, measured worst gap 2.3 C.
+        let sample = |skin| s(Some(skin), Some(skin), Some(58), Some(47), Some(13.0));
+        let mut tr = SkinTrust::new();
+        tr.step(&sample(34), t(0));
+        let mut trusted = true;
+        for i in 0..12u64 {
+            trusted &= tr.step(&sample(34), t(JUDGE + i * 5));
+        }
+        assert!(
+            trusted,
+            "a skin the fan is holding is not a stuck sensor: {}",
+            tr.reason()
+        );
     }
 
     /// TASKS S0, the live shape: a moving skin under load legitimately sits below the
