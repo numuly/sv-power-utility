@@ -69,6 +69,20 @@ const VR_B: f64 = 1.117;
 /// 2026-10-10 (idle residual ~+5 C, right on a two-sided threshold).
 pub const VR_TOL_C: i32 = 6;
 
+/// Allowance on the die-envelope vote, in °C (TASKS S1, round 24, option B).
+///
+/// The vote compares an INSTANT skin reading against a LOW-PASSED die (τ = 137 s) and against
+/// `delta_hi`, which is the per-bin **maximum** of the measured die-skin delta. The three do
+/// not share a time constant, so at a steady load the comparison sits exactly on the table's
+/// edge: on 2026-11-08 (12:31, 13 W, AC, performance) the observed delta was 23.5 C against
+/// `delta_hi(13 W) = 23.6`, die 57-59, skin 34-36 -- and one ordinary dip tripped the vote.
+///
+/// 2 C is the residual allowance for that mismatch, not a new safety floor: a genuinely
+/// stuck-low sensor reads 10+ C under the envelope (the acceptance case is 12+), and the
+/// range vote, the freeze vote (300 s + die moved >= 10 C), the 42 C skin gate and the die
+/// reflex all still stand. Written up in SKIN-THERMAL §9.1.
+pub const DIE_VOTE_MARGIN_C: i32 = 2;
+
 /// Plausible skin range in °C (SKIN-THERMAL §9.1(a)-1).
 pub const SKIN_RANGE_C: (i32, i32) = (5, 80);
 /// Seconds after start or a resume during which no vote is taken (a transient looks like a
@@ -464,7 +478,9 @@ impl SkinTrust {
         let v = skin?;
 
         if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
-            if f64::from(v) < die_lag - delta_hi_c(power_lag) {
+            // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
+            // comparison a steady-state test instead of a noise test.
+            if f64::from(v) < die_lag - delta_hi_c(power_lag) - f64::from(DIE_VOTE_MARGIN_C) {
                 return Some("skin below the die envelope");
             }
         }
@@ -693,6 +709,52 @@ mod tests {
             !tr.trusted(),
             "a stuck-low skin far under the die envelope must be rejected"
         );
+        assert_eq!(tr.reason(), "skin below the die envelope");
+    }
+
+    /// TASKS S1 (round 24, option B): the die envelope is a STEADY-STATE fit compared against
+    /// an INSTANT skin and a LOW-PASSED die. At 2026-11-08 12:31 (13 W, skin 34-36, die 57-59,
+    /// `delta_hi(13 W) = 23.6`) the three sat on the table's edge and one ordinary dip tripped
+    /// the vote. The shape below is that replay: the skin is busily moving, nothing is stuck.
+    #[test]
+    fn the_steady_state_die_edge_is_not_a_fault() {
+        // The real shape: at 13 W the fan holds the skin at 34 C while the (low-passed) die
+        // sits at 58 C, i.e. delta = 24 C against `delta_hi(13 W) = 23.6`. The skin moves by
+        // one EC step now and then, but it is not "stuck"; the vote must not fire.
+        //
+        // The die has to be high for longer than one lag constant, or `die_lag` is still on
+        // its way up and the envelope is not yet the steady state (the live trip took minutes
+        // of load for the same reason).
+        let sample = |skin| s(Some(skin), Some(skin), Some(58), Some(30), Some(13.0));
+        let mut tr = SkinTrust::new();
+        tr.step(&sample(34), t(0)); // settle window opens, lag seeded at 58
+        let mut trusted = true;
+        let skins = [34, 34, 34, 34, 35, 34, 34];
+        for (i, skin) in skins.into_iter().enumerate() {
+            trusted &= tr.step(
+                &sample(skin),
+                t(JUDGE + u64::try_from(i).expect("small") * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a skin held at the measured steady-state delta is not a stuck sensor: {}",
+            tr.reason()
+        );
+    }
+
+    /// The allowance must not swallow a real stuck-low reading: this one is 12 C under the
+    /// envelope, and the standing protections still catch it.
+    #[test]
+    fn a_stuck_low_skin_still_drops_trust_under_the_allowance() {
+        let mut tr = primed();
+        drive(
+            &mut tr,
+            &s(Some(25), Some(25), Some(60), Some(34), Some(8.0)),
+            JUDGE,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(!tr.trusted());
         assert_eq!(tr.reason(), "skin below the die envelope");
     }
 
