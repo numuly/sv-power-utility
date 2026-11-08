@@ -52,6 +52,13 @@ const DELTA_HI: [(f64, f64); 9] = [
 /// The margin added to the L1 upper bound, in °C (SKIN-THERMAL §9.1(b), user-confirmed).
 pub const SKIN_HI_MARGIN_C: i32 = 2;
 
+/// How long the skin must be COMPLETELY still before a lone VR-envelope disagreement counts
+/// (TASKS S0). The VR line is a steady-state fit (`skin ~= VR_A + VR_B*vr`) measured with the
+/// fan already holding the skin as the controlled variable, so under load the skin is
+/// legitimately below it -- observed on every 8-thread smoke (2026-11-08: 3/3 windows,
+/// `vr≈49`, skin 31-36 C). A stuck sensor, by contrast, does not move at all.
+pub const VR_STILL_S: u64 = 15;
+
 /// `skin ~= VR_A + VR_B * vr`, fitted 2026-10-10 on the steady-state soak points (n=338,
 /// r=0.97; residual spread -2.8..+4.3 °C).
 const VR_A: f64 = -13.22;
@@ -453,7 +460,18 @@ impl SkinTrust {
         if let Some(vr_lag) = self.vr_lag {
             let expect = VR_A + VR_B * vr_lag;
             if f64::from(v) < expect - f64::from(VR_TOL_C) {
-                return Some("skin below the VR envelope");
+                // TASKS S0: a lone VR disagreement is NOT a fault. The line is a steady-state
+                // fit of a variable our own fan controls, so a load window crosses it
+                // legitimately (3/3 heavy smokes on 2026-11-08 lost trust this way). It counts
+                // only with corroboration: the skin has not moved for VR_STILL_S, which is the
+                // actual signature of a stuck sensor. The die-envelope vote above already
+                // returns on its own, so "both votes failed" still trips through it.
+                let still = self
+                    .move_since
+                    .is_some_and(|since| now.saturating_since(since) >= VR_STILL_S);
+                if still {
+                    return Some("skin below the VR envelope");
+                }
             }
         }
 
@@ -689,16 +707,41 @@ mod tests {
         );
     }
 
+    /// TASKS S0: a VR-envelope disagreement only counts with corroboration. A *still* skin for
+    /// `VR_STILL_S` is the one that matters here (the die-envelope vote returns on its own).
     #[test]
-    fn a_skin_below_the_vr_envelope_drops_trust() {
+    fn a_skin_below_the_vr_envelope_drops_trust_once_it_stops_moving() {
         let mut tr = primed();
+        // Long enough for `move_since` to be set and then age past VR_STILL_S: the first
+        // judged tick only starts the still window.
         drive(
             &mut tr,
             &s(Some(36), Some(36), Some(45), Some(60), Some(8.0)),
             JUDGE,
-            SKIN_DEBOUNCE_TICKS,
+            SKIN_DEBOUNCE_TICKS + 3,
         );
         assert_eq!(tr.reason(), "skin below the VR envelope");
+        assert!(!tr.trusted());
+    }
+
+    /// TASKS S0, the live shape: a moving skin under load legitimately sits below the
+    /// steady-state VR line (2026-11-08, three 8-thread smokes). It must NOT lose trust.
+    #[test]
+    fn a_moving_skin_below_the_vr_line_keeps_trust() {
+        let mut tr = primed();
+        let mut trusted = true;
+        // 6 ticks of 5 s, the skin moving every tick (30 -> 36 -> 31 as in the task book).
+        for (i, skin) in [30, 36, 31, 35, 32, 36].into_iter().enumerate() {
+            trusted &= tr.step(
+                &s(Some(skin), Some(skin), Some(45), Some(60), Some(8.0)),
+                t(JUDGE + u64::try_from(i).expect("small index") * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a moving skin below the VR line is physics, not a stuck sensor: {}",
+            tr.reason()
+        );
     }
 
     #[test]

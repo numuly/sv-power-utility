@@ -233,7 +233,7 @@ impl HwClient for ReplayHw {
         }
     }
 
-    fn clear_power_limits(&self) -> ApplyOutcome {
+    fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
         if let Ok(mut rec) = self.0.lock() {
             rec.pl_w = 15;
         }
@@ -319,7 +319,9 @@ impl Host for ReplayHost {
         Ok(())
     }
 
-    fn heartbeat(&self, _boot_time: u64) {}
+    fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+        Ok(())
+    }
 
     fn on_battery(&self) -> Option<bool> {
         Some(false)

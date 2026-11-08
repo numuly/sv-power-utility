@@ -84,13 +84,22 @@ pub enum Request {
         pl1: u8,
         pl2: u8,
     },
-    /// Hand `0xCA/0xCB` back to the firmware's own table.
+    /// Hand `0xCA/0xCB` back to the firmware's own table, re-asserting `curve` as the durable
+    /// fan policy (TASKS S1).
     ///
     /// Added because `set-power-limits` has no inverse in the deployed Python's semantics:
     /// `reset` and a mode change both RE-ASSERT the cap (a SEPL re-derive must be followed by
     /// a rewrite), so without this a client can set a cap and never drop it. Additive on
     /// purpose -- every Python-era command keeps its exact behaviour.
-    ClearPowerLimits,
+    ///
+    /// `curve: None` keeps whatever curve the executor is already re-asserting (the CLI's
+    /// `sv pl --clear`); `Some(Cool)` is what `mode=system` sends, so handing the registers
+    /// back can never leave the machine on the quieter curve. Omitted on the wire when
+    /// `None`, so an older peer sees exactly the request it always did.
+    ClearPowerLimits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<Curve>,
+    },
     /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3): the firmware then re-derives
     /// `0x79` to `0x00` (cool) on every `WAK`/`SEFM`, so the worst case after any re-derivation
     /// is the safe curve. `SEPL` is deliberately NOT touched (a `SEPL(0)` re-derive would set
@@ -207,8 +216,15 @@ impl<'de> Deserialize<'de> for Request {
                 }
             }
             "clear-power-limits" => {
-                ensure_keys(obj, &[])?;
-                Request::ClearPowerLimits
+                ensure_keys(obj, &["curve"])?;
+                Request::ClearPowerLimits {
+                    curve: match obj.get("curve") {
+                        None => None,
+                        Some(value) => {
+                            Some(serde_json::from_value(value.clone()).map_err(de::Error::custom)?)
+                        }
+                    },
+                }
             }
             "pin-durable-curve" => {
                 ensure_keys(obj, &[])?;
@@ -326,8 +342,15 @@ mod tests {
             r#"{"command":"status"}"#
         );
         assert_eq!(
-            serde_json::to_string(&Request::ClearPowerLimits).unwrap(),
+            serde_json::to_string(&Request::ClearPowerLimits { curve: None }).unwrap(),
             r#"{"command":"clear-power-limits"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::ClearPowerLimits {
+                curve: Some(Curve::Cool)
+            })
+            .unwrap(),
+            r#"{"command":"clear-power-limits","curve":"cool"}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::Snapshot).unwrap(),
@@ -356,6 +379,17 @@ mod tests {
         assert_eq!(
             parse(r#"{"command":"snapshot"}"#).unwrap(),
             Request::Snapshot
+        );
+        // TASKS S1: the optional curve rides along only when it is set, and both shapes parse.
+        assert_eq!(
+            parse(r#"{"command":"clear-power-limits"}"#).unwrap(),
+            Request::ClearPowerLimits { curve: None }
+        );
+        assert_eq!(
+            parse(r#"{"command":"clear-power-limits","curve":"cool"}"#).unwrap(),
+            Request::ClearPowerLimits {
+                curve: Some(Curve::Cool)
+            }
         );
     }
 

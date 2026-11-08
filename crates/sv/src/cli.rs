@@ -980,7 +980,7 @@ pub fn is_write(request: &Request) -> bool {
         | Request::Reset
         | Request::Resume
         | Request::SetPowerLimits { .. }
-        | Request::ClearPowerLimits
+        | Request::ClearPowerLimits { .. }
         | Request::PinDurableCurve => true,
     }
 }
@@ -1052,7 +1052,7 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 pub fn pl_request(args: &[String]) -> Result<Request, CliError> {
     match args {
         [flag] if flag == "--reset" => Ok(Request::Reset),
-        [flag] if flag == "--clear" => Ok(Request::ClearPowerLimits),
+        [flag] if flag == "--clear" => Ok(Request::ClearPowerLimits { curve: None }),
         [pl1] if !pl1.starts_with('-') => pl_limits(pl1, pl1),
         [pl1, pl2] if !pl1.starts_with('-') && !pl2.starts_with('-') => pl_limits(pl1, pl2),
         _ => Err(CliError::usage(
@@ -1798,7 +1798,7 @@ mod tests {
             Request::Reset,
             Request::Resume,
             Request::SetPowerLimits { pl1: 10, pl2: 10 },
-            Request::ClearPowerLimits,
+            Request::ClearPowerLimits { curve: None },
             Request::PinDurableCurve,
         ];
         assert_eq!(writes.len(), 9, "Request has 4 reads + 9 writes");
@@ -1969,7 +1969,7 @@ mod tests {
         assert_eq!(pl_request(&args(&["--reset"])).unwrap(), Request::Reset);
         assert_eq!(
             pl_request(&args(&["--clear"])).unwrap(),
-            Request::ClearPowerLimits
+            Request::ClearPowerLimits { curve: None }
         );
     }
 

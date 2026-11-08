@@ -285,8 +285,14 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             // Handing the registers back to the firmware is the inverse `set-power-limits`
             // never had (see the contract's ClearPowerLimits).
-            if matches!(request, Request::ClearPowerLimits) {
+            if let Request::ClearPowerLimits { curve } = request {
                 self.applied_limits = None;
+                // TASKS S1: the curve this sequence re-asserted LAST is the one a later
+                // mode change / resume must keep re-asserting. Leaving `ctx.desired_curve`
+                // alone here would put the idle `quiet` back on the next mode change.
+                if let Some(curve) = curve {
+                    self.ctx.desired_curve = curve;
+                }
             }
             // Remember the mode so a resume re-applies what the operator chose, not the
             // construction default.
@@ -909,6 +915,35 @@ mod tests {
 
         s.handle_line(r#"{"command":"clear-power-limits"}"#);
         assert!(limits_of(&mut s).is_null(), "clear drops it");
+    }
+
+    /// TASKS S1: a clear that names a curve must ADOPT it, or the next mode change/resume
+    /// re-asserts the stale idle curve (the "hand-back leaves quiet" defect, from the other
+    /// side of the ledger).
+    #[test]
+    fn a_named_clear_curve_is_what_the_next_mode_change_re_asserts() {
+        let mut s = server(RunMode::Live, &[]);
+        s.handle_line(r#"{"command":"set-fan-profile","name":"quiet"}"#);
+        assert_eq!(s.ctx.desired_curve, sv_core::Curve::Quiet);
+
+        s.handle_line(r#"{"command":"clear-power-limits","curve":"cool"}"#);
+        assert_eq!(
+            s.ctx.desired_curve,
+            sv_core::Curve::Cool,
+            "the executor must adopt the curve it wrote last"
+        );
+
+        s.acpi.calls.clear();
+        s.handle_line(r#"{"command":"apply-system-power-profile","spp":"balanced"}"#);
+        assert!(
+            s.acpi
+                .calls
+                .iter()
+                .any(|call| call.contains("EC88 0xB5 0x79 0x00 0x00")),
+            "a later mode change kept the stale curve: {:?}",
+            s.acpi.calls
+        );
+        assert!(!s.acpi.calls.iter().any(|call| call.contains("0x79 0x05")));
     }
 
     /// The status must report the limits ACTUALLY in force -- a client that cannot tell will

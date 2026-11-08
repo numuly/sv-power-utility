@@ -71,14 +71,21 @@ fn fan_profile_releases_fsl_before_writing_the_curve() {
 
 #[test]
 fn clearing_the_power_limits_keeps_the_durable_curve_cool() {
-    // TASKS S10: the release path must not hand the fan back as quiet (SEFM(1)) or unlock PL
-    // (SEPL(0) -> 0xFF). It writes SEFM(0), SEPL(1), then re-asserts the desired curve.
+    // TASKS S10/S1: the release path must not hand the fan back as quiet (SEFM(1)) or unlock
+    // PL (SEPL(0) -> 0xFF). It writes SEFM(0), SEPL(1), then re-asserts the CALLER's curve;
+    // `mode=system` names cool, so the hand-back can never leave the machine on the quieter
+    // curve while the executor's own context still says quiet.
     let ctx = Context {
         desired_curve: Curve::Quiet,
         spp: Spp::Performance,
         ..Context::default()
     };
-    let p = plan(&Request::ClearPowerLimits, &ctx);
+    let p = plan(
+        &Request::ClearPowerLimits {
+            curve: Some(Curve::Cool),
+        },
+        &ctx,
+    );
     assert!(matches!(p.reply, ReplyPlan::Fixed(Reply::Ack)));
     let sefms: Vec<u8> = p
         .actions
@@ -96,7 +103,7 @@ fn clearing_the_power_limits_keeps_the_durable_curve_cool() {
     let curve_write = AcpiAction::Ec88 {
         cmd: 0xB5,
         reg: 0x79,
-        lo: Curve::Quiet.byte(),
+        lo: Curve::Cool.byte(),
         hi: 0,
     };
     let last_curve = p
@@ -104,7 +111,35 @@ fn clearing_the_power_limits_keeps_the_durable_curve_cool() {
         .iter()
         .rposition(|action| matches!(action, AcpiAction::Ec88 { reg: 0x79, .. }))
         .expect("the desired curve is re-asserted");
-    assert_eq!(p.actions[last_curve], curve_write);
+    assert_eq!(
+        p.actions[last_curve], curve_write,
+        "the hand-back must end on Cool(0x00), not the idle quiet curve"
+    );
+}
+
+#[test]
+fn clearing_without_a_curve_keeps_the_current_one() {
+    // `sv pl --clear` must not change the curve under `sv` mode: omitting the field keeps
+    // whatever the executor already re-asserts (TASKS S1).
+    let ctx = Context {
+        desired_curve: Curve::Quiet,
+        ..Context::default()
+    };
+    let p = plan(&Request::ClearPowerLimits { curve: None }, &ctx);
+    let last = p
+        .actions
+        .iter()
+        .rposition(|action| matches!(action, AcpiAction::Ec88 { reg: 0x79, .. }))
+        .expect("the current curve is re-asserted");
+    assert_eq!(
+        p.actions[last],
+        AcpiAction::Ec88 {
+            cmd: 0xB5,
+            reg: 0x79,
+            lo: Curve::Quiet.byte(),
+            hi: 0,
+        }
+    );
 }
 
 // --- constraint 2: SEFM's REFM pass re-derives 0x79 --------------------------

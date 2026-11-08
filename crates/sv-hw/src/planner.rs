@@ -92,9 +92,12 @@ pub fn claim_for(request: &Request, ctx: &Context) -> Option<String> {
         Request::ApplySystemPowerProfile { .. } | Request::Reset | Request::Resume => {
             Some(curve_claim(ctx.desired_curve))
         }
-        // A clear/release ends with the desired curve re-asserted, so the claim follows it
-        // (TASKS S10).
-        Request::ClearPowerLimits => Some(curve_claim(ctx.desired_curve)),
+        // A clear/release ends with the durable curve re-asserted, so the claim follows it
+        // (TASKS S10). TASKS S1: a caller may name that curve (`mode=system` sends cool);
+        // omitting it keeps whatever the executor already pins.
+        Request::ClearPowerLimits { curve } => {
+            Some(curve_claim(curve.unwrap_or(ctx.desired_curve)))
+        }
         // Pinning the durable curve writes `SEFM(0)`; the firmware's REFM pass then derives
         // `0x79 = 0x00`, i.e. cool. Claiming anything else here is telemetry that lies
         // (TASKS S3).
@@ -166,7 +169,14 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         // that no custom cap is written afterwards -- and, since TASKS S10, the durable fan
         // policy is left at `CEFM=0` (cool) and the bounded eco PL table, never `SEFM(1)`
         // (quiet) or `SEPL(0)` (0xFF = unlimited).
-        Request::ClearPowerLimits => ack(platform::release_to_firmware_actions(ctx.desired_curve)),
+        //
+        // TASKS S1: which curve is re-asserted last is the CALLER's choice when it names one.
+        // `mode=system` sends `Some(Cool)`, because the alternative is inheriting the idle
+        // `quiet` curve and running hotter than the durable policy after a hand-back.
+        Request::ClearPowerLimits { curve } => {
+            let curve = curve.unwrap_or(ctx.desired_curve);
+            ack(platform::release_to_firmware_actions(curve))
+        }
         // OWNERSHIP.md §2.3: pin the durable curve to `CEFM=0`; the caller re-applies its own
         // curve/limits afterwards (this op only writes `SEFM(0)` and leaves `EPLE` alone).
         Request::PinDurableCurve => ack(platform::pin_durable_curve_actions()),

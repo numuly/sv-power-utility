@@ -631,7 +631,7 @@ impl HwClient for SimHw {
         Self::outcome(true, "set-power-limits")
     }
 
-    fn clear_power_limits(&self) -> ApplyOutcome {
+    fn clear_power_limits(&self, curve: Option<Curve>) -> ApplyOutcome {
         let Ok(mut world) = self.0.lock() else {
             return Self::outcome(false, "clear-power-limits");
         };
@@ -640,6 +640,12 @@ impl HwClient for SimHw {
         }
         world.pl_w = FIRMWARE_PL_W;
         world.plant.pl_w = FIRMWARE_PL_W;
+        // TASKS S1: the release re-asserts the named durable curve; the world models the EC
+        // honouring it, so a later claim read sees the truth.
+        if let Some(curve) = curve {
+            world.ec_curve = curve;
+            world.claim = format!("auto:{}", curve.name());
+        }
         Self::outcome(true, "clear-power-limits")
     }
 
@@ -745,10 +751,10 @@ impl Host for SimHost {
         Ok(())
     }
 
-    fn heartbeat(&self, _boot_time: u64) {
-        if let Ok(mut world) = self.0.lock() {
-            world.heartbeat_writes += 1;
-        }
+    fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+        let mut world = self.0.lock().map_err(|err| err.to_string())?;
+        world.heartbeat_writes += 1;
+        Ok(())
     }
 
     fn on_battery(&self) -> Option<bool> {

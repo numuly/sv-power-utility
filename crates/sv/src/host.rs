@@ -70,14 +70,16 @@ impl Host for FileHost {
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
     }
 
-    fn heartbeat(&self, boot_time: u64) {
+    fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
         let Some(path) = &self.heartbeat else {
-            return;
+            return Ok(());
         };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("{}: {err}", parent.display()))?;
         }
-        let _ = std::fs::write(path, boot_time.to_string());
+        std::fs::write(path, boot_time.to_string())
+            .map_err(|err| format!("{}: {err}", path.display()))
     }
 
     fn on_battery(&self) -> Option<bool> {

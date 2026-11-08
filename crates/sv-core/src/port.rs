@@ -106,9 +106,10 @@ pub trait HwClient: Send + Sync {
     }
 
     /// Clear the custom power limits, re-deriving them from the firmware profile (TASKS A:
-    /// the `system` mode's PL release). Defaulted to a refusal so a mock cannot silently
-    /// claim it restored the firmware table.
-    fn clear_power_limits(&self) -> ApplyOutcome {
+    /// the `system` mode's PL release), and re-assert `curve` as the durable fan policy
+    /// (TASKS S1). Defaulted to a refusal so a mock cannot silently claim it restored the
+    /// firmware table.
+    fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
         ApplyOutcome {
             ok: false,
             warnings: vec!["clear-power-limits is not supported by this client".to_owned()],
@@ -157,7 +158,12 @@ pub trait Host: Send + Sync {
     fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String>;
 
     /// Touch the liveness beacon with the current BOOTTIME, when one is configured.
-    fn heartbeat(&self, boot_time: u64);
+    ///
+    /// # Errors
+    /// The beacon could not be written. The caller journals it once (the failure mode
+    /// otherwise is the sentinel restarting the governor 150 s later with no log entry,
+    /// TASKS S6), but a missing beacon never stops the loop.
+    fn heartbeat(&self, boot_time: u64) -> Result<(), String>;
 
     /// Whether the machine is on battery. `None` = the supply state could not be read; the
     /// caller treats that as AC (no battery cap) rather than guessing a cap.

@@ -29,6 +29,13 @@ use crate::{
     Spp, Verdict, WriteCause,
 };
 
+/// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
+///
+/// A permanently failing action used to be retried every tick (the 5 s loop), because the
+/// heartbeat was only advanced on success; that is a real EC write each time. One minute is
+/// short enough not to mask a recovery, long enough to keep a broken BIOS from churning.
+pub const RETRY_BACKOFF_S: u64 = 60;
+
 /// A FATAL governor error: `run()` returns it and the loop STOPS (systemd restarts the unit;
 /// see `sv.service`'s restart policy). Only a protocol mismatch is fatal by design -- if the
 /// executor's status no longer has the shape the governor depends on, it must STOP driving the
@@ -122,11 +129,23 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// When the hand-back was last attempted; this is what bounds the retry rate so a
     /// permanently refusing executor cannot become a per-tick write storm (TASKS S1).
     last_system_release: Option<crate::BootTime>,
+    /// TASKS S4: whether the sensor-loss fail-safe (cool curve + PL release) landed, and when
+    /// it was last attempted, so a refusal is retried on the cool heartbeat rather than per
+    /// tick.
+    sensor_cool_ok: bool,
+    last_sensor_cool: Option<crate::BootTime>,
     /// Whether the last durable-curve pin failed; a failure is retried on the cool heartbeat
     /// rather than skipped until the firmware drifts (TASKS S2).
     pin_failed: bool,
     /// When the durable curve was last pinned or attempted, for the same retry bound.
     last_pin_attempt: Option<crate::BootTime>,
+    /// When a FAILED reconcile was last attempted (TASKS S3). A permanently refusing action
+    /// (e.g. a BIOS where `SEPL` answers `AE_NOT_FOUND`) must not become a per-tick EC write
+    /// storm: the retry is bounded by `RETRY_BACKOFF_S`, independent of the heartbeat.
+    last_reconcile_attempt: crate::BootTime,
+    /// The last heartbeat write error, so a broken beacon is named once instead of being
+    /// swallowed (TASKS S6). `None` = the last write worked (or there is no beacon).
+    last_heartbeat_error: Option<String>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -193,8 +212,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             system_fan_released: false,
             system_pl_released: false,
             last_system_release: None,
+            sensor_cool_ok: false,
+            last_sensor_cool: None,
             pin_failed: false,
             last_pin_attempt: None,
+            // Start one backoff in the past, so the first Apply is attempted immediately.
+            last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(RETRY_BACKOFF_S)),
+            last_heartbeat_error: None,
         }
     }
 
@@ -258,15 +282,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
             match self.temps.read() {
                 None => {
-                    if !self.sensor_down {
+                    let first = !self.sensor_down;
+                    if first {
                         self.journal.event("no temperature sensor; skip");
                         self.sensor_down = true;
                     }
+                    // TASKS S4: skipping the whole decision used to freeze the machine in
+                    // whatever state it was in -- including quiet + 0 % duty, which is not a
+                    // fail-safe. The loss itself is the emergency; act on it.
+                    self.handle_sensor_loss(now, first);
                 }
                 Some(t) => {
                     if self.sensor_down {
                         self.journal.event("temperature sensor back");
                         self.sensor_down = false;
+                        // A resume is the same shape: the world moved while we could not see
+                        // it, so re-run the self-check and force one release/reconcile.
+                        self.checked = false;
+                        self.pending_resume = true;
+                        self.fan_release_pending = true;
+                        self.sensor_cool_ok = false;
                     }
                     if let Err(err) = self.step_and_act(t, now) {
                         self.journal.fatal(&format!(
@@ -511,7 +546,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let external = self.pending_resume || periodic || firmware_drift;
         let desired = self.gov.ledger.desired;
         let (verdict, disposition) = plan_action(cur, desired, boot, external);
-        let applied = self.execute(cur, t, verdict, disposition);
+        let applied = self.execute(cur, t, verdict, disposition, now);
         if applied {
             self.pending_resume = false;
             self.last_reassert = now;
@@ -556,7 +591,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // why it is opt-in and why the sentinel must release it (measured: the EC HOLDS `_FSL`
         // if the writer dies). While `_FSL!=0` the curve writes are ignored, so the curve is the
         // release-state fallback -- and `duty=0` IS a release, which is exactly the idle state.
-        if self.config.fan_continuous {
+        if self.config.fan_continuous && !self.manual_active {
             let cfg = crate::FanDutyCfg {
                 duty_min: self.config.fan_duty_min,
                 duty_max: self.config.fan_duty_max,
@@ -688,6 +723,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         t: i32,
         verdict: Verdict,
         disposition: BootstrapDisposition,
+        now: crate::BootTime,
     ) -> bool {
         match verdict {
             Verdict::Yield => {
@@ -703,35 +739,53 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 false
             }
             Verdict::Noop => false,
-            Verdict::Apply(desired) => match disposition {
-                BootstrapDisposition::Attempt(at) => {
-                    self.journal.event(&format!(
-                        "temp={t}C bootstrap@{at}s: forcing desired={desired}"
-                    ));
-                    let outcome = self.apply(desired, WriteCause::Bootstrap);
-                    if outcome.ok {
-                        self.gov.ledger.bootstrap.mark_done(at);
-                        true
-                    } else {
+            Verdict::Apply(desired) => {
+                // TASKS S3: a failed reconcile is retried on a BACKOFF, not on the loop. The
+                // heartbeat only advances on success, so without this gate one permanently
+                // failing action (e.g. a BIOS where `SEPL` answers `AE_NOT_FOUND`) rewrites
+                // `0x79` every 5 s forever. The attempt time is recorded whether it succeeds
+                // or not, so a refusal cannot bypass the bound.
+                if now.saturating_since(self.last_reconcile_attempt) < RETRY_BACKOFF_S {
+                    return false;
+                }
+                self.last_reconcile_attempt = now;
+                match disposition {
+                    BootstrapDisposition::Attempt(at) => {
                         self.journal.event(&format!(
-                            "bootstrap@{at}s apply failed; will retry next loop"
+                            "temp={t}C bootstrap@{at}s: forcing desired={desired}"
                         ));
-                        false
+                        let outcome = self.apply(desired, WriteCause::Bootstrap);
+                        if outcome.ok {
+                            self.gov.ledger.bootstrap.mark_done(at);
+                            true
+                        } else {
+                            self.journal.event(&format!(
+                                "bootstrap@{at}s apply failed; will retry next loop"
+                            ));
+                            false
+                        }
+                    }
+                    _ => {
+                        self.journal.event(&format!(
+                            "temp={t}C reconcile: cur={cur} -> desired={desired}"
+                        ));
+                        let outcome = self.apply(desired, WriteCause::Reconcile);
+                        if !outcome.ok {
+                            self.journal
+                                .event("apply_profile failed (daemon not ready?)");
+                        }
+                        outcome.ok
                     }
                 }
-                _ => {
-                    self.journal.event(&format!(
-                        "temp={t}C reconcile: cur={cur} -> desired={desired}"
-                    ));
-                    let outcome = self.apply(desired, WriteCause::Reconcile);
-                    if !outcome.ok {
-                        self.journal
-                            .event("apply_profile failed (daemon not ready?)");
-                    }
-                    outcome.ok
-                }
-            },
+            }
             Verdict::Reassert(desired) => {
+                // TASKS S3: the same bound as an apply. `last_reassert` only advances on
+                // success, so a re-assert that keeps failing would otherwise be re-scheduled
+                // by the very heartbeat it failed to satisfy -- the same per-tick storm.
+                if now.saturating_since(self.last_reconcile_attempt) < RETRY_BACKOFF_S {
+                    return false;
+                }
+                self.last_reconcile_attempt = now;
                 let resume = self.pending_resume;
                 let why = if resume {
                     "resume"
@@ -817,6 +871,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// written atomically with the policy-file helper (no symlink follow, 0644), and carries
     /// the boot time so a reader can reject a file from an earlier boot.
     fn publish_fan_source(&mut self, source: crate::FanSource, now: crate::BootTime) {
+        // TASKS S5: a dry run must not touch this file. It is the soak sampler's evidence, so
+        // a shadow run writing `released` would be indistinguishable from a live hand-back.
+        if self.config.dry_run {
+            return;
+        }
         if self.last_fan_source == Some(source) {
             return;
         }
@@ -881,8 +940,25 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// mtime so the check is immune to wall-clock (NTP) steps. Note that
     /// BOOTTIME itself *includes* suspend time, so the sentinel must ALSO grant
     /// a grace window after a resume — see `sentinel/sv-sentinel.sh`.
-    fn touch_heartbeat(&self, now: crate::BootTime) {
-        self.host.heartbeat(now.0);
+    fn touch_heartbeat(&mut self, now: crate::BootTime) {
+        // TASKS S5: a dry run must not forge liveness. A shadow process that writes the beacon
+        // makes the sentinel believe a real governor is alive.
+        if self.config.dry_run {
+            return;
+        }
+        // TASKS S6: a beacon that cannot be written used to fail silently, and the only
+        // symptom was the sentinel restarting a healthy governor 150 s later with no journal
+        // entry. Name the FIRST failure of a run; a persisting broken path stays quiet so the
+        // log does not fill, and a recovery clears the record for the next one.
+        match self.host.heartbeat(now.0) {
+            Ok(()) => self.last_heartbeat_error = None,
+            Err(err) => {
+                if self.last_heartbeat_error.as_deref() != Some(err.as_str()) {
+                    self.journal.warn(&format!("heartbeat write failed: {err}"));
+                    self.last_heartbeat_error = Some(err);
+                }
+            }
+        }
     }
 
     /// Refresh the manual-marker truth table once per tick (round 22 S4).
@@ -901,7 +977,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
             self.last_manual = Some(read.clone());
         }
-        self.manual_active = read.is_active();
+        let active = read.is_active();
+        // TASKS S2: the human released the fan (`fan-speed 0`, `fan-profile`, `restore`, or a
+        // marker that stopped being valid). While the marker owned the fan the loop wrote
+        // nothing, so our duty and integral are stale -- discard them and force one explicit
+        // `_FSL` re-acquire instead of trusting "duty == 0 means released".
+        if self.manual_active && !active {
+            self.fan_release_pending = true;
+            self.fan_duty = 0;
+            self.fan_integral = 0;
+        }
+        self.manual_active = active;
     }
 
     /// Read the control mode from the mode file (TASKS A), three-state (round 22).
@@ -970,14 +1056,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     ) {
         self.last_system_release = Some(now);
         if self.config.dry_run {
-            // Nothing is written, so no EC state can be confirmed: publish `released`, never
-            // `ec` (TASKS S1). There is nothing to retry in a dry run either.
+            // Nothing is written, so no EC state can be confirmed and no source may be
+            // published (TASKS S5: a shadow run must not rewrite the soak evidence).
             self.system_fan_released = true;
             self.system_pl_released = true;
             self.journal.event(
                 "[dry-run] would release the fan and the PL; EPP handback requested (sv-epp applies)",
             );
-            self.publish_fan_source(crate::FanSource::Released, now);
             return;
         }
         if release_fan {
@@ -1002,7 +1087,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
         }
         if release_pl {
-            let pl = self.hw.clear_power_limits();
+            // TASKS S1: hand the registers back with the durable curve, never the idle
+            // `quiet` the governor happened to be pinning -- a crash/hand-back must not
+            // leave the machine hotter than the fail-safe baseline.
+            let pl = self.hw.clear_power_limits(Some(Curve::Cool));
             for warning in &pl.warnings {
                 self.journal.warn(warning);
             }
@@ -1037,6 +1125,79 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Whether the `system` hand-back still has an unconfirmed half (TASKS S1).
     fn system_release_pending(&self) -> bool {
         !self.system_fan_released || !self.system_pl_released
+    }
+
+    /// Act on a temperature sensor that has stopped answering (TASKS S4).
+    ///
+    /// The old behaviour skipped the whole tick: in `system` mode that meant the hand-back
+    /// never happened, and in `sv` mode the fan stayed wherever it was (idle: quiet curve,
+    /// 0 % duty) while the machine heated up. Both are the opposite of fail-safe.
+    ///
+    /// * `system`: hand back exactly as the normal path would (with S1's cool curve), so the
+    ///   firmware owns a cool fan even though we cannot see the sensors.
+    /// * `sv`: one fail-safe action per loss (cool curve + PL release), retried on the cool
+    ///   heartbeat if the executor refuses it -- never per tick.
+    ///
+    /// `first` is the loss edge: the heartbeat retry is the only other time we write.
+    fn handle_sensor_loss(&mut self, now: crate::BootTime, first: bool) {
+        if self.mode == ControlMode::System {
+            if !self.dormant {
+                self.dormant = true;
+                self.clear_manual_marker();
+                self.release_to_system(now, true, true, false);
+            } else if self.system_release_pending() {
+                let due = self
+                    .last_system_release
+                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+                if due {
+                    let manual = self.manual_active;
+                    let fan = !self.system_fan_released && !manual;
+                    let pl = !self.system_pl_released;
+                    self.release_to_system(now, fan, pl, manual);
+                }
+            }
+            return;
+        }
+        if self.sensor_cool_ok {
+            return;
+        }
+        let due = first
+            || self
+                .last_sensor_cool
+                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+        if !due {
+            return;
+        }
+        self.last_sensor_cool = Some(now);
+        if self.config.dry_run {
+            self.journal
+                .event("[dry-run] would fail safe to cool and release the fan (sensor lost)");
+            return;
+        }
+        let curve = self.hw.apply_profile(Curve::Cool);
+        for warning in &curve.warnings {
+            self.journal.warn(warning);
+        }
+        let pl = self.hw.clear_power_limits(Some(Curve::Cool));
+        for warning in &pl.warnings {
+            self.journal.warn(warning);
+        }
+        if curve.ok && pl.ok {
+            self.fan_duty = 0;
+            self.fan_integral = 0;
+            self.fan_release_pending = false;
+            self.sensor_cool_ok = true;
+            self.journal.event("sensor lost: fail-safe cool + release");
+            self.publish_fan_source(crate::FanSource::Ec, now);
+        } else {
+            // Truthful pending state: the release may not have landed, so the fan source
+            // cannot claim the EC owns it. Retried on the cool heartbeat.
+            self.fan_release_pending = true;
+            self.journal.warn(
+                "sensor lost: fail-safe cool + release was REFUSED; retrying on the cool heartbeat",
+            );
+            self.publish_fan_source(crate::FanSource::Released, now);
+        }
     }
 
     /// Drop the CLI's manual-fan marker on entering `system` (TASKS S1).

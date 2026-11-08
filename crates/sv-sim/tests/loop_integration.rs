@@ -123,12 +123,19 @@ struct State {
     /// Every `set-fan-speed` attempt: `(tick, pct)`. The tick makes the retry/release
     /// assertions fail loudly instead of matching some unrelated call.
     fan_calls: Vec<(u64, u8)>,
+    /// When false, `apply_profile` refuses (TASKS S3: the retry backoff).
+    apply_ok: bool,
+    /// Boot time of every `apply_profile` ATTEMPT, refused or not (TASKS S3).
+    apply_at: Vec<u64>,
     /// When false, `set_fan_speed` refuses (models a refused or unreachable write).
     fan_ok: bool,
     /// When false, `clear_power_limits` refuses (TASKS S1: a failed PL hand-back).
     clear_ok: bool,
     /// Boot time of every `clear_power_limits` attempt (TASKS S1).
     clear_at: Vec<u64>,
+    /// The durable curve each `clear_power_limits` was asked to re-assert (TASKS S1); `None`
+    /// means "keep the current one". Recorded so a test can prove `mode=system` names cool.
+    clear_curves: Vec<Option<Curve>>,
     /// Inclusive tick window where `telemetry()` reports the executor as down, so a test can
     /// model a restart/reconnect without a second mock.
     telemetry_down: Option<(u64, u64)>,
@@ -137,6 +144,8 @@ struct State {
     /// The hermetic manual-fan marker, so an event can simulate `sv fan-speed N` mid-run
     /// (TASKS S1b).
     manual_fan_file: std::path::PathBuf,
+    /// When true, the heartbeat write fails (TASKS S6: the failure must be named once).
+    heartbeat_fails: bool,
     /// How many times the host published the fan source (the engine dedupes by value).
     fan_source_writes: u64,
 }
@@ -158,7 +167,13 @@ fn apply_event(state: &mut State, kind: EventKind) {
             state.fan = "auto:cool".to_owned();
         }
         EventKind::Manual => state.fan = "override:60".to_owned(),
-        EventKind::ManualClear => state.fan = "auto:quiet".to_owned(),
+        // TASKS S2: the human releases the fan (`sv fan-speed 0` clears the marker).
+        EventKind::ManualClear => {
+            state.fan = "auto:quiet".to_owned();
+            state.fan_duty = None;
+            let path = state.manual_fan_file.clone();
+            let _ = std::fs::remove_file(path);
+        }
         EventKind::Resume => {
             state.clock_t += 120;
             state.resumed_at = Some(state.clock_t);
@@ -286,7 +301,12 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn heartbeat(&self, _boot_time: u64) {}
+    fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+        if self.0.lock().unwrap().heartbeat_fails {
+            return Err("/run/sv-sentinel/heartbeat: read-only (fake)".to_owned());
+        }
+        Ok(())
+    }
 
     fn on_battery(&self) -> Option<bool> {
         Some(false)
@@ -307,6 +327,14 @@ impl HwClient for FakeHw {
 
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         let mut state = self.0.lock().unwrap();
+        let at = state.clock_t;
+        state.apply_at.push(at);
+        if !state.apply_ok {
+            return ApplyOutcome {
+                ok: false,
+                warnings: vec!["apply-profile refused (fake)".to_owned()],
+            };
+        }
         state.fan = format!("auto:{}", curve.name());
         state.ec = Some(curve);
         state.applies.push(curve);
@@ -379,10 +407,15 @@ impl HwClient for FakeHw {
         }
     }
 
-    fn clear_power_limits(&self) -> ApplyOutcome {
+    fn clear_power_limits(&self, curve: Option<Curve>) -> ApplyOutcome {
         let mut state = self.0.lock().unwrap();
         let at = state.clock_t;
         state.clear_at.push(at);
+        state.clear_curves.push(curve);
+        if let Some(curve) = curve {
+            state.ec = Some(curve);
+            state.fan = format!("auto:{}", curve.name());
+        }
         if state.clear_ok {
             ApplyOutcome {
                 ok: true,
@@ -471,12 +504,16 @@ fn setup(
         fan_duty: None,
         fan_calls: Vec::new(),
         fan_ok: true,
+        apply_ok: true,
+        apply_at: Vec::new(),
         clear_ok: true,
         clear_at: Vec::new(),
+        clear_curves: Vec::new(),
         telemetry_down: None,
         mode_file: std::path::PathBuf::new(),
         manual_fan_file: std::path::PathBuf::new(),
         fan_source_writes: 0,
+        heartbeat_fails: false,
     }));
     let mut params = Params {
         interval,
@@ -777,10 +814,11 @@ fn a_system_hand_back_retries_until_both_halves_land() {
 }
 
 /// Dry-run writes no EC register, so it cannot confirm a release: it logs the intent and
-/// publishes `released`, never `ec` (TASKS S1). It also leaves the manual marker alone: a dry
-/// run must not change any state, local ones included (TASKS S1b).
+/// publishes NOTHING at all (TASKS S5: a shadow run must not rewrite the soak evidence, and
+/// `released` in that file reads exactly like a live hand-back). It also leaves the manual
+/// marker alone: a dry run must not change any state, local ones included (TASKS S1b).
 #[test]
-fn a_system_hand_back_dry_run_never_claims_ec() {
+fn a_system_hand_back_dry_run_writes_no_source() {
     let mut s = setup(vec![35], BTreeMap::new(), 4, None, None);
     s.config.dry_run = true;
     let marker = s.config.manual_fan_file.clone();
@@ -790,16 +828,40 @@ fn a_system_hand_back_dry_run_never_claims_ec() {
     let (state, log) = drive(s);
     assert!(state.lock().unwrap().fan_calls.is_empty(), "{log}");
     assert!(state.lock().unwrap().clear_at.is_empty(), "{log}");
-    assert_eq!(
-        published_fan_source(&source_file),
-        "source=released",
-        "{log}"
+    assert!(
+        !source_file.exists(),
+        "a dry run must not publish a fan source: {log}"
     );
     assert!(
         marker.exists(),
         "a dry run must not delete the marker: {log}"
     );
     assert!(log.contains("[dry-run] would release"), "{log}");
+}
+
+/// TASKS S1: `mode=system` hands the fan back on the DURABLE cool curve, not the idle quiet
+/// one. The clear names cool and the closed loop must never write the quiet curve on the way
+/// out -- the machine must not be hotter after a hand-back than the fail-safe baseline.
+#[test]
+fn the_system_hand_back_names_the_cool_curve() {
+    let s = setup(vec![35], BTreeMap::new(), 3, None, None);
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan = "auto:quiet".to_owned();
+        state.ec = Some(Curve::Quiet);
+    }
+    let (state, log) = drive(s);
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.clear_curves,
+        vec![Some(Curve::Cool)],
+        "the hand-back must name cool: {log}"
+    );
+    assert!(
+        !st.applies.contains(&Curve::Quiet),
+        "the hand-back must not write the idle quiet curve: {log}"
+    );
 }
 
 /// TASKS S1b: if a human sets a speed while our own release is still unconfirmed, THEY own the
@@ -1129,13 +1191,118 @@ fn without_the_marker_the_auto_claim_stays_ec() {
     );
 }
 
+/// TASKS S2: a manual marker owns the fan. The continuous loop must write NOTHING while it is
+/// live (the old code overwrote the human's speed on the next duty change), and must take the
+/// fan back within one tick of the marker going away.
+#[test]
+fn a_live_manual_marker_is_never_overwritten_by_the_continuous_loop() {
+    let mut events = BTreeMap::new();
+    events.insert(10, EventKind::ManualMarker);
+    events.insert(30, EventKind::ManualClear);
+    let mut s = setup(vec![35], events, 40, None, None);
+    s.config.fan_continuous = true;
+    s.state.lock().unwrap().skin_c = Some(50); // the loop wants a high duty
+
+    let (state, log) = drive(s);
+    let st = state.lock().unwrap();
+    let during: Vec<(u64, u8)> = st
+        .fan_calls
+        .iter()
+        .copied()
+        .filter(|(tick, _)| (10..30).contains(tick))
+        .collect();
+    assert!(
+        during.is_empty(),
+        "the continuous loop wrote the fan while the human owned it: {during:?}\n{log}"
+    );
+    let after: Vec<(u64, u8)> = st
+        .fan_calls
+        .iter()
+        .copied()
+        .filter(|(tick, pct)| *tick >= 30 && *pct > 0)
+        .collect();
+    assert!(
+        !after.is_empty(),
+        "the loop must re-acquire the fan after the marker is gone: {log}"
+    );
+    assert!(
+        log.contains("_FSL acquired: sv now owns the fan"),
+        "the re-acquire must be journalled: {log}"
+    );
+}
+
+/// TASKS S3: a permanently refusing apply is retried on the 60 s bound, not on the 5 s loop.
+/// Before this gate the failed action left `last_reassert` untouched, so `cur != desired`
+/// re-triggered the whole `Fsl(0)+SEFM+SEPL+0x79` sequence every tick -- a real EC write storm.
+#[test]
+fn a_refused_apply_is_retried_on_the_backoff_not_every_tick() {
+    let s = setup(vec![35], BTreeMap::new(), 61, None, None); // 300 s at 5 s
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan = "auto:quiet".to_owned();
+        state.ec = Some(Curve::Quiet);
+        state.apply_ok = false;
+    }
+    let (state, log) = drive(s);
+    let at = state.lock().unwrap().apply_at.clone();
+    assert!(
+        (2..=6).contains(&at.len()),
+        "5 min of refusals must attempt <= 6 times, got {}: {at:?}\n{log}",
+        at.len()
+    );
+    for pair in at.windows(2) {
+        assert_eq!(
+            pair[1] - pair[0],
+            60,
+            "attempts must be one minute apart, got {at:?}"
+        );
+    }
+    assert!(
+        log.matches("reconcile:").count() <= 6,
+        "the journal must not repeat every tick: {log}"
+    );
+}
+
+/// TASKS S5: `--dry-run` must not forge liveness or rewrite the published fan source. The old
+/// code touched both unconditionally, which let a shadow run mask a dead governor and poison
+/// the soak evidence.
+#[test]
+fn a_dry_run_writes_neither_heartbeat_nor_fan_source() {
+    let mut s = setup(vec![35], BTreeMap::new(), 5, None, None);
+    s.config.dry_run = true;
+    let heartbeat = s.config.mode_file.with_extension("heartbeat");
+    s.config.heartbeat = Some(heartbeat.clone());
+    let source_file = s.config.fan_source_file.clone();
+    let (state, _log) = drive(s);
+    assert!(!heartbeat.exists(), "a dry run must not touch the beacon");
+    assert!(
+        !source_file.exists(),
+        "a dry run must not publish a fan source"
+    );
+    assert_eq!(state.lock().unwrap().fan_source_writes, 0);
+}
+
+/// TASKS S6: a heartbeat that cannot be written used to fail silently (`let _ =`). The only
+/// symptom was the sentinel restarting a healthy governor 150 s later, with no journal entry.
+#[test]
+fn a_failing_heartbeat_is_named_once() {
+    let s = setup(vec![35], BTreeMap::new(), 10, None, None);
+    s.state.lock().unwrap().heartbeat_fails = true;
+    let (_state, log) = drive(s);
+    assert_eq!(
+        log.matches("heartbeat write failed").count(),
+        1,
+        "the failure must be named exactly once, not every tick: {log}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // S6: missing temperature sensor — skip decisions, then resume on recovery.
 // (DESIGN.md §6 acceptance explicitly lists "sensor missing".)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn s6_missing_sensor_skips_then_recovers() {
+fn s6_missing_sensor_fails_safe_then_recovers() {
     let mut events = BTreeMap::new();
     events.insert(5, EventKind::SensorOff);
     events.insert(20, EventKind::SensorOn);
@@ -1143,11 +1310,42 @@ fn s6_missing_sensor_skips_then_recovers() {
     let (state, log) = drive(setup(vec![35], events, 30, None, None));
 
     assert!(log.contains("no temperature sensor; skip"), "{log}");
+    // TASKS S4: the loss is the emergency, not a reason to stop writing. One fail-safe
+    // action (cool curve + PL release) on the edge, then nothing until recovery.
+    assert!(
+        log.contains("sensor lost: fail-safe cool + release"),
+        "{log}"
+    );
     assert!(log.contains("temperature sensor back"), "{log}");
-    // While the sensor was missing, the 45s bootstrap point could not fire; once
-    // it returns, the (still-pending) point fires exactly once.
-    assert_eq!(applies(&state), vec![Curve::Cool], "{log}");
+    assert_eq!(
+        state.lock().unwrap().clear_curves,
+        vec![Some(Curve::Cool)],
+        "exactly one fail-safe release: {log}"
+    );
+    // The fail-safe apply, then the recovered reconcile/bootstrap (both cool).
+    assert_eq!(applies(&state), vec![Curve::Cool, Curve::Cool], "{log}");
     assert!(!log.contains("FATAL"), "{log}");
+}
+
+/// TASKS S4: the old code skipped `step_and_act` entirely when the sensor vanished, so
+/// `mode=system` never handed back at all. The hand-back must happen anyway -- with the cool
+/// curve -- because the firmware owning a cool fan is the only safe state left.
+#[test]
+fn a_sensor_loss_in_system_mode_still_hands_back() {
+    let s = setup(vec![35], BTreeMap::new(), 4, None, None);
+    let source_file = s.config.fan_source_file.clone();
+    std::fs::write(&s.config.mode_file, "system\n").expect("write the mode file");
+    s.state.lock().unwrap().sensor_off = true;
+    let (state, log) = drive(s);
+    let st = state.lock().unwrap();
+    assert_eq!(st.clear_curves, vec![Some(Curve::Cool)], "{log}");
+    assert_eq!(
+        st.fan_calls,
+        vec![(0, 0)],
+        "one explicit release, no sensor needed: {log}"
+    );
+    drop(st);
+    assert_eq!(published_fan_source(&source_file), "source=ec", "{log}");
 }
 
 // ---------------------------------------------------------------------------

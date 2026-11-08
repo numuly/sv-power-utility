@@ -342,7 +342,10 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
             .push("already the firmware owns the PL".to_owned()),
         Some(limits) => {
             let was = format!("{}/{} W", limits.pl1, limits.pl2);
-            let outcome = client.clear_power_limits();
+            // TASKS S1: name the durable curve explicitly. Omitting it would keep whatever
+            // the loop happened to pin (idle: quiet), and `restore`/`off` must leave the
+            // machine on the fail-safe curve, not the quiet one.
+            let outcome = client.clear_power_limits(Some(Curve::Cool));
             if outcome.ok {
                 report
                     .lines
@@ -485,7 +488,7 @@ fn release(socket: &Path, report: &mut Report) {
             fan.warnings.join("; ")
         ));
     }
-    let pl = client.clear_power_limits();
+    let pl = client.clear_power_limits(Some(Curve::Cool));
     if pl.ok {
         report
             .lines

@@ -161,10 +161,13 @@ impl<T: Transport> Client<T> {
 
     /// Clear the custom power limits: re-derive PL1/PL2 from the firmware profile (a SEPL
     /// re-derive). The undo for a cap that would otherwise stick -- `sv mode system`.
+    ///
+    /// `curve` is the durable fan policy the executor must re-assert last (TASKS S1); `None`
+    /// keeps whatever it is already pinning (`sv pl --clear`).
     #[must_use]
-    pub fn clear_power_limits(&self) -> ApplyOutcome {
+    pub fn clear_power_limits(&self, curve: Option<Curve>) -> ApplyOutcome {
         let mut warnings = Vec::new();
-        let ok = match self.send(Request::ClearPowerLimits) {
+        let ok = match self.send(Request::ClearPowerLimits { curve }) {
             Some(Reply::Ack) => true,
             Some(Reply::Refused { note }) if !note.is_empty() => {
                 warnings.push(note);
@@ -337,8 +340,8 @@ impl<T: Transport> HwClient for Client<T> {
         Client::set_fan_speed(self, pct)
     }
 
-    fn clear_power_limits(&self) -> ApplyOutcome {
-        Client::clear_power_limits(self)
+    fn clear_power_limits(&self, curve: Option<Curve>) -> ApplyOutcome {
+        Client::clear_power_limits(self, curve)
     }
 
     fn pin_durable_curve(&self) -> ApplyOutcome {
