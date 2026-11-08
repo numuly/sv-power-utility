@@ -47,6 +47,15 @@ mod tests {
             "0xc04"
         );
         assert_eq!(interpret("  0x0  \n", "x").unwrap(), "0x0");
+        // The measured success shapes of every write kind on this machine (TASKS S12): a write
+        // ANSWERS something, so an empty answer is not a success.
+        assert_eq!(interpret("0x0\n", "_FSL").unwrap(), "0x0");
+        assert_eq!(interpret("0xffff0000\n", "EC88").unwrap(), "0xffff0000");
+        assert!(matches!(interpret("", "x"), Err(AcpiError::Empty { .. })));
+        assert!(matches!(
+            interpret("\0\0\n ", "x"),
+            Err(AcpiError::Empty { .. })
+        ));
     }
 }
 
@@ -95,6 +104,13 @@ pub enum AcpiError {
     /// is just the OS message as text.
     #[error("{expr}: {detail}")]
     Io { expr: String, detail: String },
+    /// The mailbox answered with nothing at all.
+    ///
+    /// Measured on this machine (2026-11-08, `sv-hw --log-raw-writes`): a successful write
+    /// answers `0x0` (`_FSL`) or `0xffff0000` (`EC88`), and a read answers a value. An empty
+    /// answer therefore is **not** the success shape -- it means the AML did not run.
+    #[error("{expr}: empty reply from the mailbox (nothing executed)")]
+    Empty { expr: String },
 }
 
 /// The transport. A trait so the whole decision layer is testable against a mock.
@@ -187,12 +203,22 @@ impl Acpi for ProcAcpi {
 /// mechanics are tested separately.
 ///
 /// # Errors
-/// Returns [`AcpiError::Refused`] when the AML itself reported an error.
+/// [`AcpiError::Refused`] when the AML itself reported an error, and [`AcpiError::Empty`] when
+/// the mailbox said nothing at all.
+///
+/// Empty used to be `Ok("")`: a write that never executed came back as an ack, which made a
+/// refused `0x79`/`_FSL` write look applied. TASKS S12 established the real success shapes on
+/// the machine (`0x0`, `0xffff0000`) instead of assuming.
 pub fn interpret(raw: &str, expr: &str) -> Result<String, AcpiError> {
     // Trim whitespace, then NUL padding, then whitespace again: the mailbox can answer with
     // either order (`0xc04` + padding, or padding + a newline), and the first version only
     // handled the first -- a trailing newline after the padding defeated it.
     let out = raw.trim().trim_end_matches('\0').trim().to_owned();
+    if out.is_empty() {
+        return Err(AcpiError::Empty {
+            expr: expr.to_owned(),
+        });
+    }
     if out.starts_with("Error:") {
         return Err(AcpiError::Refused {
             expr: expr.to_owned(),
