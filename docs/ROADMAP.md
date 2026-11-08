@@ -374,7 +374,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
 本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十二轮**（策略文件三态；24 h **未获 owner 批准 → 未认证**）。
-`sv-soak.timer` 5 min 采样继续；第二十一轮部署已重开窗口（起点 2026-11-08T08:44:12+08:00）。
+`sv-soak.timer` 5 min 采样继续；第二十二轮部署已重开窗口（起点 2026-11-08T10:05:52+08:00）。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
@@ -436,6 +436,17 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 - 场景 `crates/sv-sim/scenarios/corrupt-policy.toml`：mode/tier 坏值 + 空 marker，
   断言回退、每项 warn 恰好 1 次、无 FATAL。
 - 门禁 **367 passed / 0 failed**。24 h 未批准、未认证。
+
+### 第二十二轮部署 + 20 min 带载（新窗口，2026-11-08T10:05:52+08:00）
+
+- sha256：`sv 888f37f1…`、`sv-hw a2b0d563…`、`sv-tray 7349435f…`；`doctor 8 ok`、
+  `sv status` 9 行、单 EC 写者、`NRestarts=0`。生产 `/var/lib/sv/{mode,tier}` 均有效：
+  三态读在真机上与旧行为一致。
+- 10:06:04–10:26:0x（1200 s，8 线程）：RAPL 均值 12.8 W（峰 15.1）、采样皮肤 38.1 ℃、
+  die 61 ℃；`trust_lost=1`（10:15:07 → 10:33:10 恢复）；两次短暂 100 %（67 s / 36 s，
+  `skin≥43` 硬线，不是 latch）；10:37:19 释放（回到 power-saver 后 3 s）。
+- 新判据通过：安全方向 trip ≤1 次且恢复、不粘、最终释放。24 h 未批准、未认证。
+- 原始 txt：`/root/sv1/ec/evidence/r22-smoke-20261108.txt`。
 
 ## 遗留（非阻塞）
 
