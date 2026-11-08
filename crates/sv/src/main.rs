@@ -378,7 +378,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 if config.dry_run && cli::is_write(&request) {
                     return dry_run_request("pl", &extra, json);
                 }
-                send_request(request, &socket, json)
+                // TASKS S2 (round 26): the hand-back releases the fan, so the marker must be
+                // cleared on the same Ack. This branch used to bypass the marker entirely,
+                // leaving `fan src manual` next to an `auto:*` claim.
+                send_write_and_mark(&config, request, &socket, json)
             }
         }
         Action::FanProfile => {
@@ -632,6 +635,22 @@ fn apply_manual_marker(config: &GovernorConfig, marker: Option<ManualMarker>, re
         }
         None => {}
     }
+}
+
+/// Send a request whose Ack changes fan ownership, and apply the marker.
+///
+/// Shared by `Action::Request` and `Action::Pl`: the latter used to bypass the marker, so an
+/// Acked `pl --clear` released the fan and left `manual` pointing at nothing (round 26 S2).
+fn send_write_and_mark(
+    config: &GovernorConfig,
+    request: Request,
+    socket: &Path,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let marker = manual_marker_for(&request);
+    let reply = send_request_reply(request, socket, json)?;
+    apply_manual_marker(config, marker, &reply);
+    Ok(ExitCode::from(EXIT_OK))
 }
 
 /// Send one typed request and print the reply.
@@ -948,6 +967,50 @@ mod tests {
             assert!(path.exists(), "a refused {request:?} must keep the marker");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 26 S2: the `pl` action used to bypass the marker, so an Acked `pl --clear`
+    /// released the fan and left `fan src manual` pointing at nothing. The write path now
+    /// applies the marker like every other ownership-changing request.
+    #[test]
+    fn an_acked_pl_clear_clears_the_manual_marker() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!(
+            "sv-pl-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            manual_fan_file: dir.join("manual-fan"),
+            socket: dir.join("control.sock"),
+            ..GovernorConfig::default()
+        };
+        cli::write_manual_fan(&config.manual_fan_file, 40).unwrap();
+        assert!(config.manual_fan_file.exists());
+        let listener = std::os::unix::net::UnixListener::bind(&config.socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            stream.write_all(b"{\"reply\":\"ack\"}\n").unwrap();
+        });
+        let outcome = send_write_and_mark(
+            &config,
+            Request::ClearPowerLimits { curve: None },
+            &config.socket,
+            false,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(outcome, ExitCode::from(EXIT_OK));
+        assert!(
+            !config.manual_fan_file.exists(),
+            "an Acked pl --clear releases the fan and must clear the marker"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
