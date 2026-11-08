@@ -59,3 +59,23 @@ pub fn read_policy(path: &Path) -> Option<String> {
 pub fn read_policy_state(path: &Path) -> PolicyRead {
     PolicyRead::from_io(std::fs::read_to_string(path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_is_an_invalid_read_not_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-client-policy-dir-{}",
+            crate::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let read = read_policy_state(&dir);
+        assert!(
+            matches!(read, PolicyRead::Invalid(_)),
+            "a directory must be invalid, got {read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
