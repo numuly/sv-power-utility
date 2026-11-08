@@ -61,6 +61,10 @@ COOLDOWN_SECS="${SV_SENTINEL_COOLDOWN_SECS:-300}"
 # long enough to look stale is then always caught by the grace gate.
 GRACE_SECS="${SV_SENTINEL_GRACE_SECS:-90}"
 
+# Logging is available from the very first check: the control-mode fallback below may need to
+# say why it stayed dormant.
+log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
+
 # Control mode (TASKS T5 / C2): while the firmware owns the fan/PL/EPP (`system`) there is
 # nothing for this sentinel to release -- the governor is dormant and the EC runs its own
 # policy -- so it must NOT trip: a trip would write `cool` and fight the EC. Only `sv` arms it.
@@ -80,11 +84,27 @@ while IFS='=' read -r pkey pvalue; do
     grace) POLICY_GRACE="$pvalue" ;;
   esac
 done < <("$SV_BIN" policy --kv 2>/dev/null)
+
+# TASKS S2: the sentinel must outlive the governor, and now also the CLI it asks about the
+# governor. If `sv policy` cannot answer (binary deleted/replaced, CLI regression), fall back
+# to the ONE thing the sentinel can still read reliably: the mode file. Only an exact `sv`
+# arms it -- anything else stays dormant, so the failure direction is unchanged.
+if [ -z "$CONTROL" ]; then
+  MODE_FILE="${SV_SENTINEL_MODE_FILE:-/var/lib/sv/mode}"
+  FALLBACK_MODE="$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || printf 'system')"  # safety-fallback: sentinel
+  if [ "$FALLBACK_MODE" = sv ]; then
+    CONTROL=sv
+    log "policy read failed; minimal mode fallback -> armed (mode=sv)"
+  else
+    CONTROL="${FALLBACK_MODE:-system}"
+    log "policy read failed; minimal mode fallback -> dormant (mode=${CONTROL})"
+  fi
+fi
 if [ "$CONTROL" != sv ]; then
-  [ -n "$CONTROL" ] || log "policy read failed; staying dormant (system)"
   exit 0
 fi
-# The windows are the snapshot's, unless the operator overrode them in the unit.
+# The windows are the snapshot's, unless the operator overrode them in the unit. A snapshot
+# that failed leaves the built-in defaults (150/90), which is what the governor uses too.
 if [ -n "$POLICY_STALE" ] && [ -z "${SV_SENTINEL_STALE_SECS:-}" ]; then
   STALE_SECS="$POLICY_STALE"
 fi
@@ -102,8 +122,6 @@ EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
 # The module's mailbox. Only read to NAME the cause when the executor crash-loops; the
 # sentinel never writes it (that stays sv-hw's job).
 ACPI_PROC="${SV_SENTINEL_ACPI_PROC:-/proc/acpi/call}"
-
-log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 
 # The streak / last_run / last_trip files ARE the watchdog's memory: if a write fails it can no
 # longer count toward a trip or latch a cooldown, so it must not read as a healthy tick. Every

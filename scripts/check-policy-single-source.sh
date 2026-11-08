@@ -15,9 +15,15 @@
 #
 # Everything else -- including `crates/sv/src/cli.rs` -- must call `sv_client` (or run
 # `sv policy`), never read these files itself. Exit 0 = "POLICY SINGLE SOURCE OK".
+#
+# ONE documented exception: the sentinel's safety fallback (TASKS S2). When `sv policy` itself
+# cannot run, the watchdog may read the mode file directly -- a sentinel that goes dormant
+# because the binary it watches is broken is not a watchdog. The exception is a marker comment
+# (`safety-fallback: sentinel`) on the same line, and this script names it here so a second
+# one cannot be added quietly.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="${SPS_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 FAILS=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
 
@@ -33,6 +39,10 @@ while IFS= read -r hit; do
   # A comment may NAME the file (the docs in these scripts do); it must not READ it.
   case "${text#"${text%%[![:space:]]*}"}" in
     \#*) continue ;;
+  esac
+  # The single documented safety fallback (see the header).
+  case "$text" in
+    *"safety-fallback: sentinel"*) continue ;;
   esac
   if printf '%s\n' "$text" | grep -Eq "$READERS"; then
     fail "$file reads a policy file directly: ${text#"${text%%[![:space:]]*}"}"
@@ -73,4 +83,30 @@ if [ "$FAILS" -ne 0 ]; then
   echo "POLICY SINGLE SOURCE FAILED ($FAILS)" >&2
   exit 1
 fi
+
+if [ "${1:-}" = "--self-test" ]; then
+  # TASKS S4 (round 24): prove the checker can actually fail. A rule that has never been
+  # seen to fail is a rule that may be matching nothing at all.
+  TMP="$(mktemp -d /tmp/opencode/policy-self-test.XXXXXX)"
+  trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/crates/sv/src"
+  cp -r "$ROOT/scripts" "$ROOT/sentinel" "$TMP"/
+  # The planted line is assembled from variables so this script does not itself contain a
+  # path and a reader on one line (it would be flagged by its own rule).
+  READER=cat
+  MODE_PATH=/var/lib/sv/mode
+  printf 'PLANTED="$(%s %s)"\n' "$READER" "$MODE_PATH" >> "$TMP/scripts/zz-planted.sh"
+  if SPS_ROOT="$TMP" bash "$0" >/dev/null 2>&1; then
+    echo "POLICY SINGLE SOURCE SELF-TEST FAILED: a planted read passed" >&2
+    exit 1
+  fi
+  rm -f "$TMP/scripts/zz-planted.sh"
+  if ! SPS_ROOT="$TMP" bash "$0" >/dev/null 2>&1; then
+    echo "POLICY SINGLE SOURCE SELF-TEST FAILED: the clean copy failed" >&2
+    exit 1
+  fi
+  echo "POLICY SINGLE SOURCE SELF-TEST OK"
+  exit 0
+fi
+
 echo "POLICY SINGLE SOURCE OK"

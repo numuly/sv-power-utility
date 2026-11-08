@@ -53,6 +53,7 @@ printf 'power-saver\n' > "$SB/tier"
 cat > "$BIN/sv" <<EOF
 #!/usr/bin/env bash
 if [ "\$1" = "policy" ]; then
+  [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
   exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
 fi
 echo "sv \$*" >> "\$DRILL_LOG"
@@ -88,6 +89,8 @@ export DRILL_SENTINEL_LOG="$SB/sentinel.log"
 # Pin the control mode. The sentinel exits immediately unless the mode file says `sv`, so on a
 # host left in `system` mode every case used to "pass" with zero actions.
 export SV_MODE_FILE="$SB/mode"
+# TASKS S2: the sentinel's minimal fallback reads this path when `sv policy` fails.
+export SV_SENTINEL_MODE_FILE="$SB/mode"
 printf 'sv\n' > "$SB/mode"
 
 reset_case() {
@@ -324,9 +327,23 @@ else
   ok "symlink target stayed empty"
 fi
 
+
+# --- TASKS S2: the sentinel must still arm when `sv policy` cannot run ------------
+run_case "policy CLI broken, mode=sv (must still arm)" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1
+expect_actions 2 "forced cool attempt + stop (the watchdog outlives its own CLI)"
+expect_log "minimal mode fallback -> armed" "the fallback is named"
+
+printf 'system\n' > "$SB/mode"
+run_case "policy CLI broken, mode=system (must stay dormant)" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1
+expect_actions 0 "no action: the firmware owns the fan"
+expect_log "minimal mode fallback -> dormant" "the fallback is named"
+printf 'sv\n' > "$SB/mode"
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (14 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (16 cases); sandbox: $SB"

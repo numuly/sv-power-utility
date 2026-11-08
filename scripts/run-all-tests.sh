@@ -62,12 +62,16 @@ fi
 echo "== epp drill (isolated, 10 cases)"
 "$ROOT/scripts/epp-drill.sh"
 
-echo "== policy single source (TASKS C3)"
+echo "== policy single source (TASKS C3) + self-test (TASKS S4)"
 "$ROOT/scripts/check-policy-single-source.sh"
+"$ROOT/scripts/check-policy-single-source.sh" --self-test
+
+echo "== sensor loss drill (isolated, TASKS S3a)"
+"$ROOT/scripts/sensor-loss-drill.sh"
 
 # §11.3(a): the sentinel's own regression drill. Isolated (stubbed sv/systemctl), 13 cases, and
 # it now ASSERTS each one -- it used to only print "(expected N)" and always exit 0.
-echo "== sentinel drill (isolated, 13 cases)"
+echo "== sentinel drill (isolated, 16 cases)"
 "$ROOT/sentinel/drill.sh"
 
 # §4.5: the acpi_call repair path. Isolated (stubbed rpm/dkms/modprobe, every path in a temp
