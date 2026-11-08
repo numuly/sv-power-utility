@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Isolated drill for scripts/sv-epp.sh (TASKS C2).
+#
+# Proves the tier -> OS-lever mapping that used to be three case statements in this script now
+# comes from `sv policy`, and that the shell applies the snapshot's `no_turbo`/`epp` verbatim.
+# Every path is a temp dir: the stub `no_turbo` file, the stub EPP attributes and the stub
+# logger. `sv` is the REAL binary driven by a drill config, so the classifier under test is the
+# one production uses -- not a second implementation written for the drill.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="$ROOT/scripts/sv-epp.sh"
+SB="$(mktemp -d /tmp/opencode/epp-drill.XXXXXX)"
+BIN="$SB/bin"
+mkdir -p "$BIN" "$SB/sys/cpu0/cpufreq" "$SB/sys/cpu1/cpufreq" "$SB/state"
+
+FAILS=0
+fail() { printf '   FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
+ok() { printf '   ok: %s\n' "$*"; }
+
+REAL_SV="${DRILL_REAL_SV:-}"
+if [ -z "$REAL_SV" ]; then
+  for cand in "$ROOT/target/debug/sv" "$ROOT/target/release/sv" /usr/local/bin/sv; do
+    if [ -x "$cand" ]; then REAL_SV="$cand"; break; fi
+  done
+fi
+: "${REAL_SV:?no sv binary to drive the policy read (build first)}"
+
+CONFIG="$SB/sv.conf"
+cat > "$CONFIG" <<EOF
+[governor]
+mode_file = $SB/mode
+intent_file = $SB/tier
+EOF
+
+cat > "$BIN/logger" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "${DRILL_LOG:-/dev/null}"
+EOF
+cat > "$BIN/sv" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "policy" ]; then
+  exec "$DRILL_REAL_SV" "$@" --config "$DRILL_CONFIG"
+fi
+exit 0
+EOF
+chmod +x "$BIN"/*
+
+export DRILL_REAL_SV="$REAL_SV"
+export DRILL_CONFIG="$CONFIG"
+export DRILL_LOG="$SB/drill.log"
+export SV_BIN="$BIN/sv"
+export PATH="$BIN:$PATH"
+export SV_NO_TURBO_PATH="$SB/sys/no_turbo"
+export SV_EPP_GLOB="$SB/sys/cpu*/cpufreq/energy_performance_preference"
+export SV_EPP_STATE="$SB/state/epp-state"
+
+echo 1 > "$SV_NO_TURBO_PATH"
+# Create the EPP attributes BEFORE any glob runs: a pattern whose last component does not
+# exist yet matches nothing, and `for f in $pattern` would then yield the literal pattern.
+for cpu in cpu0 cpu1; do
+  echo balance_performance > "$SB/sys/$cpu/cpufreq/energy_performance_preference"
+done
+
+reset_case() {
+  : > "$DRILL_LOG"
+  rm -f "$SV_EPP_STATE"
+  echo 1 > "$SV_NO_TURBO_PATH"
+  for f in $SV_EPP_GLOB; do echo balance_performance > "$f"; done
+}
+
+# expect_lever <no_turbo> <epp> <label>
+expect_lever() {
+  local want_turbo="$1" want_epp="$2" label="$3"
+  local got_turbo got_epp
+  got_turbo="$(cat "$SV_NO_TURBO_PATH")"
+  got_epp="$(cat "$SB/sys/cpu0/cpufreq/energy_performance_preference")"
+  if [ "$got_turbo" = "$want_turbo" ] && [ "$got_epp" = "$want_epp" ]; then
+    ok "$label -> no_turbo=$got_turbo epp=$got_epp"
+  else
+    fail "$label: wanted no_turbo=$want_turbo epp=$want_epp, got no_turbo=$got_turbo epp=$got_epp"
+  fi
+}
+
+run_case() {
+  local name="$1"; shift
+  reset_case
+  echo "== case: $name"
+  if ! env "$@" bash "$SCRIPT"; then
+    fail "sv-epp exited non-zero"
+  fi
+}
+
+# --- mode=system hands EPP back once ------------------------------------------------
+printf 'system\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+run_case "system -> neutral hand-back"
+expect_lever 1 balance_performance "system mode"
+[ "$(cat "$SV_EPP_STATE")" = system ] && ok "state remembered as system" \
+  || fail "state file not written"
+
+# --- mode=sv: the tier's lever ------------------------------------------------------
+printf 'sv\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+run_case "sv + AC + performance"
+expect_lever 0 performance "performance tier"
+[ -e "$SV_EPP_STATE" ] && fail "state should be cleared while sv owns EPP" \
+  || ok "state cleared while sv owns EPP"
+
+printf 'power-saver\n' > "$SB/tier"
+run_case "sv + AC + power-saver"
+expect_lever 1 power "power-saver tier"
+
+printf 'balanced\n' > "$SB/tier"
+run_case "sv + AC + balanced"
+expect_lever 1 balance_performance "balanced tier"
+
+# --- on battery the tier is overruled ------------------------------------------------
+# `sv policy` reads the power-supply class dir; the drill points it at a stub Mains node that
+# reports `online=0`, so a performance tier must still come out as (1, powe
+mkdir -p "$SB/power/AC"
+printf 'Mains\n' > "$SB/power/AC/type"
+printf '0\n' > "$SB/power/AC/online"
+printf 'sv\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+run_case "sv + battery + performance" SV_POWER_SUPPLY_DIR="$SB/power"
+expect_lever 1 power "performance on battery"
+
+# --- invalid mode file falls back to system (the safe direction) ---------------------
+printf 's v\n' > "$SB/mode"
+run_case "invalid mode -> system fallback"
+expect_lever 1 balance_performance "invalid mode"
+
+printf '\n' > "$SB/mode"
+run_case "empty mode -> system fallback"
+expect_lever 1 balance_performance "empty mode"
+
+# --- a failed `sv policy` still hands back (never seizes EPP blindly) ---------------
+printf 'sv\n' > "$SB/mode"
+run_case "policy read failure" SV_BIN=/bin/false
+expect_lever 1 balance_performance "policy failure"
+if grep -q "policy read failed" "$DRILL_LOG"; then
+  ok "the failure is logged"
+else
+  fail "policy failure was not logged"
+fi
+
+if [ "$FAILS" -ne 0 ]; then
+  echo "EPP DRILL FAILED ($FAILS); sandbox: $SB" >&2
+  exit 1
+fi
+rm -rf "$SB"
+echo "EPP DRILL OK (10 cases)"

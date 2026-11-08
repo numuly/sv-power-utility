@@ -61,12 +61,35 @@ COOLDOWN_SECS="${SV_SENTINEL_COOLDOWN_SECS:-300}"
 # long enough to look stale is then always caught by the grace gate.
 GRACE_SECS="${SV_SENTINEL_GRACE_SECS:-90}"
 
-# Control mode (TASKS T5): while the firmware owns the fan/PL/EPP (`system`) there is nothing
-# for this sentinel to release -- the governor is dormant and the EC runs its own policy -- so
-# it must NOT trip: a trip would write `cool` and fight the EC. Only `sv` arms it.
-MODE_FILE="${SV_MODE_FILE:-/var/lib/sv/mode}"
-if [ "$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || printf 'system')" != sv ]; then
+# Control mode (TASKS T5 / C2): while the firmware owns the fan/PL/EPP (`system`) there is
+# nothing for this sentinel to release -- the governor is dormant and the EC runs its own
+# policy -- so it must NOT trip: a trip would write `cool` and fight the EC. Only `sv` arms it.
+#
+# The mode and the two windows come from `sv policy`, the ONE reader of the policy files
+# (TASKS C1). This used to parse /var/lib/sv/mode with `tr` here, in sv-epp.sh, in deploy.sh
+# and in the Python samplers -- four dialects. A failed `sv policy` means the governor's own
+# state cannot be established, so the sentinel stays DORMANT (the safe direction: it can only
+# write cool, and writing cool while the firmware owns the fan would fight the EC).
+CONTROL=""
+POLICY_STALE=""
+POLICY_GRACE=""
+while IFS='=' read -r pkey pvalue; do
+  case "$pkey" in
+    control) CONTROL="$pvalue" ;;
+    heartbeat_stale) POLICY_STALE="$pvalue" ;;
+    grace) POLICY_GRACE="$pvalue" ;;
+  esac
+done < <("$SV_BIN" policy --kv 2>/dev/null)
+if [ "$CONTROL" != sv ]; then
+  [ -n "$CONTROL" ] || log "policy read failed; staying dormant (system)"
   exit 0
+fi
+# The windows are the snapshot's, unless the operator overrode them in the unit.
+if [ -n "$POLICY_STALE" ] && [ -z "${SV_SENTINEL_STALE_SECS:-}" ]; then
+  STALE_SECS="$POLICY_STALE"
+fi
+if [ -n "$POLICY_GRACE" ] && [ -z "${SV_SENTINEL_GRACE_SECS:-}" ]; then
+  GRACE_SECS="$POLICY_GRACE"
 fi
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true

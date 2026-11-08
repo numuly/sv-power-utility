@@ -7,6 +7,8 @@
 
 use crate::config::ControlMode;
 use crate::model::Spp;
+use crate::skin_trust::FanSource;
+use std::path::PathBuf;
 
 /// Where a policy read came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +271,7 @@ pub fn classify_fan_source_read(
                     error: Some("fan source file invalid: missing source".to_owned()),
                 };
             };
-            if !matches!(source.as_str(), "continuous" | "manual" | "released" | "ec") {
+            if FanSource::parse(&source).is_none() {
                 return FanSourceRead {
                     value: None,
                     source: PolicySource::Invalid,
@@ -332,6 +334,212 @@ pub fn classify_fan_source_read(
                 error: None,
             }
         }
+    }
+}
+
+/// How long the sentinel waits before calling the governor stale, in seconds (TASKS C5).
+///
+/// One number, printed by `sv policy`, so the sentinel's hardcoded default cannot drift from
+/// the governor's own heartbeat.
+pub const HEARTBEAT_STALE_S: u64 = 150;
+
+/// The sentinel's post-resume grace window, in seconds (TASKS C5). Must stay below
+/// [`HEARTBEAT_STALE_S`].
+pub const GRACE_S: u64 = 90;
+
+/// The tier's OS lever (EPP + turbo) for one control mode / tier / power state (TASKS C1).
+///
+/// This was three case statements in `sv-epp.sh`; moving it here is what lets the shell stop
+/// reading the policy files itself. `system` hands EPP back to PPD once (the neutral value),
+/// and the battery rule overrides the tier: a performance tier must not run flat out against
+/// a 10 W battery cap.
+#[must_use]
+pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool) -> (u8, &'static str) {
+    match control {
+        ControlMode::System => (1, "balance_performance"),
+        ControlMode::Sv if !on_ac => (1, "power"),
+        ControlMode::Sv => match intent {
+            Spp::Performance => (0, "performance"),
+            Spp::PowerSaver => (1, "power"),
+            Spp::Balanced => (1, "balance_performance"),
+        },
+    }
+}
+
+/// The manual-fan marker's state, flattened for the snapshot vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualFanState {
+    Inactive,
+    Active,
+    Invalid,
+}
+
+impl ManualFanState {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    #[must_use]
+    pub fn from_manual(read: &ManualFan) -> Self {
+        match read {
+            ManualFan::Active => Self::Active,
+            ManualFan::Inactive => Self::Inactive,
+            ManualFan::Invalid(_) => Self::Invalid,
+        }
+    }
+}
+
+/// Everything the policy files say, in ONE read-only snapshot (TASKS C1).
+///
+/// Every consumer that used to parse `/var/lib/sv/{mode,tier}`, `/run/sv-sentinel/fan-source`
+/// and the AC node itself now goes through `sv policy`, which builds this. The values are the
+/// EFFECTIVE ones (invalid → the safe fallback), so a shell script never decides a fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySnapshot {
+    pub control: ControlMode,
+    pub control_source: PolicySource,
+    pub control_error: Option<String>,
+    pub intent: Spp,
+    pub intent_source: PolicySource,
+    pub intent_error: Option<String>,
+    /// The tier whose OS lever is actually in force (on battery: `power-saver`).
+    pub effective_tier: Spp,
+    pub manual_fan: ManualFanState,
+    pub fan_source: Option<FanSource>,
+    pub fan_source_source: PolicySource,
+    pub fan_source_error: Option<String>,
+    /// `None` = unknown. Callers treat it as AC (no battery cap), but they no longer guess.
+    pub on_ac: Option<bool>,
+    pub socket: PathBuf,
+}
+
+impl PolicySnapshot {
+    /// The tier half as the older three-state view, for the renderers that predate the
+    /// snapshot (they are gradually moving; the READ is already single-source).
+    #[must_use]
+    pub fn tier_read(&self) -> TierRead {
+        TierRead {
+            value: Some(self.intent),
+            source: self.intent_source,
+            error: self.intent_error.clone(),
+        }
+    }
+
+    /// The control-mode half, same reason.
+    #[must_use]
+    pub fn control_read(&self) -> ControlRead {
+        ControlRead {
+            value: Some(self.control),
+            source: self.control_source,
+            error: self.control_error.clone(),
+        }
+    }
+
+    /// The fan-source half, same reason.
+    #[must_use]
+    pub fn fan_source_read(&self) -> FanSourceRead {
+        FanSourceRead {
+            value: self.fan_source.map(|source| source.as_str().to_owned()),
+            source: self.fan_source_source,
+            error: self.fan_source_error.clone(),
+        }
+    }
+
+    /// The OS lever this snapshot implies: `(no_turbo, epp)`.
+    #[must_use]
+    pub fn lever(&self) -> (u8, &'static str) {
+        epp_for(self.control, self.intent, self.on_ac.unwrap_or(true))
+    }
+
+    /// One `key=value` line per field, for the shell (TASKS C1).
+    ///
+    /// Values never contain a newline (an error is collapsed to one line first), so
+    /// `while IFS='=' read -r k v` is enough -- no `eval`, no quoting rules.
+    #[must_use]
+    pub fn kv_lines(&self) -> Vec<(String, String)> {
+        let oneline = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
+        let (no_turbo, epp) = self.lever();
+        vec![
+            ("control".to_owned(), self.control.name().to_owned()),
+            (
+                "control_source".to_owned(),
+                self.control_source.as_str().to_owned(),
+            ),
+            ("control_error".to_owned(), oneline(&self.control_error)),
+            ("intent".to_owned(), self.intent.name().to_owned()),
+            (
+                "intent_source".to_owned(),
+                self.intent_source.as_str().to_owned(),
+            ),
+            ("intent_error".to_owned(), oneline(&self.intent_error)),
+            (
+                "effective_tier".to_owned(),
+                self.effective_tier.name().to_owned(),
+            ),
+            ("manual_fan".to_owned(), self.manual_fan.name().to_owned()),
+            (
+                "fan_source".to_owned(),
+                self.fan_source
+                    .map_or_else(|| "unknown".to_owned(), |s| s.as_str().to_owned()),
+            ),
+            (
+                "fan_source_source".to_owned(),
+                self.fan_source_source.as_str().to_owned(),
+            ),
+            (
+                "fan_source_error".to_owned(),
+                oneline(&self.fan_source_error),
+            ),
+            (
+                "on_ac".to_owned(),
+                match self.on_ac {
+                    Some(true) => "true".to_owned(),
+                    Some(false) => "false".to_owned(),
+                    None => "unknown".to_owned(),
+                },
+            ),
+            ("no_turbo".to_owned(), no_turbo.to_string()),
+            ("epp".to_owned(), epp.to_owned()),
+            ("socket".to_owned(), self.socket.display().to_string()),
+            ("heartbeat_stale".to_owned(), HEARTBEAT_STALE_S.to_string()),
+            ("grace".to_owned(), GRACE_S.to_string()),
+        ]
+    }
+}
+
+impl serde::Serialize for PolicySnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let (no_turbo, epp) = self.lever();
+        let mut st = serializer.serialize_struct("PolicySnapshot", 17)?;
+        st.serialize_field("control", self.control.name())?;
+        st.serialize_field("control_source", self.control_source.as_str())?;
+        st.serialize_field("control_error", &self.control_error)?;
+        st.serialize_field("intent", self.intent.name())?;
+        st.serialize_field("intent_source", self.intent_source.as_str())?;
+        st.serialize_field("intent_error", &self.intent_error)?;
+        st.serialize_field("effective_tier", self.effective_tier.name())?;
+        st.serialize_field("manual_fan", self.manual_fan.name())?;
+        st.serialize_field("fan_source", &self.fan_source.map(|source| source.as_str()))?;
+        st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
+        st.serialize_field("fan_source_error", &self.fan_source_error)?;
+        st.serialize_field("on_ac", &self.on_ac)?;
+        st.serialize_field("no_turbo", &no_turbo)?;
+        st.serialize_field("epp", epp)?;
+        st.serialize_field("socket", &self.socket.display().to_string())?;
+        st.serialize_field("heartbeat_stale", &HEARTBEAT_STALE_S)?;
+        st.serialize_field("grace", &GRACE_S)?;
+        st.end()
     }
 }
 
@@ -450,6 +658,7 @@ pub fn classify_manual_fan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ControlMode;
 
     #[test]
     fn control_reads_cover_missing_empty_garbage_valid_and_unreadable() {
@@ -539,6 +748,124 @@ mod tests {
             ),
             ManualFan::Active
         );
+    }
+
+    #[test]
+    fn the_os_lever_never_runs_performance_on_battery() {
+        use crate::config::ControlMode;
+        assert_eq!(
+            epp_for(ControlMode::Sv, Spp::Performance, true),
+            (0, "performance")
+        );
+        assert_eq!(
+            epp_for(ControlMode::Sv, Spp::Performance, false),
+            (1, "power"),
+            "a performance tier against a 10 W battery cap is exactly what the rule prevents"
+        );
+        assert_eq!(
+            epp_for(ControlMode::Sv, Spp::PowerSaver, true),
+            (1, "power")
+        );
+        assert_eq!(
+            epp_for(ControlMode::Sv, Spp::Balanced, true),
+            (1, "balance_performance")
+        );
+        assert_eq!(
+            epp_for(ControlMode::System, Spp::Performance, true),
+            (1, "balance_performance"),
+            "system mode hands the lever back, whatever the tier says"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_has_one_kv_line_per_field_and_no_newlines() {
+        let snapshot = PolicySnapshot {
+            control: ControlMode::Sv,
+            control_source: PolicySource::File,
+            control_error: None,
+            intent: Spp::PowerSaver,
+            intent_source: PolicySource::Invalid,
+            intent_error: Some("intent file invalid: bad\nvalue".to_owned()),
+            effective_tier: Spp::PowerSaver,
+            manual_fan: ManualFanState::Inactive,
+            fan_source: Some(crate::skin_trust::FanSource::Released),
+            fan_source_source: PolicySource::File,
+            fan_source_error: None,
+            on_ac: Some(true),
+            socket: std::path::PathBuf::from("/run/sv/control.sock"),
+        };
+        let kv = snapshot.kv_lines();
+        let keys: Vec<&str> = kv.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "control",
+                "control_source",
+                "control_error",
+                "intent",
+                "intent_source",
+                "intent_error",
+                "effective_tier",
+                "manual_fan",
+                "fan_source",
+                "fan_source_source",
+                "fan_source_error",
+                "on_ac",
+                "no_turbo",
+                "epp",
+                "socket",
+                "heartbeat_stale",
+                "grace"
+            ]
+        );
+        for (key, value) in &kv {
+            assert!(!value.contains('\n'), "{key} must stay one line: {value:?}");
+        }
+        assert_eq!(
+            kv.iter()
+                .find(|(key, _)| key == "intent_error")
+                .map(|(_, value)| value.as_str()),
+            Some("intent file invalid: bad value"),
+            "a broken file is reported on one line, not dropped"
+        );
+        assert_eq!(
+            kv.iter()
+                .find(|(key, _)| key == "heartbeat_stale")
+                .map(|(_, value)| value.as_str()),
+            Some("150")
+        );
+    }
+
+    #[test]
+    fn the_snapshot_serialises_the_documented_schema() {
+        let snapshot = PolicySnapshot {
+            control: ControlMode::System,
+            control_source: PolicySource::Missing,
+            control_error: None,
+            intent: Spp::Balanced,
+            intent_source: PolicySource::Missing,
+            intent_error: None,
+            effective_tier: Spp::Balanced,
+            manual_fan: ManualFanState::Invalid,
+            fan_source: None,
+            fan_source_source: PolicySource::Missing,
+            fan_source_error: None,
+            on_ac: None,
+            socket: std::path::PathBuf::from("/run/sv/control.sock"),
+        };
+        let value = serde_json::to_value(&snapshot).expect("serialises");
+        assert_eq!(value["control"], "system");
+        assert_eq!(value["control_source"], "missing");
+        assert!(value["control_error"].is_null());
+        assert_eq!(value["intent"], "balanced");
+        assert_eq!(value["manual_fan"], "invalid");
+        assert!(value["fan_source"].is_null(), "unknown is null, not a word");
+        assert!(value["on_ac"].is_null());
+        assert_eq!(value["no_turbo"], 1);
+        assert_eq!(value["epp"], "balance_performance");
+        assert_eq!(value["socket"], "/run/sv/control.sock");
+        assert_eq!(value["heartbeat_stale"], 150);
+        assert_eq!(value["grace"], 90);
     }
 
     #[test]

@@ -42,6 +42,8 @@ CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool|auto|override:\d+)$")
 HARD_LINE_C = 43.0
 TIERS = ["power-saver", "balanced", "performance"]
 INTENT = Path("/var/lib/sv/tier")
+# TASKS C2: read the policy through `sv policy`, never by parsing the files here.
+SV_BIN = "/usr/local/bin/sv"
 
 
 def log(msg: str) -> None:
@@ -112,12 +114,18 @@ def sh(cmd: str) -> str:
     return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
 
 
-def socket_of() -> str:
+def policy() -> dict:
     try:
-        found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
-    except OSError:
-        return "/run/sv/control.sock"
-    return found[-1] if found else "/run/sv/control.sock"
+        out = subprocess.run(
+            [SV_BIN, "policy", "--json"], capture_output=True, text=True, timeout=10
+        ).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def socket_of(snapshot: dict) -> str:
+    return snapshot.get("socket") or "/run/sv/control.sock"
 
 
 def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
@@ -213,7 +221,7 @@ def main() -> int:
     if args.self_test:
         return self_test()
 
-    sock = socket_of()
+    sock = socket_of(policy())
     jsonl = Path(args.jsonl) if args.jsonl else EVID / f"soak-drive-{datetime.now():%Y-%m-%d}.jsonl"
     events = ["status", "intent", "load"]
     if args.allow_resume:
@@ -227,7 +235,7 @@ def main() -> int:
     # The driver overrides the user's tier. Remember the previous value and restore it even if
     # the run is interrupted -- a killed drive used to leave the tier permanently changed.
     try:
-        original_intent = INTENT.read_text()
+        original_intent = policy().get("intent") or "balanced"
     except OSError:
         original_intent = None
 

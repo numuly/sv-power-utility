@@ -34,6 +34,7 @@ pub mod policy;
 pub mod port;
 pub mod skin_trust;
 
+pub use config::{parse_shipped, shipped};
 pub use config::{ControlMode, GovernorConfig};
 pub use core::num::NonZeroU16;
 pub use engine::{run, Daemon, DaemonError};
@@ -58,7 +59,10 @@ pub use policy::{
     classify_control, classify_fan_source_read, classify_manual_fan, classify_tier, ControlRead,
     FanSourceRead, ManualFan, PolicyRead, PolicySource, TierRead,
 };
-pub use policy::{on_battery_from, FAN_SOURCE_MAX_AGE_S, FAN_SOURCE_REFRESH_S};
+pub use policy::{
+    epp_for, on_battery_from, ManualFanState, PolicySnapshot, FAN_SOURCE_MAX_AGE_S,
+    FAN_SOURCE_REFRESH_S, GRACE_S, HEARTBEAT_STALE_S,
+};
 pub use port::{ApplyOutcome, Clock, Host, HwClient, Journal, Telemetry, TempSource};
 pub use skin_trust::{
     classify_fan_source, delta_hi_c, delta_lo_c, hottest, skin_hi_c, FanSource, SkinSample,

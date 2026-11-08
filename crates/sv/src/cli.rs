@@ -177,6 +177,8 @@ pub enum Action {
     Sensors,
     /// `sv doctor`: eight read-only consistency checks, one line each.
     Doctor,
+    /// `sv policy`: the one read-only view of the policy files (TASKS C1).
+    Policy,
     /// Read or write the user tier (policy intent, not a hardware write).
     Intent,
     /// Read or write the control mode (policy intent, not a hardware write).
@@ -252,6 +254,24 @@ pub const COMMANDS: &[Command] = &[
                 1 when any check fails; warnings do not change it. It sends no write \
                 request, starts or stops nothing, and needs no root.",
         action: Action::Doctor,
+        group: Group::Telemetry,
+        hidden: false,
+    },
+    Command {
+        name: "policy",
+        args: "[--json | --kv]",
+        summary: "print the policy files as one snapshot (read-only)",
+        notes: "THE single source for the mode, tier, manual marker, fan source and AC \
+                state. Reads the files, needs no root, connects to nothing and writes no EC \
+                register. `--json` prints the complete snapshot; `--kv` prints one \
+                `key=value` per line for shell scripts (`while IFS='=' read -r k v`, no \
+                `eval`). Exit code 0 even when a file is missing or invalid: that is data \
+                (`*_source=missing|invalid`, `*_error`), not a command failure. The values \
+                are the EFFECTIVE ones (invalid mode -> system, invalid tier -> balanced), \
+                so no consumer decides a fallback of its own. `no_turbo`/`epp` are the OS \
+                lever this snapshot implies; `heartbeat_stale`/`grace` are the sentinel's \
+                windows.",
+        action: Action::Policy,
         group: Group::Telemetry,
         hidden: false,
     },
@@ -545,6 +565,7 @@ fn example_args(name: &str) -> &'static str {
         "fan-speed" => "40",
         "intent" => "balanced",
         "mode" => "sv",
+        "policy" => "--kv",
         "autostart" => "on",
         "help" => "pl",
         _ => "",
@@ -954,6 +975,54 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, CliErro
     }
 }
 
+/// `sv policy` for people: one line per field, with the file's state in parentheses.
+#[must_use]
+pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
+    let (no_turbo, epp) = snapshot.lever();
+    let mut lines = vec![
+        format!(
+            "control        {} ({})",
+            snapshot.control.name(),
+            snapshot.control_source.as_str()
+        ),
+        format!(
+            "intent         {} ({})",
+            snapshot.intent.name(),
+            snapshot.intent_source.as_str()
+        ),
+        format!("effective tier {}", snapshot.effective_tier.name()),
+        format!("manual fan     {}", snapshot.manual_fan.name()),
+        format!(
+            "fan source     {} ({})",
+            snapshot
+                .fan_source
+                .map_or("unknown", sv_core::FanSource::as_str),
+            snapshot.fan_source_source.as_str()
+        ),
+        format!(
+            "power          {}",
+            match snapshot.on_ac {
+                Some(true) => "AC",
+                Some(false) => "battery",
+                None => "unknown (treated as AC)",
+            }
+        ),
+        format!("OS lever       no_turbo={no_turbo} epp={epp}"),
+        format!("socket         {}", snapshot.socket.display()),
+    ];
+    for error in [
+        &snapshot.control_error,
+        &snapshot.intent_error,
+        &snapshot.fan_source_error,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        lines.push(format!("note           {error}"));
+    }
+    lines.join("\n")
+}
+
 /// Whether this request mutates the EC.
 ///
 /// The match is exhaustive on purpose: a new [`Request`] variant will not compile until it
@@ -1259,20 +1328,11 @@ fn read_fan_source_at(path: &std::path::Path) -> FanSourceRead {
     )
 }
 
-/// `CLOCK_BOOTTIME` in whole seconds, the same source as [`crate::clock::SystemClock`].
-fn read_uptime_seconds() -> Option<u64> {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
-        .map(|seconds| seconds as u64)
-}
+/// `CLOCK_BOOTTIME` in whole seconds (one reader, `sv-client`; TASKS C5).
+use sv_client::state::uptime_seconds as read_uptime_seconds;
 
-/// The kernel's random boot id: the only cheap way to tell a marker from an earlier boot.
-fn read_boot_id() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let id = text.trim();
-    (!id.is_empty()).then_some(id.to_owned())
-}
+/// The kernel's random boot id (one reader, `sv-client`; TASKS C5).
+use sv_client::state::boot_id as read_boot_id;
 
 /// `sv fan-speed N` records a manual override here (2026-11-07 H3).
 ///
@@ -1323,11 +1383,7 @@ pub fn clear_manual_fan(path: &std::path::Path) -> std::io::Result<bool> {
 /// boot, or one with a future BOOTTIME, is simply stale — also not manual, no warning.
 #[must_use]
 pub fn manual_fan_active(path: &std::path::Path, now: u64) -> sv_core::ManualFan {
-    match std::fs::read_to_string(path) {
-        Ok(text) => sv_core::classify_manual_fan(Some(&text), read_boot_id().as_deref(), now),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => sv_core::ManualFan::Inactive,
-        Err(err) => sv_core::ManualFan::Invalid(err.to_string()),
-    }
+    sv_client::state::manual_fan(path, now)
 }
 
 /// The control mode recorded in `/var/lib/sv/mode`, as `system|sv` (round 16 S2).
@@ -1634,8 +1690,8 @@ mod tests {
         assert_eq!(hidden, ["sensors", "daemon"]);
         assert_eq!(
             COMMANDS.iter().filter(|command| !command.hidden).count(),
-            12,
-            "the short help has 12 commands"
+            13,
+            "the short help has 13 commands"
         );
         let all = full_help_all();
         assert!(all.contains("HIDDEN (still runnable)"), "{all}");

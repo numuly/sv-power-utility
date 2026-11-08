@@ -241,7 +241,8 @@ systemctl --no-pager status sv-sentinel.timer 2>/dev/null | head -4 || true
 
 # A "successful deploy" that leaves the governor dormant is a trap: every unit is active but
 # nothing governs, because /var/lib/sv/mode decides and its default is `system`.
-ctrl_mode="$(tr -d '[:space:]' < /var/lib/sv/mode 2>/dev/null || true)"
+# TASKS C2: ask the policy reader instead of parsing the file here (a fifth dialect).
+ctrl_mode="$(/usr/local/bin/sv policy --kv 2>/dev/null | sed -n 's/^control=//p')"
 if [ "$ctrl_mode" != "sv" ]; then
   echo
   echo "NOTE: control mode is '${ctrl_mode:-<missing>}' -> the governor is DORMANT and the"

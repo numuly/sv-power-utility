@@ -17,7 +17,6 @@ Usage: soak-sample.py [--jsonl PATH]   (idempotent; one row per invocation)
 """
 import argparse
 import json
-import re
 import socket
 import subprocess
 import sys
@@ -25,9 +24,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-CONF = Path("/etc/sv.conf")
 EVID = Path("/root/sv1/ec/evidence")
-FAN_SOURCE = Path("/run/sv-sentinel/fan-source")
+# TASKS C2: everything about the policy files comes from `sv policy --json`, the ONE reader.
+# This used to parse /etc/sv.conf for the socket and /run/sv-sentinel/fan-source by hand.
+SV_BIN = "/usr/local/bin/sv"
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer", "panafanpwrd-ppd.service"]
 
 
@@ -35,12 +35,19 @@ def sh(cmd: str) -> str:
     return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
 
 
-def socket_of() -> str:
+def policy() -> dict:
+    """The shared policy snapshot; `{}` when the command fails (the row says so)."""
     try:
-        found = re.findall(r"^\s*socket\s*=\s*(\S+)", CONF.read_text(), re.M)
-    except OSError:
-        return "/run/sv/control.sock"
-    return found[-1] if found else "/run/sv/control.sock"
+        out = subprocess.run(
+            [SV_BIN, "policy", "--json"], capture_output=True, text=True, timeout=10
+        ).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def socket_of(snapshot: dict) -> str:
+    return snapshot.get("socket") or "/run/sv/control.sock"
 
 
 def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
@@ -86,32 +93,13 @@ def die_c() -> int | None:
     return max(values) if values else None
 
 
-def fan_source() -> str | None:
-    """The governor's published fan source (2026-11-07 R2), or `None` when unknown."""
-    try:
-        text = FAN_SOURCE.read_text()
-    except OSError:
-        return None
-    source = None
-    boottime = None
-    for line in text.splitlines():
-        if line.startswith("source="):
-            source = line.split("=", 1)[1].strip()
-        elif line.startswith("boottime="):
-            try:
-                boottime = int(line.split("=", 1)[1])
-            except ValueError:
-                boottime = None
-    if source not in ("continuous", "manual", "released", "ec"):
-        return None
-    if boottime is not None:
-        try:
-            uptime = int(float(Path("/proc/uptime").read_text().split()[0]))
-        except (OSError, ValueError):
-            uptime = None
-        if uptime is not None and boottime > uptime + 2:
-            return None
-    return source
+def fan_source(snapshot: dict) -> str | None:
+    """The governor's published fan source, from the shared snapshot (TASKS C2).
+
+    `None` is "unknown": the snapshot already rejects another boot's file and an unrefreshed
+    one (TASKS S9), which this function used to approximate with its own boottime check.
+    """
+    return snapshot.get("fan_source")
 
 
 def main() -> int:
@@ -123,16 +111,13 @@ def main() -> int:
     # Control mode (TASKS T5): while the firmware owns the fan/PL/EPP (`system`) the soak has
     # nothing SV-specific to watch, so sample nothing -- a row there would only blur the
     # window. Only `sv` is sampled.
-    mode = "system"
-    try:
-        mode = Path("/var/lib/sv/mode").read_text().strip() or "system"
-    except OSError:
-        pass
+    snapshot = policy()
+    mode = snapshot.get("control") or "system"
     if mode != "sv":
         print(f"soak-sample: mode={mode}; not sampling (TASKS T5)")
         return 0
 
-    sock = socket_of()
+    sock = socket_of(snapshot)
     row: dict = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     row["units"] = {u: sh(f"systemctl is-active {u}") for u in UNITS}
     row["enabled"] = {
@@ -144,7 +129,7 @@ def main() -> int:
     row["boot_id"] = sh("cat /proc/sys/kernel/random/boot_id")
     row["sv_start"] = sh("systemctl show sv.service -p ExecMainStartTimestamp --value")
     row["die_c"] = die_c()
-    row["fan_source"] = fan_source()
+    row["fan_source"] = fan_source(snapshot)
     try:
         status = ask(sock, '{"command":"status"}')
         row["mode"] = status.get("mode")

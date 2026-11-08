@@ -236,6 +236,42 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::from(EXIT_OK))
         }
+        Action::Policy => {
+            let mut kv = false;
+            let mut as_json = json;
+            for arg in &extra {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    "--kv" => kv = true,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "policy takes --json or --kv, not {other:?}"
+                        )))
+                    }
+                }
+            }
+            if as_json && kv {
+                return Err(CliError::usage("policy takes --json OR --kv, not both"));
+            }
+            let mut snapshot = sv_client::read_policy_snapshot(&config);
+            if let Some(socket) = socket_override {
+                snapshot.socket = socket;
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snapshot)
+                        .map_err(|err| CliError::error(format!("cannot encode policy: {err}")))?
+                );
+            } else if kv {
+                for (key, value) in snapshot.kv_lines() {
+                    println!("{key}={value}");
+                }
+            } else {
+                println!("{}", cli::format_policy(&snapshot));
+            }
+            Ok(ExitCode::from(EXIT_OK))
+        }
         Action::Status => {
             if !extra.is_empty() {
                 return Err(CliError::usage("status takes no arguments"));
@@ -246,9 +282,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 // protocol itself is unchanged; `control`/`intent` are `null` only when the
                 // corresponding file is invalid (round 22).
                 let reply = read_status(&socket)?;
-                let source = cli::read_fan_source();
-                let control = cli::read_control_mode(&config);
-                let intent = cli::read_intent(&config);
+                // TASKS C2: one snapshot, one reader.
+                let policy = sv_client::read_policy_snapshot(&config);
+                let source = policy.fan_source_read();
+                let control = policy.control_read();
+                let intent = policy.tier_read();
                 let mut value = serde_json::to_value(&reply).map_err(|err| {
                     CliError::error(format!("cannot encode the status reply: {err}"))
                 })?;
@@ -293,9 +331,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     (reply, unix_client(&socket).state())
                 }
             };
-            let intent = cli::read_intent(&config);
-            let fan_source = cli::read_fan_source();
-            let control = cli::read_control_mode(&config);
+            let policy = sv_client::read_policy_snapshot(&config);
+            let intent = policy.tier_read();
+            let fan_source = policy.fan_source_read();
+            let control = policy.control_read();
             if let Some(text) =
                 cli::format_status(&reply, state.as_ref(), &intent, &fan_source, &control)
             {

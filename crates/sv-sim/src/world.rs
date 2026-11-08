@@ -255,30 +255,17 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
     }
     let world = Arc::new(Mutex::new(World::new(scenario)));
     let ticks = scenario.duration / world.lock().map_err(lock_err)?.interval;
-    // Mirror the deployed /etc/sv.conf (2026-11-08): a scenario that used bare defaults would
-    // replay a control law nobody runs. Scenario knobs override the actuator mode only.
+    // TASKS C4: the shipped example IS the control law, so a replay cannot drift from what a
+    // fresh machine runs (this block and systemd/sv.conf.example used to be two copies).
+    // Scenario knobs override only the actuator switches and the timing the scenario needs.
     let config = GovernorConfig {
         params: Params {
             interval: world.lock().map_err(lock_err)?.interval,
-            low: 40,
-            reassert_cool: 300,
-            reassert_quiet: 1800,
             bootstrap_at: vec![45, 180],
-            ..Params::default()
+            ..sv_core::shipped().params
         },
         fan_continuous: scenario.init.fan_continuous,
         pl_per_tier: scenario.init.pl_per_tier,
-        fan_target_c: 34,
-        fan_deadband_c: 1,
-        fan_die_target_c: 88,
-        fan_die_scale: 5,
-        fan_kp_pct_c: 6,
-        fan_ki_centi_pct_c: 20,
-        fan_release_bleed_centi_pct: 500,
-        fan_rate_pct: 5,
-        fan_duty_min: 0,
-        fan_duty_max: 100,
-        skin_trust: true,
         max_ticks: Some(ticks),
         // The sim host serves these from memory; the paths exist only so the config is complete.
         mode_file: PathBuf::from("/sim/mode"),
@@ -286,7 +273,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
         manual_fan_file: PathBuf::from("/sim/manual-fan"),
         fan_source_file: PathBuf::from("/sim/fan-source"),
         heartbeat: Some(PathBuf::from("/sim/heartbeat")),
-        ..GovernorConfig::default()
+        ..sv_core::shipped()
     };
 
     let clock = SimClock(world.clone());

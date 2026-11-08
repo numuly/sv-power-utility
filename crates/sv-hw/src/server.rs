@@ -27,8 +27,9 @@ const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Per-connection read timeout: one stalled client cannot wedge the executor forever (§7.1 #23②).
 const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Where the user's tier intent lives (TASKS T3), by default.
-pub const DEFAULT_TIER_FILE: &str = "/var/lib/sv/tier";
+/// Where the user's tier intent lives (TASKS T3), by default -- one constant with the
+/// governor (TASKS C5).
+pub const DEFAULT_TIER_FILE: &str = sv_core::config::DEFAULT_INTENT_FILE;
 /// The power-supply class dir, by default.
 pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 
@@ -380,12 +381,22 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// truth-or-unknown, not a guess.
     fn effective_tier(&self) -> Option<String> {
         let paths = self.power_state.as_ref()?;
-        let raw = std::fs::read_to_string(&paths.tier_file).ok()?;
-        let tier = sv_core::Spp::parse(raw.trim()).ok()?;
+        // TASKS C2: the same three-state classifier as every other consumer, so a corrupt
+        // tier file is `null` here exactly as it is in `sv status` (it used to be a
+        // `Spp::parse` that silently dropped the whole field).
+        let read = sv_core::classify_tier(sv_core::PolicyRead::from_io(std::fs::read_to_string(
+            &paths.tier_file,
+        )));
+        if read.source != sv_core::PolicySource::File {
+            return None;
+        }
         Some(
-            sv_core::effective_tier(tier, on_battery(&paths.power_supply_dir).unwrap_or(false))
-                .name()
-                .to_owned(),
+            sv_core::effective_tier(
+                read.effective(),
+                on_battery(&paths.power_supply_dir).unwrap_or(false),
+            )
+            .name()
+            .to_owned(),
         )
     }
 

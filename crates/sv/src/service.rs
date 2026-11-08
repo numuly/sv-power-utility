@@ -92,7 +92,8 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
 
     // 1. Disarm the sentinel before anything else: while it is armed it restarts a dead
     //    executor, and a stop/start race here is exactly the bug the ordering avoids.
-    for unit in ["sv-sentinel.timer", "sv-sentinel.service"] {
+    //    TASKS C5: the list is STOP_UNITS, not a second copy that could drift from it.
+    for unit in STOP_UNITS.iter().take(2) {
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 
@@ -114,12 +115,7 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
     // 3. Stop the timers AND their oneshot services. A timer stop does not interrupt a run
     //    that is already in flight; leaving it running would have it reach for the socket
     //    after step 5 removes it.
-    for unit in [
-        "sv-epp.timer",
-        "sv-epp.service",
-        "sv-soak.timer",
-        "sv-soak.service",
-    ] {
+    for unit in STOP_UNITS.iter().skip(3).take(4) {
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 
@@ -145,8 +141,10 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
         }
     }
 
-    // 5. The executor, last.
-    systemctl(&["stop", "sv-hw.service"], dry_run, &mut report)?;
+    // 5. The executor, last: STOP_UNITS' final entry.
+    if let Some(unit) = STOP_UNITS.last() {
+        systemctl(&["stop", unit], dry_run, &mut report)?;
+    }
 
     if !dry_run {
         verify("inactive", STOP_UNITS.iter().copied())?;

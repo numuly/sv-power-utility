@@ -1,0 +1,227 @@
+//! The ONE reader of the policy files (TASKS C1).
+//!
+//! Every surface that used to parse `/var/lib/sv/{mode,tier}`, the manual marker, the fan
+//! source and the AC node itself now calls [`read_policy_snapshot`] (through `sv policy`).
+//! The reader is deliberately the only module in the tree that does this I/O, and
+//! `scripts/check-policy-single-source.sh` enforces that.
+//!
+//! It is read-only: no EC access, no writes, no root.
+
+use std::path::Path;
+
+use sv_core::{
+    classify_control, classify_fan_source_read, classify_manual_fan, classify_tier,
+    on_battery_from, GovernorConfig, ManualFanState, PolicyRead, PolicySnapshot,
+    FAN_SOURCE_MAX_AGE_S,
+};
+
+/// `CLOCK_BOOTTIME` in whole seconds; `None` when `/proc/uptime` cannot be read.
+#[must_use]
+pub fn uptime_seconds() -> Option<u64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|seconds| seconds as u64)
+}
+
+/// The kernel's boot id; `None` when it cannot be read.
+#[must_use]
+pub fn boot_id() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = text.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// The power-supply class dir. Overridable ONLY so the isolated drills can run on a stub
+/// (`SV_POWER_SUPPLY_DIR`); production never sets it.
+fn power_supply_dir() -> std::path::PathBuf {
+    std::env::var_os("SV_POWER_SUPPLY_DIR").map_or_else(
+        || std::path::PathBuf::from("/sys/class/power_supply"),
+        Into::into,
+    )
+}
+
+/// Whether the machine is on battery, from `/sys/class/power_supply`.
+///
+/// `None` = unknown. The caller treats it as AC (no battery cap) but says so.
+#[must_use]
+pub fn on_battery() -> Option<bool> {
+    let entries = std::fs::read_dir(power_supply_dir()).ok()?;
+    let supplies = entries.flatten().map(|entry| {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        let online = std::fs::read_to_string(path.join("online")).ok();
+        (name, kind, online)
+    });
+    on_battery_from(supplies)
+}
+
+/// Read one policy file, three-state.
+fn read(path: &Path) -> PolicyRead {
+    PolicyRead::from_io(std::fs::read_to_string(path))
+}
+
+/// The manual-fan marker's truth table, from the file on disk (TASKS C2).
+///
+/// The CLI and the governor both called this "read a file, then classify"; keeping the read
+/// here means the marker has one reader and the CLI no longer touches policy files itself.
+#[must_use]
+pub fn manual_fan(path: &Path, now: u64) -> sv_core::ManualFan {
+    match read(path) {
+        PolicyRead::Missing => sv_core::ManualFan::Inactive,
+        PolicyRead::Value(text) => {
+            sv_core::classify_manual_fan(Some(&text), boot_id().as_deref(), now)
+        }
+        PolicyRead::Invalid(reason) => sv_core::ManualFan::Invalid(reason),
+    }
+}
+
+/// Build the snapshot every consumer shares.
+///
+/// Missing files are the normal defaults, invalid ones fall back to the safe value AND carry
+/// their error, and the `*_source` fields say which of the two happened -- so a shell script
+/// can log the problem without deciding a policy of its own.
+#[must_use]
+pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
+    let control = classify_control(read(&config.mode_file));
+    let intent = classify_tier(read(&config.intent_file));
+    let now = uptime_seconds();
+    let boot = boot_id();
+    let manual = classify_manual_fan(
+        std::fs::read_to_string(&config.manual_fan_file)
+            .ok()
+            .as_deref(),
+        boot.as_deref(),
+        now.unwrap_or(0),
+    );
+    let fan_source = classify_fan_source_read(
+        read(&config.fan_source_file),
+        boot.as_deref(),
+        now,
+        Some(FAN_SOURCE_MAX_AGE_S),
+    );
+    let power = on_battery();
+    let intent_tier = intent.effective();
+    PolicySnapshot {
+        control: control.effective(),
+        control_source: control.source,
+        control_error: control.error,
+        intent: intent_tier,
+        intent_source: intent.source,
+        intent_error: intent.error,
+        effective_tier: sv_core::effective_tier(intent_tier, power == Some(true)),
+        manual_fan: ManualFanState::from_manual(&manual),
+        fan_source: fan_source
+            .value
+            .as_deref()
+            .and_then(sv_core::FanSource::parse),
+        fan_source_source: fan_source.source,
+        fan_source_error: fan_source.error,
+        on_ac: power.map(|on_battery| !on_battery),
+        socket: config.socket.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn config(dir: &Path) -> GovernorConfig {
+        GovernorConfig {
+            mode_file: dir.join("mode"),
+            intent_file: dir.join("tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            fan_source_file: dir.join("fan-source"),
+            socket: PathBuf::from("/run/sv/control.sock"),
+            ..GovernorConfig::default()
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-state-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// TASKS C1/C2: the cross-surface matrix. Missing = the normal default, valid = the value,
+    /// invalid/empty = the documented fallback PLUS its source and error -- never a silent
+    /// third answer.
+    #[test]
+    fn the_snapshot_covers_missing_valid_invalid_and_empty() {
+        let dir = scratch("matrix");
+        let cfg = config(&dir);
+
+        // missing
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.control.name(), "system");
+        assert_eq!(snap.control_source, sv_core::PolicySource::Missing);
+        assert_eq!(snap.control_error, None);
+        assert_eq!(snap.intent.name(), "balanced");
+        assert_eq!(snap.intent_source, sv_core::PolicySource::Missing);
+        assert_eq!(snap.manual_fan, sv_core::ManualFanState::Inactive);
+        assert_eq!(snap.fan_source, None);
+
+        // valid
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(dir.join("tier"), "performance\n").unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.control.name(), "sv");
+        assert_eq!(snap.control_source, sv_core::PolicySource::File);
+        assert_eq!(snap.intent.name(), "performance");
+        assert_eq!(snap.intent_source, sv_core::PolicySource::File);
+
+        // invalid (garbage, not empty)
+        std::fs::write(dir.join("mode"), "s v\n").unwrap();
+        std::fs::write(dir.join("tier"), "turbo\n").unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(
+            snap.control.name(),
+            "system",
+            "an invalid mode falls back to the safe direction"
+        );
+        assert_eq!(snap.control_source, sv_core::PolicySource::Invalid);
+        assert!(snap.control_error.is_some());
+        assert_eq!(snap.intent.name(), "balanced");
+        assert_eq!(snap.intent_source, sv_core::PolicySource::Invalid);
+        assert!(snap.intent_error.is_some());
+
+        // empty
+        std::fs::write(dir.join("mode"), "  \n").unwrap();
+        std::fs::write(dir.join("tier"), "\n").unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.control.name(), "system");
+        assert_eq!(snap.control_source, sv_core::PolicySource::Invalid);
+        assert_eq!(snap.intent.name(), "balanced");
+        assert_eq!(snap.intent_source, sv_core::PolicySource::Invalid);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A fan source from another boot, or one nobody refreshed, is `unknown` -- the exact
+    /// reason `sv status` stopped claiming a dead loop was running (TASKS S9).
+    #[test]
+    fn a_stale_or_foreign_fan_source_reads_as_unknown() {
+        let dir = scratch("source");
+        let cfg = config(&dir);
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(
+            dir.join("fan-source"),
+            "source=continuous\nboottime=1\nboot_id=old-boot\n",
+        )
+        .unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.fan_source, None);
+        assert_eq!(snap.fan_source_source, sv_core::PolicySource::Missing);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

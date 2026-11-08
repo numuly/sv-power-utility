@@ -61,7 +61,7 @@ use sv_client::paths::{
 };
 use sv_client::policy::write_policy_file;
 use sv_client::TIERS;
-use sv_core::{classify_control, classify_tier, ControlRead, PolicySource, TierRead};
+use sv_core::{ControlRead, PolicySource, TierRead};
 
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
 /// this is the only thing that wakes it -- there is no polling tick. 5 s is the documented
@@ -285,10 +285,6 @@ fn socket_path() -> PathBuf {
     socket_from_config(Path::new(CONF))
 }
 
-fn read_tier() -> TierRead {
-    classify_tier(sv_client::paths::read_policy_state(Path::new(INTENT)))
-}
-
 /// Express the user's tier: write the intent file the governor reads (TASKS T3).
 ///
 /// **Write-then-rename**, not in place: the intent file may be owned by root (the soak driver
@@ -302,10 +298,6 @@ fn set_intent(tier: &str) {
     }
 }
 
-fn read_control() -> ControlRead {
-    classify_control(sv_client::paths::read_policy_state(Path::new(MODE)))
-}
-
 fn read_view(socket: &Path) -> View {
     read_view_with_timeout(socket, Duration::from_secs(8))
 }
@@ -313,9 +305,16 @@ fn read_view(socket: &Path) -> View {
 /// Read one `Snapshot` with the caller's deadline. The typed decoder (and the fallback for an
 /// executor that predates `Snapshot`) lives in `sv-client`, so the tray never parses JSON.
 fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
+    // TASKS C2: the tray reads the policy through the ONE snapshot reader. The paths are the
+    // production defaults (a non-default `--config` is already reported as only half-honoured).
+    let config = sv_core::GovernorConfig {
+        socket: socket.to_path_buf(),
+        ..sv_core::GovernorConfig::default()
+    };
+    let policy = sv_client::read_policy_snapshot(&config);
     let mut view = View {
-        tier: read_tier(),
-        control: read_control(),
+        tier: policy.tier_read(),
+        control: policy.control_read(),
         ..View::default()
     };
     let snapshot = match sv_client::snapshot::read(socket, timeout) {
@@ -1437,8 +1436,8 @@ mod menu_refresh_tests {
     #[test]
     fn invalid_policy_files_warn_in_the_menu_and_select_nothing() {
         let view = View {
-            tier: classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
-            control: classify_control(sv_core::PolicyRead::Value("s v".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("s v".to_owned())),
             ..View::default()
         };
         let (signals, _rx) = mpsc::channel();

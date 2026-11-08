@@ -38,7 +38,6 @@ Output: stdout + sv/tests/bench/bench-ab-<timestamp>.{jsonl,md}
 """
 import argparse
 import json
-import re
 import signal
 import statistics
 import subprocess
@@ -58,18 +57,22 @@ TMP = Path(tempfile.mkdtemp(prefix="bench-ab-"))
 BAK = TMP / "sv.conf.bak"
 GOVERNOR = "sv.service"
 def _configured_socket() -> str:
-    """The socket the governor is actually pointed at.
+    """The socket the governor is actually pointed at, from `sv policy` (TASKS C2).
 
-    This used to be hardcoded to the Python executor's path, which broke the instrument
-    the moment the Rust executor took over (ROADMAP §18). Reading the governor's own
-    config makes the instrument follow a takeover instead of failing on it.
+    This used to scan /etc/sv.conf with a regex and fall back to the RETIRED Python
+    executor's path (/run/panafanpwr.sock), so the bench kept talking to a socket that no
+    longer exists. The snapshot is the one reader; the fallback is the current default.
     """
     try:
-        text = Path("/etc/sv.conf").read_text()
-    except OSError:
-        return "/run/panafanpwr.sock"
-    found = re.findall(r"^\s*socket\s*=\s*(\S+)", text, re.M)
-    return found[-1] if found else "/run/panafanpwr.sock"
+        out = subprocess.run(
+            ["/usr/local/bin/sv", "policy", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        return json.loads(out).get("socket") or "/run/sv/control.sock"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "/run/sv/control.sock"
 
 
 SOCKET = _configured_socket()

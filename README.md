@@ -24,7 +24,8 @@
 sv-v2/
 ├── crates/
 │   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
-│   ├── sv-policy/ # 策略文件（tier/mode）的唯一原子写入，CLI/托盘共用
+│   ├── sv-client/ # 客户端层：策略文件读取/写入、socket、快照、渲染，CLI/托盘共用
+│   ├── sv-sim/    # 离线植物模型 + 场景 + 证据回放
 │   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + observe(观测词表)
 │   ├── sv/        # 治理器二进制 + CLI
 │   ├── sv-hw/     # 特权执行层：唯一 EC 写者
@@ -82,6 +83,7 @@ sv status                  # 人话摘要：control/executor/fan claim/fan src/P
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
+sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP），给脚本用
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
 sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）
 sv pl 15 20                # 非对称：PL1=15W（连续）、PL2=20W（短时），即 AC 性能档包络

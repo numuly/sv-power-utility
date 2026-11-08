@@ -182,6 +182,9 @@ pub enum FanSource {
 }
 
 impl FanSource {
+    /// Every value the vocabulary has, in display order (TASKS C5).
+    pub const ALL: [Self; 4] = [Self::Continuous, Self::Manual, Self::Released, Self::Ec];
+
     /// The wire/status word (`continuous|manual|released|ec`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -191,6 +194,15 @@ impl FanSource {
             Self::Released => "released",
             Self::Ec => "ec",
         }
+    }
+
+    /// Parse the wire word; `None` for anything else.
+    ///
+    /// One parser, so the vocabulary lives in this enum instead of three copies
+    /// (`policy.rs`, the snapshot reader, the scripts).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.as_str() == raw)
     }
 }
 

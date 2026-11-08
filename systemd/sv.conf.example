@@ -60,26 +60,27 @@ skin_gate_hyst_c = 3
 # perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it
 # down, VR >= 52 or die >= 92 drop it to the 3 W floor, and it returns to the ceiling when
 # VR <= 49 and die <= 85. This is the VR constraint's only actuator (the fan barely moves VR).
-# Mutually exclusive with pl_watts. OFF by default: enabling it writes 0xCA/0xCB.
-# pl_per_tier = true
+# Mutually exclusive with pl_watts. ENABLED here because this is what production runs
+# (TASKS C4: a fresh machine must not get a different control law than the one measured).
+pl_per_tier = true
 
 # Continuous fan (SKIN-THERMAL §12 Stage 2): drive the fan with 0x77 (_FSL) instead of the
 # 2-curve 0x79, so the skin can settle on fan_target_c and the fan is proportional. duty 0 is a
-# RELEASE back to the curve (the idle/release state). OFF by default: _FSL!=0 takes the fan from
-# the EC's policy and the EC HOLDS _FSL if the writer dies (measured), so the sentinel and
-# ExecStopPost must release it -- they do, via `fan-profile cool`.
-# fan_continuous = true
+# RELEASE back to the curve (the idle/release state). ENABLED here because production runs it;
+# _FSL!=0 takes the fan from the EC's policy and the EC HOLDS _FSL if the writer dies (measured),
+# so the sentinel and ExecStopPost must release it -- they do, via `fan-profile cool`.
+fan_continuous = true
 # The shipped target (v2.0.4). Active (not commented) so a fresh /etc/sv.conf carries it; it
 # matters only when the continuous fan is on, which the shipped /etc/sv.conf enables.
 # A SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it.
 fan_target_c = 34
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
-# fan_kp_pct_c = 4       # duty-% per degree C of skin error
-# fan_ki_centi_pct_c = 0 # integral gain (hotfix v2.0.1), hundredths of a duty-% per C per 5 s tick.
-#                        # 0 = pure P (which holds a ~3 C steady-state error high of the target);
-#                        # the shipped /etc/sv.conf sets 20, which parks the skin on the target.
-#                        # A negative value is a startup error.
+# Kp = 6 duty-%/C is the production value (1/|b|); Kp 4 is the older, softer loop.
+fan_kp_pct_c = 6        # duty-% per degree C of skin error (~1/|b|, b = -0.190 C per duty-%)
+fan_ki_centi_pct_c = 20 # integral gain (hotfix v2.0.1), hundredths of a duty-% per C per 5 s tick.
+                        # 0 = pure P (which holds a ~3 C steady-state error high of the target).
+                        # A negative value is a startup error.
 # Cold-side release bleed (v2.0.6): hundredths of a duty-% bled off per tick while the skin is
 # BELOW fan_target_c, so an already-cool skin walks the duty to 0 and releases the fan (duty 0 =
 # release back to the 0x79 curve). Without it the dead band HOLDS on BOTH sides and the running fan

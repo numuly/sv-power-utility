@@ -253,6 +253,24 @@ impl Default for GovernorConfig {
 // Remove `#`/`;` comments, including inline ones preceded by whitespace, moved with the
 // parser into `sv_core::ini` (which is why this is a plain comment, not a doc one).
 
+/// The configuration this build SHIPS (TASKS C4).
+///
+/// `GovernorConfig::default()` is a conservative *program* default (curve mode, pure P); the
+/// machine runs the measured loop (continuous fan + PI + per-tier envelope). Before this,
+/// `deploy.sh` installed `systemd/sv.conf.example` only when `/etc/sv.conf` was absent, and the
+/// example was the conservative default -- so a fresh install silently ran a different control
+/// law than the one the evidence belongs to. This is the example itself, parsed at build time.
+#[must_use]
+pub fn shipped() -> GovernorConfig {
+    parse_shipped(include_str!("../../../systemd/sv.conf.example"))
+}
+
+/// Parse the shipped example (split out so a test can check it against [`shipped`]).
+#[must_use]
+pub fn parse_shipped(text: &str) -> GovernorConfig {
+    GovernorConfig::from_ini(&Ini::parse(text), None)
+}
+
 impl GovernorConfig {
     /// Parse governor tunables from an INI document, falling back to defaults.
     ///
@@ -658,4 +676,46 @@ fn parse_list(s: &str) -> Option<Vec<u64>> {
         out.push(part.trim().parse().ok()?);
     }
     (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TASKS C4: a fresh install must run the MEASURED loop, not the conservative program
+    /// default. These are the production values `/etc/sv.conf` carries on the CF-SV1.
+    #[test]
+    fn the_shipped_config_is_the_production_control_law() {
+        let cfg = shipped();
+        assert!(
+            cfg.fan_continuous,
+            "the continuous fan is what production runs"
+        );
+        assert!(
+            cfg.pl_per_tier,
+            "the per-tier envelope is what production runs"
+        );
+        assert_eq!(cfg.fan_kp_pct_c, 6);
+        assert_eq!(cfg.fan_ki_centi_pct_c, 20);
+        assert_eq!(cfg.fan_target_c, 34);
+        assert_eq!(cfg.fan_release_bleed_centi_pct, 500);
+        assert!(cfg.skin_trust);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    }
+
+    /// Every key in the shipped example must be one the parser knows: a documented knob that
+    /// silently does nothing is worse than no knob (TASKS S5/C4).
+    #[test]
+    fn every_shipped_key_is_recognised() {
+        let ini = Ini::parse(include_str!("../../../systemd/sv.conf.example"));
+        for key in ini.keys("governor") {
+            assert!(
+                KNOWN_GOVERNOR_KEYS.contains(&key) || RETIRED_KEYS.contains(&key),
+                "the example documents an unknown key: {key}"
+            );
+        }
+        let cfg = parse_shipped(include_str!("../../../systemd/sv.conf.example"));
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    }
 }

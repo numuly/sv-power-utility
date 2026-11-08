@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use sv_core::{classify_manual_fan, GovernorConfig, Host, ManualFan, PolicyRead};
+use sv_core::{GovernorConfig, Host, ManualFan, PolicyRead};
 
 use crate::cli::clear_manual_fan;
 
@@ -53,11 +53,7 @@ impl Host for FileHost {
     }
 
     fn manual_fan(&self, now: u64) -> ManualFan {
-        match std::fs::read_to_string(&self.manual_fan_file) {
-            Ok(text) => classify_manual_fan(Some(&text), boot_id().as_deref(), now),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManualFan::Inactive,
-            Err(err) => ManualFan::Invalid(err.to_string()),
-        }
+        sv_client::state::manual_fan(&self.manual_fan_file, now)
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {

@@ -33,10 +33,12 @@ pub const DEFAULT_HEARTBEAT: &str = "/run/sv-sentinel/heartbeat";
 /// How old (seconds) the heartbeat may be before it is worth a warning.
 pub const HEARTBEAT_WARN_SECS: u64 = 30;
 
-/// The sentinel's trip threshold. Kept equal to `STALE_SECS` in `sentinel/sv-sentinel.sh`
-/// (default `SV_SENTINEL_STALE_SECS=150`); a doctor that used a stricter number would report
-/// a failure the sentinel does not act on, and a looser one would miss a real restart.
-pub const HEARTBEAT_STALE_SECS: u64 = 150;
+/// The sentinel's trip threshold, from the ONE constant `sv policy` also prints (TASKS C5);
+/// a doctor that used a different number would report a state the sentinel does not act on.
+pub const HEARTBEAT_STALE_SECS: u64 = sv_core::HEARTBEAT_STALE_S;
+
+/// The sentinel's resume grace, same source (TASKS C5).
+pub const HEARTBEAT_GRACE_SECS: u64 = sv_core::GRACE_S;
 
 /// The units `doctor` reports on, in output order.
 const UNITS: [&str; 5] = [

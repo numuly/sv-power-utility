@@ -14,11 +14,12 @@
 #                 touch it again, so a later PPD profile change is not fought.
 set -u
 
-MODE_FILE="${SV_MODE_FILE:-/var/lib/sv/mode}"
-INTENT_FILE="${SV_INTENT_FILE:-/var/lib/sv/tier}"
 STATE_FILE="${SV_EPP_STATE:-/run/sv-sentinel/epp-state}"
-AC_FILE="${SV_AC_FILE:-/sys/class/power_supply/AC/online}"
-NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
+# Overridable for the isolated drill (scripts/epp-drill.sh); production uses the real nodes.
+NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
+EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
+SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
+log() { logger -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
 
 setv() {
   local f="$1" want="$2"
@@ -55,18 +56,36 @@ state_clear() {
 set_epp() {
   setv "$NO_TURBO" "$1"
   local p
-  for p in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+  for p in $EPP_GLOB; do
     setv "$p" "$2"
   done
 }
 
-mode="$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || echo)"
-# An absent/unreadable mode file means the governor is DORMANT (its default is `system`,
-# config.rs), so the OS lever must default to `system` too -- otherwise sv-epp seizes EPP/turbo
-# while nothing is governing (SV-TASKS §7.3 audit).
-[ -n "$mode" ] || mode=system
+# TASKS C2: the mode, the tier, the AC state and the lever they imply come from `sv policy`,
+# the ONE reader of the policy files. The three-case mapping that used to live here moved to
+# `sv_core::policy::epp_for`, so sv-epp can no longer disagree with the governor.
+control=""
+no_turbo_want=""
+epp_want=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    control) control="$value" ;;
+    no_turbo) no_turbo_want="$value" ;;
+    epp) epp_want="$value" ;;
+  esac
+done < <("$SV_BIN" policy --kv 2>/dev/null)
 
-if [ "$mode" = system ]; then
+# An unreadable policy snapshot means the governor's state cannot be established. The neutral
+# hand-back is the safe direction (EPP affects efficiency, not thermals): apply it once and say
+# so, exactly like `mode=system`.
+if [ -z "$control" ] || [ -z "$epp_want" ]; then
+  log "policy read failed; assuming system (neutral hand-back)"
+  control=system
+  no_turbo_want=1
+  epp_want=balance_performance
+fi
+
+if [ "$control" = system ]; then
   [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ] && exit 0 # already handed back
   set_epp 1 balance_performance
   state_write system || exit 1
@@ -74,26 +93,7 @@ if [ "$mode" = system ]; then
   exit 0
 fi
 
-# mode=sv: sv owns EPP -- enforce the mapping. Clearing the state lets a later switch
+# mode=sv: sv owns EPP -- enforce the snapshot's lever. Clearing the state lets a later switch
 # back to `system` hand back again.
 state_clear || exit 1
-
-# Power-state awareness (SV-TASKS §7.2). On battery the machine takes the power-saver
-# personality whatever the tier file says; an unreadable AC node is treated as AC (the safe
-# default, matching the governor's on_battery()). The tier file itself is never rewritten.
-ac=1
-if [ -r "$AC_FILE" ]; then
-  ac="$(tr -d '[:space:]' < "$AC_FILE" 2>/dev/null || echo 1)"
-  [ -n "$ac" ] || ac=1
-fi
-
-if [ "$ac" = 0 ]; then
-  set_epp 1 power
-  exit 0
-fi
-
-case "$(tr -d '[:space:]' < "$INTENT_FILE" 2>/dev/null || echo)" in
-  power-saver|best-power-efficiency) set_epp 1 power ;;
-  performance|best-performance)       set_epp 0 performance ;;
-  *)                                  set_epp 1 balance_performance ;;
-esac
+set_epp "$no_turbo_want" "$epp_want"

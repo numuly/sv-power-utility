@@ -33,10 +33,30 @@ FAILS=0
 fail() { printf '   FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
 ok() { printf '   ok: %s\n' "$*"; }
 
-cat > "$BIN/sv" <<'EOF'
+# The stub records write requests (the sentinel's fail-safe) but answers `policy` with the
+# REAL binary against a drill config, so the drill exercises the actual classifier instead of
+# a hand-written two-state guess (TASKS C2).
+REAL_SV="${DRILL_REAL_SV:-}"
+if [ -z "$REAL_SV" ]; then
+  for cand in "$ROOT/target/debug/sv" "$ROOT/target/release/sv" /usr/local/bin/sv; do
+    if [ -x "$cand" ]; then REAL_SV="$cand"; break; fi
+  done
+fi
+: "${REAL_SV:?no sv binary to drive the policy read (build first)}"
+DRILL_CONFIG="$SB/sv.conf"
+cat > "$DRILL_CONFIG" <<EOF
+[governor]
+mode_file = $SB/mode
+intent_file = $SB/tier
+EOF
+printf 'power-saver\n' > "$SB/tier"
+cat > "$BIN/sv" <<EOF
 #!/usr/bin/env bash
-echo "sv $*" >> "$DRILL_LOG"
-[ -n "${DRILL_SV_FAIL:-}" ] && exit 1
+if [ "\$1" = "policy" ]; then
+  exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
+fi
+echo "sv \$*" >> "\$DRILL_LOG"
+[ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
 exit 0
 EOF
 # Keep the sentinel's own log() out of the production journal during a drill.

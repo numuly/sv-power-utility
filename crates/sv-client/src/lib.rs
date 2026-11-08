@@ -26,8 +26,10 @@ pub mod policy;
 pub mod render;
 pub mod rpc;
 pub mod snapshot;
+pub mod state;
 
 pub use paths::{mode_index, tier_index, TIERS};
 pub use policy::{unique_suffix, write_policy_file};
 pub use rpc::{unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport};
 pub use snapshot::Snapshot;
+pub use state::read_policy_snapshot;

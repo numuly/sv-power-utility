@@ -58,6 +58,13 @@ else
   echo "== rustfmt: NOT INSTALLED, SKIPPED (apt install rustfmt; then it is a hard gate)"
 fi
 
+# TASKS C2/C3: the tier -> OS-lever mapping and the one-reader rule.
+echo "== epp drill (isolated, 10 cases)"
+"$ROOT/scripts/epp-drill.sh"
+
+echo "== policy single source (TASKS C3)"
+"$ROOT/scripts/check-policy-single-source.sh"
+
 # §11.3(a): the sentinel's own regression drill. Isolated (stubbed sv/systemctl), 13 cases, and
 # it now ASSERTS each one -- it used to only print "(expected N)" and always exit 0.
 echo "== sentinel drill (isolated, 13 cases)"
