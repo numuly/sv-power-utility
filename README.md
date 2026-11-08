@@ -83,9 +83,12 @@ sv status                  # 人话摘要：control/executor/fan claim/fan src/P
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # power 显示 unavailable 是正常的瞬时态：RAPL 速率需要 >=0.5 s 的
                            # 两次采样，刚启动/刚重启后的第一次 status 没有基线（S15）
-                           # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
+                           # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver；
+                           # mode=system 时是 balanced，因为 EPP 已交还 PPD）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
-sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP），给脚本用
+sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用
+                           # epp/no_turbo 是期望值；epp_applied/epp_actual_* 是 sv-epp 回读的实际值
+                           # （missing = 定时器还没跑过；error = 写了但节点没吃下去）
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
 sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）
 sv pl 15 20                # 非对称：PL1=15W（连续）、PL2=20W（短时），即 AC 性能档包络

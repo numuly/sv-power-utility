@@ -103,6 +103,11 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
     );
     let power = on_battery();
     let intent_tier = intent.effective();
+    let control_mode = control.effective();
+    let (epp_applied_ok, epp_actual_no_turbo, epp_actual_epp) =
+        std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
+            .map(|text| sv_core::policy::parse_epp_applied(&text))
+            .unwrap_or((None, None, None));
     PolicySnapshot {
         control: control.effective(),
         control_source: control.source,
@@ -110,7 +115,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         intent: intent_tier,
         intent_source: intent.source,
         intent_error: intent.error,
-        effective_tier: sv_core::effective_tier(intent_tier, power == Some(true)),
+        effective_tier: sv_core::effective_tier(intent_tier, power == Some(true), control_mode),
         manual_fan: ManualFanState::from_manual(&manual),
         fan_source: fan_source
             .value
@@ -119,6 +124,9 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         fan_source_source: fan_source.source,
         fan_source_error: fan_source.error,
         on_ac: power.map(|on_battery| !on_battery),
+        epp_applied_ok,
+        epp_actual_no_turbo,
+        epp_actual_epp,
         socket: config.socket.clone(),
     }
 }

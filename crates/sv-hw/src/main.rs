@@ -236,6 +236,7 @@ fn main() -> ExitCode {
         .with_profile_config(profile_config)
         .with_power_state(sv_hw::server::PowerState {
             tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
+            mode_file: sv_core::config::DEFAULT_MODE_FILE.into(),
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
         })
         .with_raw_write_log(log_raw_writes);

@@ -8,11 +8,11 @@
 //!
 //! * [`collect`] does every I/O (one `Status` round trip, one `systemctl show`, a few file
 //!   reads, two `--version` probes);
-//! * [`diagnose`] is pure and turns the [`Snapshot`] into eight [`Check`]s, one per line.
+//! * [`diagnose`] is pure and turns the [`Snapshot`] into nine [`Check`]s, one per line.
 //!
 //! The whole command is read-only: it never sends a write request, never starts or stops a
 //! unit, and never creates a file. A missing executor is **not** an early exit — that is
-//! exactly when the other seven checks matter.
+//! exactly when the other eight checks matter.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -41,11 +41,12 @@ pub const HEARTBEAT_STALE_SECS: u64 = sv_core::HEARTBEAT_STALE_S;
 pub const HEARTBEAT_GRACE_SECS: u64 = sv_core::GRACE_S;
 
 /// The units `doctor` reports on, in output order.
-const UNITS: [&str; 5] = [
+const UNITS: [&str; 6] = [
     "sv.service",
     "sv-hw.service",
     "sv-sentinel.timer",
     "sv-epp.timer",
+    "sv-epp.service",
     "sv-soak.timer",
 ];
 
@@ -130,6 +131,9 @@ pub struct Snapshot {
     pub sv_ctl_gid: Option<u32>,
     /// A `panafanpwr` process alive anywhere on the machine (the retired writer).
     pub legacy_writer: bool,
+    /// The OS-lever applier's own read-back (round 26 S7): `(applied_ok, no_turbo, epp)`.
+    /// `None` = no record yet (the timer has not run).
+    pub epp_applied: Option<(bool, Option<String>, Option<String>)>,
 }
 
 /// Gather the snapshot. Read-only: one status request, one `systemctl show`, file reads,
@@ -165,10 +169,16 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         config_path: config_path.to_path_buf(),
         sv_ctl_gid: group_gid("sv-ctl"),
         legacy_writer: legacy_writer_running(),
+        epp_applied: std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
+            .ok()
+            .and_then(|text| {
+                let (ok, no_turbo, epp) = sv_core::policy::parse_epp_applied(&text);
+                ok.map(|ok| (ok, no_turbo, epp))
+            }),
     }
 }
 
-/// The eight checks, in their fixed order.
+/// The nine checks, in their fixed order.
 #[must_use]
 pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
     vec![
@@ -178,9 +188,47 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_socket(snap),
         check_heartbeat(snap),
         check_policy(snap),
+        check_epp(snap),
         check_versions(snap),
         check_config(snap),
     ]
+}
+
+/// Round 26 S7: the OS lever's applier reports what it ACTUALLY read back. A failed write is
+/// visible here instead of only in the journal.
+fn check_epp(snap: &Snapshot) -> Check {
+    if snap
+        .units
+        .get("sv-epp.service")
+        .is_some_and(|unit| unit.active == "failed")
+    {
+        return warn(
+            "epp",
+            "sv-epp.service is failed; the OS lever may be stale (see journalctl -u sv-epp)",
+        );
+    }
+    match &snap.epp_applied {
+        None => warn(
+            "epp",
+            "no epp-applied record; sv-epp.timer has not run (EPP state unknown)",
+        ),
+        Some((true, no_turbo, epp)) => ok(
+            "epp",
+            format!(
+                "applied no_turbo={} epp={}",
+                no_turbo.as_deref().unwrap_or("?"),
+                epp.as_deref().unwrap_or("?")
+            ),
+        ),
+        Some((false, no_turbo, epp)) => warn(
+            "epp",
+            format!(
+                "the lever did not take: no_turbo={} epp={}",
+                no_turbo.as_deref().unwrap_or("?"),
+                epp.as_deref().unwrap_or("?")
+            ),
+        ),
+    }
 }
 
 /// Human output never exceeds this many columns.
@@ -874,6 +922,7 @@ mod tests {
             config_path: PathBuf::from("/etc/sv.conf"),
             sv_ctl_gid: Some(1001),
             legacy_writer: false,
+            epp_applied: Some((true, Some("1".to_owned()), Some("power-saver".to_owned()))),
         }
     }
 
@@ -888,10 +937,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 8);
+        assert_eq!(checks.len(), 9);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (8, 0, 0));
-        assert!(render(&checks, true).ends_with("8 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (9, 0, 0));
+        assert!(render(&checks, true).ends_with("9 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -899,7 +948,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 8);
+        assert_eq!(checks.len(), 9);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1045,7 +1094,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 8);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 9);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -1177,21 +1226,21 @@ mod tests {
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "8 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "9 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
-        assert_eq!(render(&checks, true).lines().count(), 9);
+        assert_eq!(render(&checks, true).lines().count(), 10);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (6, 1, 1));
+        assert_eq!(counts(&checks), (7, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("6 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("7 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail

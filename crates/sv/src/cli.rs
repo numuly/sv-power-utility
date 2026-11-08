@@ -1013,6 +1013,22 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             }
         ),
         format!("OS lever       no_turbo={no_turbo} epp={epp}"),
+        format!(
+            "OS applied     {}",
+            match (
+                snapshot.epp_applied_ok,
+                snapshot.epp_actual_no_turbo.as_deref(),
+                snapshot.epp_actual_epp.as_deref(),
+            ) {
+                // TASKS S7 (round 26): the applier's read-back, so "desired" cannot hide a
+                // failed write. `missing` means the timer has not run yet.
+                (Some(true), Some(t), Some(e)) => format!("ok (no_turbo={t} epp={e})"),
+                (Some(false), Some(t), Some(e)) => format!("MISMATCH (no_turbo={t} epp={e})"),
+                (Some(false), _, _) => "MISMATCH".to_owned(),
+                (Some(true), _, _) => "ok".to_owned(),
+                (None, _, _) => "missing (sv-epp has not recorded a run)".to_owned(),
+            }
+        ),
         format!("socket         {}", snapshot.socket.display()),
     ];
     for error in [

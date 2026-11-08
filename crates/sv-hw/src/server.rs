@@ -30,6 +30,8 @@ const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Where the user's tier intent lives (TASKS T3), by default -- one constant with the
 /// governor (TASKS C5).
 pub const DEFAULT_TIER_FILE: &str = sv_core::config::DEFAULT_INTENT_FILE;
+/// The control-mode file (`system` | `sv`): the DISPLAY's effective tier depends on it too
+/// (round 26 S6: `mode=system` hands EPP back to PPD).
 /// The power-supply class dir, by default.
 pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 
@@ -41,6 +43,8 @@ pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 pub struct PowerState {
     /// The user's tier file (e.g. `/var/lib/sv/tier`).
     pub tier_file: std::path::PathBuf,
+    /// The control-mode file (e.g. `/var/lib/sv/mode`).
+    pub mode_file: std::path::PathBuf,
     /// The power-supply class dir (e.g. `/sys/class/power_supply`).
     pub power_supply_dir: std::path::PathBuf,
 }
@@ -279,7 +283,14 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // telemetry for something that never occurred.
         if self.mode == RunMode::Live && execution.failed.is_empty() {
             if let Some(claim) = crate::planner::claim_for(&request, &self.ctx) {
-                self.claim = claim;
+                // TASKS S10 (round 26): `PinDurableCurve` writes `SEFM(0)` only and does NOT
+                // release `_FSL`. While we hold a positive override the fan is still ours, so
+                // claiming `auto:cool` here would be telemetry that lies.
+                let holds_override =
+                    self.claim.starts_with("override:") && self.claim != "override:0";
+                if !(matches!(request, Request::PinDurableCurve) && holds_override) {
+                    self.claim = claim;
+                }
             }
             if let Request::SetPowerLimits { pl1, pl2 } = request {
                 // Only adopt a VALID pair: a refused (out-of-envelope) request must not clear
@@ -333,6 +344,28 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // The planner reads the context, so it must carry the truth before the next
             // request is planned -- otherwise a mode change would re-assert stale limits.
             self.ctx.desired_limits = self.applied_limits;
+        } else if self.mode == RunMode::Live && !execution.failed.is_empty() {
+            // TASKS S10 (round 26): a partial write leaves the EC in a state we cannot name.
+            // Keeping the old claim/limits would report the pre-write truth as if it still
+            // held. Bare `auto` is the in-vocabulary "unknown" (`Observed::Unknown`), so the
+            // governor reconciles instead of trusting a lie.
+            let named = crate::planner::claim_for(&request, &self.ctx).is_some();
+            if named {
+                self.claim = "auto".to_owned();
+            }
+            if matches!(request, Request::SetPowerLimits { .. }) {
+                self.applied_limits = None;
+            }
+            self.journal.event(&format!(
+                "partial write: {} action(s) not applied; claim={}{}",
+                execution.failed.len(),
+                self.claim,
+                if named {
+                    " (unknown, will reconcile)"
+                } else {
+                    ""
+                }
+            ));
         }
         let reply = self.reply_for(&planned.reply, &execution);
         (encode(&reply), false)
@@ -390,10 +423,17 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         if read.source != sv_core::PolicySource::File {
             return None;
         }
+        // Round 26 S6: the control mode is part of the effective lever. `mode=system` hands
+        // EPP back to PPD (`balance_performance`), so claiming the user's performance tier
+        // there was a lie. An invalid/missing mode classifies as `system` (the safe default).
+        let control = sv_core::classify_control(sv_core::PolicyRead::from_io(
+            std::fs::read_to_string(&paths.mode_file),
+        ));
         Some(
             sv_core::effective_tier(
                 read.effective(),
                 on_battery(&paths.power_supply_dir).unwrap_or(false),
+                control.effective(),
             )
             .name()
             .to_owned(),
@@ -924,6 +964,7 @@ mod tests {
         std::fs::write(dir.join("tier"), "performance\n").unwrap();
         let paths = PowerState {
             tier_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
             power_supply_dir: power_supply.clone(),
         };
         let tier_of = |s: &mut Server<MockAcpi, VecJournal>| {
@@ -932,13 +973,26 @@ mod tests {
             v["effective_tier"].clone()
         };
 
+        // Round 26 S6: four quadrants. `sv` on AC shows the user's tier, `sv` on battery the
+        // forced power-saver personality, and `system` folds to balanced in both states
+        // (`epp_for(System)` is `balance_performance`).
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
         std::fs::write(power_supply.join("AC").join("online"), "1\n").unwrap();
         let mut on_ac = server(RunMode::Live, &[]).with_power_state(paths.clone());
         assert_eq!(tier_of(&mut on_ac), serde_json::json!("performance"));
 
         std::fs::write(power_supply.join("AC").join("online"), "0\n").unwrap();
-        let mut on_battery = server(RunMode::Live, &[]).with_power_state(paths);
+        let mut on_battery = server(RunMode::Live, &[]).with_power_state(paths.clone());
         assert_eq!(tier_of(&mut on_battery), serde_json::json!("power-saver"));
+
+        std::fs::write(dir.join("mode"), "system\n").unwrap();
+        std::fs::write(power_supply.join("AC").join("online"), "1\n").unwrap();
+        let mut system_ac = server(RunMode::Live, &[]).with_power_state(paths.clone());
+        assert_eq!(tier_of(&mut system_ac), serde_json::json!("balanced"));
+
+        std::fs::write(power_supply.join("AC").join("online"), "0\n").unwrap();
+        let mut system_battery = server(RunMode::Live, &[]).with_power_state(paths);
+        assert_eq!(tier_of(&mut system_battery), serde_json::json!("balanced"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1435,6 +1489,50 @@ mod tests {
             !s.journal.lines().iter().any(|l| l.contains("planned")),
             "a refusal has no actions to plan: {:?}",
             s.journal.lines()
+        );
+    }
+
+    /// TASKS S10 (round 26): `PinDurableCurve` writes `SEFM(0)` only and does not release
+    /// `_FSL`. With an override held, claiming `auto:cool` was telemetry that lies.
+    #[test]
+    fn pinning_keeps_an_override_claim() {
+        let fan_of = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["fan"].as_str().unwrap_or_default().to_owned()
+        };
+        let mut s = server(RunMode::Live, &[]);
+        s.handle_line(r#"{"command":"set-fan-speed","value":50}"#);
+        assert_eq!(fan_of(&mut s), "override:50");
+        s.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert_eq!(
+            fan_of(&mut s),
+            "override:50",
+            "the fan is still ours; the pin only wrote SEFM"
+        );
+
+        // Without an override the pin still claims cool (REFRM derives 0x79=0x00).
+        let mut t = server(RunMode::Live, &[]);
+        t.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert_eq!(fan_of(&mut t), "auto:cool");
+    }
+
+    /// TASKS S10 (round 26): a partial write (first action landed, second failed) must not
+    /// leave the status claiming the pre-write state. Bare `auto` is the governor's Unknown.
+    #[test]
+    fn a_partial_write_reports_an_unknown_claim_and_no_old_cap() {
+        let mut s = server(RunMode::Live, &[]);
+        s.acpi.fail_at = Some(1); // the SECOND PL write fails
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":10,"pl2":10}"#);
+        assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
+        let status = s.handle_line(r#"{"command":"status"}"#);
+        assert!(
+            status.contains(r#""fan":"auto""#),
+            "the claim must be unknown after a partial write: {status}"
+        );
+        assert!(
+            status.contains(r#""limits":null"#),
+            "the old cap must not be reported after a partial write: {status}"
         );
     }
 }

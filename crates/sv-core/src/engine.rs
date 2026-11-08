@@ -1352,15 +1352,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 "power-supply state unreadable; assuming AC (the battery cap is NOT applied)",
             );
         }
-        let effective = crate::effective_tier(self.intent, battery.unwrap_or(false));
+        let effective = crate::effective_tier(self.intent, battery.unwrap_or(false), self.mode);
         if self.last_effective == Some(effective) {
             return;
         }
         self.last_effective = Some(effective);
         if effective != self.intent {
+            let why = if self.mode == crate::ControlMode::System {
+                "mode=system: EPP is handed back to PPD (balance_performance)"
+            } else {
+                "on battery; the OS lever is forced to the power-saver personality"
+            };
             self.journal.event(&format!(
-                "effective tier: {effective} (user {} -- on battery; the OS lever is forced to \
-                 the power-saver personality)",
+                "effective tier: {effective} (user {} -- {why})",
                 self.intent
             ));
         } else {

@@ -190,6 +190,19 @@ impl Config {
         if self.acpi.as_os_str().is_empty() {
             errors.push("[daemon] acpi must not be empty".to_owned());
         }
+        // TASKS S11 (round 26): `run_as=root` keeps Uid 0, so the fd drop is a no-op and
+        // CapEff stays non-zero. Refuse it loudly instead of pretending to de-privilege.
+        if self
+            .run_as
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("root"))
+        {
+            errors.push(
+                "[daemon] run_as=root makes the privilege drop a no-op (CapEff must be 0); \
+                 choose an unprivileged user such as sv-hw"
+                    .to_owned(),
+            );
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -296,6 +309,19 @@ mod tests {
 
     fn cfg(text: &str) -> Config {
         Config::from_ini(&Ini::parse(text))
+    }
+
+    #[test]
+    fn run_as_root_is_refused() {
+        let c = cfg("[daemon]\nrun_as = root\n");
+        let errors = c.validate().expect_err("run_as=root must not start");
+        assert!(
+            errors.iter().any(|e| e.contains("run_as=root")),
+            "{errors:?}"
+        );
+        // The deployed user is fine.
+        let ok = cfg("[daemon]\nrun_as = sv-hw\n");
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

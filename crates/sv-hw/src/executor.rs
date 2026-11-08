@@ -103,7 +103,13 @@ pub fn parse_acpi_int(raw: &str) -> Option<i64> {
 /// substitutes `0x0B10`. Faithful to `sv-spec` v1 §4, and to the deployed Python.
 #[must_use]
 pub fn deci_kelvin_to_c(raw: &str) -> Option<f64> {
-    let value = parse_acpi_int(raw)? & 0xFFFF;
+    let full = parse_acpi_int(raw)?;
+    // TASKS S10 (round 26): the ACPI error sentinels (`0xffff0000`, `0xffffffff`) have all-ones
+    // high bits. Truncating to 16 bits first made them look like a 10.05 C reading.
+    if (full >> 16) == 0xFFFF {
+        return None;
+    }
+    let value = full & 0xFFFF;
     if value == 0xFFFF || value >= 0x1088 {
         return None;
     }
@@ -280,6 +286,8 @@ mod tests {
         assert_eq!(deci_kelvin_to_c("0x0aac"), Some(0.05));
         assert_eq!(deci_kelvin_to_c("garbage"), None);
         assert_eq!(deci_kelvin_to_c("0xFFFFFFFF"), None);
+        // TASKS S10: the ACPI error form with all-ones high bits is NOT 10.05 C.
+        assert_eq!(deci_kelvin_to_c("0xffff0000"), None);
         // Decimal input is accepted too, as `int(raw, 0)` does.
         assert_eq!(deci_kelvin_to_c("3094"), Some(36.25));
         assert_eq!(parse_acpi_int("0xb5"), Some(0xB5));

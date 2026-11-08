@@ -54,6 +54,7 @@ export PATH="$BIN:$PATH"
 export SV_NO_TURBO_PATH="$SB/sys/no_turbo"
 export SV_EPP_GLOB="$SB/sys/cpu*/cpufreq/energy_performance_preference"
 export SV_EPP_STATE="$SB/state/epp-state"
+export SV_EPP_APPLIED="$SB/state/epp-applied"
 
 echo 1 > "$SV_NO_TURBO_PATH"
 # Create the EPP attributes BEFORE any glob runs: a pattern whose last component does not
@@ -64,7 +65,7 @@ done
 
 reset_case() {
   : > "$DRILL_LOG"
-  rm -f "$SV_EPP_STATE"
+  rm -f "$SV_EPP_STATE" "$SV_EPP_APPLIED"
   echo 1 > "$SV_NO_TURBO_PATH"
   for f in $SV_EPP_GLOB; do echo balance_performance > "$f"; done
 }
@@ -91,11 +92,29 @@ run_case() {
   fi
 }
 
+# expect_applied <applied=ok|error> <epp-or-empty> <label> (S7: the read-back record)
+expect_applied() {
+  local want_status="$1" want_epp="$2" label="$3"
+  if [ ! -f "$SV_EPP_APPLIED" ]; then
+    fail "$label: no epp-applied record"
+    return
+  fi
+  local status epp
+  status="$(sed -n 's/^applied=//p' "$SV_EPP_APPLIED")"
+  epp="$(sed -n 's/^epp=//p' "$SV_EPP_APPLIED")"
+  if [ "$status" = "$want_status" ] && { [ -z "$want_epp" ] || [ "$epp" = "$want_epp" ]; }; then
+    ok "$label: applied=$status epp=$epp"
+  else
+    fail "$label: wanted applied=$want_status epp=$want_epp, got applied=$status epp=$epp"
+  fi
+}
+
 # --- mode=system hands EPP back once ------------------------------------------------
 printf 'system\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 run_case "system -> neutral hand-back"
 expect_lever 1 balance_performance "system mode"
+expect_applied ok balance_performance "system hand-back"
 [ "$(cat "$SV_EPP_STATE")" = system ] && ok "state remembered as system" \
   || fail "state file not written"
 
@@ -104,6 +123,7 @@ printf 'sv\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 run_case "sv + AC + performance"
 expect_lever 0 performance "performance tier"
+expect_applied ok performance "performance write"
 [ -e "$SV_EPP_STATE" ] && fail "state should be cleared while sv owns EPP" \
   || ok "state cleared while sv owns EPP"
 
@@ -145,9 +165,27 @@ else
   fail "policy failure was not logged"
 fi
 
+# --- an unwritable lever must fail loudly and record it (S7) -------------------------
+# A DIRECTORY is unwritable even for root, so this works without chattr magic.
+printf 'sv\n' > "$SB/mode"
+printf 'balanced\n' > "$SB/tier"
+reset_case
+echo "== case: unwritable lever"
+if env SV_NO_TURBO_PATH="$SB/sys" bash "$SCRIPT"; then
+  fail "an unwritable lever must exit non-zero"
+else
+  ok "unwritable lever exited non-zero"
+fi
+expect_applied error "" "unwritable lever"
+if grep -q "cannot write" "$DRILL_LOG"; then
+  ok "the write failure is logged"
+else
+  fail "the write failure was not logged"
+fi
+
 if [ "$FAILS" -ne 0 ]; then
   echo "EPP DRILL FAILED ($FAILS); sandbox: $SB" >&2
   exit 1
 fi
 rm -rf "$SB"
-echo "EPP DRILL OK (10 cases)"
+echo "EPP DRILL OK (11 cases)"

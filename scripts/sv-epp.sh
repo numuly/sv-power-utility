@@ -15,18 +15,68 @@
 set -u
 
 STATE_FILE="${SV_EPP_STATE:-/run/sv-sentinel/epp-state}"
+# What was ACTUALLY applied (read back after the write), for `sv policy`/`sv doctor` (S7).
+APPLIED_FILE="${SV_EPP_APPLIED:-/run/sv-sentinel/epp-applied}"
 # Overridable for the isolated drill (scripts/epp-drill.sh); production uses the real nodes.
 NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
 EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 log() { logger -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
 
+# A write failure must be VISIBLE (S7): return non-zero so the caller can mark the applied
+# state as `error` and exit non-zero (systemd then shows the unit failed, doctor sees it).
 setv() {
   local f="$1" want="$2"
   [ -e "$f" ] || return 0
   [ "$(cat "$f" 2>/dev/null)" = "$want" ] && return 0
-  printf '%s' "$want" > "$f" 2>/dev/null || \
-    logger -t sv-epp -- "WARN: cannot write $f=$want"
+  { printf '%s' "$want" > "$f"; } 2>/dev/null && return 0
+  logger -t sv-epp -- "ERROR: cannot write $f=$want"
+  return 1
+}
+
+# The EPP consensus across CPUs (`mixed` when they disagree, `missing` when absent).
+consensus_epp() {
+  local p v first="" mixed=0 n=0
+  for p in $EPP_GLOB; do
+    [ -e "$p" ] || continue
+    v="$(cat "$p" 2>/dev/null || printf 'unknown')"
+    n=$((n + 1))
+    if [ -z "$first" ]; then
+      first="$v"
+    elif [ "$v" != "$first" ]; then
+      mixed=1
+    fi
+  done
+  if [ "$n" -eq 0 ]; then printf 'missing'; elif [ "$mixed" -eq 1 ]; then printf 'mixed'; else printf '%s' "$first"; fi
+}
+
+# Record what the nodes actually say after the write (S7). Temp + mv like the state file.
+record_applied() { # <control> <want_turbo> <want_epp>
+  local control="$1" want_turbo="$2" want_epp="$3"
+  local got_turbo got_epp status=ok reason=""
+  got_turbo="$(cat "$NO_TURBO" 2>/dev/null || printf 'missing')"
+  got_epp="$(consensus_epp)"
+  if [ "$got_turbo" != "$want_turbo" ] || [ "$got_epp" != "$want_epp" ]; then
+    status=error
+    reason="want no_turbo=$want_turbo epp=$want_epp, got no_turbo=$got_turbo epp=$got_epp"
+  fi
+  local tmp
+  tmp="$(mktemp "${APPLIED_FILE}.XXXXXX" 2>/dev/null)" || {
+    logger -t sv-epp -- "ERROR: cannot create $APPLIED_FILE"
+    return 1
+  }
+  {
+    printf 'applied=%s\n' "$status"
+    printf 'control=%s\n' "$control"
+    printf 'no_turbo=%s\n' "$got_turbo"
+    printf 'epp=%s\n' "$got_epp"
+    if [ -n "$reason" ]; then printf 'reason=%s\n' "$reason"; fi
+  } > "$tmp" && mv -f "$tmp" "$APPLIED_FILE" || {
+    rm -f "$tmp"
+    logger -t sv-epp -- "ERROR: cannot write $APPLIED_FILE"
+    return 1
+  }
+  [ "$status" = ok ]
 }
 
 # The state file is the applier's memory of what it last set. A silent failure here would let a
@@ -54,11 +104,12 @@ state_clear() {
 }
 
 set_epp() {
-  setv "$NO_TURBO" "$1"
-  local p
+  local rc=0 p
+  setv "$NO_TURBO" "$1" || rc=1
   for p in $EPP_GLOB; do
-    setv "$p" "$2"
+    setv "$p" "$2" || rc=1
   done
+  return $rc
 }
 
 # TASKS C2: the mode, the tier, the AC state and the lever they imply come from `sv policy`,
@@ -86,9 +137,17 @@ if [ -z "$control" ] || [ -z "$epp_want" ]; then
 fi
 
 if [ "$control" = system ]; then
-  [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ] && exit 0 # already handed back
-  set_epp 1 balance_performance
+  if [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ]; then
+    # Already handed back: still record what the nodes actually say (S7).
+    record_applied system 1 balance_performance || exit 1
+    exit 0
+  fi
+  if ! set_epp 1 balance_performance; then
+    record_applied system 1 balance_performance
+    exit 1
+  fi
   state_write system || exit 1
+  record_applied system 1 balance_performance || exit 1
   logger -t sv-epp -- "mode=system: EPP handback applied (neutral once)"
   exit 0
 fi
@@ -96,4 +155,8 @@ fi
 # mode=sv: sv owns EPP -- enforce the snapshot's lever. Clearing the state lets a later switch
 # back to `system` hand back again.
 state_clear || exit 1
-set_epp "$no_turbo_want" "$epp_want"
+if ! set_epp "$no_turbo_want" "$epp_want"; then
+  record_applied sv "$no_turbo_want" "$epp_want"
+  exit 1
+fi
+record_applied sv "$no_turbo_want" "$epp_want"

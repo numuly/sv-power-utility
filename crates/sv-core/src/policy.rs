@@ -415,7 +415,37 @@ pub struct PolicySnapshot {
     pub fan_source_error: Option<String>,
     /// `None` = unknown. Callers treat it as AC (no battery cap), but they no longer guess.
     pub on_ac: Option<bool>,
+    /// The applier's own read-back (round 26 S7). `None` = never written; `Some(false)` =
+    /// it ran and the nodes did not take the value (`applied=error`).
+    pub epp_applied_ok: Option<bool>,
+    /// What `no_turbo` actually read after the write, when the applier recorded it.
+    pub epp_actual_no_turbo: Option<String>,
+    /// The EPP consensus actually read (`mixed`/`missing` are possible).
+    pub epp_actual_epp: Option<String>,
     pub socket: PathBuf,
+}
+
+/// The applier's read-back file (round 26 S7); written by `scripts/sv-epp.sh`.
+pub const EPP_APPLIED_FILE: &str = "/run/sv-sentinel/epp-applied";
+
+/// Parse `/run/sv-sentinel/epp-applied` into `(applied_ok, no_turbo, epp)`.
+///
+/// Missing/unknown keys stay `None`: this is evidence, never a guess.
+#[must_use]
+pub fn parse_epp_applied(text: &str) -> (Option<bool>, Option<String>, Option<String>) {
+    let (mut ok, mut no_turbo, mut epp) = (None, None, None);
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "applied" => ok = Some(value.trim() == "ok"),
+            "no_turbo" => no_turbo = Some(value.trim().to_owned()),
+            "epp" => epp = Some(value.trim().to_owned()),
+            _ => {}
+        }
+    }
+    (ok, no_turbo, epp)
 }
 
 impl PolicySnapshot {
@@ -510,6 +540,22 @@ impl PolicySnapshot {
             ),
             ("no_turbo".to_owned(), no_turbo.to_string()),
             ("epp".to_owned(), epp.to_owned()),
+            (
+                "epp_applied".to_owned(),
+                match self.epp_applied_ok {
+                    Some(true) => "ok".to_owned(),
+                    Some(false) => "error".to_owned(),
+                    None => "missing".to_owned(),
+                },
+            ),
+            (
+                "epp_actual_no_turbo".to_owned(),
+                self.epp_actual_no_turbo.clone().unwrap_or_default(),
+            ),
+            (
+                "epp_actual_epp".to_owned(),
+                self.epp_actual_epp.clone().unwrap_or_default(),
+            ),
             ("socket".to_owned(), self.socket.display().to_string()),
             ("heartbeat_stale".to_owned(), HEARTBEAT_STALE_S.to_string()),
             ("grace".to_owned(), GRACE_S.to_string()),
@@ -521,7 +567,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 17)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 20)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -536,6 +582,16 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("on_ac", &self.on_ac)?;
         st.serialize_field("no_turbo", &no_turbo)?;
         st.serialize_field("epp", epp)?;
+        st.serialize_field(
+            "epp_applied",
+            &match self.epp_applied_ok {
+                Some(true) => "ok",
+                Some(false) => "error",
+                None => "missing",
+            },
+        )?;
+        st.serialize_field("epp_actual_no_turbo", &self.epp_actual_no_turbo)?;
+        st.serialize_field("epp_actual_epp", &self.epp_actual_epp)?;
         st.serialize_field("socket", &self.socket.display().to_string())?;
         st.serialize_field("heartbeat_stale", &HEARTBEAT_STALE_S)?;
         st.serialize_field("grace", &GRACE_S)?;
@@ -792,6 +848,9 @@ mod tests {
             fan_source_source: PolicySource::File,
             fan_source_error: None,
             on_ac: Some(true),
+            epp_applied_ok: Some(true),
+            epp_actual_no_turbo: Some("1".to_owned()),
+            epp_actual_epp: Some("performance".to_owned()),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let kv = snapshot.kv_lines();
@@ -813,6 +872,9 @@ mod tests {
                 "on_ac",
                 "no_turbo",
                 "epp",
+                "epp_applied",
+                "epp_actual_no_turbo",
+                "epp_actual_epp",
                 "socket",
                 "heartbeat_stale",
                 "grace"
@@ -851,6 +913,9 @@ mod tests {
             fan_source_source: PolicySource::Missing,
             fan_source_error: None,
             on_ac: None,
+            epp_applied_ok: None,
+            epp_actual_no_turbo: None,
+            epp_actual_epp: None,
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let value = serde_json::to_value(&snapshot).expect("serialises");

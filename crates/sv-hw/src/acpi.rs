@@ -240,6 +240,8 @@ pub struct MockAcpi {
     pub default_response: String,
     /// When set, every call fails with [`AcpiError::Refused`].
     pub fail: bool,
+    /// When set, only the call at this 0-based index fails (a PARTIAL write, TASKS S10).
+    pub fail_at: Option<usize>,
 }
 
 impl MockAcpi {
@@ -250,6 +252,7 @@ impl MockAcpi {
             responses: std::collections::VecDeque::new(),
             default_response: "0x0".to_owned(),
             fail: false,
+            fail_at: None,
         }
     }
 
@@ -270,8 +273,9 @@ impl Default for MockAcpi {
 
 impl Acpi for MockAcpi {
     fn call(&mut self, expr: &str) -> Result<String, AcpiError> {
+        let index = self.calls.len();
         self.calls.push(expr.to_owned());
-        if self.fail {
+        if self.fail || self.fail_at == Some(index) {
             return Err(AcpiError::Refused {
                 expr: expr.to_owned(),
                 response: "Error: AE_NOT_FOUND".to_owned(),

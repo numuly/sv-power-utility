@@ -681,17 +681,20 @@ pub fn battery_envelope(limits: PowerLimits, on_battery: bool) -> PowerLimits {
     }
 }
 
-/// The tier whose OS lever (EPP + turbo) is actually in force after the power-state rule
-/// (SV-TASKS §7.2). On battery the machine takes the power-saver personality
-/// (`no_turbo=1` + `epp=power`) whatever the user's tier says, so a status or tray that
-/// reported the raw tier while EPP was forced to `power` would be lying. The tier FILE is
-/// left untouched; this is the value to DISPLAY.
+/// The tier whose OS lever (EPP + turbo) is actually in force after the control-mode and
+/// power-state rules (SV-TASKS §7.2, round 26 S6).
+///
+/// `mode=system` hands EPP back to PPD (`balance_performance` == balanced) whatever the user's
+/// tier says; on battery the SV personality is forced to power-saver (`no_turbo=1`, `epp=power`).
+/// The tier FILE is left untouched; this is the value to DISPLAY.
 #[must_use]
-pub const fn effective_tier(tier: Spp, on_battery: bool) -> Spp {
-    if on_battery {
-        Spp::PowerSaver
-    } else {
-        tier
+pub const fn effective_tier(tier: Spp, on_battery: bool, control: crate::ControlMode) -> Spp {
+    match control {
+        // epp_for(System) is `balance_performance` in both power states, so the display must
+        // not keep claiming the user's performance tier.
+        crate::ControlMode::System => Spp::Balanced,
+        crate::ControlMode::Sv if on_battery => Spp::PowerSaver,
+        crate::ControlMode::Sv => tier,
     }
 }
 
@@ -986,15 +989,19 @@ mod tier_tests {
         assert_eq!(battery_envelope(eco, true), eco);
     }
 
-    // §7.2: the DISPLAYED tier collapses to power-saver on battery (the OS lever forces
-    // `power` there), while the user's tier is untouched on AC.
+    // §7.2 + round 26 S6: the DISPLAYED tier is the OS lever actually in force.
+    // `sv`+AC -> the user's tier; `sv`+battery -> power-saver (EPP forced to `power`);
+    // `system` -> balanced in BOTH power states (`epp_for(System)` is `balance_performance`),
+    // so a system-mode status must never claim the user's performance tier.
     #[test]
-    fn the_effective_tier_is_power_saver_on_battery() {
-        assert_eq!(effective_tier(Spp::Performance, true), Spp::PowerSaver);
-        assert_eq!(effective_tier(Spp::Balanced, true), Spp::PowerSaver);
-        assert_eq!(effective_tier(Spp::PowerSaver, true), Spp::PowerSaver);
-        assert_eq!(effective_tier(Spp::Performance, false), Spp::Performance);
-        assert_eq!(effective_tier(Spp::Balanced, false), Spp::Balanced);
+    fn the_effective_tier_folds_control_mode_and_battery() {
+        use crate::ControlMode::{Sv, System};
+        for tier in [Spp::Performance, Spp::Balanced, Spp::PowerSaver] {
+            assert_eq!(effective_tier(tier, false, Sv), tier);
+            assert_eq!(effective_tier(tier, true, Sv), Spp::PowerSaver);
+            assert_eq!(effective_tier(tier, false, System), Spp::Balanced);
+            assert_eq!(effective_tier(tier, true, System), Spp::Balanced);
+        }
     }
 
     // §10①/④: the loop's ceiling and the applied limits must agree with the battery cap, so a
