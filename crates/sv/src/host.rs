@@ -7,9 +7,9 @@
 
 use std::path::PathBuf;
 
-use sv_core::{GovernorConfig, Host};
+use sv_core::{classify_manual_fan, GovernorConfig, Host, ManualFan, PolicyRead};
 
-use crate::cli::{clear_manual_fan, manual_fan_active};
+use crate::cli::clear_manual_fan;
 
 /// The real machine: policy files, the manual marker, the heartbeat, the published fan source
 /// and the AC/battery state.
@@ -36,21 +36,28 @@ impl FileHost {
     }
 }
 
+/// The kernel's boot id, or `None` when it cannot be read (the boot-time check still applies).
+fn boot_id() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = text.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 impl Host for FileHost {
-    fn read_mode(&self) -> Option<String> {
-        std::fs::read_to_string(&self.mode_file)
-            .ok()
-            .map(|text| text.trim().to_owned())
+    fn read_mode(&self) -> PolicyRead {
+        PolicyRead::from_io(std::fs::read_to_string(&self.mode_file))
     }
 
-    fn read_intent(&self) -> Option<String> {
-        std::fs::read_to_string(&self.intent_file)
-            .ok()
-            .map(|text| text.trim().to_owned())
+    fn read_intent(&self) -> PolicyRead {
+        PolicyRead::from_io(std::fs::read_to_string(&self.intent_file))
     }
 
-    fn manual_fan(&self, now: u64) -> bool {
-        manual_fan_active(&self.manual_fan_file, now)
+    fn manual_fan(&self, now: u64) -> ManualFan {
+        match std::fs::read_to_string(&self.manual_fan_file) {
+            Ok(text) => classify_manual_fan(Some(&text), boot_id().as_deref(), now),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManualFan::Inactive,
+            Err(err) => ManualFan::Invalid(err.to_string()),
+        }
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {

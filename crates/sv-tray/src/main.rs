@@ -54,6 +54,7 @@ use sv_client::paths::{
 };
 use sv_client::policy::write_policy_file;
 use sv_client::TIERS;
+use sv_core::{classify_control, classify_tier, ControlRead, PolicySource, TierRead};
 
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
 /// this is the only thing that wakes it -- there is no polling tick. 5 s is the documented
@@ -84,6 +85,8 @@ struct Text {
     control: &'static str,
     mode: &'static str,
     control_mode: &'static str,
+    mode_invalid: &'static str,
+    tier_invalid: &'static str,
     power: &'static str,
     tier: &'static str,
     /// Prefix for the effective tier when it differs from the user's choice (SV-TASKS §7.2).
@@ -104,6 +107,8 @@ const EN: Text = Text {
     control: "control",
     mode: "mode",
     control_mode: "Control mode",
+    mode_invalid: "mode file invalid",
+    tier_invalid: "intent file invalid",
     power: "power",
     tier: "tier",
     effective: "effective",
@@ -123,6 +128,8 @@ const ZH: Text = Text {
     control: "控制",
     mode: "模式",
     control_mode: "控制方式",
+    mode_invalid: "mode 文件无效",
+    tier_invalid: "tier 文件无效",
     power: "电源",
     tier: "档位",
     effective: "实际",
@@ -220,13 +227,13 @@ struct View {
     claim: String,
     mode: String,
     spp: String,
-    /// The user tier in force, read from the intent file (TASKS T3).
-    intent: String,
+    /// The user tier, three-state (round 22): invalid is shown as unknown, not defaulted.
+    tier: TierRead,
     /// The tier the OS lever is actually following (SV-TASKS §7.2), read from the status:
     /// the same as `intent` on AC, but `power-saver` on battery. Empty when unreported.
     effective_tier: String,
-    /// The control mode in force, read from the mode file (TASKS A): `system` or `sv`.
-    control_mode: String,
+    /// The control mode, three-state (round 22).
+    control: ControlRead,
     t_max: Option<f64>,
     limits: Option<(u8, u8)>,
     reachable: bool,
@@ -238,11 +245,14 @@ impl View {
     /// (SV-TASKS §7.2). On battery the tier file still says e.g. `performance` while the OS
     /// lever is forced to `power-saver`, so showing only the choice would be a lie.
     fn tier_line(&self, t: &Text) -> String {
-        let chosen = if self.intent.is_empty() {
-            "balanced"
-        } else {
-            &self.intent
-        };
+        let chosen = self.tier.name().unwrap_or("unknown");
+        if self.tier.source == PolicySource::Invalid {
+            return if self.effective_tier.is_empty() {
+                format!("{chosen} ({})", t.tier_invalid)
+            } else {
+                format!("{} ({})", self.effective_tier, t.tier_invalid)
+            };
+        }
         if self.effective_tier.is_empty() || self.effective_tier == chosen {
             chosen.to_owned()
         } else {
@@ -268,8 +278,8 @@ fn socket_path() -> PathBuf {
     socket_from_config(Path::new(CONF))
 }
 
-fn read_intent() -> String {
-    sv_client::paths::read_policy(Path::new(INTENT)).unwrap_or_default()
+fn read_tier() -> TierRead {
+    classify_tier(sv_client::paths::read_policy_state(Path::new(INTENT)))
 }
 
 /// Express the user's tier: write the intent file the governor reads (TASKS T3).
@@ -285,8 +295,8 @@ fn set_intent(tier: &str) {
     }
 }
 
-fn read_mode() -> String {
-    sv_client::paths::read_policy(Path::new(MODE)).unwrap_or_default()
+fn read_control() -> ControlRead {
+    classify_control(sv_client::paths::read_policy_state(Path::new(MODE)))
 }
 
 fn read_view(socket: &Path) -> View {
@@ -297,8 +307,8 @@ fn read_view(socket: &Path) -> View {
 /// executor that predates `Snapshot`) lives in `sv-client`, so the tray never parses JSON.
 fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     let mut view = View {
-        intent: read_intent(),
-        control_mode: read_mode(),
+        tier: read_tier(),
+        control: read_control(),
         ..View::default()
     };
     let snapshot = match sv_client::snapshot::read(socket, timeout) {
@@ -496,8 +506,8 @@ impl ksni::Tray for Tray {
         let t = text();
         // The tiers are the CLOSED LOOP's knobs: inert while the firmware owns the fan/PL/EPP
         // (`system`), so gray them out rather than let a click look effective (TASKS T3).
-        let smart = view.control_mode == "sv";
-        vec![
+        let smart = view.control.source == PolicySource::File && view.control.name() == Some("sv");
+        let mut items = vec![
             item(
                 format!("{}: {}", t.control, view.control(&t)),
                 false,
@@ -529,20 +539,34 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             // The control mode (TASKS A): a top-level switch, kept apart from the tiers.
             item(t.control_mode, false, |_| {}),
+        ];
+        if view.control.source == PolicySource::Invalid {
+            items.push(item(t.mode_invalid, false, |_| {}));
+        }
+        items.push(
             RadioGroup {
-                selected: mode_index(&view.control_mode),
+                selected: mode_index(view.control.name().unwrap_or("system")),
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     tray.set_mode(if i == 0 { "system" } else { "sv" });
                 }),
                 options: vec![radio(t.mode_labels[0], true), radio(t.mode_labels[1], true)],
             }
             .into(),
-            MenuItem::Separator,
-            // The three tiers are POLICY PRESETS (TASKS T3): each writes the intent the
-            // governor reads, so the tray never becomes a second strategy source.
-            item(format!("{}: {}", t.tier, view.tier_line(&t)), false, |_| {}),
+        );
+        items.push(MenuItem::Separator);
+        // The three tiers are POLICY PRESETS (TASKS T3): each writes the intent the
+        // governor reads, so the tray never becomes a second strategy source.
+        items.push(item(
+            format!("{}: {}", t.tier, view.tier_line(&t)),
+            false,
+            |_| {},
+        ));
+        if view.tier.source == PolicySource::Invalid {
+            items.push(item(t.tier_invalid, false, |_| {}));
+        }
+        items.push(
             RadioGroup {
-                selected: tier_index(&view.intent),
+                selected: tier_index(view.tier.name().unwrap_or("balanced")),
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     if let Some(tier) = TIERS.get(i) {
                         tray.set_tier(tier);
@@ -555,9 +579,10 @@ impl ksni::Tray for Tray {
                     .collect(),
             }
             .into(),
-            MenuItem::Separator,
-            item(t.quit, true, |tray| tray.signal(Signal::Quit)),
-        ]
+        );
+        items.push(MenuItem::Separator);
+        items.push(item(t.quit, true, |tray| tray.signal(Signal::Quit)));
+        items
     }
 }
 
@@ -1369,6 +1394,40 @@ mod menu_refresh_tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_policy_files_warn_in_the_menu_and_keep_the_default_selection() {
+        let view = View {
+            tier: classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
+            control: classify_control(sv_core::PolicyRead::Value("s v".to_owned())),
+            ..View::default()
+        };
+        let (signals, _rx) = mpsc::channel();
+        let tray = Tray {
+            view: Arc::new(Mutex::new(view)),
+            socket: PathBuf::from("/tmp/does-not-matter"),
+            signals,
+        };
+        let items = tray.menu();
+        let labels: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label.clone()),
+                _ => None,
+            })
+            .collect();
+        let t = text();
+        assert!(labels.contains(&t.mode_invalid.to_owned()), "{labels:?}");
+        assert!(labels.contains(&t.tier_invalid.to_owned()), "{labels:?}");
+        let selected: Vec<usize> = items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::RadioGroup(group) => Some(group.selected),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selected, vec![0, 1], "defaults: system / balanced");
     }
 
     #[test]

@@ -134,15 +134,14 @@ pub trait HwClient: Send + Sync {
 /// default mode", never a reason to stop the loop (`Option`/`Result` keep the distinction so a
 /// warning can still be journalled).
 pub trait Host: Send + Sync {
-    /// The control-mode file's trimmed text (`system`/`sv`); `None` when absent/unreadable.
-    fn read_mode(&self) -> Option<String>;
+    /// The control-mode file, classified (missing / value / invalid).
+    fn read_mode(&self) -> crate::PolicyRead;
 
-    /// The user's tier file's trimmed text; `None` when absent/unreadable.
-    fn read_intent(&self) -> Option<String>;
+    /// The user's tier file, classified (missing / value / invalid).
+    fn read_intent(&self) -> crate::PolicyRead;
 
-    /// Whether the CLI left a live manual-fan marker that still belongs to this boot at `now`
-    /// (BOOTTIME seconds).
-    fn manual_fan(&self, now: u64) -> bool;
+    /// The manual-fan marker's truth table for this boot at `now` (BOOTTIME seconds).
+    fn manual_fan(&self, now: u64) -> crate::ManualFan;
 
     /// Remove the manual-fan marker. `Ok(true)` = removed, `Ok(false)` = there was none.
     ///

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, Params,
-    Telemetry, TempSource,
+    classify_manual_fan, run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient,
+    Journal, ManualFan, Params, PolicyRead, Telemetry, TempSource,
 };
 
 use crate::plant::Plant;
@@ -86,7 +86,8 @@ struct World {
     pl_w: u8,
     mode: String,
     tier: String,
-    manual_marker: bool,
+    /// `Some(text)` when the marker file exists; the text is classified by the governor.
+    manual_marker: Option<String>,
     refuse_until: u64,
     sensor_down_until: u64,
     events: Vec<Event>,
@@ -127,7 +128,7 @@ impl World {
             pl_w: FIRMWARE_PL_W,
             mode: scenario.init.mode.clone(),
             tier: scenario.init.tier.clone(),
-            manual_marker: false,
+            manual_marker: None,
             refuse_until: 0,
             sensor_down_until: 0,
             events: scenario.events.clone(),
@@ -211,17 +212,22 @@ impl World {
             }
             // A human ran `sv fan-speed 50`.
             "manual_fan" => {
-                self.manual_marker = true;
+                self.manual_marker = Some(format!(
+                    "source=fan-speed\nspeed=50\nboottime={}\n",
+                    self.now
+                ));
                 self.duty = 50;
                 self.plant.duty = 50;
                 self.claim = "override:50".to_owned();
             }
             "manual_clear" => {
-                self.manual_marker = false;
+                self.manual_marker = None;
                 self.duty = 0;
                 self.plant.duty = 0;
                 self.claim = format!("auto:{}", self.ec_curve.name());
             }
+            // The corrupt-policy scenario: the file exists but is empty (round 22).
+            "manual_corrupt" => self.manual_marker = Some(String::new()),
             _ => {} // validated before the run
         }
     }
@@ -242,6 +248,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "firmware_move"
                 | "manual_fan"
                 | "manual_clear"
+                | "manual_corrupt"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -363,6 +370,15 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
             } else {
                 Err(format!("journal does not contain {text:?}"))
             }
+        }
+        "journal_count" => {
+            let text = assert.text.as_deref().ok_or("journal_count needs text")?;
+            let count = outcome
+                .journal_events
+                .iter()
+                .filter(|event| event.text.contains(text))
+                .count();
+            between("journal count", count as f64, assert.min, assert.max)
         }
         "journal_not_contains" => {
             let text = assert
@@ -696,22 +712,30 @@ impl Journal for SimJournal {
 struct SimHost(Arc<Mutex<World>>);
 
 impl Host for SimHost {
-    fn read_mode(&self) -> Option<String> {
-        self.0.lock().ok().map(|world| world.mode.clone())
+    fn read_mode(&self) -> PolicyRead {
+        match self.0.lock() {
+            Ok(world) => PolicyRead::from_text(&world.mode),
+            Err(err) => PolicyRead::Invalid(err.to_string()),
+        }
     }
 
-    fn read_intent(&self) -> Option<String> {
-        self.0.lock().ok().map(|world| world.tier.clone())
+    fn read_intent(&self) -> PolicyRead {
+        match self.0.lock() {
+            Ok(world) => PolicyRead::from_text(&world.tier),
+            Err(err) => PolicyRead::Invalid(err.to_string()),
+        }
     }
 
-    fn manual_fan(&self, _now: u64) -> bool {
-        self.0.lock().is_ok_and(|world| world.manual_marker)
+    fn manual_fan(&self, now: u64) -> ManualFan {
+        match self.0.lock() {
+            Ok(world) => classify_manual_fan(world.manual_marker.as_deref(), None, now),
+            Err(err) => ManualFan::Invalid(err.to_string()),
+        }
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {
         let mut world = self.0.lock().map_err(|err| err.to_string())?;
-        let had = world.manual_marker;
-        world.manual_marker = false;
+        let had = world.manual_marker.take().is_some();
         Ok(had)
     }
 

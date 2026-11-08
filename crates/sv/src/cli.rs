@@ -22,7 +22,10 @@
 
 use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
-use sv_core::{Curve, PowerLimits, Spp};
+use sv_core::{
+    classify_control, classify_fan_source_read, classify_tier, ControlRead, Curve, FanSourceRead,
+    PolicySource, PowerLimits, Spp, TierRead,
+};
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
 
@@ -213,12 +216,16 @@ pub const COMMANDS: &[Command] = &[
         notes: "This is the executor's view, rendered for people: control mode (`system|sv`, \
                 the same axis as `sv mode`), executor mode, the fan claim, PL, power, PPD, tier \
                 and the skin/VR/memory/charger temperatures. `--json` prints the complete reply \
-                envelope plus the additive read-only `control` and `fan_source` fields \
-                (unchanged wire protocol). `tier` is the effective tier; \
-                `(user intent: <tier>)` is added only when the policy file differs (on battery \
-                it folds to power-saver). The temperature line needs the executor's `state` \
-                answer; when it does not come, that one line says `unavailable` and the rest \
-                still prints. `sv sensors` is the raw EC telemetry view, not this summary.",
+                envelope plus additive read-only fields: `control`, `control_source`, \
+                `control_error`, `intent`, `intent_source`, `intent_error`, `fan_source`, \
+                `fan_source_error` (wire protocol unchanged). A missing policy file is the \
+                normal default (`control system` / `tier balanced`); an empty/unreadable/bad \
+                file is `unknown` (`control`/`intent` are `null` in JSON, source `invalid`). \
+                `tier` is the effective tier; `(user intent: <tier>)` is added only when the \
+                policy file differs (on battery it folds to power-saver). The temperature line \
+                needs the executor's `state` answer; when it does not come, that one line says \
+                `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
+                view, not this summary.",
         action: Action::Status,
         group: Group::Telemetry,
         hidden: false,
@@ -306,8 +313,10 @@ pub const COMMANDS: &[Command] = &[
         args: "[power-saver|balanced|performance]",
         summary: "read or set the user tier (policy preset)",
         notes: "Writes the intent file the governor reads; it never writes hardware. With no \
-                argument it prints what is recorded. `--json` prints \
-                {\"intent\":\"balanced\"}.",
+                argument it prints what is recorded (a missing file is the default \
+                `balanced`). An empty/unreadable/bad file prints `unknown` and exits 1, with \
+                the reason on stderr; `--json` prints the value object, or \
+                {\"intent\":null,\"source\":\"invalid\",\"error\":...}.",
         action: Action::Intent,
         group: Group::Governor,
         hidden: false,
@@ -317,8 +326,10 @@ pub const COMMANDS: &[Command] = &[
         args: "[system|sv]",
         summary: "read or set the control mode (firmware or closed loop)",
         notes: "`system` hands the fan, PL and EPP back to the firmware / PPD; `sv` runs the \
-                closed loop. With no argument it prints what is recorded. `--json` prints \
-                {\"mode\":\"sv\"}.",
+                closed loop. With no argument it prints what is recorded (a missing file is \
+                the default `system`). An empty/unreadable/bad file prints `unknown` and exits \
+                1, with the reason on stderr; `--json` prints the value object, or \
+                {\"mode\":null,\"source\":\"invalid\",\"error\":...}.",
         action: Action::Mode,
         group: Group::Governor,
         hidden: false,
@@ -759,9 +770,9 @@ pub fn format_fan_claim(claim: &str) -> String {
 pub fn format_status(
     status: &Reply,
     state: Option<&EcState>,
-    intent: Option<&str>,
-    fan_source: Option<&str>,
-    control: Option<&str>,
+    intent: &TierRead,
+    fan_source: &FanSourceRead,
+    control: &ControlRead,
 ) -> Option<String> {
     let Reply::Status {
         mode,
@@ -785,19 +796,30 @@ pub fn format_status(
             "executor {mode} (authoritative=false; not the EC writer)"
         ));
     }
-    if let Some(control) = control {
-        // The OTHER mode axis (control mode, `/var/lib/sv/mode`), never the executor's
-        // `live`/`shadow`: keeping them adjacent makes the two explicit (TASKS S2, round 16).
-        lines.push(format!("{:<8}{control}", "control"));
-    }
+    // The OTHER mode axis (control mode, `/var/lib/sv/mode`), never the executor's
+    // `live`/`shadow`: keeping them adjacent makes the two explicit (TASKS S2, round 16).
+    // Missing is the normal default (`system`); invalid is `unknown`, never a silent default
+    // (round 22).
+    let control_text = match control.source {
+        PolicySource::Invalid => "unknown (mode file invalid)".to_owned(),
+        _ => control.name().unwrap_or("unknown").to_owned(),
+    };
+    lines.push(format!("{:<8}{control_text}", "control"));
     lines.push(format!(
         "{:<8}{fan}  (executor claim; 0x79 is write-only, not a read-back)",
         "fan"
     ));
-    if let Some(source) = fan_source {
-        // `fan src` (7 chars) fits the {:<8} column; `fan source` (10) used to swallow the
-        // separating space and print `fan sourcereleased` (2026-11-07 H1).
-        lines.push(format!("{:<8}{source}", "fan src"));
+    // `fan src` (7 chars) fits the {:<8} column; `fan source` (10) used to swallow the
+    // separating space and print `fan sourcereleased` (2026-11-07 H1). Missing means "never
+    // published", so the line is omitted; invalid is `unknown`, not a blank (round 22).
+    match fan_source.source {
+        PolicySource::Missing => {}
+        PolicySource::Invalid => lines.push(format!("{:<8}unknown", "fan src")),
+        PolicySource::File => lines.push(format!(
+            "{:<8}{}",
+            "fan src",
+            fan_source.value.as_deref().unwrap_or("unknown")
+        )),
     }
     lines.push(match limits {
         Some(limits) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
@@ -816,14 +838,20 @@ pub fn format_status(
     };
     lines.push(format!("{:<8}{ppd_text}", "ppd"));
     let effective = effective_tier.as_deref();
-    let tier_text = match (effective, intent) {
-        // Only a real disagreement is worth a suffix: a missing/unknown intent, or one that
-        // matches the effective tier, keeps the line exactly as it was.
-        (Some(effective), Some(intent)) if effective != intent => {
-            format!("{effective} (user intent: {intent})")
+    let tier_text = match intent.source {
+        // An invalid file is unknown, not the default: say so without inventing a tier.
+        PolicySource::Invalid => {
+            format!("{} (intent file invalid)", effective.unwrap_or("unknown"))
         }
-        (Some(effective), _) => effective.to_owned(),
-        (None, _) => "unknown".to_owned(),
+        // Missing participates as `balanced` (the normal default); a real disagreement with
+        // the effective tier still gets the user-intent suffix.
+        _ => match (effective, intent.name()) {
+            (Some(effective), Some(intent)) if effective != intent => {
+                format!("{effective} (user intent: {intent})")
+            }
+            (Some(effective), _) => effective.to_owned(),
+            (None, _) => "unknown".to_owned(),
+        },
     };
     lines.push(format!("{:<8}{tier_text}", "tier"));
     lines.push(format!("{:<8}{}", "temps", temps_line(state)));
@@ -910,7 +938,25 @@ pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_j
     match reply {
         Reply::Refused { .. } => Ok(None),
         Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
-        Reply::Status { .. } => Ok(format_status(reply, None, None, None, None)),
+        Reply::Status { .. } => Ok(format_status(
+            reply,
+            None,
+            &TierRead {
+                value: Some(Spp::Balanced),
+                source: PolicySource::Missing,
+                error: None,
+            },
+            &FanSourceRead {
+                value: None,
+                source: PolicySource::Missing,
+                error: None,
+            },
+            &ControlRead {
+                value: Some(ControlMode::System),
+                source: PolicySource::Missing,
+                error: None,
+            },
+        )),
         _ => Ok(format_reply(reply)),
     }
 }
@@ -1072,9 +1118,30 @@ fn fan_speed_request(args: &[String]) -> Result<Request, CliError> {
 /// Usage error for a bad value; I/O error when the mode file cannot be written.
 pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
     let mode = match args {
-        [] => sv_client::paths::read_policy(&config.mode_file)
-            .and_then(|raw| ControlMode::parse(&raw))
-            .unwrap_or_default(), // nothing recorded = the default (system)
+        [] => {
+            let read = classify_control(sv_client::paths::read_policy_state(&config.mode_file));
+            match read.source {
+                PolicySource::Missing => ControlMode::System,
+                PolicySource::File => read.effective(),
+                PolicySource::Invalid => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "mode": null,
+                                "source": "invalid",
+                                "error": read.error,
+                            })
+                        );
+                    } else {
+                        println!("unknown");
+                    }
+                    return Err(CliError::error(
+                        read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
+                    ));
+                }
+            }
+        }
         [name] => {
             let mode = ControlMode::parse(name)
                 .ok_or_else(|| CliError::usage(format!("mode must be system|sv, got {name:?}")))?;
@@ -1104,9 +1171,31 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
 /// Usage error for a bad tier; I/O error when the intent file cannot be written.
 pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
     let tier = match args {
-        [] => sv_client::paths::read_policy(&config.intent_file)
-            .and_then(|raw| Spp::parse(&raw).ok())
-            .unwrap_or(Spp::Balanced), // nothing recorded = the governor's own default
+        [] => {
+            let read = classify_tier(sv_client::paths::read_policy_state(&config.intent_file));
+            match read.source {
+                PolicySource::Missing => Spp::Balanced,
+                PolicySource::File => read.effective(),
+                PolicySource::Invalid => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "intent": null,
+                                "source": "invalid",
+                                "error": read.error,
+                            })
+                        );
+                    } else {
+                        println!("unknown");
+                    }
+                    return Err(CliError::error(
+                        read.error
+                            .unwrap_or_else(|| "intent file invalid".to_owned()),
+                    ));
+                }
+            }
+        }
         [tier] => {
             let parsed = Spp::parse(tier).map_err(CliError::usage)?;
             if config.dry_run {
@@ -1160,38 +1249,18 @@ pub fn format_policy_dry_run(path: &std::path::Path, value: &str, json: bool) ->
 /// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
 pub const FAN_SOURCE_PATH: &str = "/run/sv-sentinel/fan-source";
 
-/// Read the governor's published fan source (`continuous|manual|released|ec`).
-///
-/// Additive and read-only: a missing/unknown file returns `None`, never an error, so an old
-/// governor (or a one-shot CLI run without the daemon) keeps working.
+/// The published fan source, three-state (round 22): missing is not displayed, an invalid
+/// file is displayed as `unknown` instead of disappearing.
 #[must_use]
-pub fn read_fan_source() -> Option<String> {
+pub fn read_fan_source() -> FanSourceRead {
     read_fan_source_at(std::path::Path::new(FAN_SOURCE_PATH))
 }
 
-fn read_fan_source_at(path: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut source = None;
-    let mut boottime = None;
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("source=") {
-            source = Some(value.trim().to_owned());
-        } else if let Some(value) = line.strip_prefix("boottime=") {
-            boottime = value.trim().parse::<u64>().ok();
-        }
-    }
-    let source = source?;
-    if !matches!(source.as_str(), "continuous" | "manual" | "released" | "ec") {
-        return None;
-    }
-    // `/run` is cleared on reboot, but a stamp in the future means a stale writer from an
-    // earlier boot (or a clock oddity); do not report it as current.
-    if let Some(stamp) = boottime {
-        if read_uptime_seconds().is_some_and(|up| stamp > up.saturating_add(2)) {
-            return None;
-        }
-    }
-    Some(source)
+fn read_fan_source_at(path: &std::path::Path) -> FanSourceRead {
+    classify_fan_source_read(
+        sv_client::paths::read_policy_state(path),
+        read_uptime_seconds(),
+    )
 }
 
 /// `CLOCK_BOOTTIME` in whole seconds, the same source as [`crate::clock::SystemClock`].
@@ -1244,34 +1313,18 @@ pub fn clear_manual_fan(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-/// Whether `sv fan-speed` left a live manual marker (2026-11-07 H3).
+/// Classify the manual marker (round 22 S4): only a valid marker from the current boot counts.
 ///
-/// Existence is the signal; the boot identity and the BOOTTIME stamp only reject a marker from
-/// an earlier boot. A malformed marker still counts as manual: the safe reading is "a human
-/// pinned this", not "the governor owns it".
+/// Missing is not manual. An empty/malformed/unreadable marker is **not** manual either (the
+/// governor keeps owning the fan; heat-safe), and the engine warns once. A marker from another
+/// boot, or one with a future BOOTTIME, is simply stale — also not manual, no warning.
 #[must_use]
-pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let mut boottime = None;
-    let mut boot_id = None;
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("boottime=") {
-            boottime = value.trim().parse::<u64>().ok();
-        } else if let Some(value) = line.strip_prefix("boot_id=") {
-            boot_id = (!value.trim().is_empty()).then_some(value.trim().to_owned());
-        }
+pub fn manual_fan_active(path: &std::path::Path, now: u64) -> sv_core::ManualFan {
+    match std::fs::read_to_string(path) {
+        Ok(text) => sv_core::classify_manual_fan(Some(&text), read_boot_id().as_deref(), now),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => sv_core::ManualFan::Inactive,
+        Err(err) => sv_core::ManualFan::Invalid(err.to_string()),
     }
-    if boottime.is_some_and(|stamp| stamp > now.saturating_add(2)) {
-        return false;
-    }
-    if let (Some(stamp), Some(current)) = (boot_id, read_boot_id()) {
-        if stamp != current {
-            return false;
-        }
-    }
-    true
 }
 
 /// The control mode recorded in `/var/lib/sv/mode`, as `system|sv` (round 16 S2).
@@ -1279,12 +1332,8 @@ pub fn manual_fan_active(path: &std::path::Path, now: u64) -> bool {
 /// The same axis and default as `sv mode`: a missing/empty/unparseable file means `system`
 /// (the governor's own default), so `sv status` cannot invent a third word for a typo.
 #[must_use]
-pub fn read_control_mode(config: &GovernorConfig) -> String {
-    sv_client::paths::read_policy(&config.mode_file)
-        .and_then(|raw| ControlMode::parse(&raw))
-        .unwrap_or_default()
-        .name()
-        .to_owned()
+pub fn read_control_mode(config: &GovernorConfig) -> ControlRead {
+    classify_control(sv_client::paths::read_policy_state(&config.mode_file))
 }
 
 /// The tier recorded in the intent file, as its short wire name, when it parses.
@@ -1292,10 +1341,8 @@ pub fn read_control_mode(config: &GovernorConfig) -> String {
 /// This is the user's choice, not what the OS currently enforces: the executor folds it to
 /// `power-saver` on battery (`effective_tier`), and `sv status` prints both when they differ.
 #[must_use]
-pub fn read_intent(config: &GovernorConfig) -> Option<String> {
-    sv_client::paths::read_policy(&config.intent_file)
-        .and_then(|raw| Spp::parse(&raw).ok())
-        .map(|tier| tier.name().to_owned())
+pub fn read_intent(config: &GovernorConfig) -> TierRead {
+    classify_tier(sv_client::paths::read_policy_state(&config.intent_file))
 }
 
 #[cfg(test)]
@@ -1306,6 +1353,26 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn tier(name: &str) -> TierRead {
+        classify_tier(sv_core::PolicyRead::Value(name.to_owned()))
+    }
+
+    fn control(name: &str) -> ControlRead {
+        classify_control(sv_core::PolicyRead::Value(name.to_owned()))
+    }
+
+    fn fan_source(value: Option<&str>) -> FanSourceRead {
+        FanSourceRead {
+            value: value.map(str::to_owned),
+            source: if value.is_some() {
+                PolicySource::File
+            } else {
+                PolicySource::Missing
+            },
+            error: None,
+        }
     }
 
     #[test]
@@ -1693,7 +1760,14 @@ mod tests {
             assert!(format_reply(&reply).is_none());
         }
         assert!(format_reply(&status_reply()).is_none());
-        assert!(format_status(&status_reply(), None, None, None, None).is_some());
+        assert!(format_status(
+            &status_reply(),
+            None,
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &ControlRead::default()
+        )
+        .is_some());
     }
 
     #[test]
@@ -2020,19 +2094,22 @@ mod tests {
             mode_file: dir.join("mode"),
             ..GovernorConfig::default()
         };
-        assert_eq!(
-            read_control_mode(&config),
-            "system",
-            "absent file = default"
-        );
+        let missing = read_control_mode(&config);
+        assert_eq!(missing.name(), Some("system"), "absent file = default");
+        assert_eq!(missing.source, PolicySource::Missing);
         std::fs::write(&config.mode_file, "sv\n").unwrap();
-        assert_eq!(read_control_mode(&config), "sv");
+        let valid = read_control_mode(&config);
+        assert_eq!(valid.name(), Some("sv"));
+        assert_eq!(valid.source, PolicySource::File);
         std::fs::write(&config.mode_file, "typo\n").unwrap();
+        let invalid = read_control_mode(&config);
         assert_eq!(
-            read_control_mode(&config),
-            "system",
-            "unknown text takes the same default as `sv mode`"
+            invalid.name(),
+            None,
+            "invalid text is unknown, not a guessed default"
         );
+        assert_eq!(invalid.source, PolicySource::Invalid);
+        assert!(invalid.error.unwrap().contains("mode file invalid"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2055,8 +2132,14 @@ mod tests {
             .insert("memory".to_owned(), Some(36.25));
         state.temperatures_c.insert("charger1".to_owned(), None);
 
-        let text =
-            format_status(&status, Some(&state), None, None, Some("sv")).expect("status renders");
+        let text = format_status(
+            &status,
+            Some(&state),
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             (5..=9).contains(&lines.len()),
@@ -2081,8 +2164,14 @@ mod tests {
         }
 
         // An executor that does not answer `state` costs exactly one line, not the command.
-        let text = format_status(&status, None, None, None, Some("sv"))
-            .expect("status renders without state");
+        let text = format_status(
+            &status,
+            None,
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
         assert!(text.contains("firmware default"));
     }
@@ -2099,8 +2188,14 @@ mod tests {
         )
         .expect("a status reply");
 
-        let differs =
-            format_status(&status, None, Some("performance"), None, Some("sv")).expect("status");
+        let differs = format_status(
+            &status,
+            None,
+            &tier("performance"),
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status");
         assert!(
             differs.contains("tier    power-saver (user intent: performance)"),
             "{differs}"
@@ -2108,12 +2203,46 @@ mod tests {
         let widest = differs.lines().map(str::len).max().unwrap_or(0);
         assert!(widest <= 80, "widest status line is {widest} columns");
 
-        let same =
-            format_status(&status, None, Some("power-saver"), None, Some("sv")).expect("status");
+        let same = format_status(
+            &status,
+            None,
+            &tier("power-saver"),
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status");
         assert!(!same.contains("user intent"), "{same}");
 
-        let unknown = format_status(&status, None, None, None, Some("sv")).expect("status");
-        assert!(!unknown.contains("user intent"), "{unknown}");
+        // Missing participates as `balanced`, so a power-saver effective tier now differs.
+        let missing = format_status(
+            &status,
+            None,
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status");
+        assert!(
+            missing.contains("tier    power-saver (user intent: balanced)"),
+            "{missing}"
+        );
+        // Invalid is unknown, never the default.
+        let invalid = format_status(
+            &status,
+            None,
+            &TierRead {
+                value: None,
+                source: PolicySource::Invalid,
+                error: Some("intent file invalid: empty".to_owned()),
+            },
+            &FanSourceRead::default(),
+            &control("sv"),
+        )
+        .expect("status");
+        assert!(
+            invalid.contains("tier    power-saver (intent file invalid)"),
+            "{invalid}"
+        );
     }
 
     /// The policy file is the only source for the user intent: short names, nothing guessed.
@@ -2126,11 +2255,15 @@ mod tests {
             ..GovernorConfig::default()
         };
 
-        assert_eq!(read_intent(&config), None, "a missing file is not a guess");
+        let missing = read_intent(&config);
+        assert_eq!(missing.name(), Some("balanced"), "missing = the default");
+        assert_eq!(missing.source, PolicySource::Missing);
         std::fs::write(&config.intent_file, "Best performance\n").unwrap();
-        assert_eq!(read_intent(&config).as_deref(), Some("performance"));
+        assert_eq!(read_intent(&config).name(), Some("performance"));
         std::fs::write(&config.intent_file, "nonsense\n").unwrap();
-        assert_eq!(read_intent(&config), None);
+        let invalid = read_intent(&config);
+        assert_eq!(invalid.name(), None);
+        assert_eq!(invalid.source, PolicySource::Invalid);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2184,8 +2317,14 @@ mod tests {
     /// 2026-11-07 R2: the governor's fan source is additive and read-only.
     #[test]
     fn the_status_shows_the_governor_fan_source_when_present() {
-        let text = format_status(&status_reply(), None, None, Some("continuous"), Some("sv"))
-            .expect("status renders");
+        let text = format_status(
+            &status_reply(),
+            None,
+            &TierRead::default(),
+            &fan_source(Some("continuous")),
+            &control("sv"),
+        )
+        .expect("status renders");
         assert!(text.contains("fan src continuous"), "{text}");
     }
 
@@ -2193,8 +2332,14 @@ mod tests {
     /// the label (`fan sourcereleased`). Every label must end before the value starts.
     #[test]
     fn every_status_label_is_separated_from_its_value() {
-        let text = format_status(&status_reply(), None, None, Some("released"), Some("sv"))
-            .expect("status renders");
+        let text = format_status(
+            &status_reply(),
+            None,
+            &TierRead::default(),
+            &fan_source(Some("released")),
+            &control("sv"),
+        )
+        .expect("status renders");
         assert!(
             text.starts_with("executor live"),
             "the first line names the executor: {text}"
@@ -2229,33 +2374,59 @@ mod tests {
     /// boot (or a fake future stamp) does not count.
     #[test]
     fn the_manual_fan_marker_is_written_and_expires_with_the_boot() {
+        use sv_core::ManualFan;
         let dir = scratch_dir("manual-fan");
         let path = dir.join("manual-fan");
 
-        assert!(
-            !manual_fan_active(&path, 100),
-            "a missing file is not manual"
+        assert_eq!(
+            manual_fan_active(&path, 100),
+            ManualFan::Inactive,
+            "missing"
         );
+
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            matches!(manual_fan_active(&path, 100), ManualFan::Invalid(_)),
+            "empty"
+        );
+
+        std::fs::write(&path, "source=fan-speed\nspeed=50\n").unwrap();
+        assert!(
+            matches!(manual_fan_active(&path, 100), ManualFan::Invalid(_)),
+            "no boottime is a bad value now (round 22)"
+        );
+
         write_manual_fan(&path, 50).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         for needle in ["source=fan-speed", "speed=50", "boottime=", "boot_id="] {
             assert!(text.contains(needle), "marker lost {needle:?}: {text}");
         }
-        assert!(manual_fan_active(&path, u64::MAX));
+        assert_eq!(manual_fan_active(&path, u64::MAX), ManualFan::Active);
 
-        std::fs::write(&path, "source=fan-speed\nboot_id=not-this-boot\n").unwrap();
-        assert!(!manual_fan_active(&path, u64::MAX), "another boot's marker");
+        std::fs::write(
+            &path,
+            "source=fan-speed\nboottime=50\nboot_id=not-this-boot\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manual_fan_active(&path, u64::MAX),
+            ManualFan::Inactive,
+            "another boot's marker"
+        );
 
         std::fs::write(&path, "source=fan-speed\nboottime=999999999999\n").unwrap();
-        assert!(!manual_fan_active(&path, 100), "a future stamp is stale");
+        assert_eq!(
+            manual_fan_active(&path, 100),
+            ManualFan::Inactive,
+            "a future stamp is stale"
+        );
 
-        // No boot stamp at all still means "a human pinned this" (the safe reading).
-        std::fs::write(&path, "source=fan-speed\nspeed=40\n").unwrap();
-        assert!(manual_fan_active(&path, 100));
+        std::fs::write(&path, "source=fan-speed\nboottime=50\n").unwrap();
+        assert_eq!(manual_fan_active(&path, 100), ManualFan::Active);
 
         assert!(clear_manual_fan(&path).unwrap());
         assert!(!clear_manual_fan(&path).unwrap());
-        assert!(!manual_fan_active(&path, 100));
+        assert_eq!(manual_fan_active(&path, 100), ManualFan::Inactive);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2266,16 +2437,23 @@ mod tests {
         let path = dir.join("fan-source");
 
         std::fs::write(&path, "source=manual\nboottime=1\n").unwrap();
-        assert_eq!(read_fan_source_at(&path).as_deref(), Some("manual"));
+        let valid = read_fan_source_at(&path);
+        assert_eq!(valid.value.as_deref(), Some("manual"));
+        assert_eq!(valid.source, PolicySource::File);
 
         std::fs::write(&path, "source=bogus\n").unwrap();
-        assert_eq!(read_fan_source_at(&path), None);
+        let invalid = read_fan_source_at(&path);
+        assert_eq!(invalid.value, None);
+        assert_eq!(invalid.source, PolicySource::Invalid);
+        assert!(invalid.error.unwrap().contains("fan source file invalid"));
 
         std::fs::write(&path, "source=continuous\nboottime=999999999999\n").unwrap();
+        let stale = read_fan_source_at(&path);
+        assert_eq!(stale.value, None);
         assert_eq!(
-            read_fan_source_at(&path),
-            None,
-            "a future boottime means a stale writer"
+            stale.source,
+            PolicySource::Missing,
+            "a stale writer is not current"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

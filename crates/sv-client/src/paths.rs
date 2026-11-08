@@ -5,7 +5,7 @@
 //! and the tray, so neither binary spells `/var/lib/sv/...` again.
 
 use std::path::{Path, PathBuf};
-use sv_core::Ini;
+use sv_core::{Ini, PolicyRead};
 
 pub use sv_core::config::{
     DEFAULT_FAN_SOURCE_FILE, DEFAULT_GOVERNOR_CONFIG, DEFAULT_INTENT_FILE, DEFAULT_MANUAL_FAN_FILE,
@@ -49,4 +49,13 @@ pub fn read_policy(path: &Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_owned())
+}
+
+/// Read a policy file as the shared three-state value (round 22).
+///
+/// Not-found is `Missing` (the normal default); empty, unreadable and garbage text are
+/// `Invalid`, so the caller can show `unknown` instead of quietly pretending it is the default.
+#[must_use]
+pub fn read_policy_state(path: &Path) -> PolicyRead {
+    PolicyRead::from_io(std::fs::read_to_string(path))
 }

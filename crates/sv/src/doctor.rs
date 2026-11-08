@@ -19,6 +19,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sv_core::{classify_control, classify_tier, ControlRead, TierRead};
 use sv_ipc::typed::{Reply, Request};
 
 use crate::client::unix_client;
@@ -110,10 +111,10 @@ pub struct Snapshot {
     pub heartbeat_age: Option<u64>,
     /// `None` when the governor was not configured to write one.
     pub heartbeat_path: Option<PathBuf>,
-    /// `/var/lib/sv/mode` (policy mode: `sv|system`), not the executor's `live|shadow`.
-    pub policy_mode: Option<String>,
-    /// `/var/lib/sv/tier`.
-    pub policy_tier: Option<String>,
+    /// `/var/lib/sv/mode` (policy mode: `sv|system`), three-state (round 22).
+    pub control: ControlRead,
+    /// `/var/lib/sv/tier`, three-state (round 22).
+    pub tier: TierRead,
     pub ppd: Option<String>,
     pub ppd_error: Option<String>,
     /// Version reported by `sv`, `sv-hw` and `sv-tray`.
@@ -151,8 +152,8 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         socket_path: socket.to_path_buf(),
         heartbeat_age: heartbeat_path.as_deref().and_then(probe_heartbeat),
         heartbeat_path,
-        policy_mode: read_trim(&config.mode_file),
-        policy_tier: read_trim(&config.intent_file),
+        control: classify_control(sv_client::paths::read_policy_state(&config.mode_file)),
+        tier: classify_tier(sv_client::paths::read_policy_state(&config.intent_file)),
         ppd,
         ppd_error,
         versions: probe_versions(&mut missing_binaries),
@@ -327,7 +328,7 @@ fn check_executor(snap: &Snapshot) -> Check {
             "the executor answered, but not with a status reply",
         );
     };
-    let policy_is_sv = snap.policy_mode.as_deref() == Some("sv");
+    let policy_is_sv = snap.control.effective() == sv_core::ControlMode::Sv;
     if policy_is_sv && (mode != "live" || !authoritative) {
         return warn(
             "executor",
@@ -465,7 +466,8 @@ fn check_socket(snap: &Snapshot) -> Check {
 }
 
 fn check_heartbeat(snap: &Snapshot) -> Check {
-    let applicable = snap.policy_mode.as_deref() == Some("sv") && is_active(snap, "sv.service");
+    let applicable =
+        snap.control.effective() == sv_core::ControlMode::Sv && is_active(snap, "sv.service");
     if !applicable {
         return ok(
             "heartbeat",
@@ -499,21 +501,34 @@ fn check_heartbeat(snap: &Snapshot) -> Check {
 }
 
 fn check_policy(snap: &Snapshot) -> Check {
-    let intent = snap.policy_tier.as_deref();
+    let intent = snap.tier.name();
     let effective = match &snap.status {
         Some(Reply::Status { effective_tier, .. }) => effective_tier.as_deref(),
         _ => None,
     };
     let mut problems = Vec::new();
-    match (intent, effective) {
-        (Some(intent), Some(effective)) if intent != effective => problems.push(format!(
-            "intent={intent} effective={effective} (battery: the OS lever is forced)"
-        )),
-        (None, _) => problems.push("tier file missing or unreadable".to_owned()),
-        (Some(_), None) => {
-            problems.push("effective tier unknown (the executor did not report it)".to_owned());
+    // Round 22: missing is the normal default; only an invalid file is a warning. The reason
+    // carries the file name and the parse/I/O error.
+    if snap.control.source == sv_core::PolicySource::Invalid {
+        if let Some(error) = &snap.control.error {
+            problems.push(error.clone());
         }
-        _ => {}
+    }
+    if snap.tier.source == sv_core::PolicySource::Invalid {
+        if let Some(error) = &snap.tier.error {
+            problems.push(error.clone());
+        }
+    }
+    if snap.tier.source == sv_core::PolicySource::File {
+        match (intent, effective) {
+            (Some(intent), Some(effective)) if intent != effective => problems.push(format!(
+                "intent={intent} effective={effective} (battery: the OS lever is forced)"
+            )),
+            (Some(_), None) => {
+                problems.push("effective tier unknown (the executor did not report it)".to_owned());
+            }
+            _ => {}
+        }
     }
     if let Some(error) = &snap.ppd_error {
         if !error.is_empty() {
@@ -585,13 +600,6 @@ fn check_config(snap: &Snapshot) -> Check {
         "config",
         format!("{} parses, no warnings", snap.config_path.display()),
     )
-}
-
-fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 fn probe_units() -> BTreeMap<String, UnitState> {
@@ -847,8 +855,8 @@ mod tests {
             socket_path: PathBuf::from("/run/sv/control.sock"),
             heartbeat_age: Some(2),
             heartbeat_path: Some(PathBuf::from("/run/sv-sentinel/heartbeat")),
-            policy_mode: Some("sv".to_owned()),
-            policy_tier: Some("power-saver".to_owned()),
+            control: classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: classify_tier(sv_core::PolicyRead::Value("power-saver".to_owned())),
             ppd: Some("balanced".to_owned()),
             ppd_error: None,
             versions: [
@@ -958,9 +966,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_policy_files_are_the_normal_default_not_a_warning() {
+        let mut snap = healthy();
+        snap.control = ControlRead::default();
+        snap.tier = TierRead::default();
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "policy")
+            .expect("policy");
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.detail.contains("intent=balanced"), "{}", check.detail);
+    }
+
+    #[test]
+    fn invalid_policy_files_are_warnings_naming_the_file_and_reason() {
+        let mut snap = healthy();
+        snap.control = classify_control(sv_core::PolicyRead::Value("s v".to_owned()));
+        snap.tier = classify_tier(sv_core::PolicyRead::Value("turbo".to_owned()));
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "policy")
+            .expect("policy");
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.detail.contains("mode file invalid"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("intent file invalid"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
     fn a_battery_tier_override_is_a_warning_not_a_failure() {
         let mut snap = healthy();
-        snap.policy_tier = Some("performance".to_owned());
+        snap.tier = classify_tier(sv_core::PolicyRead::Value("performance".to_owned()));
         snap.status = Some(status("live", true, Some("power-saver")));
         assert_eq!(level(&snap, "policy"), Level::Warn);
         assert!(diagnose(&snap)

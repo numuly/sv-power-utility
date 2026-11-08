@@ -75,6 +75,10 @@ sv --config /etc/sv.conf
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
 sv status                  # 人话摘要：control/executor/fan claim/fan src/PL/power/ppd/tier/temps
                            # control 是控制方式（system|sv，与 sv mode 同轴；--json 同名字段）
+                           # 文件缺失 = 正常默认（control system / tier balanced）；坏值 = unknown，
+                           # --json 里 control/intent 为 null，并带 *_source (file|missing|invalid)
+                           # 与 *_error；fan src 缺失不显示、坏值显示 unknown（--json null +
+                           # fan_source_error）
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要

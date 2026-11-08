@@ -90,16 +90,22 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     last_fp: Option<String>,
     /// The user's tier (policy preset), read from `config.intent_file` each tick (TASKS T3).
     intent: Spp,
-    /// The raw text last read from the intent file, so an unchanged file is not re-decided.
-    intent_raw: Option<String>,
+    /// The last classified tier read, so a steady file is not re-decided and an invalid one
+    /// warns once (round 22).
+    last_tier: Option<(crate::PolicySource, Option<Spp>, Option<String>)>,
     /// The effective tier last journalled (SV-TASKS §7.2): `intent` on AC, but power-saver on
     /// battery, where the OS lever is forced to `power`. Only for the journal -- the policy
     /// itself reads `intent`.
     last_effective: Option<Spp>,
     /// The control mode (TASKS A), read from `config.mode_file` each tick.
     mode: ControlMode,
-    /// The raw text last read from the mode file, so an unchanged file is not re-read.
-    mode_raw: Option<String>,
+    /// The last classified control read, so a steady file is not re-decided and an invalid one
+    /// warns once (round 22).
+    last_control: Option<(crate::PolicySource, Option<ControlMode>, Option<String>)>,
+    /// The last manual-marker classification, so an invalid marker warns once.
+    last_manual: Option<crate::ManualFan>,
+    /// Whether a valid current-boot marker owns the fan this tick.
+    manual_active: bool,
     /// True while `system` mode has released everything and is dormant (no writes).
     dormant: bool,
     /// The last COMPLETE `(CEFM, EPLE)` pair read from the EC, for the external-writer drift
@@ -175,10 +181,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             checked: false,
             last_fp: None,
             intent: Spp::Balanced,
-            intent_raw: None,
+            last_tier: None,
             last_effective: None,
             mode: ControlMode::default(),
-            mode_raw: None,
+            last_control: None,
+            last_manual: None,
+            manual_active: false,
             dormant: false,
             last_firmware: None,
             last_fan_source: None,
@@ -240,6 +248,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // own curve/limit choice.
             self.refresh_intent();
             self.refresh_mode();
+            self.refresh_manual(now.0);
             self.note_effective_tier();
 
             // Liveness beacon for the external sentinel (§11.3(a)): touch it
@@ -302,7 +311,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // claiming a manual fan that no longer exists (`manual` + `_FSL=0` is a lie),
                     // so leave their half alone and keep retrying only the PL. The marker stays;
                     // switching back to `sv` finds `manual` and `_FSL` in agreement.
-                    let manual = self.host.manual_fan(now.0);
+                    let manual = self.manual_active;
                     let fan = !self.system_fan_released && !manual;
                     let pl = !self.system_pl_released;
                     self.release_to_system(now, fan, pl, manual);
@@ -405,7 +414,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // H3: a manual `fan-speed` with the same number as our continuous duty is
         // indistinguishable from our own claim, so the CLI leaves a marker. The governor only
         // reads it (the file lives on `/`, which `ProtectSystem=strict` keeps read-only here).
-        let manual = self.host.manual_fan(now.0);
+        let manual = self.manual_active;
         let fan_source = crate::classify_fan_source(
             self.config.fan_continuous,
             self.fan_release_pending,
@@ -876,23 +885,62 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.host.heartbeat(now.0);
     }
 
-    /// Read the control mode from the mode file (TASKS A).
+    /// Refresh the manual-marker truth table once per tick (round 22 S4).
     ///
-    /// Best-effort and idempotent like `refresh_intent`. A missing or empty file, or text that
-    /// is not `system`/`sv`, means the DEFAULT mode -- `system` (see `impl Default for ControlMode`):
-    /// a fresh machine stays dormant until the operator asks for the closed loop, and
-    /// `deploy.sh` warns when it finds that state. The mode is only journalled when it CHANGES,
-    /// so a steady file costs nothing.
+    /// Only a marker from the current boot counts. An empty/malformed/unreadable marker is
+    /// **not** manual: the governor keeps owning the fan (heat-safe) and says so once. Doing
+    /// this every tick (not only where the fan is written) also covers `system` mode, where the
+    /// invalid marker would otherwise never be noticed.
+    fn refresh_manual(&mut self, now: u64) {
+        let read = self.host.manual_fan(now);
+        if self.last_manual.as_ref() != Some(&read) {
+            if let crate::ManualFan::Invalid(reason) = &read {
+                self.journal.warn(&format!(
+                    "manual-fan marker invalid ({reason}); the governor keeps the fan"
+                ));
+            }
+            self.last_manual = Some(read.clone());
+        }
+        self.manual_active = read.is_active();
+    }
+
+    /// Read the control mode from the mode file (TASKS A), three-state (round 22).
+    ///
+    /// Missing means the normal default (`system`); invalid means `system` **and one warning**
+    /// (the safe direction, without pretending the bad file said something). A valid file
+    /// takes effect as before. The classification is deduplicated, so a steady or persistently
+    /// broken file costs nothing after its first tick.
     fn refresh_mode(&mut self) {
-        let raw = self.host.read_mode().unwrap_or_default();
-        if self.mode_raw.as_deref() == Some(raw.as_str()) {
+        let read = crate::classify_control(self.host.read_mode());
+        let signature = (read.source, read.value, read.error.clone());
+        if self.last_control.as_ref() == Some(&signature) {
             return;
         }
-        self.mode_raw = Some(raw.clone());
-        let mode = ControlMode::parse(&raw).unwrap_or_default();
-        if mode != self.mode {
-            self.mode = mode;
-            self.journal.event(&format!("mode: {}", mode.name()));
+        self.last_control = Some(signature);
+        let previous = self.mode;
+        match read.source {
+            crate::PolicySource::Invalid => {
+                self.mode = ControlMode::System;
+                if previous != ControlMode::System {
+                    self.journal.event("mode: system");
+                }
+                if let Some(error) = &read.error {
+                    self.journal
+                        .warn(&format!("{error}; driving system mode (fail-safe)"));
+                }
+            }
+            crate::PolicySource::Missing => {
+                self.mode = ControlMode::System;
+                if previous != ControlMode::System {
+                    self.journal.event("mode: system (default; no mode file)");
+                }
+            }
+            crate::PolicySource::File => {
+                self.mode = read.effective();
+                if self.mode != previous {
+                    self.journal.event(&format!("mode: {}", self.mode.name()));
+                }
+            }
         }
     }
 
@@ -1006,31 +1054,37 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
     }
 
-    /// Read the user's tier from the intent file (TASKS T3).
+    /// Read the user's tier from the intent file (TASKS T3), three-state (round 22).
     ///
-    /// Best-effort and idempotent: a missing file leaves the tier unchanged (so the default
-    /// `balanced` stands when nothing asked otherwise), an unchanged file is not re-decided,
-    /// and an unparseable line is journalled once and ignored rather than changing behaviour
-    /// on the strength of a string we did not recognise.
+    /// Missing now means "go back to the default `balanced`" (it used to keep the previous
+    /// tier), journalled once as `intent: balanced (default)`. Invalid does the same and warns
+    /// once. A valid file keeps the old transition-only logging.
     fn refresh_intent(&mut self) {
-        let Some(text) = self.host.read_intent() else {
-            return;
-        };
-        let raw = text.trim();
-        if self.intent_raw.as_deref() == Some(raw) {
+        let read = crate::classify_tier(self.host.read_intent());
+        let signature = (read.source, read.value, read.error.clone());
+        if self.last_tier.as_ref() == Some(&signature) {
             return;
         }
-        self.intent_raw = Some(raw.to_owned());
-        match Spp::parse(raw) {
-            Ok(tier) => {
+        self.last_tier = Some(signature);
+        match read.source {
+            crate::PolicySource::Missing => {
+                self.intent = Spp::Balanced;
+                self.journal.event("intent: balanced (default)");
+            }
+            crate::PolicySource::Invalid => {
+                self.intent = Spp::Balanced;
+                if let Some(error) = &read.error {
+                    self.journal
+                        .warn(&format!("{error}; using balanced (default)"));
+                }
+            }
+            crate::PolicySource::File => {
+                let tier = read.effective();
                 if tier != self.intent {
                     self.intent = tier;
                     self.journal.event(&format!("intent: {tier}"));
                 }
             }
-            // An empty file is "no intent", not a typo: keep the current tier silently.
-            Err(_) if raw.is_empty() => {}
-            Err(err) => self.journal.warn(&err),
         }
     }
 

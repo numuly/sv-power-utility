@@ -242,20 +242,36 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             if json {
-                // The executor's reply, plus the additive read-only `fan_source` the governor
-                // publishes (2026-11-07 R2). The wire protocol itself is unchanged.
+                // The executor's reply, plus the additive read-only policy fields. The wire
+                // protocol itself is unchanged; `control`/`intent` are `null` only when the
+                // corresponding file is invalid (round 22).
                 let reply = read_status(&socket)?;
                 let source = cli::read_fan_source();
                 let control = cli::read_control_mode(&config);
+                let intent = cli::read_intent(&config);
                 let mut value = serde_json::to_value(&reply).map_err(|err| {
                     CliError::error(format!("cannot encode the status reply: {err}"))
                 })?;
                 if let Some(object) = value.as_object_mut() {
+                    let text = |value: Option<&str>| {
+                        value.map_or(serde_json::Value::Null, |text| {
+                            serde_json::Value::String(text.to_owned())
+                        })
+                    };
+                    object.insert("control".to_owned(), text(control.name()));
                     object.insert(
-                        "fan_source".to_owned(),
-                        source.map_or(serde_json::Value::Null, serde_json::Value::String),
+                        "control_source".to_owned(),
+                        serde_json::Value::String(control.source.as_str().to_owned()),
                     );
-                    object.insert("control".to_owned(), serde_json::Value::String(control));
+                    object.insert("control_error".to_owned(), text(control.error.as_deref()));
+                    object.insert("intent".to_owned(), text(intent.name()));
+                    object.insert(
+                        "intent_source".to_owned(),
+                        serde_json::Value::String(intent.source.as_str().to_owned()),
+                    );
+                    object.insert("intent_error".to_owned(), text(intent.error.as_deref()));
+                    object.insert("fan_source".to_owned(), text(source.value.as_deref()));
+                    object.insert("fan_source_error".to_owned(), text(source.error.as_deref()));
                 }
                 println!("{value}");
                 reply_outcome(&reply)?;
@@ -280,13 +296,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             let intent = cli::read_intent(&config);
             let fan_source = cli::read_fan_source();
             let control = cli::read_control_mode(&config);
-            if let Some(text) = cli::format_status(
-                &reply,
-                state.as_ref(),
-                intent.as_deref(),
-                fan_source.as_deref(),
-                Some(control.as_str()),
-            ) {
+            if let Some(text) =
+                cli::format_status(&reply, state.as_ref(), &intent, &fan_source, &control)
+            {
                 println!("{text}");
             }
             reply_outcome(&reply)?;
@@ -829,7 +841,7 @@ mod tests {
 
         apply_manual_marker(&config, manual_marker_for(&speed), &Reply::Ack);
         assert!(
-            cli::manual_fan_active(path, u64::MAX),
+            cli::manual_fan_active(path, u64::MAX).is_active(),
             "an acked fan-speed must leave a live marker"
         );
 

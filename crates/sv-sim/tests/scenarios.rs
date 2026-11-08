@@ -89,6 +89,14 @@ fn a_ppd_switch_re_asserts_the_curve() {
 }
 
 #[test]
+fn corrupt_policy_files_fall_back_once_and_never_fatal() {
+    check(
+        "corrupt-policy",
+        include_str!("../scenarios/corrupt-policy.toml"),
+    );
+}
+
+#[test]
 fn a_missing_sensor_skips_the_tick_and_recovers() {
     check("sensor-loss", include_str!("../scenarios/sensor-loss.toml"));
 }

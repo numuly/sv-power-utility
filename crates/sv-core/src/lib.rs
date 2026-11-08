@@ -30,6 +30,7 @@ pub mod governor;
 pub mod ini;
 pub mod model;
 pub mod observe;
+pub mod policy;
 pub mod port;
 pub mod skin_trust;
 
@@ -52,6 +53,10 @@ pub use model::{
 pub use observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
     ProfileFanConfig, StatusView,
+};
+pub use policy::{
+    classify_control, classify_fan_source_read, classify_manual_fan, classify_tier, ControlRead,
+    FanSourceRead, ManualFan, PolicyRead, PolicySource, TierRead,
 };
 pub use port::{ApplyOutcome, Clock, Host, HwClient, Journal, Telemetry, TempSource};
 pub use skin_trust::{

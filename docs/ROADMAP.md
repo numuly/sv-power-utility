@@ -373,8 +373,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十一轮**（S1 重载 trip 归类、
-S2 P7 证据、S3 客户端尾巴、S4 replay help 已完成；S5 的 24 h **未获 owner 批准 → 未认证**）。
+本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十二轮**（策略文件三态；24 h **未获 owner 批准 → 未认证**）。
 `sv-soak.timer` 5 min 采样继续；第二十一轮部署已重开窗口（起点 2026-11-08T08:44:12+08:00）。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
@@ -419,6 +418,24 @@ S2 P7 证据、S3 客户端尾巴、S4 replay help 已完成；S5 的 24 h **未
 - **新判据通过**：安全方向 trip ≤1 次且恢复、不粘、最终释放。24 h 未批准、未认证。
 - 原始 txt：`/root/sv1/ec/evidence/r21-smoke-20261108.txt`。
 - 24 h 认证仍未获 owner 批准（S5）。
+
+## 第二十二轮（2026-11-08）— 策略文件三态
+
+- `sv-core::policy`：`PolicyRead {Missing,Value,Invalid}` + `classify_control` /
+  `classify_tier` / `classify_fan_source_read` / `classify_manual_fan`；`Host` 端口、
+  `FileHost`、`sv-sim` 适配器、CLI、doctor、托盘共用同一份分类。
+- **引擎**：`mode` 缺失→`system`、坏值→`system` + 一次 warn；`tier` 缺失→`balanced`
+  （行为变化：不再保持上一次）+ 一次 `intent: balanced (default)`，坏值→`balanced` + 一次 warn；
+  `manual-fan` 只有“当前 boot 的有效标记”才算手动，空/坏/读不了=非手动 + 一次 warn（热安全）。
+- **显示/JSON**：`sv status` 的 control/tier/fan-src 行按 missing/valid/invalid 三态；
+  `--json` 新增 `control_source`/`control_error`/`intent`/`intent_source`/`intent_error`/
+  `fan_source_error`，invalid 时 `control`/`intent`/`fan_source` 为 `null`（唯一有意
+  schema 变化，README/help 已同步）；`sv mode`/`sv intent` 坏值 stdout `unknown` + stderr
+  原因 + exit 1；`doctor` 的 policy 项同时校验 mode 与 tier（仍是 8 项）；托盘 invalid 时
+  单选停默认并加一条禁用警告。
+- 场景 `crates/sv-sim/scenarios/corrupt-policy.toml`：mode/tier 坏值 + 空 marker，
+  断言回退、每项 warn 恰好 1 次、无 FATAL。
+- 门禁 **367 passed / 0 failed**。24 h 未批准、未认证。
 
 ## 遗留（非阻塞）
 

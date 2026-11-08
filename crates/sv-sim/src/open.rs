@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, Params,
-    PowerLimits, Telemetry, TempSource,
+    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, ManualFan,
+    Params, PolicyRead, PowerLimits, Telemetry, TempSource,
 };
 
 use crate::replay::HotfixRow;
@@ -296,16 +296,19 @@ impl Journal for ReplayJournal {
 struct ReplayHost(Arc<Mutex<Rec>>);
 
 impl Host for ReplayHost {
-    fn read_mode(&self) -> Option<String> {
-        Some("sv".to_owned())
+    fn read_mode(&self) -> PolicyRead {
+        PolicyRead::Value("sv".to_owned())
     }
 
-    fn read_intent(&self) -> Option<String> {
-        self.0.lock().ok().map(|rec| rec.tier.clone())
+    fn read_intent(&self) -> PolicyRead {
+        match self.0.lock() {
+            Ok(rec) => PolicyRead::from_text(&rec.tier),
+            Err(err) => PolicyRead::Invalid(err.to_string()),
+        }
     }
 
-    fn manual_fan(&self, _now: u64) -> bool {
-        false
+    fn manual_fan(&self, _now: u64) -> ManualFan {
+        ManualFan::Inactive
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {

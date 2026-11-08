@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, Params,
-    PowerLimits, Telemetry, TempSource,
+    classify_manual_fan, run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient,
+    Journal, ManualFan, Params, PolicyRead, PowerLimits, Telemetry, TempSource,
 };
 
 // ---------------------------------------------------------------------------
@@ -249,30 +249,23 @@ impl TempSource for FakeTemps {
 struct FakeHost(Arc<Mutex<State>>);
 
 impl Host for FakeHost {
-    fn read_mode(&self) -> Option<String> {
+    fn read_mode(&self) -> PolicyRead {
         let path = self.0.lock().unwrap().mode_file.clone();
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| text.trim().to_owned())
+        PolicyRead::from_io(std::fs::read_to_string(path))
     }
 
-    fn read_intent(&self) -> Option<String> {
-        None
+    fn read_intent(&self) -> PolicyRead {
+        // The harness points this at a nonexistent path: the normal "missing" default.
+        PolicyRead::Missing
     }
 
-    fn manual_fan(&self, now: u64) -> bool {
+    fn manual_fan(&self, now: u64) -> ManualFan {
         let path = self.0.lock().unwrap().manual_fan_file.clone();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let mut boottime = None;
-        for line in text.lines() {
-            if let Some(value) = line.strip_prefix("boottime=") {
-                boottime = value.trim().parse::<u64>().ok();
-            }
+        match std::fs::read_to_string(path) {
+            Ok(text) => classify_manual_fan(Some(&text), None, now),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManualFan::Inactive,
+            Err(err) => ManualFan::Invalid(err.to_string()),
         }
-        // Same rule as `sv::cli::manual_fan_active`: a marker dated in the future is stale.
-        !boottime.is_some_and(|stamp| stamp > now.saturating_add(2))
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {
@@ -1110,8 +1103,11 @@ fn shadow_mode_never_writes() {
 #[test]
 fn a_manual_marker_publishes_manual_even_with_an_auto_claim() {
     let s = setup(vec![35], BTreeMap::new(), 10, None, None);
-    std::fs::write(&s.config.manual_fan_file, "source=fan-speed\nspeed=50\n")
-        .expect("write the manual marker");
+    std::fs::write(
+        &s.config.manual_fan_file,
+        "source=fan-speed\nspeed=50\nboottime=999\n",
+    )
+    .expect("write the manual marker");
     let source_file = s.config.fan_source_file.clone();
     let (_, _log) = drive(s);
     let text = std::fs::read_to_string(source_file).expect("the governor publishes a source");
