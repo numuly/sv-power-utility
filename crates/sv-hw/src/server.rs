@@ -73,7 +73,9 @@ impl Drop for ConnGuard {
 
 /// How long the accept loop sleeps between non-blocking polls when no client is waiting
 /// (§7.1 #23②). Bounds how quickly `stop` is honoured.
-const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(1000);
+/// How long `poll(2)` waits for a connection before re-checking `stop`. A pending connection
+/// wakes it immediately (so a client sees no added latency); the timeout only bounds shutdown.
+const ACCEPT_TIMEOUT_MS: u16 = 200;
 /// Per-connection read timeout: one stalled client cannot wedge the executor forever (§7.1 #23②).
 const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -602,12 +604,27 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     where
         Self: Send + 'static,
     {
-        // Non-blocking accept so `stop` is honoured within a poll interval instead of only
-        // after the next connection (§7.1 #23②). `listener.incoming()` blocked forever.
+        // round 26 S13: block in `poll(2)`, not in a sleep loop. A pending connection wakes
+        // it at once (the old 1 s sleep added up to a second to every `sv status`), and the
+        // timeout lets `stop` be honoured without a wake-up connection (§7.1 #23②).
         listener.set_nonblocking(true)?;
         let server = Arc::new(Mutex::new(self));
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         while !stop.load(Ordering::SeqCst) {
+            use std::os::fd::AsFd;
+            let mut fds = [nix::poll::PollFd::new(
+                listener.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            match nix::poll::poll(&mut fds, ACCEPT_TIMEOUT_MS) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => {
+                    log_event(&server, format!("poll error: {err}"));
+                    continue;
+                }
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
                     if !try_admit(&live) {
@@ -633,9 +650,9 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                         handle_connection(server, stream, &stop);
                     });
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(ACCEPT_POLL);
-                }
+                // A spurious wake (the flag was for a connection another path consumed):
+                // just poll again, no sleep.
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(err) => log_event(&server, format!("accept error: {err}")),
             }
         }

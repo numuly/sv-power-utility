@@ -28,7 +28,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # `nix` for the privilege drop (setgid/setuid). A SAFE wrapper on purpose: this crate is
 # `#![forbid(unsafe_code)]`, and the drop is the one place that needs a syscall.
-nix = { version = "0.31", default-features = false, features = ["user", "fs"] }
+nix = { version = "0.31", default-features = false, features = ["user", "fs", "poll"] }
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros"], optional = true }
 
