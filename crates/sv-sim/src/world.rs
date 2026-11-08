@@ -226,6 +226,13 @@ impl World {
                 self.plant.duty = 0;
                 self.claim = format!("auto:{}", self.ec_curve.name());
             }
+            // TASKS S4 (round 26): an external writer (`sv fan-profile`, `pl --clear/--reset`,
+            // a raw client) released `_FSL`: the claim follows the EC curve and the duty is gone.
+            "external_release" => {
+                self.duty = 0;
+                self.plant.duty = 0;
+                self.claim = format!("auto:{}", self.ec_curve.name());
+            }
             // The corrupt-policy scenario: the file exists but is empty (round 22).
             "manual_corrupt" => self.manual_marker = Some(String::new()),
             _ => {} // validated before the run
@@ -249,6 +256,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "manual_fan"
                 | "manual_clear"
                 | "manual_corrupt"
+                | "external_release"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -599,6 +607,10 @@ impl HwClient for SimHw {
         if world.refused() {
             return Self::outcome(false, "apply-profile");
         }
+        // TASKS S5: the real sequence starts with `Fsl(0)`, so a curve write releases the
+        // override; modelling it as claim-only hides `_FSL` losses.
+        world.duty = 0;
+        world.plant.duty = 0;
         world.ec_curve = curve;
         world.claim = format!("auto:{}", curve.name());
         world.applies.push(curve);
@@ -627,12 +639,14 @@ impl HwClient for SimHw {
         }
         world.pl_w = FIRMWARE_PL_W;
         world.plant.pl_w = FIRMWARE_PL_W;
-        // TASKS S1: the release re-asserts the named durable curve; the world models the EC
-        // honouring it, so a later claim read sees the truth.
+        // TASKS S5: `release_to_firmware_actions` starts with `Fsl(0)` and ends by re-asserting
+        // the curve, so the override is gone and the claim follows the curve that was written.
+        world.duty = 0;
+        world.plant.duty = 0;
         if let Some(curve) = curve {
             world.ec_curve = curve;
-            world.claim = format!("auto:{}", curve.name());
         }
+        world.claim = format!("auto:{}", world.ec_curve.name());
         Self::outcome(true, "clear-power-limits")
     }
 
@@ -646,11 +660,8 @@ impl HwClient for SimHw {
         world.duty = pct;
         world.plant.duty = pct;
         world.fan_calls.push(pct);
-        world.claim = if pct == 0 {
-            format!("auto:{}", world.ec_curve.name())
-        } else {
-            format!("override:{pct}")
-        };
+        // TASKS S5: the claim follows the write (`SetFanSpeed{0}` is `override:0`, not `auto`).
+        world.claim = format!("override:{pct}");
         Self::outcome(true, "set-fan-speed")
     }
 

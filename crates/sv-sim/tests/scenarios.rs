@@ -116,3 +116,13 @@ fn every_scenario_keeps_the_run_under_the_time_budget() {
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
+
+/// TASKS S4 (round 26): an external release must be noticed and re-acquired, not silently
+/// forgotten. The `external-release` scenario also checks the duty is back within 10 s.
+#[test]
+fn an_external_fsl_release_is_reacquired() {
+    check(
+        "external-release",
+        include_str!("../scenarios/external-release.toml"),
+    );
+}

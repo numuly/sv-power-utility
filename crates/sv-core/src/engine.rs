@@ -113,6 +113,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     last_manual: Option<crate::ManualFan>,
     /// Whether a valid current-boot marker owns the fan this tick.
     manual_active: bool,
+    /// TASKS S3 (N1): the bootstrap point whose deferral (the continuous fan owns the fan) has
+    /// already been journalled, so a point pending for minutes is reported once, not every 5 s.
+    last_deferred_boot: Option<u64>,
     /// True while `system` mode has released everything and is dormant (no writes).
     dormant: bool,
     /// The last COMPLETE `(CEFM, EPLE)` pair read from the EC, for the external-writer drift
@@ -212,6 +215,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_control: None,
             last_manual: None,
             manual_active: false,
+            last_deferred_boot: None,
             dormant: false,
             last_firmware: None,
             last_fan_source: None,
@@ -356,7 +360,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // switching back to `sv` finds `manual` and `_FSL` in agreement.
                     let manual = self.manual_active;
                     let fan = !self.system_fan_released && !manual;
-                    let pl = !self.system_pl_released;
+                    // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
+                    // (`platform::release_to_firmware_actions`), so retrying it while a human
+                    // owns the fan would release their `_FSL` and leave the marker claiming a
+                    // fan that no longer exists. Defer the PL half instead, and say so.
+                    let pl = !self.system_pl_released && !manual;
+                    if manual && !self.system_pl_released {
+                        self.journal.event(
+                            "mode=system: PL retry deferred while the manual fan owns the fan",
+                        );
+                    }
                     self.release_to_system(now, fan, pl, manual);
                 }
             }
@@ -458,6 +471,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // indistinguishable from our own claim, so the CLI leaves a marker. The governor only
         // reads it (the file lives on `/`, which `ProtectSystem=strict` keeps read-only here).
         let manual = self.manual_active;
+        // TASKS S4 (round 26): an external writer (`sv fan-profile`, `sv pl --clear/--reset`,
+        // a raw client) releases `_FSL` without telling us; the claim moves to `auto:*` while
+        // our recorded duty still says we own the fan. Treat the claim as fact, drop the stale
+        // duty and let this tick re-acquire -- otherwise the continuous loop idles until the
+        // duty happens to change. Key on the CLAIM, not `fan_source`: the classifier also
+        // requires `!release_pending`, which a refused release leaves false.
+        if self.config.fan_continuous && !self.manual_active && self.fan_duty > 0 {
+            let own_claim = claim
+                .strip_prefix("override:")
+                .and_then(|raw| raw.parse::<u8>().ok())
+                == Some(self.fan_duty);
+            if !own_claim {
+                self.journal.event(&format!(
+                    "fan source: external release detected ({claim}); re-acquiring the fan"
+                ));
+                self.fan_release_pending = true;
+                self.fan_duty = 0;
+                self.fan_integral = 0;
+            }
+        }
         let fan_source = crate::classify_fan_source(
             self.config.fan_continuous,
             self.fan_release_pending,
@@ -548,7 +581,33 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
 
         let cur = parse_observed(&value);
-        let boot = self.gov.due_bootstrap(now);
+        // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty. It is not a
+        // human takeover, so it must not consume a bootstrap point (and must not be journalled
+        // as "manual override"). Key on the CLAIM and our recorded duty -- NOT on
+        // `FanSource::Continuous`, which also requires `!release_pending` and would miss a
+        // refused release. The point stays pending; once the fan is released the claim becomes
+        // `auto`/`override:0` and the catch-up write happens then.
+        let own_duty = self.config.fan_continuous
+            && !self.manual_active
+            && self.fan_duty > 0
+            && value.fan == format!("override:{}", self.fan_duty);
+        let boot = match self.gov.due_bootstrap(now) {
+            Some(at) if own_duty => {
+                if self.last_deferred_boot != Some(at) {
+                    self.journal.event(&format!(
+                        "temp={t}C bootstrap@{at}s deferred: the continuous fan owns the fan \
+                         (duty {}%)",
+                        self.fan_duty
+                    ));
+                    self.last_deferred_boot = Some(at);
+                }
+                None
+            }
+            other => {
+                self.last_deferred_boot = None;
+                other
+            }
+        };
         let periodic =
             now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
         let external = self.pending_resume || periodic || firmware_drift;
@@ -1119,9 +1178,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         } else {
             "pending"
         };
+        let pl_note = if manual_fan && !release_pl {
+            "deferred (manual fan owns the fan)"
+        } else if self.system_pl_released {
+            "ok"
+        } else {
+            "pending"
+        };
         self.journal.event(&format!(
-            "mode=system: fan {fan_note}, PL ok={}; EPP handback requested (sv-epp applies)",
-            self.system_pl_released
+            "mode=system: fan {fan_note}, PL {pl_note}; EPP handback requested (sv-epp applies)"
         ));
         // Only a confirmed release is evidence that the EC curve owns the fan again. Otherwise
         // the claim may still be a positive override, so `released` is the truthful (pending)
@@ -1168,7 +1233,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 if due {
                     let manual = self.manual_active;
                     let fan = !self.system_fan_released && !manual;
-                    let pl = !self.system_pl_released;
+                    // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
+                    // (`platform::release_to_firmware_actions`), so retrying it while a human
+                    // owns the fan would release their `_FSL` and leave the marker claiming a
+                    // fan that no longer exists. Defer the PL half instead, and say so.
+                    let pl = !self.system_pl_released && !manual;
+                    if manual && !self.system_pl_released {
+                        self.journal.event(
+                            "mode=system: PL retry deferred while the manual fan owns the fan",
+                        );
+                    }
                     self.release_to_system(now, fan, pl, manual);
                 }
             }

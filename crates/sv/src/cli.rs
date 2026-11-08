@@ -289,9 +289,12 @@ pub const COMMANDS: &[Command] = &[
                 hand. `--reset` re-applies the system power profile, so the firmware \
                 re-derives its own limits -- it does NOT drop a custom cap (a re-assert \
                 follows the derive). `--clear` is the undo: it hands `0xCA/0xCB` back to \
-                the firmware and leaves the loop running. With `pl_per_tier` enabled (the \
-                production default) the governor re-asserts its own envelope every step, so \
-                a manual cap is transient until the governor stops.",
+                the firmware and leaves the loop running. BOTH hand-backs release the fan \
+                (`_FSL=0`, the curve is re-asserted): a manual `fan-speed` marker is cleared \
+                with them, and the continuous loop re-acquires the fan on its next tick. \
+                With `pl_per_tier` enabled (the production default) the governor re-asserts \
+                its own envelope every step, so a manual cap is transient until the governor \
+                stops.",
         action: Action::Pl,
         group: Group::Control,
         hidden: false,

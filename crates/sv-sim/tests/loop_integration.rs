@@ -69,11 +69,19 @@ enum EventKind {
     ModeSv,
     /// TASKS S1: the executor starts accepting the hand-back writes again.
     FanOk,
+    /// TASKS S3 boundary: the executor starts REFUSING fan writes (a refused release).
+    FanRefuse,
     ClearOk,
     /// TASKS S2: the executor starts accepting the durable-curve pin.
     PinOk,
     /// TASKS S1b: a human runs `sv fan-speed 50` while `system` is dormant.
     ManualMarker,
+    /// TASKS S3: the skin drops, so the continuous loop releases the fan (allows a deferred
+    /// bootstrap point to fire).
+    SkinCold,
+    /// TASKS S4: an external writer (`sv fan-profile`, `pl --clear`, a raw client) released
+    /// `_FSL`: the claim moves to `auto:<curve>` and the duty is gone, behind our back.
+    ExternalRelease,
 }
 
 #[derive(Debug)]
@@ -205,6 +213,7 @@ fn apply_event(state: &mut State, kind: EventKind) {
             std::fs::write(&state.mode_file, "sv\n").expect("write the mode file");
         }
         EventKind::FanOk => state.fan_ok = true,
+        EventKind::FanRefuse => state.fan_ok = false,
         EventKind::ClearOk => state.clear_ok = true,
         EventKind::PinOk => state.pin_ok = true,
         EventKind::ManualMarker => {
@@ -222,6 +231,12 @@ fn apply_event(state: &mut State, kind: EventKind) {
             state.fan = "override:50".to_owned();
             state.fan_duty = Some(50);
             state.fan_ok = true;
+        }
+        EventKind::SkinCold => state.skin_c = Some(20),
+        EventKind::ExternalRelease => {
+            state.fan = "auto:cool".to_owned();
+            state.fan_duty = None;
+            state.ec = Some(Curve::Cool);
         }
     }
 }
@@ -341,6 +356,9 @@ impl HwClient for FakeHw {
                 warnings: vec!["apply-profile refused (fake)".to_owned()],
             };
         }
+        // TASKS S5: the real sequence is `Fsl(0)` first (platform::fan_profile_actions), so a
+        // curve write RELEASES `_FSL`; modelling it as claim-only would hide `_FSL` losses.
+        state.fan_duty = None;
         state.fan = format!("auto:{}", curve.name());
         state.ec = Some(curve);
         state.applies.push(curve);
@@ -418,20 +436,26 @@ impl HwClient for FakeHw {
         let at = state.clock_t;
         state.clear_at.push(at);
         state.clear_curves.push(curve);
-        if let Some(curve) = curve {
-            state.ec = Some(curve);
-            state.fan = format!("auto:{}", curve.name());
-        }
-        if state.clear_ok {
-            ApplyOutcome {
-                ok: true,
-                warnings: Vec::new(),
-            }
-        } else {
-            ApplyOutcome {
+        if !state.clear_ok {
+            // TASKS S5: a refused sequence changed nothing, so the fake must not adopt the
+            // claim/curve it never wrote.
+            return ApplyOutcome {
                 ok: false,
                 warnings: vec!["clear-power-limits refused (fake)".to_owned()],
-            }
+            };
+        }
+        // TASKS S5: `release_to_firmware_actions` starts with `Fsl(0)` and ends by re-asserting
+        // the curve (`0x79`), so the fake must release `_FSL` and move the claim/EC curve.
+        state.fan_duty = None;
+        if let Some(curve) = curve {
+            state.ec = Some(curve);
+        }
+        if let Some(curve) = curve.or(state.ec) {
+            state.fan = format!("auto:{}", curve.name());
+        }
+        ApplyOutcome {
+            ok: true,
+            warnings: Vec::new(),
         }
     }
 
@@ -441,6 +465,9 @@ impl HwClient for FakeHw {
         state.fan_calls.push((tick, pct));
         if state.fan_ok {
             state.fan_duty = if pct == 0 { None } else { Some(pct) };
+            // TASKS S5: `SetFanSpeed` moves the claim (`claim_for`): `override:<n>`, including
+            // `override:0` for an explicit zero. `auto` belongs to `ReleaseFanSpeed`.
+            state.fan = format!("override:{pct}");
             ApplyOutcome {
                 ok: true,
                 warnings: Vec::new(),
@@ -1550,4 +1577,203 @@ fn a_protocol_mismatch_is_fatal_and_logged() {
     .expect_err("a protocol mismatch must stop the loop");
     assert!(matches!(err, sv_core::DaemonError::Protocol(_)), "{err:?}");
     assert!(journal.joined().contains("FATAL"), "{}", journal.joined());
+}
+
+// ---------------------------------------------------------------------------
+// Round 26: ownership family (S1/S2/S3/S4) on faithful fakes (S5)
+// ---------------------------------------------------------------------------
+
+/// TASKS S5: the fake executor must model the REAL claim/`_FSL` lifecycle, or a test can pass
+/// while the governor loses the fan. `claim_for` in `sv-hw` is the truth this pins.
+#[test]
+fn the_fake_executor_models_the_claim_and_fsl_lifecycle() {
+    let s = setup(vec![35], BTreeMap::new(), 1, None, None);
+    let hw = FakeHw(s.state.clone());
+
+    // SetFanSpeed{N} -> `override:N`, `_FSL` = N.
+    assert!(hw.set_fan_speed(50).ok);
+    let state = s.state.lock().unwrap();
+    assert_eq!(state.fan, "override:50");
+    assert_eq!(state.fan_duty, Some(50));
+    drop(state);
+
+    // A curve write starts with `Fsl(0)`: the override is gone, the claim follows the curve.
+    assert!(hw.apply_profile(Curve::Quiet).ok);
+    let state = s.state.lock().unwrap();
+    assert_eq!(state.fan, "auto:quiet");
+    assert_eq!(state.fan_duty, None);
+    assert_eq!(state.ec, Some(Curve::Quiet));
+    drop(state);
+
+    // SetFanSpeed{0} is `override:0` (Unknown), NOT bare `auto` -- only ReleaseFanSpeed is.
+    assert!(hw.set_fan_speed(0).ok);
+    assert_eq!(s.state.lock().unwrap().fan, "override:0");
+
+    // ClearPowerLimits starts with `Fsl(0)` and re-asserts the named curve.
+    assert!(hw.set_fan_speed(40).ok);
+    assert!(hw.clear_power_limits(Some(Curve::Cool)).ok);
+    let state = s.state.lock().unwrap();
+    assert_eq!(state.fan_duty, None);
+    assert_eq!(state.fan, "auto:cool");
+    assert_eq!(state.ec, Some(Curve::Cool));
+    drop(state);
+
+    // A refused clear changed nothing: no claim/curve may be adopted for a write that failed.
+    s.state.lock().unwrap().clear_ok = false;
+    assert!(!hw.clear_power_limits(Some(Curve::Quiet)).ok);
+    let state = s.state.lock().unwrap();
+    assert_eq!(state.ec, Some(Curve::Cool));
+    assert_eq!(state.fan, "auto:cool");
+}
+
+/// TASKS S1 (round 26): the `mode=system` hand-back retries its PL half while a human owns the
+/// fan. That half starts with `Fsl(0)`, so the old code released the human's fan and left a
+/// marker claiming it was still theirs. The retry must be deferred instead.
+#[test]
+fn a_manual_fan_survives_the_pl_half_of_the_system_hand_back() {
+    let mut events = BTreeMap::new();
+    events.insert(2, EventKind::ManualMarker);
+    events.insert(4, EventKind::ClearOk);
+    let s = setup(vec![35], events, 12, Some(10), None);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.fan_ok = false; // the hand-back's fan release is refused
+        state.clear_ok = false; // and its PL clear is refused
+        std::fs::write(state.mode_file.clone(), "system\n").expect("switch to system mode");
+    }
+    let marker = s.config.manual_fan_file.clone();
+    let source = s.config.fan_source_file.clone();
+    let (state, log) = drive(s);
+
+    assert!(marker.exists(), "the human's marker must survive: {log}");
+    let st = state.lock().unwrap();
+    assert_eq!(st.fan, "override:50", "the human's claim must survive");
+    assert_eq!(st.fan_duty, Some(50), "the human's _FSL must survive");
+    assert!(
+        !st.fan_calls
+            .iter()
+            .any(|(tick, pct)| *tick >= 2 && *pct == 0),
+        "no release may be sent while the marker owns the fan: {:?}\n{log}",
+        st.fan_calls
+    );
+    assert!(
+        !st.clear_at.iter().any(|at| *at > 1000),
+        "the PL retry must be deferred, not sent: {:?}\n{log}",
+        st.clear_at
+    );
+    drop(st);
+    assert!(
+        log.contains("PL retry deferred while the manual fan owns the fan"),
+        "the deferral must be named, not silent: {log}"
+    );
+    assert!(
+        !log.contains("PL ok=true"),
+        "the hand-back must not claim it cleared the PL: {log}"
+    );
+    assert_eq!(published_fan_source(&source), "source=manual");
+}
+
+/// TASKS S3 (N1): our own continuous duty must not be consumed as a human override. The point
+/// stays pending and fires once the fan is released.
+#[test]
+fn own_duty_does_not_consume_the_bootstrap_point() {
+    let mut events = BTreeMap::new();
+    events.insert(30, EventKind::SkinCold);
+    let mut s = setup(vec![45], events, 45, None, None);
+    s.config.fan_continuous = true;
+    // Target 30 keeps the demand at 44 % (skin 41 is below the 43 C hard line): the fan is
+    // clearly ours, and a cold skin can bleed it to 0 inside the run.
+    s.config.fan_target_c = 30;
+    s.state.lock().unwrap().skin_c = Some(41);
+    let (state, log) = drive(s);
+
+    assert!(
+        !log.contains("manual override active"),
+        "our own duty is not a manual override: {log}"
+    );
+    assert_eq!(
+        log.matches("bootstrap@45s deferred").count(),
+        1,
+        "one deferral per point, not one per tick: {log}"
+    );
+    assert!(
+        log.contains("bootstrap@45s: forcing desired="),
+        "the deferred point must fire after the release (it was not consumed): {log}"
+    );
+    // The release really happened: the last duty call is 0.
+    let calls = fan_calls(&state);
+    assert!(
+        calls.iter().any(|(_, pct)| *pct == 0),
+        "the fan must be released before the catch-up: {calls:?}"
+    );
+}
+
+/// TASKS S3 boundary: `fan_release_pending=true` + duty>0 + claim `override:<duty>` is still
+/// OUR fan. Keying on `FanSource::Continuous` (which requires `!release_pending`) would call it
+/// a manual override here.
+#[test]
+fn a_refused_release_does_not_look_like_a_manual_override() {
+    let mut events = BTreeMap::new();
+    // Acquire the fan in `sv` mode, then make the executor refuse the system hand-back so the
+    // release never lands; switch back to `sv` with `_FSL` still held.
+    events.insert(2, EventKind::FanRefuse);
+    events.insert(3, EventKind::ModeSystem);
+    events.insert(6, EventKind::ModeSv);
+    let mut s = setup(vec![45], events, 20, None, None);
+    s.config.fan_continuous = true;
+    s.config.fan_target_c = 30;
+    {
+        let mut state = s.state.lock().unwrap();
+        state.skin_c = Some(41);
+        state.clear_ok = false; // the PL half fails too, so nothing is released
+    }
+    let (_state, log) = drive(s);
+
+    assert!(
+        !log.contains("manual override active"),
+        "a refused release is not a human takeover: {log}"
+    );
+    assert!(
+        log.contains("bootstrap@45s deferred"),
+        "the point must be deferred, not consumed: {log}"
+    );
+    assert!(
+        !log.contains("bootstrap@45s: forcing"),
+        "the deferred point must not fire while _FSL still looks held: {log}"
+    );
+}
+
+/// TASKS S4: an external writer can release `_FSL` behind the governor's back. The loop must
+/// notice (the claim moved while our duty still says we own it) and re-acquire.
+#[test]
+fn an_external_release_is_detected_and_reacquired() {
+    let mut events = BTreeMap::new();
+    events.insert(30, EventKind::ExternalRelease);
+    let mut s = setup(vec![45], events, 40, None, None);
+    s.config.fan_continuous = true;
+    s.state.lock().unwrap().skin_c = Some(45);
+    let source = s.config.fan_source_file.clone();
+    let (state, log) = drive(s);
+
+    assert!(
+        log.contains("external release detected"),
+        "the release must be named: {log}"
+    );
+    let calls = fan_calls(&state);
+    assert!(
+        calls.iter().any(|(tick, pct)| *tick >= 30 && *pct > 0),
+        "the loop must re-acquire after the external release: {calls:?}\n{log}"
+    );
+    assert_eq!(
+        published_fan_source(&source),
+        "source=continuous",
+        "the published source must be continuous again: {log}"
+    );
+    // No external event, no release: the steady state before tick 30 must not keep writing.
+    assert!(
+        !calls
+            .iter()
+            .any(|(tick, pct)| (10..30).contains(tick) && *pct != 16),
+        "a steady demand must not churn the fan: {calls:?}"
+    );
 }

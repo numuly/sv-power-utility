@@ -594,6 +594,11 @@ fn manual_marker_for(request: &Request) -> Option<ManualMarker> {
             ManualMarker::Speed(value.get())
         }),
         Request::SetFanProfile { .. } => Some(ManualMarker::Clear),
+        // TASKS S2 (round 26): both PL hand-backs start with `Fsl(0)`
+        // (`platform::release_to_firmware_actions` / `power_mode_actions`), so they release the
+        // fan. Clearing the marker after the Ack keeps `manual` from claiming a fan that is
+        // gone; the governor's `refresh_manual` then re-acquires on the next tick.
+        Request::ClearPowerLimits { .. } | Request::Reset => Some(ManualMarker::Clear),
         _ => None,
     }
 }
@@ -920,6 +925,28 @@ mod tests {
         cli::write_manual_fan(path, 40).unwrap();
         apply_manual_marker(&config, manual_marker_for(&Request::Status), &Reply::Ack);
         assert!(path.exists());
+
+        // TASKS S2 (round 26): both PL hand-backs release the fan (`Fsl(0)`), so an Acked
+        // `pl --clear` / `pl --reset` must clear the marker in the same breath.
+        for request in [Request::ClearPowerLimits { curve: None }, Request::Reset] {
+            cli::write_manual_fan(path, 40).unwrap();
+            assert_eq!(manual_marker_for(&request), Some(ManualMarker::Clear));
+            apply_manual_marker(&config, manual_marker_for(&request), &Reply::Ack);
+            assert!(
+                !path.exists(),
+                "{request:?} releases the fan and must clear the marker"
+            );
+            // A refusal means nothing was written, so the marker must survive.
+            cli::write_manual_fan(path, 40).unwrap();
+            apply_manual_marker(
+                &config,
+                manual_marker_for(&request),
+                &Reply::Refused {
+                    note: "refused".to_owned(),
+                },
+            );
+            assert!(path.exists(), "a refused {request:?} must keep the marker");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

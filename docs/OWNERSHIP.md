@@ -40,6 +40,13 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 
 - 闭环接管期间持 `_FSL≠0`（现状已如此）；任何曲线写会释放 `_FSL`（`platform.rs` 约束 1），故**曲线写后必须重断言 duty**（现状已如此）。
 - 由此，外部写者的 `REFM` 曲线写**被 EC 忽略**——风扇被构造性保护。
+- **外部释放会被发现并重取**（round 26 S4）：executor 的 claim 从 `override:<duty>` 变成
+  `auto:*`（或别的数）而我们仍记着自己持有 duty 时，治理器把 claim 当事实，丢弃旧 duty 并在
+  同一拍重新写 `_FSL`。没有 CLI 标记的正 override 也按外部释放处理（所有权默认在治理器）。
+- **人工持扇时不得发会释放 `_FSL` 的写**（round 26 S1/S2）：`mode=system` 的 PL 半重试在
+  标记有效期间**推迟**（`Fsl(0)` 是 `release_to_firmware_actions` 的第一步）；`sv pl --clear`
+  / `--reset` 本身会释放风扇，所以 CLI 在 `Ack` 后同步清掉手动标记，治理器下一拍重取。
+  `manual` 标记永远不应与 `_FSL=0` 并存。
 
 ### 2.3 释放态 durable 曲线 = 钉 `CEFM=0`（cool）
 

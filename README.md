@@ -91,6 +91,8 @@ sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）
 sv pl 15 20                # 非对称：PL1=15W（连续）、PL2=20W（短时），即 AC 性能档包络
 sv pl --reset              # 重应用系统功率档，由固件重新推导限值（不是撤销！）
 sv pl --clear              # 撤销自定义上限：把 0xCA/0xCB 交还固件，闭环继续跑
+                           # 两者都会释放风扇（_FSL=0）并清掉手动风扇标记；连续环在下一拍
+                           # 重新拿走风扇（外部释放也会被检测到并重取）
                            # （pl_per_tier=true 时治理器每步会重推自己的包络，手动上限是临时的）
 sv fan-profile             # 只读：executor 的 fan 声明（claim），不是 EC 回读
 sv fan-profile cool        # 选曲线（list 列出固件曲线）；并清除手动风扇标记
