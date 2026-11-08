@@ -73,7 +73,7 @@ active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 �
 | `sv-hw.service` | `/etc/systemd/system/sv-hw.service` |
 | `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在） |
 | `sv-profiles.conf.example` | `/etc/sv-profiles.conf`（若不存在；三档 `fan_profile=cool` 基线） |
-| `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}` |
+| `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}`（每次运行把**实际**回读写到 `/run/sv-sentinel/epp-applied`；写失败会非零退出） |
 | `../scripts/sv-epp.sh` | `/usr/local/lib/sv/sv-epp.sh` (755) |
 | `64-sv-epp-power.rules` | `/etc/udev/rules.d/64-sv-epp-power.rules` |
 | `sv-soak.service` / `sv-soak.timer` | `/etc/systemd/system/sv-soak.{service,timer}` |

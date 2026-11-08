@@ -1,13 +1,6 @@
 //! The governor main loop (DESIGN.md §4.2).
 //!
 //! This is a 1:1 port of the deployed Python `main()` loop, with the same
-//! decisions and the same audit strings, but typed and with an injectable
-//! clock/temperature/client/journal so the loop itself can be integration
-//! tested offline (DESIGN.md §6 Phase 1/2, §7).
-
-//! The governor main loop (DESIGN.md §4.2).
-//!
-//! This is a 1:1 port of the deployed Python `main()` loop, with the same
 //! decisions and the same audit strings, but typed and with injectable
 //! clock/temperature/client/journal/host ports so the loop itself can be
 //! integration tested offline (DESIGN.md §6 Phase 1/2, §7).
@@ -113,6 +106,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     last_manual: Option<crate::ManualFan>,
     /// Whether a valid current-boot marker owns the fan this tick.
     manual_active: bool,
+    /// Round 26 S13: the AC state read ONCE per tick, shared by the PL envelope, the battery
+    /// cap and the effective-tier journal (it used to be re-read 2-3 times per tick).
+    battery_now: Option<bool>,
     /// TASKS S3 (N1): the bootstrap point whose deferral (the continuous fan owns the fan) has
     /// already been journalled, so a point pending for minutes is reported once, not every 5 s.
     last_deferred_boot: Option<u64>,
@@ -215,6 +211,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_control: None,
             last_manual: None,
             manual_active: false,
+            battery_now: None,
             last_deferred_boot: None,
             dormant: false,
             last_firmware: None,
@@ -278,6 +275,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 }
             }
             self.last_tick = Some(now);
+            // Round 26 S13: one AC read per tick, shared by the battery cap, the PL envelope
+            // and the effective-tier journal (it used to be re-read 2-3 times).
+            self.battery_now = self.host.on_battery();
 
             // The user's tier is an INPUT to the single decision maker, not a second writer
             // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
@@ -296,7 +296,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 None => {
                     let first = !self.sensor_down;
                     if first {
-                        self.journal.event("no temperature sensor; skip");
+                        self.journal
+                            .event("no temperature sensor; fail-safe cool + release");
                         self.sensor_down = true;
                     }
                     // TASKS S4: skipping the whole decision used to freeze the machine in
@@ -928,7 +929,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Best-effort: unreadable sysfs is treated as AC so the cap is not applied on unknown
     /// state (the safe default is the firmware's own limit, which is what we started from).
     fn on_battery(&self) -> bool {
-        self.host.on_battery().unwrap_or(false)
+        self.battery_now.unwrap_or(false)
     }
 
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
@@ -1345,7 +1346,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// transitions only, so the log tells the truth on a plug/unplug without repeating every
     /// tick. Display/journal only -- the policy itself still reads `self.intent`.
     fn note_effective_tier(&mut self) {
-        let battery = self.host.on_battery();
+        let battery = self.battery_now;
         if battery.is_none() && !self.battery_unknown {
             self.battery_unknown = true;
             self.journal.warn(

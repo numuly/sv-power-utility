@@ -134,12 +134,22 @@ def main() -> int:
     row["die_c"] = die_c()
     row["fan_source"] = fan_source(snapshot)
     try:
-        status = ask(sock, '{"command":"status"}')
+        # TASKS S15 (round 26): ONE `snapshot` request, so the status and the EC state in a
+        # row describe the same instant. The fallback keeps an older executor (which has no
+        # `snapshot`) usable; the row says which path was taken.
+        try:
+            snap = ask(sock, '{"command":"snapshot"}')
+            status = snap.get("status") or {}
+            state = snap.get("state") or {}
+            row["read"] = "snapshot"
+        except Exception:  # noqa: BLE001 -- fallback for an executor without Snapshot
+            status = ask(sock, '{"command":"status"}')
+            state = ask(sock, '{"command":"state"}')
+            row["read"] = "two-requests"
         row["mode"] = status.get("mode")
         row["authoritative"] = status.get("authoritative")
         row["claim"] = status.get("fan")
         row["ppd"] = status.get("ppd")
-        state = ask(sock, '{"command":"state"}')
         temps = (state.get("state") or {}).get("temperatures_c", {})
         row["temps_c"] = temps
         row["t_max_c"] = max((v for v in temps.values() if v is not None), default=None)
@@ -149,9 +159,12 @@ def main() -> int:
         row["reachable"] = False
         row["error"] = f"{type(err).__name__}: {err}"
     row["mhz"] = sh("awk '/cpu MHz/{s+=$4; n++} END{if(n) printf \"%.0f\", s/n}' /proc/cpuinfo")
+    # TASKS S15 (round 26): count by syslog PRIORITY (warning and worse), not by English
+    # substrings. The old `grep -ciE 'error|panic|failed'` missed lowercase/translated
+    # errors and counted a benign line containing "failed" as one.
     row["journal_errors"] = sh(
-        "journalctl -u sv.service -u sv-hw.service --since '-5min' --no-pager "
-        "| grep -ciE 'error|panic|failed' || true"
+        "journalctl -u sv.service -u sv-hw.service --since '-5min' -p warning "
+        "--no-pager -o cat | grep -c . || true"
     )
     # A trust false trip is SAFE (it only makes the fan blow more) and so produces no journal
     # error -- the verdict would otherwise PASS while carrying them (TASKS §10.2).

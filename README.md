@@ -202,6 +202,15 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 > `proptest` / `Kani` 不在离线依赖内（§12 待办），已用确定性的长随机游走
 > 覆盖同类不变量；接入在线 registry 后可平替。
 
+### soak 证据的字段语义（round 26）
+
+- `sv-soak.timer` 每 5 min 写一行 `ec/evidence/soak.jsonl`；一行用**一个 `snapshot` 请求**
+  取状态 + EC 读数（旧执行器没有 `snapshot` 时回退两个请求，行里 `read=two-requests`）。
+- `reachable`：这一行有没有拿到执行器的回答（`false` 是采集失败，不是机器故障）。
+- `journal_errors`：窗内 `sv`/`sv-hw` 的 **warning 及以上**日志行数（按 syslog priority，
+  不再用 `error|failed` 英文关键词）。
+- `trust_lost`：窗内 `skin trust lost` 的次数（安全方向，但必须计数）。
+
 ## 设计要点的落点
 
 | 设计/勘误 | 实现 |

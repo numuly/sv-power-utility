@@ -6,6 +6,16 @@
 > 不进入冻结；**24 h 窗口 / verdict 未经 owner 明确允许不得启动**；15:07:07 起的窗口
 > 不再作为认证窗口，1 h 驱动的数据只作诊断。执行面见 `/root/sv1/tasks/TASKS.md`。
 
+> **2026-11-09 第二十六轮（ownership 族修复）**：owner 停掉并作废了 2026-11-08 的 24 h 窗口
+> （只作诊断）。本轮修的是同一族缺陷：人工持扇时 PL 重试会释放 `_FSL`（S1）、`pl --clear/
+> --reset` 留下 `manual` + `_FSL=0` 的谎（S2）、自家连续 duty 被当成人工接管并吃掉 bootstrap
+> 点（S3）、外部释放 `_FSL` 后连续环静默停摆（S4）；测试替身同步修成真实 claim/`_FSL`/duty
+> （S5）。另：`mode=system` 的 effective tier 不再声称用户档（S6）、`sv-epp` 回读并落
+> `epp-applied`（S7）、hung 执行器走有界重启（S8）、单写者 flock + 连接上限（S9）、pin/部分写/
+> `0xffff0000` 的 truth 修正（S10）、拒绝 `run_as=root`（S11）、治理器 7 读 lean snapshot（S12）、
+> 冗余 RPC/轮询/AC 读取（S13）、死代码与文档漂移（S14）、soak/verdict 证据卫生（S15）。
+> **本文件不据此宣布 24 h 认证**；新窗口须 owner 明确批准。
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
@@ -333,7 +343,7 @@ CF-SV1（`i5-1145G7`）上「**可观测 + 闭环 + 真 PL + 连续风扇**」�
 1. **风扇 `0x77`（连续 %）** — 皮肤主执行器。`fan_target_c=34`（v2.0.4；v2.0.5 复核未改）、死区 1℃、Kp 6、`duty_min=0`、冷侧泄放 `fan_release_bleed_centi_pct=500`（v2.0.6；皮肤低于目标时单调泄放到 0）；
    `duty=0`=释放回曲线；`skin≥43 或 die≥92 → 100%`。
 2. **PL `0xCA/0xCB`** — `pl_envelope_step`（VR 47/50/52、die 85/88/92）是**主控**（VR 只能 PL 动）；
-   皮肤只留**一条硬背板** `pl_skin_backstop`（`skin≥42` → 压地板）。天花板 = 档位包络 ∩ 电池(≤10W)。
+   皮肤只留**一条硬背板** `pl_skin_backstop`（`skin≥43` → **每步 −3 W**，不是压地板）。天花板 = 档位包络 ∩ 电池(≤10W)。
 3. **曲线 `0x79`** — 释放态恒 `quiet`；档位不驱动曲线。
 
 ## CLI 语义（DESIGN §4.7）
@@ -373,8 +383,8 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十二轮**（策略文件三态；24 h **未获 owner 批准 → 未认证**）。
-`sv-soak.timer` 5 min 采样继续；第二十二轮部署已重开窗口（起点 2026-11-08T10:05:52+08:00）。
+本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十六轮**（ownership 族修复；2026-11-08 的 24 h 窗已由 owner 作废，未认证）。
+`sv-soak.timer` 5 min 采样继续（唯一跨天轨迹）；该窗口已作废，不作为认证证据。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，

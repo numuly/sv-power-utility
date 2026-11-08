@@ -57,7 +57,7 @@ else
   sed 's/^/     /' "$SB/out.log"
 fi
 
-if grep -q "no temperature sensor; skip" "$SB/out.log"; then
+if grep -q "no temperature sensor; fail-safe cool + release" "$SB/out.log"; then
   ok "the loss is named"
 else
   fail "the loss line is missing"

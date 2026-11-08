@@ -1,5 +1,5 @@
-# §4.4 #8 (sensor half) — a missing temperature must skip the tick, be journalled once,
-# and recover without a fatal stop.
+# §4.4 #8 (sensor half) — a missing temperature must FAIL SAFE (cool + release), be journalled
+# once, and recover without a fatal stop. It no longer "skips" the decision (round 26 S15).
 duration = 720
 ambient_c = 25
 [init]
@@ -17,7 +17,7 @@ seconds = 60
 kind = "no_fatal"
 [[assert]]
 kind = "journal_contains"
-text = "no temperature sensor; skip"
+text = "no temperature sensor; fail-safe cool + release"
 [[assert]]
 kind = "journal_contains"
 text = "temperature sensor back"

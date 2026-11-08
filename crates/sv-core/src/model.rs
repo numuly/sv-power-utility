@@ -206,21 +206,8 @@ impl Spp {
         }
     }
 
-    /// The Panasonic-official display name (docs/archive/UI-DESIGN.md §6.6): the tier's user-facing label.
-    ///
-    /// The wire/intent token stays the stable PPD-compatible kebab ([`Self::name`]); the
-    /// *display* is the official trio, so the tray, the CLI and the docs speak one vocabulary.
-    #[must_use]
-    pub const fn official_name(self) -> &'static str {
-        match self {
-            Spp::PowerSaver => "Best power efficiency",
-            Spp::Balanced => "Balanced",
-            Spp::Performance => "Best performance",
-        }
-    }
-
     /// Parse a tier name from the wire: the kebab-case [`Self::name`] verbs OR the
-    /// Panasonic-official display names [`Self::official_name`] emits (docs/archive/UI-DESIGN.md §6.6),
+    /// Panasonic-official display names (docs/archive/UI-DESIGN.md §6.6),
     /// so `sv intent` takes either and a label pasted from the tray is not rejected.
     ///
     /// The user's three tiers are the SPP vocabulary, so a tier chosen in the tray and a
@@ -563,16 +550,4 @@ impl RunMode {
             Self::Live => "live",
         }
     }
-}
-
-/// One view of the fan: the executor's **claim**, where the speed came from, and the duty.
-///
-/// [`Observed`] and [`crate::FanSource`] stay separate fields on purpose: merging "claim" and
-/// "source" would let a claim masquerade as confirmation of the EC state (the write-only
-/// `0x79` makes that impossible by construction).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FanState {
-    pub claim: Observed,
-    pub source: crate::FanSource,
-    pub duty: Option<u8>,
 }

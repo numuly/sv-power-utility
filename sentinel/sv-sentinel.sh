@@ -238,7 +238,22 @@ trip() {
     exec_state=$(systemctl is-active "$EXECUTOR_UNIT" 2>/dev/null || true)
     case "$exec_state" in
       active|activating|deactivating)
-        log "ERROR: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- NOT writing _FSL directly (a second writer would race)"
+        # TASKS S8 (round 26): an ACTIVE executor that does not answer is HUNG, not healthy.
+        # One bounded restart (the unit is ours to restart), wait for its socket, retry the
+        # cool write. Never write _FSL directly while the unit runs: two writers race.
+        log "WARN: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- one bounded restart, then retry (NOT writing _FSL directly)"
+        systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
+        timeout 10 systemctl restart "$EXECUTOR_UNIT" 2>/dev/null || true
+        waited=0
+        while [ "$waited" -lt "$SOCKET_WAIT_SECS" ] && [ ! -S "$EXECUTOR_SOCKET" ]; do
+          sleep 1
+          waited=$((waited + 1))
+        done
+        if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
+          log "forced cool after the bounded restart of $EXECUTOR_UNIT"
+        else
+          log "ERROR: forcing cool still failed after the bounded restart of $EXECUTOR_UNIT (the unit is running; still NOT writing _FSL directly)"
+        fi
         ;;
       *)
         log "WARN: forcing cool failed and $EXECUTOR_UNIT is ${exec_state:-unknown} -- writing _FSL 0 directly"

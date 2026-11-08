@@ -199,6 +199,8 @@ impl<T: Transport> Client<T> {
         };
         ApplyOutcome { ok, warnings }
     }
+
+    /// Apply a curve. `SetFanProfile` starts with `Fsl(0)`.
     ///
     /// 0x79 is write-only; the post-apply status read only detects a *third
     /// party* changing daemon state between calls — it is explicitly not a
@@ -206,9 +208,8 @@ impl<T: Transport> Client<T> {
     #[must_use]
     pub fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         let mut warnings = Vec::new();
-        if !self.request_acked(Request::ReleaseFanSpeed) {
-            warnings.push("release-fan-speed (release _FSL) failed".to_owned());
-        }
+        // Round 26 S13: `SetFanProfile` already starts with `Fsl(0)`; the extra
+        // `ReleaseFanSpeed` was a second release (two round trips, same effect).
         let ok = self.request_acked(Request::SetFanProfile { name: curve });
         if ok {
             if let Some(status) = self.status() {
@@ -263,6 +264,12 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn telemetry(&self) -> Option<Telemetry> {
+        // Round 26 S12: the governor's lean read first (5 temperatures + CEFM/EPLE = 7 ACPI
+        // actions instead of 11). An older executor refuses the unknown command, and the full
+        // `snapshot` below still answers.
+        if let Some(Reply::Snapshot { status, state }) = self.send(Request::StateTelemetry) {
+            return telemetry_from(*status, state);
+        }
         if let Some((status, state)) = self.snapshot() {
             return telemetry_from(status, state);
         }

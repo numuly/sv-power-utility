@@ -200,6 +200,21 @@ pub fn fan_speed_actions(step: u8) -> Vec<AcpiAction> {
     vec![AcpiAction::Fsl(step)]
 }
 
+/// The governor's LEAN read (round 26 S12): every EC temperature plus only the two AML
+/// variables it consumes (`CEFM`/`EPLE`). 7 reads instead of `state_actions`' 11; the CLI and
+/// the tray keep the full `state`/`snapshot`.
+#[must_use]
+pub fn governor_state_actions() -> Vec<AcpiAction> {
+    let mut actions: Vec<AcpiAction> = TEMPERATURE_REGISTERS
+        .iter()
+        .map(|(_, reg)| AcpiAction::Ec50(*reg))
+        .collect();
+    for name in ["CEFM", "EPLE"] {
+        actions.push(AcpiAction::EcRead(name));
+    }
+    actions
+}
+
 /// Read-only telemetry: temperatures, then the EC0 AML state, then root flags.
 #[must_use]
 pub fn state_actions() -> Vec<AcpiAction> {

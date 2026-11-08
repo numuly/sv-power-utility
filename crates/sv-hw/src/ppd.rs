@@ -304,7 +304,7 @@ pub fn observe(
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                std::thread::sleep(period.min(std::time::Duration::from_millis(50)));
+                std::thread::sleep(period.min(std::time::Duration::from_millis(250)));
             }
         }
     })

@@ -76,8 +76,10 @@ fn state_fixture() -> EcState {
 }
 
 #[test]
-fn apply_releases_fsl_then_sets_curve_then_checks_status() {
-    let (transport, sent) = Scripted::new(vec![ack(), ack(), status_with_fan("auto:quiet")]);
+fn apply_sets_curve_then_checks_status() {
+    // Round 26 S13: `SetFanProfile` already starts with `Fsl(0)`; the extra
+    // `ReleaseFanSpeed` round trip was removed.
+    let (transport, sent) = Scripted::new(vec![ack(), status_with_fan("auto:quiet")]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -85,29 +87,27 @@ fn apply_releases_fsl_then_sets_curve_then_checks_status() {
     assert_eq!(
         *sent.lock().unwrap(),
         vec![
-            Request::ReleaseFanSpeed,
             Request::SetFanProfile { name: Curve::Quiet },
-            Request::Status,
+            Request::Status
         ]
     );
 }
 
 #[test]
-fn apply_failure_is_reported_and_warns_on_release_failure() {
+fn apply_failure_is_reported() {
     let refused = Some(Reply::Refused {
         note: "nope".to_owned(),
     });
-    let (transport, _) = Scripted::new(vec![refused.clone(), refused]);
+    let (transport, _) = Scripted::new(vec![refused]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Cool);
     assert!(!outcome.ok);
-    assert!(outcome.warnings.iter().any(|w| w.contains("release _FSL")));
 }
 
 #[test]
 fn transient_status_failure_does_not_warn() {
-    // release ok, profile ok, status unreadable -> no post-apply warning (A5).
-    let (transport, _) = Scripted::new(vec![ack(), ack(), None]);
+    // profile ok, status unreadable -> no post-apply warning (A5).
+    let (transport, _) = Scripted::new(vec![ack(), None]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -120,7 +120,7 @@ fn transient_status_failure_does_not_warn() {
 
 #[test]
 fn concurrent_state_change_warns() {
-    let (transport, _) = Scripted::new(vec![ack(), ack(), status_with_fan("auto:cool")]);
+    let (transport, _) = Scripted::new(vec![ack(), status_with_fan("auto:cool")]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
@@ -252,9 +252,9 @@ fn status_carries_the_profile_map_the_governor_checks() {
     assert_eq!(missing, vec!["balanced"]);
 }
 
-/// §P5: the per-tick read is ONE `Snapshot` round trip, not `status` + `state`.
+/// §P5 + round 26 S12: the per-tick read is ONE lean `StateTelemetry` round trip.
 #[test]
-fn telemetry_takes_one_snapshot_round_trip() {
+fn telemetry_takes_one_lean_round_trip() {
     let snapshot = Reply::Snapshot {
         status: Box::new(status_with_fan("auto:cool").unwrap()),
         state: state_fixture(),
@@ -263,7 +263,7 @@ fn telemetry_takes_one_snapshot_round_trip() {
     let telemetry = Client::new(transport).telemetry().expect("telemetry");
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 1, "one request, not two: {sent:?}");
-    assert_eq!(sent[0], Request::Snapshot);
+    assert_eq!(sent[0], Request::StateTelemetry);
     assert_eq!(telemetry.status.fan, "auto:cool");
     assert_eq!(
         telemetry.skin2, None,
@@ -278,9 +278,15 @@ fn telemetry_takes_one_snapshot_round_trip() {
 #[test]
 fn telemetry_falls_back_to_status_and_state_on_an_old_executor() {
     let (transport, sent) = Scripted::new(vec![
+        // The lean request does not exist on the old executor...
         Some(Reply::Refused {
             note: "unknown command".to_owned(),
         }),
+        // ...nor does Snapshot...
+        Some(Reply::Refused {
+            note: "unknown command".to_owned(),
+        }),
+        // ...so the two original requests answer.
         status_with_fan("auto:quiet"),
         Some(Reply::State {
             state: state_fixture(),
@@ -290,8 +296,9 @@ fn telemetry_falls_back_to_status_and_state_on_an_old_executor() {
         .telemetry()
         .expect("fallback telemetry");
     let sent = sent.lock().unwrap();
-    assert_eq!(sent[0], Request::Snapshot);
-    assert_eq!(sent[1], Request::Status);
-    assert_eq!(sent[2], Request::State);
+    assert_eq!(sent[0], Request::StateTelemetry);
+    assert_eq!(sent[1], Request::Snapshot);
+    assert_eq!(sent[2], Request::Status);
+    assert_eq!(sent[3], Request::State);
     assert_eq!(telemetry.status.fan, "auto:quiet");
 }

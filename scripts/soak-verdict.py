@@ -55,6 +55,46 @@ def suspends_since(since: str, until: str | None = None) -> int:
     return out.count("PM: suspend entry")
 
 
+def ownership_conflicts(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Rows whose published `fan_source` contradicts their claim (round 26 S15).
+
+    `manual` + `auto:*` is the lie the round-26 fixes removed (a marker claiming a fan the
+    EC curve owns); `continuous` without `override:<duty>` means the published source and
+    the claim disagree. Both are evidence defects, not thermal ones.
+    """
+    manual_auto = [
+        r
+        for r in rows
+        if r.get("fan_source") == "manual"
+        and str(r.get("claim", "")).startswith("auto:")
+    ]
+    continuous_bad = [
+        r
+        for r in rows
+        if r.get("fan_source") == "continuous"
+        and not str(r.get("claim", "")).startswith("override:")
+    ]
+    return manual_auto, continuous_bad
+
+
+def manual_log_false_positive(count: int, manual_rows: int) -> bool | None:
+    """Round 26 S15/N1: `manual override active` must not appear when nobody owned the fan."""
+    if count == 0:
+        return True
+    if manual_rows == 0:
+        return False
+    return None  # a real manual segment exists; the line may be legitimate
+
+
+def manual_override_lines(since: str, until: str | None = None) -> int:
+    """Count the old false-positive log line in the window's journal."""
+    cmd = ["journalctl", "-u", "sv.service", "--since", since, "--no-pager"]
+    if until:
+        cmd = ["journalctl", "-u", "sv.service", "--since", since, "--until", until, "--no-pager"]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    return out.count("manual override active")
+
+
 def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool:
     """Compare timestamps as INSTANTS, not strings (TASKS S9).
 
@@ -386,7 +426,31 @@ def _self_test() -> int:
         and mixed_sat[0] is True
     )
 
-    all_ok = ok and window_ok and tri_ok
+    # Round 26 S15: ownership and N1 checks must FAIL on planted bad rows.
+    planted_manual = [
+        {"fan_source": "manual", "claim": "auto:quiet"},
+    ]
+    planted_continuous = [
+        {"fan_source": "continuous", "claim": "auto:cool"},
+    ]
+    good_rows = [{"fan_source": "continuous", "claim": "override:35"}]
+    manual_auto, cont_bad = ownership_conflicts(planted_manual)
+    _, cont_bad2 = ownership_conflicts(planted_continuous)
+    manual_auto_good, cont_bad_good = ownership_conflicts(good_rows)
+    ownership_ok = (
+        len(manual_auto) == 1
+        and len(cont_bad) == 0
+        and len(cont_bad2) == 1
+        and not manual_auto_good
+        and not cont_bad_good
+    )
+    fp_ok = (
+        manual_log_false_positive(0, 0) is True
+        and manual_log_false_positive(3, 0) is False
+        and manual_log_false_positive(3, 2) is None
+    )
+
+    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok
     label_ok = (
         verdict_label(["PASS", "PASS"]) == "PASS"
         and verdict_label(["PASS", "NOT EXERCISED"]) == "INCONCLUSIVE"
@@ -399,6 +463,7 @@ def _self_test() -> int:
         f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
         f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]} "
         f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} "
+        f"ownership={ownership_ok} manual_fp={fp_ok} "
         f"manual={manual[0]} released={released[0]} released_idle={released_idle[0]} "
         f"released_moved={released_moved[0]} ec_hot={ec_hot[0]} "
         f"released_override={released_override[0]} released_mixed={released_mixed[0]} "
@@ -565,6 +630,22 @@ def main() -> int:
     suspends = suspends_since(local_arg(first), local_arg(last))
     check("every sampling gap is accounted for by a suspend",
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
+
+    manual_auto, continuous_bad = ownership_conflicts(rows)
+    check(
+        "fan source and claim agree",
+        not manual_auto and not continuous_bad,
+        f"{len(manual_auto)} manual+auto, {len(continuous_bad)} continuous without override",
+    )
+
+    manual_rows = sum(1 for r in rows if r.get("fan_source") == "manual")
+    fp_lines = manual_override_lines(local_arg(first), local_arg(last))
+    check(
+        "no false 'manual override' while nobody owned the fan",
+        manual_log_false_positive(fp_lines, manual_rows),
+        f"{fp_lines} log line(s), {manual_rows} manual row(s)",
+    )
+
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
     print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"

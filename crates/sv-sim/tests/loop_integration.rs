@@ -1356,7 +1356,10 @@ fn s6_missing_sensor_fails_safe_then_recovers() {
     // Stop before the 180s point so only the recovered 45s point is in scope.
     let (state, log) = drive(setup(vec![35], events, 30, None, None));
 
-    assert!(log.contains("no temperature sensor; skip"), "{log}");
+    assert!(
+        log.contains("no temperature sensor; fail-safe cool + release"),
+        "{log}"
+    );
     // TASKS S4: the loss is the emergency, not a reason to stop writing. One fail-safe
     // action (cool curve + PL release) on the edge, then nothing until recovery.
     assert!(

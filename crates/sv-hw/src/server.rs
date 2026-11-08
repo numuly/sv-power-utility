@@ -21,9 +21,59 @@ use sv_ipc::{Reply, Request};
 /// server refuses and closes that connection rather than guessing.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// TASKS S9 (round 26): the single-writer lock. `--live` takes it non-blocking; a second
+/// `--live` executor (even on a different socket) is refused instead of becoming a second
+/// EC writer. `--shadow` does not take it.
+pub const WRITER_LOCK: &str = "/run/sv/executor.lock";
+
+/// Take the exclusive writer lock, or say who holds it. The returned handle must live as
+/// long as the process: dropping it releases the lock.
+///
+/// # Errors
+/// The file cannot be opened, or another process holds the lock.
+pub fn acquire_writer_lock(
+    path: &std::path::Path,
+) -> Result<nix::fcntl::Flock<std::fs::File>, String> {
+    use nix::fcntl::{Flock, FlockArg};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, err)| format!("another live executor holds {}: {err}", path.display()))
+}
+
+/// TASKS S9: at most this many simultaneous client connections; beyond it the executor
+/// refuses promptly so the governor's request still gets its turn.
+pub const MAX_CONNECTIONS: usize = 32;
+
+/// Admit one connection, or `false` when the cap is already reached (the counter is left
+/// unchanged on refusal). Split out so the bound is testable without sockets.
+fn try_admit(live: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    if live.fetch_add(1, Ordering::SeqCst) < MAX_CONNECTIONS {
+        true
+    } else {
+        live.fetch_sub(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// Decrements the live-connection counter when a worker exits (including a panicking one).
+struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// How long the accept loop sleeps between non-blocking polls when no client is waiting
 /// (§7.1 #23②). Bounds how quickly `stop` is honoured.
-const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(1000);
 /// Per-connection read timeout: one stalled client cannot wedge the executor forever (§7.1 #23②).
 const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -556,17 +606,32 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // after the next connection (§7.1 #23②). `listener.incoming()` blocked forever.
         listener.set_nonblocking(true)?;
         let server = Arc::new(Mutex::new(self));
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if !try_admit(&live) {
+                        // TASKS S9: refuse promptly instead of spawning an unbounded thread.
+                        // No "error" word: a flood is a client problem, not a daemon fault.
+                        let _ = stream.set_nonblocking(true);
+                        log_event(
+                            &server,
+                            format!("connection refused: {MAX_CONNECTIONS} already open"),
+                        );
+                        continue;
+                    }
                     stream.set_nonblocking(false)?;
                     let _ = stream.set_read_timeout(Some(CONN_TIMEOUT));
                     let server = Arc::clone(&server);
                     let stop = Arc::clone(stop);
+                    let guard = ConnGuard(Arc::clone(&live));
                     // Detached on purpose: an idle client may hold its socket until
                     // CONN_TIMEOUT, and shutdown must not wait for it. The worker checks
                     // `stop` between reads and exits on its own.
-                    std::thread::spawn(move || handle_connection(server, stream, &stop));
+                    std::thread::spawn(move || {
+                        let _guard = guard;
+                        handle_connection(server, stream, &stop);
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL);
@@ -1534,5 +1599,62 @@ mod tests {
             status.contains(r#""limits":null"#),
             "the old cap must not be reported after a partial write: {status}"
         );
+    }
+
+    /// TASKS S9 (round 26): a second live executor (even on another socket) must not start,
+    /// and dropping the first releases the lock so a restart can take it again.
+    #[test]
+    fn the_writer_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!("sv-writer-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("executor.lock");
+        let first = acquire_writer_lock(&path).expect("the first live executor takes it");
+        assert!(
+            acquire_writer_lock(&path).is_err(),
+            "a second live executor must be refused, even on another socket"
+        );
+        drop(first);
+        assert!(
+            acquire_writer_lock(&path).is_ok(),
+            "dropping the lock must release it (a stale lock does not block)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS S9: the connection cap admits exactly MAX_CONNECTIONS, refuses the next one, and
+    /// frees a slot when a worker exits.
+    #[test]
+    fn the_connection_cap_admits_frees_and_refuses() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            assert!(try_admit(&live));
+            guards.push(ConnGuard(Arc::clone(&live)));
+        }
+        assert!(!try_admit(&live), "one past the cap must be refused");
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CONNECTIONS,
+            "a refusal must not leak a slot"
+        );
+        guards.pop();
+        assert!(try_admit(&live), "an exited worker frees its slot");
+    }
+
+    /// TASKS S12 (round 26): the governor's lean read performs 7 ACPI actions (5 temperatures
+    /// + CEFM/EPLE), not the 11 of the full `state`.
+    #[test]
+    fn state_telemetry_reads_seven_registers() {
+        let mut s = server(RunMode::Live, &[]);
+        s.handle_line(r#"{"command":"state-telemetry"}"#);
+        assert_eq!(
+            s.acpi.calls.len(),
+            7,
+            "lean read must be 7 actions: {:?}",
+            s.acpi.calls
+        );
+        let mut full = server(RunMode::Live, &[]);
+        full.handle_line(r#"{"command":"state"}"#);
+        assert_eq!(full.acpi.calls.len(), 11, "the full read stays 11");
     }
 }

@@ -286,12 +286,20 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active DRILL_EXEC_UNIT="drill-executor.service" \
-    DRILL_SV_FAIL=1 \
+    DRILL_SV_FAIL=1 SV_SENTINEL_SOCKET_WAIT_SECS=0 \
     bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
-expect_actions 2 "stop + the refused cool attempt (no fallback configured)"
-expect_log "NOT writing _FSL directly" "the second writer is refused"
+# TASKS S8 (round 26): an ACTIVE executor that will not answer gets ONE bounded restart and a
+# retry; the direct _FSL write stays forbidden while the unit runs.
+expect_actions 5 "stop + refused cool + reset-failed + bounded restart + retry"
+expect_log "one bounded restart" "the hung executor is restarted"
+if grep -q "systemctl restart drill-executor.service" "$DRILL_LOG"; then
+  ok "the restart went to the executor unit"
+else
+  fail "no bounded restart recorded"
+fi
+expect_log "still NOT writing _FSL directly" "the second writer is still refused"
 
 echo "== case: torn streak file (a corrupt counter must not abort the watchdog)"
 reset_case
@@ -331,7 +339,9 @@ fi
 # --- TASKS S2: the sentinel must still arm when `sv policy` cannot run ------------
 run_case "policy CLI broken, mode=sv (must still arm)" \
   SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1
-expect_actions 2 "forced cool attempt + stop (the watchdog outlives its own CLI)"
+# Round 26 S8: the cool attempt fails while the executor is ACTIVE, so the bounded restart
+# path runs too (stop + refused cool + reset-failed + restart + retry).
+expect_actions 5 "forced cool + stop + bounded restart (the watchdog outlives its own CLI)"
 expect_log "minimal mode fallback -> armed" "the fallback is named"
 
 printf 'system\n' > "$SB/mode"
@@ -341,9 +351,39 @@ expect_actions 0 "no action: the firmware owns the fan"
 expect_log "minimal mode fallback -> dormant" "the fallback is named"
 printf 'sv\n' > "$SB/mode"
 
+# --- TASKS S8 (round 26): a HUNG executor (active, socket silent, stale heartbeat) -----
+# The selected path is one bounded restart + retry; the direct _FSL write stays forbidden
+# while the unit runs, and no "second writer" wording is allowed to appear.
+reset_case
+printf '0' > "$SB/state/heartbeat"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (hung executor)"
+fi
+expect_log "governor heartbeat stale" "the stale heartbeat trips"
+expect_log "one bounded restart" "the hung executor is restarted"
+if grep -q "systemctl restart drill-executor.service" "$DRILL_LOG"; then
+  ok "the bounded restart targets the executor unit"
+else
+  fail "no bounded restart recorded for the hung executor"
+fi
+if grep -q "second writer" "$DRILL_SENTINEL_LOG"; then
+  fail "the hung path must not fall back to a second writer"
+else
+  ok "no second-writer path was taken"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (16 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (17 cases); sandbox: $SB"

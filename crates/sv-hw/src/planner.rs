@@ -130,6 +130,11 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             actions: platform::state_actions(),
             reply: ReplyPlan::Read(ReadKind::State),
         },
+        Request::StateTelemetry => Plan {
+            // Round 26 S12: the governor's lean read (5 temperatures + CEFM/EPLE = 7 actions).
+            actions: platform::governor_state_actions(),
+            reply: ReplyPlan::Read(ReadKind::Snapshot),
+        },
         Request::Snapshot => Plan {
             // The status needs no EC access; only the state half reads. Both replies are built
             // from this one execution, under the same server lock, so they share an instant.

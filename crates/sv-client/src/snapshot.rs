@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use sv_core::observe::{parse_observed, StatusView};
-use sv_core::{FanSource, FanState};
 use sv_ipc::typed::{Reply, Request};
 use sv_ipc::EcState;
 
@@ -81,25 +79,6 @@ impl Snapshot {
     pub fn max_temp(&self) -> Option<f64> {
         crate::render::max_temperature(&self.state.temperatures_c)
     }
-
-    /// The fan view with the caller-supplied source: claim, source and duty in one value.
-    ///
-    /// The duty comes from `override:<n>` only; `auto:<curve>` means the EC's curve owns the
-    /// speed, which is not a duty the client knows. The source is a parameter because the
-    /// executor's reply does not carry it (the governor publishes it in a separate file).
-    #[must_use]
-    pub fn fan_state(&self, source: FanSource) -> FanState {
-        let claim = self.claim();
-        let observed = parse_observed(&StatusView::new(claim, BTreeMap::new()));
-        let duty = claim
-            .strip_prefix("override:")
-            .and_then(|raw| raw.parse::<u8>().ok());
-        FanState {
-            claim: observed,
-            source,
-            duty,
-        }
-    }
 }
 
 /// Read a snapshot, falling back to the two old requests for an executor that predates
@@ -154,30 +133,6 @@ mod tests {
             power_watts: None,
             effective_tier: None,
         }
-    }
-
-    #[test]
-    fn the_fan_state_keeps_claim_and_source_separate() {
-        let snapshot = Snapshot {
-            status: status("auto:cool"),
-            state: EcState::default(),
-        };
-        let fan = snapshot.fan_state(FanSource::Ec);
-        assert_eq!(fan.claim, sv_core::Observed::Cool);
-        assert_eq!(fan.source, FanSource::Ec);
-        assert_eq!(fan.duty, None);
-        assert_eq!(snapshot.mode(), "live");
-
-        let manual = Snapshot {
-            status: status("override:50"),
-            state: EcState::default(),
-        };
-        let fan = manual.fan_state(FanSource::Manual);
-        assert_eq!(
-            fan.claim,
-            sv_core::Observed::Manual(sv_core::NonZeroU16::new(50).unwrap())
-        );
-        assert_eq!(fan.duty, Some(50));
     }
 
     #[test]

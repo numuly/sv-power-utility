@@ -23,8 +23,8 @@
 use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
 use sv_core::{
-    classify_control, classify_fan_source_read, classify_tier, ControlRead, Curve, FanSourceRead,
-    PolicySource, PowerLimits, Spp, TierRead,
+    classify_control, classify_tier, ControlRead, Curve, FanSourceRead, PolicySource, PowerLimits,
+    Spp, TierRead,
 };
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
@@ -869,8 +869,9 @@ pub fn format_status(
         PolicySource::Invalid => {
             format!("{} (intent file invalid)", effective.unwrap_or("unknown"))
         }
-        // Missing participates as `balanced` (the normal default); a real disagreement with
-        // the effective tier still gets the user-intent suffix.
+        // A missing file is classified as the normal default, so `effective` is `Some`;
+        // only a real disagreement with the intent still gets the user-intent suffix. When
+        // the effective tier itself is unknown the word is `unknown`, never a guess.
         _ => match (effective, intent.name()) {
             (Some(effective), Some(intent)) if effective != intent => {
                 format!("{effective} (user intent: {intent})")
@@ -1054,6 +1055,7 @@ pub fn is_write(request: &Request) -> bool {
         Request::Status
         | Request::State
         | Request::Snapshot
+        | Request::StateTelemetry
         | Request::PowerModes
         | Request::FanProfiles => false,
         Request::SetFanProfile { .. }
@@ -1328,27 +1330,6 @@ pub fn format_policy_dry_run(path: &std::path::Path, value: &str, json: bool) ->
     }
 }
 
-/// Where the governor publishes the fan source (2026-11-07 R2). Under `/run`, which
-/// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
-pub const FAN_SOURCE_PATH: &str = "/run/sv-sentinel/fan-source";
-
-/// The published fan source, three-state (round 22): missing is not displayed, an invalid
-/// file is displayed as `unknown` instead of disappearing.
-#[must_use]
-pub fn read_fan_source() -> FanSourceRead {
-    read_fan_source_at(std::path::Path::new(FAN_SOURCE_PATH))
-}
-
-fn read_fan_source_at(path: &std::path::Path) -> FanSourceRead {
-    // TASKS S9/S13: a source file is only evidence while it is from THIS boot and fresh.
-    classify_fan_source_read(
-        sv_client::paths::read_policy_state(path),
-        read_boot_id().as_deref(),
-        read_uptime_seconds(),
-        Some(sv_core::FAN_SOURCE_MAX_AGE_S),
-    )
-}
-
 /// `CLOCK_BOOTTIME` in whole seconds (one reader, `sv-client`; TASKS C5).
 use sv_client::state::uptime_seconds as read_uptime_seconds;
 
@@ -1405,24 +1386,6 @@ pub fn clear_manual_fan(path: &std::path::Path) -> std::io::Result<bool> {
 #[must_use]
 pub fn manual_fan_active(path: &std::path::Path, now: u64) -> sv_core::ManualFan {
     sv_client::state::manual_fan(path, now)
-}
-
-/// The control mode recorded in `/var/lib/sv/mode`, as `system|sv` (round 16 S2).
-///
-/// The same axis and default as `sv mode`: a missing/empty/unparseable file means `system`
-/// (the governor's own default), so `sv status` cannot invent a third word for a typo.
-#[must_use]
-pub fn read_control_mode(config: &GovernorConfig) -> ControlRead {
-    classify_control(sv_client::paths::read_policy_state(&config.mode_file))
-}
-
-/// The tier recorded in the intent file, as its short wire name, when it parses.
-///
-/// This is the user's choice, not what the OS currently enforces: the executor folds it to
-/// `power-saver` on battery (`effective_tier`), and `sv status` prints both when they differ.
-#[must_use]
-pub fn read_intent(config: &GovernorConfig) -> TierRead {
-    classify_tier(sv_client::paths::read_policy_state(&config.intent_file))
 }
 
 #[cfg(test)]
@@ -2163,35 +2126,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Round 16 S2: `sv status` reads the same control axis as `sv mode`, including its safe
-    /// default, so the new line can never invent a third word.
-    #[test]
-    fn read_control_mode_matches_sv_mode_and_defaults_to_system() {
-        let dir = std::env::temp_dir().join(format!("sv-control-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = GovernorConfig {
-            mode_file: dir.join("mode"),
-            ..GovernorConfig::default()
-        };
-        let missing = read_control_mode(&config);
-        assert_eq!(missing.name(), Some("system"), "absent file = default");
-        assert_eq!(missing.source, PolicySource::Missing);
-        std::fs::write(&config.mode_file, "sv\n").unwrap();
-        let valid = read_control_mode(&config);
-        assert_eq!(valid.name(), Some("sv"));
-        assert_eq!(valid.source, PolicySource::File);
-        std::fs::write(&config.mode_file, "typo\n").unwrap();
-        let invalid = read_control_mode(&config);
-        assert_eq!(
-            invalid.name(),
-            None,
-            "invalid text is unknown, not a guessed default"
-        );
-        assert_eq!(invalid.source, PolicySource::Invalid);
-        assert!(invalid.error.unwrap().contains("mode file invalid"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// `sv status` for people: at most nine lines of 80 columns, the control mode is named,
     /// and the fan line never pretends to be an EC read-back.
     #[test]
@@ -2322,29 +2256,6 @@ mod tests {
             invalid.contains("tier    power-saver (intent file invalid)"),
             "{invalid}"
         );
-    }
-
-    /// The policy file is the only source for the user intent: short names, nothing guessed.
-    #[test]
-    fn read_intent_reads_the_policy_file_and_parses_short_names() {
-        let dir = std::env::temp_dir().join(format!("sv-read-intent-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = GovernorConfig {
-            intent_file: dir.join("tier"),
-            ..GovernorConfig::default()
-        };
-
-        let missing = read_intent(&config);
-        assert_eq!(missing.name(), Some("balanced"), "missing = the default");
-        assert_eq!(missing.source, PolicySource::Missing);
-        std::fs::write(&config.intent_file, "Best performance\n").unwrap();
-        assert_eq!(read_intent(&config).name(), Some("performance"));
-        std::fs::write(&config.intent_file, "nonsense\n").unwrap();
-        let invalid = read_intent(&config);
-        assert_eq!(invalid.name(), None);
-        assert_eq!(invalid.source, PolicySource::Invalid);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2518,59 +2429,6 @@ mod tests {
         assert!(clear_manual_fan(&path).unwrap());
         assert!(!clear_manual_fan(&path).unwrap());
         assert_eq!(manual_fan_active(&path, 100), ManualFan::Inactive);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_fan_source_reader_accepts_only_known_words_and_a_sane_stamp() {
-        let dir = scratch_dir("fan-source");
-        let path = dir.join("fan-source");
-
-        // TASKS S9/S13: a live source must name THIS boot and be fresh; otherwise the reader
-        // falls back to `unknown`, which is what makes `systemctl stop sv` visible.
-        let boot = read_boot_id().expect("the kernel boot id");
-        let now = read_uptime_seconds().expect("/proc/uptime");
-        std::fs::write(
-            &path,
-            format!("source=manual\nboottime={now}\nboot_id={boot}\n"),
-        )
-        .unwrap();
-        let valid = read_fan_source_at(&path);
-        assert_eq!(valid.value.as_deref(), Some("manual"));
-        assert_eq!(valid.source, PolicySource::File);
-
-        std::fs::write(&path, "source=manual\nboottime=1\n").unwrap();
-        let no_boot = read_fan_source_at(&path);
-        assert_eq!(no_boot.source, PolicySource::Invalid);
-        assert!(no_boot.error.unwrap().contains("no boot_id"));
-
-        std::fs::write(
-            &path,
-            format!("source=manual\nboottime={now}\nboot_id=another-boot\n"),
-        )
-        .unwrap();
-        let other_boot = read_fan_source_at(&path);
-        assert_eq!(other_boot.source, PolicySource::Missing);
-
-        std::fs::write(&path, "source=bogus\n").unwrap();
-        let invalid = read_fan_source_at(&path);
-        assert_eq!(invalid.value, None);
-        assert_eq!(invalid.source, PolicySource::Invalid);
-        assert!(invalid.error.unwrap().contains("fan source file invalid"));
-
-        std::fs::write(
-            &path,
-            format!("source=continuous\nboottime=999999999999\nboot_id={boot}\n"),
-        )
-        .unwrap();
-        let stale = read_fan_source_at(&path);
-        assert_eq!(stale.value, None);
-        assert_eq!(
-            stale.source,
-            PolicySource::Missing,
-            "a stale writer is not current"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

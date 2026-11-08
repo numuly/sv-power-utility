@@ -186,6 +186,20 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // TASKS S9: the single-writer lock lives beside the socket, is taken while still root
+    // (the runtime directory may not be writable after the drop) and is held until exit.
+    let _writer_lock = if mode == RunMode::Live {
+        match sv_hw::server::acquire_writer_lock(std::path::Path::new(sv_hw::server::WRITER_LOCK)) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                eprintln!("sv-hw: {err}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
+
     let listener = match UnixListener::bind(&socket) {
         Ok(listener) => listener,
         Err(err) => {

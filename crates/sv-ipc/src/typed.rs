@@ -76,6 +76,12 @@ pub enum Request {
     /// second round trip (and the torn read between the two) for clients that need both. The
     /// reply's `status`/`state` fields have exactly the shapes of the old replies.
     Snapshot,
+    /// The governor's LEAN read (round 26 S12): the 5 EC temperatures plus `CEFM`/`EPLE`.
+    ///
+    /// `Snapshot` also reads `PEN1`/`PEN2` and the root flags, which the governor never uses.
+    /// The reply is the same `Snapshot` shape (with the unread fields absent), so an older
+    /// executor simply refuses it and the client falls back to `Snapshot`.
+    StateTelemetry,
     /// Guarded custom power limits (`ROADMAP §9`). Carried as raw watts on purpose:
     /// the privileged side re-validates the envelope and **refuses with a reason**
     /// rather than clamping, so an out-of-range pair must be representable in order
@@ -207,6 +213,10 @@ impl<'de> Deserialize<'de> for Request {
             "snapshot" => {
                 ensure_keys(obj, &[])?;
                 Request::Snapshot
+            }
+            "state-telemetry" => {
+                ensure_keys(obj, &[])?;
+                Request::StateTelemetry
             }
             "set-power-limits" => {
                 ensure_keys(obj, &["pl1", "pl2"])?;
@@ -355,6 +365,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Request::Snapshot).unwrap(),
             r#"{"command":"snapshot"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::StateTelemetry).unwrap(),
+            r#"{"command":"state-telemetry"}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::SetPowerLimits { pl1: 6, pl2: 8 }).unwrap(),
