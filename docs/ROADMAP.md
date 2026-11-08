@@ -375,7 +375,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
 本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十一轮**（S1 重载 trip 归类、
 S2 P7 证据、S3 客户端尾巴、S4 replay help 已完成；S5 的 24 h **未获 owner 批准 → 未认证**）。
-`sv-soak.timer` 5 min 采样继续；第二十轮部署已重开窗口（起点 2026-11-08T07:53:53+08:00）。
+`sv-soak.timer` 5 min 采样继续；第二十一轮部署已重开窗口（起点 2026-11-08T08:44:12+08:00）。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
   `journal_errors=1` 是客户端超时断开（`sv-hw` Broken pipe），不是单元故障；17:12:59 同类，
@@ -408,6 +408,16 @@ S2 P7 证据、S3 客户端尾巴、S4 replay help 已完成；S5 的 24 h **未
 - **S3**：CLI 策略读统一走 `sv_client::paths::read_policy`；托盘原子写合并为
   `sv_client::policy::write_user_file`（与策略写有意区分：建父目录、不追加换行）。
 - **S4**：`sv-sim replay --help`。
+
+### 第二十一轮部署 + 重做带载（新窗口，2026-11-08T08:44:12+08:00）
+
+- S3 改了客户端代码，按要求重新部署并重做 15 min 带载；第二十轮窗口（07:53:53）自此刻作废。
+- sha256：`sv 83ec346a…`、`sv-hw a2b0d563…`、`sv-tray ed38006c…`；`doctor 8 ok`、9 行、单 EC 写者。
+- 08:44:26–09:00:25（920 s，8 线程）：RAPL 均值 12.3 W（峰 15.8）、皮肤 38.1 ℃、die 64 ℃、
+  duty 峰值 **81 %（未粘 100 %）**；`trust_lost=1`（08:55:25 → 09:06:22 恢复）；
+  09:16:38 释放（停载后 16 m 13 s；回到 power-saver 后 6 m 06 s）。
+- **新判据通过**：安全方向 trip ≤1 次且恢复、不粘、最终释放。24 h 未批准、未认证。
+- 原始 txt：`/root/sv1/ec/evidence/r21-smoke-20261108.txt`。
 - 24 h 认证仍未获 owner 批准（S5）。
 
 ## 遗留（非阻塞）
