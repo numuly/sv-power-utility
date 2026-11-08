@@ -250,7 +250,7 @@ fn main() -> ExitCode {
             Ok(view) => {
                 let profile = view
                     .intent()
-                    .map_or("<pending>".to_owned(), |i| i.profile.as_str().to_owned());
+                    .map_or("<pending>".to_owned(), |i| i.profile.name().to_owned());
                 server = server.with_ppd(view);
                 eprintln!("sv-hw: PPD observer enabled (poll 30 s), active profile={profile}");
             }

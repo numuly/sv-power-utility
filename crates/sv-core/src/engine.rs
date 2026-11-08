@@ -1187,7 +1187,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.last_sensor_cool = Some(now);
         if self.config.dry_run {
             self.journal
-                .event("[dry-run] would fail safe to cool and release the fan (sensor lost)");
+                .event("[dry-run] sensor lost: fail-safe cool + release (nothing written)");
             return;
         }
         let curve = self.hw.apply_profile(Curve::Cool);

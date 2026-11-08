@@ -413,7 +413,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             ppd: self
                 .ppd
                 .as_ref()
-                .and_then(|view| view.intent().map(|i| i.profile.as_str().to_owned())),
+                .and_then(|view| view.intent().map(|i| i.profile.name().to_owned())),
             ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
             fan: self.claim.clone(),
             profile_config: self.profile_config.clone(),
@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn status_reports_the_ppd_view_when_attached() {
-        use crate::ppd::{intent_for, PpdView, Profile};
+        use crate::ppd::{intent_for, PpdView};
 
         // Attached but nothing read yet: enabled, pending.
         let mut s = server(RunMode::Shadow, &[]).with_ppd(PpdView::default());
@@ -1207,7 +1207,7 @@ mod tests {
         assert!(pending.contains(r#""ppd":null"#), "{pending}");
 
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver));
+        view.set_intent(intent_for(sv_core::Spp::PowerSaver));
         let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
         let reply = s.handle_line(r#"{"command":"status"}"#);
         assert!(reply.contains(r#""ppd":"power-saver""#), "{reply}");
@@ -1225,10 +1225,10 @@ mod tests {
     /// which is how `ppd` came to report `power-saver` while the system was `balanced`.
     #[test]
     fn status_reports_ppd_unknown_after_a_failed_observation() {
-        use crate::ppd::{intent_for, PpdView, Profile};
+        use crate::ppd::{intent_for, PpdView};
 
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver));
+        view.set_intent(intent_for(sv_core::Spp::PowerSaver));
         let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
         assert!(s
             .handle_line(r#"{"command":"status"}"#)

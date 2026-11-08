@@ -81,6 +81,8 @@ sv status                  # 人话摘要：control/executor/fan claim/fan src/P
                            # 与 *_error；fan src 缺失不显示、坏值显示 unknown（--json null +
                            # fan_source_error）
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
+                           # power 显示 unavailable 是正常的瞬时态：RAPL 速率需要 >=0.5 s 的
+                           # 两次采样，刚启动/刚重启后的第一次 status 没有基线（S15）
                            # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP），给脚本用

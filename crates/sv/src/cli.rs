@@ -227,7 +227,9 @@ pub const COMMANDS: &[Command] = &[
                 policy file differs (on battery it folds to power-saver). The temperature line \
                 needs the executor's `state` answer; when it does not come, that one line says \
                 `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
-                view, not this summary.",
+                view, not this summary. `power unavailable` right after a governor restart is \
+                normal: the RAPL rate needs two samples >= 0.5 s apart (TASKS S15), and the \
+                governor never repeats a stale value.",
         action: Action::Status,
         group: Group::Telemetry,
         hidden: false,

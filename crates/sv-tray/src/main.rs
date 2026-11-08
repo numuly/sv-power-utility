@@ -667,18 +667,13 @@ fn read_hidden(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Persist the hidden flag with a temp file + rename, so a crash mid-write cannot leave a
-/// half-written state file that reads as garbage.
+/// Persist the hidden flag through the shared user-file writer (TASKS S4, round 24):
+/// 0644, `create_new` temp, symlink refusal, parent creation. The local temp+rename here was
+/// a second implementation of the same thing, and it would follow a symlink planted at the
+/// state path (the file lives under the user's own config dir, which other local processes
+/// can write).
 fn write_hidden(path: &Path, hidden: bool) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, format!("hidden={}\n", u8::from(hidden)))
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    sv_client::policy::write_user_file(path, &format!("hidden={}\n", u8::from(hidden)))
 }
 
 fn persist(hidden: bool) {
@@ -1496,6 +1491,44 @@ mod menu_refresh_tests {
         assert!(snap.error.contains("poisoned"), "{}", snap.error);
         // Rendering must still work (no panic, no empty menu).
         assert!(!tray.menu().is_empty());
+    }
+
+    /// TASKS S4: the hidden-state write refuses a symlink at the state path. The old local
+    /// temp+rename would have followed it and replaced the target.
+    #[test]
+    fn the_hidden_state_refuses_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let target = dir.join("target");
+        std::fs::write(&target, "keep me\n").expect("target");
+        let path = dir.join("state");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+
+        assert!(
+            write_hidden(&path, true).is_err(),
+            "must refuse the symlink"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target"),
+            "keep me\n",
+            "the symlink target must not be replaced"
+        );
+
+        std::fs::remove_file(&path).expect("unlink");
+        write_hidden(&path, true).expect("a plain file is written");
+        assert_eq!(std::fs::read_to_string(&path).expect("state"), "hidden=1\n");
+        assert!(read_hidden(&path));
+        write_hidden(&path, false).expect("update");
+        assert!(!read_hidden(&path));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

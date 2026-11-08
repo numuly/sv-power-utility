@@ -103,13 +103,9 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
         // TASKS S9: the published fan source describes a LIVE governor. Leaving it behind
         // makes `sv status` report the closed loop indefinitely, and the soak sampler records
         // it as if the loop were still running.
-        match std::fs::remove_file(cli::FAN_SOURCE_PATH) {
-            Ok(()) => report.lines.push("removed the stale fan source".to_owned()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => report
-                .warnings
-                .push(format!("cannot remove {}: {err}", cli::FAN_SOURCE_PATH)),
-        }
+        // TASKS S3c: the CONFIGURED path, not the default constant -- otherwise a governor
+        // started with `fan_source_file = /tmp/x` leaves its stale file behind.
+        remove_fan_source(&config.fan_source_file, &mut report);
     }
 
     // 3. Stop the timers AND their oneshot services. A timer stop does not interrupt a run
@@ -463,6 +459,23 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     }
 }
 
+/// Remove the published fan source, reporting what happened (TASKS S3c).
+///
+/// A missing file is the normal case (`sv` already stopped, or a governor that never
+/// published); anything else is a warning, because a stale source makes the next `sv status`
+/// claim a closed loop that is not running.
+fn remove_fan_source(path: &Path, report: &mut Report) {
+    match std::fs::remove_file(path) {
+        Ok(()) => report
+            .lines
+            .push(format!("removed the stale fan source {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => report
+            .warnings
+            .push(format!("cannot remove {}: {err}", path.display())),
+    }
+}
+
 /// The `--dry-run` plan: no executor connection, no file write.
 fn plan_restore(config: &GovernorConfig, report: &mut Report) {
     report
@@ -740,5 +753,38 @@ mod tests {
                 "{unit} is started but never stopped"
             );
         }
+    }
+
+    /// TASKS S3c: `sv off` must remove the CONFIGURED fan source. The old code used the
+    /// default constant, so a custom `fan_source_file` was never cleaned up.
+    #[test]
+    fn stopping_removes_the_configured_fan_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-off-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("custom-fan-source");
+        std::fs::write(&path, "source=ec\nboottime=1\nboot_id=x\n").expect("write source");
+
+        let mut report = Report::default();
+        remove_fan_source(&path, &mut report);
+        assert!(!path.exists(), "the configured file is gone");
+        assert!(report
+            .lines
+            .iter()
+            .any(|line| line.contains("custom-fan-source")));
+
+        // A missing file is the normal case and must stay silent.
+        let mut quiet = Report::default();
+        remove_fan_source(&path, &mut quiet);
+        assert!(quiet.lines.is_empty());
+        assert!(quiet.warnings.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

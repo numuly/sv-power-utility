@@ -13,54 +13,6 @@ pub const PPD_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 pub const PPD_INTERFACE: &str = "org.freedesktop.UPower.PowerProfiles";
 pub const PPD_PROPERTY: &str = "ActiveProfile";
 
-/// A system power profile as PPD reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile {
-    PowerSaver,
-    Balanced,
-    Performance,
-}
-
-impl Profile {
-    /// Parse PPD's `ActiveProfile` string.
-    ///
-    /// An unknown value is an **error, not a guess**: PPD can grow new profile names,
-    /// and silently mapping an unknown one to `eco` would change the machine's behaviour
-    /// on the strength of a string we did not recognise (sv-spec §6).
-    ///
-    /// # Errors
-    /// Returns the offending string when it is not one of the three known profiles.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "power-saver" => Ok(Self::PowerSaver),
-            "balanced" => Ok(Self::Balanced),
-            "performance" => Ok(Self::Performance),
-            other => Err(format!(
-                "unknown system profile {other:?} (expected power-saver, balanced or performance)"
-            )),
-        }
-    }
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PowerSaver => "power-saver",
-            Self::Balanced => "balanced",
-            Self::Performance => "performance",
-        }
-    }
-}
-
-impl From<Profile> for Spp {
-    fn from(profile: Profile) -> Self {
-        match profile {
-            Profile::Performance => Spp::Performance,
-            Profile::Balanced => Spp::Balanced,
-            Profile::PowerSaver => Spp::PowerSaver,
-        }
-    }
-}
-
 /// What the executor would apply for a given profile.
 ///
 /// The curve is NOT carried: `Intent` names only the mode/profile. The curve is re-derived from
@@ -68,14 +20,14 @@ impl From<Profile> for Spp {
 /// field here would only ever hold a hardcoded default rather than the governor's real curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
-    pub profile: Profile,
+    pub profile: Spp,
 }
 
 /// The pure decision: which system profile implies which intent.
 ///
 /// PPD does not choose the curve; it only names the profile.
 #[must_use]
-pub fn intent_for(profile: Profile) -> Intent {
+pub fn intent_for(profile: Spp) -> Intent {
     Intent { profile }
 }
 
@@ -83,7 +35,7 @@ pub fn intent_for(profile: Profile) -> Intent {
 pub trait ProfileSource: Send {
     /// # Errors
     /// Returns a human-readable reason when the profile cannot be read.
-    fn active_profile(&self) -> Result<Profile, String>;
+    fn active_profile(&self) -> Result<Spp, String>;
 }
 
 /// What one `next_change` call saw (TASKS S7).
@@ -94,7 +46,7 @@ pub trait ProfileSource: Send {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watch {
     /// A new profile was signalled.
-    Changed(Profile),
+    Changed(Spp),
     /// Nothing arrived before the timeout; the caller should keep waiting.
     Timeout,
     /// The signal stream ended (PPD exited or the bus went away): stop waiting on it.
@@ -138,13 +90,15 @@ impl ZbusProfileSource {
 
 #[cfg(feature = "ppd")]
 impl ProfileSource for ZbusProfileSource {
-    fn active_profile(&self) -> Result<Profile, String> {
+    fn active_profile(&self) -> Result<Spp, String> {
         let proxy = zbus::blocking::Proxy::new(&self.conn, PPD_BUS_NAME, PPD_PATH, PPD_INTERFACE)
             .map_err(|e| format!("proxy for {PPD_BUS_NAME}: {e}"))?;
         let raw: String = proxy
             .get_property(PPD_PROPERTY)
             .map_err(|e| format!("{PPD_PROPERTY}: {e}"))?;
-        Profile::parse(&raw)
+        // TASKS S4 (round 24): one parser for the tier vocabulary. It already accepts the
+        // Panasonic long names, so PPD's official spellings are covered too.
+        Spp::parse(&raw)
     }
 }
 
@@ -159,7 +113,7 @@ impl ProfileSource for ZbusProfileSource {
 #[cfg(feature = "ppd")]
 #[derive(Debug)]
 pub struct ZbusProfileWatcher {
-    rx: std::sync::mpsc::Receiver<Profile>,
+    rx: std::sync::mpsc::Receiver<Spp>,
 }
 
 #[cfg(feature = "ppd")]
@@ -193,7 +147,7 @@ impl ZbusProfileWatcher {
                 let Ok(raw) = String::try_from(value.clone()) else {
                     continue;
                 };
-                if let Ok(profile) = Profile::parse(&raw) {
+                if let Ok(profile) = Spp::parse(&raw) {
                     if tx.send(profile).is_err() {
                         return;
                     }
@@ -358,10 +312,10 @@ pub fn observe(
 
 /// A recording source for tests (and for a future `--ppd-profile` override).
 #[derive(Clone, Debug, Default)]
-pub struct FixedProfileSource(pub Option<Profile>);
+pub struct FixedProfileSource(pub Option<Spp>);
 
 impl ProfileSource for FixedProfileSource {
-    fn active_profile(&self) -> Result<Profile, String> {
+    fn active_profile(&self) -> Result<Spp, String> {
         self.0
             .ok_or_else(|| "no profile configured (mock)".to_owned())
     }
@@ -373,10 +327,10 @@ mod tests {
 
     #[test]
     fn parses_exactly_the_three_documented_profiles() {
-        assert_eq!(Profile::parse("power-saver"), Ok(Profile::PowerSaver));
-        assert_eq!(Profile::parse("balanced"), Ok(Profile::Balanced));
-        assert_eq!(Profile::parse("performance"), Ok(Profile::Performance));
-        assert_eq!(Profile::parse("  balanced  "), Ok(Profile::Balanced));
+        assert_eq!(Spp::parse("power-saver"), Ok(Spp::PowerSaver));
+        assert_eq!(Spp::parse("balanced"), Ok(Spp::Balanced));
+        assert_eq!(Spp::parse("performance"), Ok(Spp::Performance));
+        assert_eq!(Spp::parse("  balanced  "), Ok(Spp::Balanced));
     }
 
     #[test]
@@ -384,17 +338,20 @@ mod tests {
         // NB: "power-saver " is NOT here on purpose -- parse() trims, and the trim is
         // covered by `parses_exactly_the_three_documented_profiles`. Case matters.
         for bad in ["", "eco", "PERFORMANCE", "Performance", "turbo"] {
-            let err = Profile::parse(bad).unwrap_err();
-            assert!(err.contains("unknown system profile"), "{bad:?} -> {err}");
+            let err = Spp::parse(bad).unwrap_err();
+            assert!(
+                err.contains("unknown intent"),
+                "{bad:?} -> {err}: the parser belongs to sv-core now (TASKS S4)"
+            );
         }
         // ... and it never silently becomes Balanced.
-        assert!(Profile::parse("turbo").is_err());
+        assert!(Spp::parse("turbo").is_err());
     }
 
     #[test]
     fn round_trips_through_the_wire_string() {
-        for p in [Profile::PowerSaver, Profile::Balanced, Profile::Performance] {
-            assert_eq!(Profile::parse(p.as_str()), Ok(p));
+        for p in [Spp::PowerSaver, Spp::Balanced, Spp::Performance] {
+            assert_eq!(Spp::parse(p.name()), Ok(p));
         }
     }
 
@@ -403,17 +360,10 @@ mod tests {
         // `Intent` carries only the mode/profile; a mode change re-derives `0x79` from the
         // governor's own desire, so a curve field here would only ever hold a hardcoded default
         // (sv-spec §20 constraint 3).
-        for profile in [Profile::PowerSaver, Profile::Balanced, Profile::Performance] {
+        for profile in [Spp::PowerSaver, Spp::Balanced, Spp::Performance] {
             let intent = intent_for(profile);
             assert_eq!(intent.profile, profile);
         }
-    }
-
-    #[test]
-    fn performance_maps_to_performance_and_the_others_to_their_spp() {
-        assert_eq!(Spp::from(Profile::Performance), Spp::Performance);
-        assert_eq!(Spp::from(Profile::Balanced), Spp::Balanced);
-        assert_eq!(Spp::from(Profile::PowerSaver), Spp::PowerSaver);
     }
 
     #[test]
@@ -421,8 +371,8 @@ mod tests {
         let src = FixedProfileSource(None);
         assert!(src.active_profile().unwrap_err().contains("mock"));
         assert_eq!(
-            FixedProfileSource(Some(Profile::Balanced)).active_profile(),
-            Ok(Profile::Balanced)
+            FixedProfileSource(Some(Spp::Balanced)).active_profile(),
+            Ok(Spp::Balanced)
         );
     }
 
@@ -432,8 +382,8 @@ mod tests {
     #[test]
     fn an_error_clears_the_last_good_intent_so_it_cannot_be_reported() {
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::PowerSaver));
-        assert_eq!(view.intent().map(|i| i.profile), Some(Profile::PowerSaver));
+        view.set_intent(intent_for(Spp::PowerSaver));
+        assert_eq!(view.intent().map(|i| i.profile), Some(Spp::PowerSaver));
 
         view.set_error("system bus: not available");
         assert_eq!(
@@ -449,7 +399,7 @@ mod tests {
     #[test]
     fn a_poisoned_view_reports_the_poison_instead_of_looking_absent() {
         let view = PpdView::default();
-        view.set_intent(intent_for(Profile::Performance));
+        view.set_intent(intent_for(Spp::Performance));
         let shared = view.clone();
         let _ = std::thread::spawn(move || {
             let _guard = shared.intent.lock().expect("fresh lock");
@@ -463,7 +413,7 @@ mod tests {
         );
         assert_eq!(view.error().as_deref(), Some("PPD state lock poisoned"));
         // Recovery does not panic, and the poison stays visible.
-        view.set_intent(intent_for(Profile::Balanced));
+        view.set_intent(intent_for(Spp::Balanced));
         assert_eq!(view.intent(), None);
         assert_eq!(view.error().as_deref(), Some("PPD state lock poisoned"));
     }
@@ -474,8 +424,8 @@ mod tests {
         assert_eq!(view.intent(), None);
         view.set_error("bus is down");
         assert_eq!(view.error().as_deref(), Some("bus is down"));
-        view.set_intent(intent_for(Profile::Performance));
-        assert_eq!(view.intent().map(|i| i.profile), Some(Profile::Performance));
+        view.set_intent(intent_for(Spp::Performance));
+        assert_eq!(view.intent().map(|i| i.profile), Some(Spp::Performance));
         assert_eq!(view.error(), None, "a successful read clears the error");
     }
 
@@ -486,10 +436,10 @@ mod tests {
 
         /// The property, shared by the source and the watcher so they AGREE (as the real PPD
         /// property does): the re-read and the signal must not fight.
-        type Cell = Arc<Mutex<Option<Profile>>>;
+        type Cell = Arc<Mutex<Option<Spp>>>;
         struct SharedSource(Cell);
         impl ProfileSource for SharedSource {
-            fn active_profile(&self) -> Result<Profile, String> {
+            fn active_profile(&self) -> Result<Spp, String> {
                 self.0
                     .lock()
                     .map_err(|e| e.to_string())?
@@ -499,7 +449,7 @@ mod tests {
 
         /// Yields a scripted sequence of changes, publishing each to the shared property.
         struct ScriptedWatcher {
-            queue: std::collections::VecDeque<Profile>,
+            queue: std::collections::VecDeque<Spp>,
             asked: Arc<AtomicUsize>,
             cell: Cell,
         }
@@ -514,7 +464,7 @@ mod tests {
             }
         }
 
-        let cell: Cell = Arc::new(Mutex::new(Some(Profile::PowerSaver)));
+        let cell: Cell = Arc::new(Mutex::new(Some(Spp::PowerSaver)));
         let view = PpdView::default();
         let stop = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -524,9 +474,7 @@ mod tests {
             // the observer starts has to come from a read.
             Box::new(SharedSource(Arc::clone(&cell))),
             Box::new(ScriptedWatcher {
-                queue: [Profile::Balanced, Profile::Performance]
-                    .into_iter()
-                    .collect(),
+                queue: [Spp::Balanced, Spp::Performance].into_iter().collect(),
                 asked: Arc::clone(&asked),
                 cell: Arc::clone(&cell),
             }),
@@ -543,7 +491,7 @@ mod tests {
             "the watcher must be waited on"
         );
         let intent = view.intent().expect("an intent was recorded");
-        assert_eq!(intent.profile, Profile::Performance, "the last change wins");
+        assert_eq!(intent.profile, Spp::Performance, "the last change wins");
     }
 
     /// T2, the half it missed: a change that lands in the gap between two short-lived signal
@@ -557,11 +505,11 @@ mod tests {
         /// First read (the seed) is Balanced; every later read is PowerSaver.
         struct FlipSource(Arc<AtomicUsize>);
         impl ProfileSource for FlipSource {
-            fn active_profile(&self) -> Result<Profile, String> {
+            fn active_profile(&self) -> Result<Spp, String> {
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(Profile::Balanced)
+                    Ok(Spp::Balanced)
                 } else {
-                    Ok(Profile::PowerSaver)
+                    Ok(Spp::PowerSaver)
                 }
             }
         }
@@ -582,7 +530,7 @@ mod tests {
             Arc::clone(&stop),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while view.intent().map(|i| i.profile) != Some(Profile::PowerSaver)
+        while view.intent().map(|i| i.profile) != Some(Spp::PowerSaver)
             && std::time::Instant::now() < deadline
         {}
         stop.store(true, Ordering::SeqCst);
@@ -590,7 +538,7 @@ mod tests {
 
         assert_eq!(
             view.intent().map(|i| i.profile),
-            Some(Profile::PowerSaver),
+            Some(Spp::PowerSaver),
             "a missed signal must be corrected by the per-timeout re-read"
         );
     }
@@ -610,11 +558,11 @@ mod tests {
         /// First read (the seed) is Balanced; every later read is PowerSaver.
         struct FlipSource(Arc<AtomicUsize>);
         impl ProfileSource for FlipSource {
-            fn active_profile(&self) -> Result<Profile, String> {
+            fn active_profile(&self) -> Result<Spp, String> {
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(Profile::Balanced)
+                    Ok(Spp::Balanced)
                 } else {
-                    Ok(Profile::PowerSaver)
+                    Ok(Spp::PowerSaver)
                 }
             }
         }
@@ -643,7 +591,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut converged = false;
         while std::time::Instant::now() < deadline {
-            if view.intent().map(|i| i.profile) == Some(Profile::PowerSaver) {
+            if view.intent().map(|i| i.profile) == Some(Spp::PowerSaver) {
                 converged = true;
                 break;
             }
@@ -679,7 +627,7 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let handle = observe(
             view.clone(),
-            Box::new(FixedProfileSource(Some(Profile::Balanced))),
+            Box::new(FixedProfileSource(Some(Spp::Balanced))),
             Box::new(ClosedWatcher(Arc::clone(&asked))),
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
@@ -719,7 +667,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let handle = observe(
             view.clone(),
-            Box::new(FixedProfileSource(Some(Profile::Balanced))),
+            Box::new(FixedProfileSource(Some(Spp::Balanced))),
             Box::new(SilentWatcher),
             std::time::Duration::from_millis(5),
             Arc::clone(&stop),
@@ -727,6 +675,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("observer thread");
-        assert_eq!(view.intent().map(|i| i.profile), Some(Profile::Balanced));
+        assert_eq!(view.intent().map(|i| i.profile), Some(Spp::Balanced));
     }
 }
