@@ -1,6 +1,6 @@
 [Unit]
 Description=SV v2 — temperature-driven fan quiet/cool governor (CF-SV1)
-Documentation=file:/root/sv1/sv/DESIGN.md
+Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
 # NO dependency on a specific executor. This used to be
 # `After=panafanpwrd-ppd.service` + `Wants=panafanpwrd-ppd.service`, which was harmless
 # while the Python executor was the only one — but after the takeover it meant every

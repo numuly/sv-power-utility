@@ -17,12 +17,14 @@ sha256。
 
 ## 工具链与 lint（`scripts/run-all-tests.sh` 的硬门禁）
 
-本机 rustc 是 Ubuntu 打包的 1.93.1（非 rustup）。对应的 lint 工具由同版本 apt
-包提供：
+2026-11-08 现状：Fedora 45，rustc 1.99.1（发行版包 `rustc-1.99.1-2.fc45`，**无 rustup**），
+lint 工具是配套 RPM：
 
 ```sh
-sudo apt-get install -y rustfmt rust-clippy   # 1.93.1ubuntu1，与 rustc 同版本
+sudo dnf install -y rustfmt clippy   # 与发行版 rustc 配套
 ```
+
+（上一代 Ubuntu 环境锁的是 rustup channel 1.93.1；`rust-toolchain.toml` 在本机是惰性的。）
 
 装好后 `run-all-tests.sh` 会真正执行并作为**硬门禁**（任一失败即整体失败）：
 

@@ -43,14 +43,6 @@ pub fn socket_from_config(config: &Path) -> PathBuf {
     PathBuf::from(found.unwrap_or_else(|| DEFAULT_SOCKET.to_owned()))
 }
 
-/// Read a policy file's trimmed text; `None` when it is missing or unreadable.
-#[must_use]
-pub fn read_policy(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_owned())
-}
-
 /// Read a policy file as the shared three-state value (round 22).
 ///
 /// Not-found is `Missing` (the normal default); empty, unreadable and garbage text are

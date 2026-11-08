@@ -28,6 +28,9 @@ EVID = Path("/root/sv1/ec/evidence")
 # TASKS C2: everything about the policy files comes from `sv policy --json`, the ONE reader.
 # This used to parse /etc/sv.conf for the socket and /run/sv-sentinel/fan-source by hand.
 SV_BIN = "/usr/local/bin/sv"
+# `panafanpwrd-ppd.service` is checked ON PURPOSE: the Python executor is retired, so the
+# verdict's "no second EC writer" evidence is the assertion that it is inactive/absent. It is
+# not a supported unit (TASKS D2).
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer", "panafanpwrd-ppd.service"]
 
 

@@ -9,7 +9,7 @@
 
 | 词 | 取值 | 在哪 | 是什么 |
 |---|---|---|---|
-| **控制模式** `Mode` | `system` / `sv` | `crates/sv/src/config.rs:104`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 治理器休眠、交还固件/PPD；`sv` = 闭环。 |
+| **控制模式** `Mode` | `system` / `sv` | `crates/sv-core/src/config.rs:106`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 治理器休眠、交还固件/PPD；`sv` = 闭环。 |
 | **执行器模式** `Mode` | `live` / `shadow` | `crates/sv-hw/src/executor.rs:15`；`sv status` 第一行（`executor live`）；`--json` 的 `mode` | 执行器是否真的写 EC。`shadow` = 只决策不写（调试/对拍）。 |
 
 - **别混**：`sv status` 的第一行现在叫 `executor ...`；`mode` 只留给控制模式。

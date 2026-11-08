@@ -409,11 +409,15 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     }
 
     // 4. Policy mode: hand the fan, PL and EPP back to the firmware / PPD.
-    let mode_now = read_policy(&config.mode_file);
-    if mode_now.as_deref() == Some("system") {
+    let mode_now =
+        sv_core::classify_control(sv_client::paths::read_policy_state(&config.mode_file))
+            .effective()
+            .name()
+            .to_owned();
+    if mode_now == "system" {
         report.lines.push("already policy mode=system".to_owned());
     } else {
-        let was = mode_now.as_deref().unwrap_or("unset");
+        let was = mode_now.as_str();
         match cli::write_policy_file(&config.mode_file, "system") {
             Ok(()) => report.lines.push(format!("wrote mode=system (was {was})")),
             Err(err) => fail_step(
@@ -428,7 +432,9 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     }
 
     // 5. Policy tier: the user-facing preset goes back to the middle.
-    let tier_now = read_policy(&config.intent_file);
+    let tier_now = sv_core::classify_tier(sv_client::paths::read_policy_state(&config.intent_file))
+        .name()
+        .map(str::to_owned);
     let tier_is_balanced =
         tier_now.as_deref().and_then(|raw| Spp::parse(raw).ok()) == Some(Spp::Balanced);
     if tier_is_balanced {
@@ -468,7 +474,7 @@ fn plan_restore(config: &GovernorConfig, report: &mut Report) {
         (&config.mode_file, "system", "policy mode"),
         (&config.intent_file, Spp::Balanced.name(), "tier"),
     ] {
-        if read_policy(path).as_deref() == Some(value) {
+        if read_policy_text(path).as_deref() == Some(value) {
             report.lines.push(format!("already {label}={value}"));
         } else {
             report.lines.push(format!("would write {label}={value}"));
@@ -486,11 +492,13 @@ fn curve_of(fan: &str) -> Option<&str> {
     fan.strip_prefix("auto:")
 }
 
-fn read_policy(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|value| !value.is_empty())
+/// The trimmed text of a policy file, for the `--dry-run` comparison (TASKS D1: this is not
+/// a policy DECISION, so it does not need the classifier -- but it is still a read).
+fn read_policy_text(path: &Path) -> Option<String> {
+    match sv_client::paths::read_policy_state(path) {
+        sv_core::PolicyRead::Value(text) => Some(text),
+        _ => None,
+    }
 }
 
 /// Release the fan override and the custom PL through the executor.

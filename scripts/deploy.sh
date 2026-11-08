@@ -120,6 +120,9 @@ install -m 0755 "$ROOT/target/release/sv-hw" /usr/local/bin/sv-hw
 # sync with the source it shares -- the tray reads /etc/sv.conf and writes the intent files.
 save /usr/local/bin/sv-tray
 install -m 0755 "$ROOT/target/release/sv-tray" /usr/local/bin/sv-tray
+# The unit files point at this copy (TASKS D4: no development-machine paths in unit files).
+install -d -m 0755 /usr/local/share/doc/sv
+install -m 0644 "$ROOT/DESIGN.md" "$ROOT/README.md" /usr/local/share/doc/sv/
 
 # 2) Governor unit + drop-ins.
 save /etc/systemd/system/sv.service

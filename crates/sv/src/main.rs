@@ -257,19 +257,25 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if let Some(socket) = socket_override {
                 snapshot.socket = socket;
             }
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&snapshot)
-                        .map_err(|err| CliError::error(format!("cannot encode policy: {err}")))?
-                );
+            // Written through a locked writer with the error IGNORED on purpose: `sv policy
+            // --kv | head -1` is a normal way to use this command, and `println!` panics on
+            // EPIPE (the reader closed first).
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            let text = if as_json {
+                serde_json::to_string_pretty(&snapshot)
+                    .map_err(|err| CliError::error(format!("cannot encode policy: {err}")))?
             } else if kv {
-                for (key, value) in snapshot.kv_lines() {
-                    println!("{key}={value}");
-                }
+                snapshot
+                    .kv_lines()
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
-                println!("{}", cli::format_policy(&snapshot));
-            }
+                cli::format_policy(&snapshot)
+            };
+            let _ = writeln!(out, "{text}");
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Status => {

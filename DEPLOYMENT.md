@@ -1,5 +1,10 @@
 # 部署、灰度与回滚（DESIGN.md §6）
 
+> **历史文档（2026-11-08 标注）**：下面的 Phase 1/2 讲的是已退役的 `sv.py` / `gen_oracle.py` /
+> `shadow_*` 流程，保留作迁移过程的记录。**现在的部署只有两条路**：`sudo scripts/deploy.sh
+> --build`（先 `--dry-run`）与 `sudo scripts/rollback.sh`；灰度/证据回放见 `README.md` 与
+> `scripts/run-all-tests.sh`。
+
 ## Phase 0 — 冻结基线
 
 ```sh
