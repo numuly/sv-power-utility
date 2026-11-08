@@ -140,20 +140,22 @@ def main() -> int:
         try:
             snap = ask(sock, '{"command":"snapshot"}')
             status = snap.get("status") or {}
+            # `Reply::Snapshot` carries the EC state DIRECTLY under "state"; `Reply::State`
+            # (the fallback) nests it one level deeper.
             state = snap.get("state") or {}
             row["read"] = "snapshot"
         except Exception:  # noqa: BLE001 -- fallback for an executor without Snapshot
             status = ask(sock, '{"command":"status"}')
-            state = ask(sock, '{"command":"state"}')
+            state = ask(sock, '{"command":"state"}').get("state") or {}
             row["read"] = "two-requests"
         row["mode"] = status.get("mode")
         row["authoritative"] = status.get("authoritative")
         row["claim"] = status.get("fan")
         row["ppd"] = status.get("ppd")
-        temps = (state.get("state") or {}).get("temperatures_c", {})
+        temps = state.get("temperatures_c", {})
         row["temps_c"] = temps
         row["t_max_c"] = max((v for v in temps.values() if v is not None), default=None)
-        row["aml"] = (state.get("state") or {}).get("aml", {})
+        row["aml"] = state.get("aml", {})
         row["reachable"] = True
     except Exception as err:  # noqa: BLE001 -- a soak row must record the failure, not die
         row["reachable"] = False
