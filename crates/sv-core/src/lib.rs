@@ -58,6 +58,7 @@ pub use policy::{
     classify_control, classify_fan_source_read, classify_manual_fan, classify_tier, ControlRead,
     FanSourceRead, ManualFan, PolicyRead, PolicySource, TierRead,
 };
+pub use policy::{on_battery_from, FAN_SOURCE_MAX_AGE_S, FAN_SOURCE_REFRESH_S};
 pub use port::{ApplyOutcome, Clock, Host, HwClient, Journal, Telemetry, TempSource};
 pub use skin_trust::{
     classify_fan_source, delta_hi_c, delta_lo_c, hottest, skin_hi_c, FanSource, SkinSample,

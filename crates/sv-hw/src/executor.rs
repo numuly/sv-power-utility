@@ -23,6 +23,12 @@ pub struct Execution {
     pub executed: Vec<String>,
     /// Rendered payloads that were planned but NOT sent, because of the mode.
     pub skipped: Vec<String>,
+    /// The raw reply of every live write that SUCCEEDED, in plan order (TASKS S12).
+    ///
+    /// The mailbox is write-only: this reply is the ONLY thing the EC says back, and until
+    /// now it was thrown away. The `--log-raw-writes` diagnostic prints it, so "an empty
+    /// answer is the success shape" can be checked against the machine instead of assumed.
+    pub write_replies: Vec<(String, String)>,
     /// Writes that were attempted in live mode and **failed**, with the reason.
     ///
     /// This exists because the first version discarded the error (`let _ = acpi.call(...)`)
@@ -42,6 +48,7 @@ pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: RunMode) -> Execution {
     let mut executed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
+    let mut write_replies = Vec::new();
     for action in &plan.actions {
         let expr = platform::render(action);
         if action.is_read() {
@@ -52,7 +59,10 @@ pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: RunMode) -> Execution {
         }
         if mode == RunMode::Live {
             match acpi.call(&expr) {
-                Ok(_) => executed.push(expr),
+                Ok(reply) => {
+                    write_replies.push((expr.clone(), reply));
+                    executed.push(expr);
+                }
                 Err(err) => failed.push((expr, err)),
             }
         } else {
@@ -64,6 +74,7 @@ pub fn run(acpi: &mut dyn Acpi, plan: &Plan, mode: RunMode) -> Execution {
         executed,
         skipped,
         failed,
+        write_replies,
     }
 }
 

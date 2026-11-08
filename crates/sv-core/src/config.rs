@@ -322,26 +322,13 @@ impl GovernorConfig {
                     .to_owned(),
             );
         }
-        if let Some(raw) = ini.get("governor", "pl_per_tier") {
-            let raw = raw.trim().to_ascii_lowercase();
-            match raw.as_str() {
-                "" | "false" | "0" | "no" | "off" => cfg.pl_per_tier = false,
-                "true" | "1" | "yes" | "on" => cfg.pl_per_tier = true,
-                _ => warnings.push(format!(
-                    "[governor] pl_per_tier={raw:?} is not a boolean; keeping it off"
-                )),
-            }
-        }
-        if let Some(raw) = ini.get("governor", "fan_continuous") {
-            let raw = raw.trim().to_ascii_lowercase();
-            match raw.as_str() {
-                "" | "false" | "0" | "no" | "off" => cfg.fan_continuous = false,
-                "true" | "1" | "yes" | "on" => cfg.fan_continuous = true,
-                _ => warnings.push(format!(
-                    "[governor] fan_continuous={raw:?} is not a boolean; keeping it off"
-                )),
-            }
-        }
+        set_bool(ini, "pl_per_tier", &mut cfg.pl_per_tier, &mut warnings);
+        set_bool(
+            ini,
+            "fan_continuous",
+            &mut cfg.fan_continuous,
+            &mut warnings,
+        );
         // Retired knobs (2026-11-05). The temperature hysteresis and the skin band/ambient bias
         // were retired with the cold timer and the continuous-fan redesign. Accept the keys so an
         // existing /etc/sv.conf keeps loading, but do not store or read them; say so once.
@@ -387,17 +374,7 @@ impl GovernorConfig {
         cfg.fan_die_target_c =
             get_i32(ini, "fan_die_target_c", cfg.fan_die_target_c, &mut warnings);
         cfg.fan_die_scale = get_i32(ini, "fan_die_scale", cfg.fan_die_scale, &mut warnings);
-        if let Some(raw) = ini.get("governor", "skin_trust") {
-            let raw = raw.trim().to_ascii_lowercase();
-            match raw.as_str() {
-                "" | "false" | "0" | "no" | "off" => cfg.skin_trust = false,
-                "true" | "1" | "yes" | "on" => cfg.skin_trust = true,
-                _ => warnings.push(format!(
-                    "[governor] skin_trust={raw:?} is not a boolean; keeping {}",
-                    cfg.skin_trust
-                )),
-            }
-        }
+        set_bool(ini, "skin_trust", &mut cfg.skin_trust, &mut warnings);
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {
@@ -405,9 +382,15 @@ impl GovernorConfig {
             } else {
                 match raw.parse::<i32>() {
                     Ok(v) => cfg.params.skin_gate_c = Some(v),
-                    Err(_) => warnings.push(format!(
-                        "[governor] skin_gate_c={raw:?} is not an integer; keeping the skin gate off"
-                    )),
+                    Err(_) => {
+                        let current = cfg
+                            .params
+                            .skin_gate_c
+                            .map_or("off".to_owned(), |g| format!("{g}C"));
+                        warnings.push(format!(
+                            "[governor] skin_gate_c={raw:?} is not an integer; keeping {current}"
+                        ));
+                    }
                 }
             }
         }
@@ -429,15 +412,7 @@ impl GovernorConfig {
                 }
             }
         }
-        if let Some(v) = ini.get("governor", "dry_run") {
-            match parse_bool(v) {
-                Some(b) => cfg.dry_run = b,
-                None => warnings.push(format!(
-                    "[governor] dry_run={v:?} is not a boolean; keeping {}",
-                    cfg.dry_run
-                )),
-            }
-        }
+        set_bool(ini, "dry_run", &mut cfg.dry_run, &mut warnings);
         cfg.warnings = warnings;
         cfg
     }
@@ -466,27 +441,50 @@ impl GovernorConfig {
                     .to_owned(),
             );
         }
-        if self.fan_ki_centi_pct_c < 0 {
-            errors.push(
-                "[governor] fan_ki_centi_pct_c must be >= 0 (a negative integral gain would \
-                 drive the fan the wrong way)"
-                    .to_owned(),
-            );
-        }
         // TASKS S6: the continuous fan is a control loop; a single typo here can stop the fan
         // (`rate=0`), make every write be refused (`duty_max>100`), or pin the duty
         // (`min>max`). Refuse at startup instead of discovering it on a hot machine.
-        if self.fan_kp_pct_c < 0 {
-            errors.push(
-                "[governor] fan_kp_pct_c must be >= 0 (a negative gain would drive the fan \
-                 the wrong way)"
-                    .to_owned(),
-            );
+        if !(0..=100).contains(&self.fan_kp_pct_c) {
+            errors.push(format!(
+                "[governor] fan_kp_pct_c={} must be in 0..=100 (duty-% per degree; a larger \
+                 gain is a typo, not tuning)",
+                self.fan_kp_pct_c
+            ));
+        }
+        if !(0..=10_000).contains(&self.fan_ki_centi_pct_c) {
+            errors.push(format!(
+                "[governor] fan_ki_centi_pct_c={} must be in 0..=10000",
+                self.fan_ki_centi_pct_c
+            ));
+        }
+        if self.fan_release_bleed_centi_pct > 10_000 {
+            errors.push(format!(
+                "[governor] fan_release_bleed_centi_pct={} must be <= 10000",
+                self.fan_release_bleed_centi_pct
+            ));
+        }
+        if !(1..=100).contains(&self.fan_rate_pct) {
+            errors.push(format!(
+                "[governor] fan_rate_pct={} must be in 1..=100",
+                self.fan_rate_pct
+            ));
         }
         if self.fan_rate_pct == 0 {
             errors.push(
                 "[governor] fan_rate_pct must be > 0 (a zero slew rate freezes the fan)".to_owned(),
             );
+        }
+        if !(0..=10).contains(&self.fan_deadband_c) {
+            errors.push(format!(
+                "[governor] fan_deadband_c={} must be in 0..=10 C",
+                self.fan_deadband_c
+            ));
+        }
+        if !(1..=100).contains(&self.fan_die_scale) {
+            errors.push(format!(
+                "[governor] fan_die_scale={} must be in 1..=100",
+                self.fan_die_scale
+            ));
         }
         if self.fan_duty_max > 100 {
             errors.push(format!(
@@ -512,9 +510,9 @@ impl GovernorConfig {
                 "[governor] fan_die_scale must not be 0 (it would erase the die term)".to_owned(),
             );
         }
-        if !(20..=60).contains(&self.fan_target_c) {
+        if !(5..=60).contains(&self.fan_target_c) {
             errors.push(format!(
-                "[governor] fan_target_c={} must be in 20..=60 C",
+                "[governor] fan_target_c={} must be in 5..=60 C",
                 self.fan_target_c
             ));
         }
@@ -624,11 +622,33 @@ fn get_u16(ini: &Ini, key: &str, default: u16, warnings: &mut Vec<String>) -> u1
     }
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
+/// Parse a boolean config value: one dialect for `sv` and `sv-hw` (TASKS S10).
+///
+/// An empty value is an **error, not `false`**. It used to fall into the same arm as `false`
+/// for three keys, so `skin_trust =` (a line half-deleted by hand) silently turned the skin
+/// safety net off. The caller keeps the current default and warns instead.
+///
+/// # Errors
+/// Returns the reason when the value is empty or not a boolean spelling.
+pub fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        "" => Err("is empty (an empty value keeps the current default)".to_owned()),
+        other => Err(format!("{other:?} is not a boolean")),
+    }
+}
+
+/// Apply a boolean key, keeping the current value and warning on anything unusable.
+fn set_bool(ini: &Ini, key: &str, field: &mut bool, warnings: &mut Vec<String>) {
+    let Some(raw) = ini.get("governor", key) else {
+        return;
+    };
+    match parse_bool(raw) {
+        Ok(value) => *field = value,
+        Err(reason) => warnings.push(format!(
+            "[governor] {key}={raw:?} {reason}; keeping {field}"
+        )),
     }
 }
 

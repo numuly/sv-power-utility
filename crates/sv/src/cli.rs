@@ -930,32 +930,25 @@ fn format_table(entries: &std::collections::BTreeMap<String, String>) -> String 
 /// `state` round trip, so its temperatures are real rather than "unavailable".
 ///
 /// # Errors
-/// Propagates a serialisation failure of the reply envelope.
-pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, serde_json::Error> {
+/// A serialisation failure of the reply envelope, or a `Status` reply (see below).
+pub fn render_reply(reply: &Reply, json: bool) -> Result<Option<String>, CliError> {
     if json {
-        return serde_json::to_string_pretty(reply).map(Some);
+        return serde_json::to_string_pretty(reply)
+            .map(Some)
+            .map_err(Into::into);
     }
     match reply {
         Reply::Refused { .. } => Ok(None),
-        Reply::State { .. } => serde_json::to_string_pretty(reply).map(Some),
-        Reply::Status { .. } => Ok(format_status(
-            reply,
-            None,
-            &TierRead {
-                value: Some(Spp::Balanced),
-                source: PolicySource::Missing,
-                error: None,
-            },
-            &FanSourceRead {
-                value: None,
-                source: PolicySource::Missing,
-                error: None,
-            },
-            &ControlRead {
-                value: Some(ControlMode::System),
-                source: PolicySource::Missing,
-                error: None,
-            },
+        Reply::State { .. } => serde_json::to_string_pretty(reply)
+            .map(Some)
+            .map_err(Into::into),
+        // TASKS S14: a status reply has a human form only when it is rendered WITH the
+        // policy files it was read next to. This used to invent `control=system` and
+        // `tier=balanced`, which is a lie the moment the file says something else. No
+        // command routes here today (`sv status` goes through `Action::Status`); the
+        // error keeps a future one from printing the same lie.
+        Reply::Status { .. } => Err(CliError::error(
+            "a status reply needs the policy snapshot; use `sv status`",
         )),
         _ => Ok(format_reply(reply)),
     }
@@ -1257,9 +1250,12 @@ pub fn read_fan_source() -> FanSourceRead {
 }
 
 fn read_fan_source_at(path: &std::path::Path) -> FanSourceRead {
+    // TASKS S9/S13: a source file is only evidence while it is from THIS boot and fresh.
     classify_fan_source_read(
         sv_client::paths::read_policy_state(path),
+        read_boot_id().as_deref(),
         read_uptime_seconds(),
+        Some(sv_core::FAN_SOURCE_MAX_AGE_S),
     )
 }
 
@@ -1289,8 +1285,15 @@ fn read_boot_id() -> Option<String> {
 /// I/O error when the marker cannot be written; the caller warns but does not undo the fan
 /// write that already landed.
 pub fn write_manual_fan(path: &std::path::Path, speed: u8) -> std::io::Result<()> {
-    let boottime = read_uptime_seconds().unwrap_or(0);
-    let boot_id = read_boot_id().unwrap_or_default();
+    // TASKS S13: never write a half-marker. Without either stamp the marker cannot be proven
+    // to belong to this boot, and the classifier would (rightly) reject it anyway -- better to
+    // fail here, where the human gets an error, than to leave a file that silently means
+    // "not manual".
+    let boottime = read_uptime_seconds().ok_or_else(|| {
+        std::io::Error::other("cannot read /proc/uptime for the marker's boot time")
+    })?;
+    let boot_id = read_boot_id()
+        .ok_or_else(|| std::io::Error::other("cannot read the kernel boot id for the marker"))?;
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -1838,18 +1841,17 @@ mod tests {
             Some(default.as_str())
         );
 
-        // status has a human form now; `--json` is still the complete envelope.
+        // TASKS S14: a status reply is NOT rendered here -- it needs the policy snapshot
+        // (`sv status`), and inventing one would print a control/tier that may be false.
         let status = status_reply();
-        let human = render_reply(&status, false)
-            .expect("status renders")
-            .expect("output");
-        assert!(!human.starts_with('{'), "status default is for people now");
-        assert!(human.contains("claim"));
+        assert!(
+            render_reply(&status, false).is_err(),
+            "status must not be rendered without its policy snapshot"
+        );
         let json = render_reply(&status, true)
             .expect("json")
             .expect("envelope");
-        assert!(json.contains("\"reply\": \"status\""));
-        assert_ne!(json, human);
+        assert!(json.contains("\"reply\": \"status\"")); // --json still carries the envelope
 
         // A refusal is stderr + exit 4 by default; --json still shows the envelope.
         let refused = Reply::Refused {
@@ -2421,7 +2423,19 @@ mod tests {
             "a future stamp is stale"
         );
 
+        // TASKS S13: a stamp with no boot id cannot be proven to belong to this boot, so it
+        // is NOT a manual fan (the governor keeps the fan; heat-safe).
         std::fs::write(&path, "source=fan-speed\nboottime=50\n").unwrap();
+        assert_eq!(
+            manual_fan_active(&path, 100),
+            ManualFan::Invalid("no boot_id".to_owned())
+        );
+        let boot = read_boot_id().expect("the kernel boot id");
+        std::fs::write(
+            &path,
+            format!("source=fan-speed\nboottime=50\nboot_id={boot}\n"),
+        )
+        .unwrap();
         assert_eq!(manual_fan_active(&path, 100), ManualFan::Active);
 
         assert!(clear_manual_fan(&path).unwrap());
@@ -2436,10 +2450,31 @@ mod tests {
         let dir = scratch_dir("fan-source");
         let path = dir.join("fan-source");
 
-        std::fs::write(&path, "source=manual\nboottime=1\n").unwrap();
+        // TASKS S9/S13: a live source must name THIS boot and be fresh; otherwise the reader
+        // falls back to `unknown`, which is what makes `systemctl stop sv` visible.
+        let boot = read_boot_id().expect("the kernel boot id");
+        let now = read_uptime_seconds().expect("/proc/uptime");
+        std::fs::write(
+            &path,
+            format!("source=manual\nboottime={now}\nboot_id={boot}\n"),
+        )
+        .unwrap();
         let valid = read_fan_source_at(&path);
         assert_eq!(valid.value.as_deref(), Some("manual"));
         assert_eq!(valid.source, PolicySource::File);
+
+        std::fs::write(&path, "source=manual\nboottime=1\n").unwrap();
+        let no_boot = read_fan_source_at(&path);
+        assert_eq!(no_boot.source, PolicySource::Invalid);
+        assert!(no_boot.error.unwrap().contains("no boot_id"));
+
+        std::fs::write(
+            &path,
+            format!("source=manual\nboottime={now}\nboot_id=another-boot\n"),
+        )
+        .unwrap();
+        let other_boot = read_fan_source_at(&path);
+        assert_eq!(other_boot.source, PolicySource::Missing);
 
         std::fs::write(&path, "source=bogus\n").unwrap();
         let invalid = read_fan_source_at(&path);
@@ -2447,7 +2482,11 @@ mod tests {
         assert_eq!(invalid.source, PolicySource::Invalid);
         assert!(invalid.error.unwrap().contains("fan source file invalid"));
 
-        std::fs::write(&path, "source=continuous\nboottime=999999999999\n").unwrap();
+        std::fs::write(
+            &path,
+            format!("source=continuous\nboottime=999999999999\nboot_id={boot}\n"),
+        )
+        .unwrap();
         let stale = read_fan_source_at(&path);
         assert_eq!(stale.value, None);
         assert_eq!(

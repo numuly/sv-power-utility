@@ -117,8 +117,12 @@ fn a_bad_continuous_fan_value_is_rejected() {
         }),
         ("fan_deadband_c", |c| c.fan_deadband_c = -1),
         ("fan_die_scale", |c| c.fan_die_scale = 0),
-        ("fan_target_c", |c| c.fan_target_c = 19),
+        // TASKS S10: the usable range starts at 5 C, so 4 (not 19) is the invalid edge.
+        ("fan_target_c", |c| c.fan_target_c = 4),
         ("fan_die_target_c", |c| c.fan_die_target_c = 59),
+        ("fan_kp_pct_c", |c| c.fan_kp_pct_c = 3_000_000),
+        ("fan_ki_centi_pct_c", |c| c.fan_ki_centi_pct_c = 20_000),
+        ("fan_deadband_c", |c| c.fan_deadband_c = 11),
     ];
     for (name, mutate) in cases {
         let mut cfg = GovernorConfig::default();
@@ -130,6 +134,33 @@ fn a_bad_continuous_fan_value_is_rejected() {
         );
     }
     // The defaults (and therefore the shipped example) stay valid.
+    assert!(GovernorConfig::default().validate().is_ok());
+}
+
+/// TASKS S10: an UPPER bound is what keeps a typo from becoming a silent outage. `interval`
+/// past the sentinel's 150 s stale window makes the governor look dead every few minutes.
+#[test]
+fn an_out_of_range_timing_value_is_rejected() {
+    type Mutate = fn(&mut GovernorConfig);
+    let cases: &[(&str, Mutate)] = &[
+        ("interval", |c| c.params.interval = 600),
+        ("interval", |c| c.params.interval = 1),
+        ("gap_reset", |c| c.params.gap_reset = 601),
+        ("reassert_cool", |c| c.params.reassert_cool = 3601),
+        ("reassert_quiet", |c| c.params.reassert_quiet = 7201),
+        ("pl_reassert", |c| c.params.pl_reassert = 3601),
+        ("pl_step_interval", |c| c.params.pl_step_interval = 3601),
+        ("bootstrap_at", |c| c.params.bootstrap_at = vec![45, 4000]),
+    ];
+    for (name, mutate) in cases {
+        let mut cfg = GovernorConfig::default();
+        mutate(&mut cfg);
+        let errors = cfg.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.contains(name)),
+            "{name}: {errors:?}"
+        );
+    }
     assert!(GovernorConfig::default().validate().is_ok());
 }
 

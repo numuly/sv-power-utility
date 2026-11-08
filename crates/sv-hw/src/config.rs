@@ -143,11 +143,13 @@ impl Config {
             }
         }
         if let Some(v) = ini.get(SECTION, "ppd") {
-            match parse_bool(v) {
-                Some(ppd) => cfg.ppd = ppd,
-                None => cfg.warnings.push(format!(
-                    "[daemon] ppd={v:?} is not a boolean; keeping false"
-                )),
+            // TASKS S10: the same boolean dialect as the governor, so `ppd =` (empty) is a
+            // warning that keeps the current value instead of silently meaning "false".
+            match sv_core::config::parse_bool(v) {
+                Ok(ppd) => cfg.ppd = ppd,
+                Err(reason) => cfg
+                    .warnings
+                    .push(format!("[daemon] ppd={v:?} {reason}; keeping {}", cfg.ppd)),
             }
         }
         if let Some(v) = ini.get(SECTION, "other_executor_socket") {
@@ -285,14 +287,6 @@ mod profile_tests {
     fn ignores_sections_that_are_not_a_platform_profile() {
         let ini = Ini::parse("[daemon]\nfan_profile = cool\n[platform.x]\nfan_profile = cool\n");
         assert!(profile_config_from(&ini).is_empty());
-    }
-}
-
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
     }
 }
 

@@ -42,6 +42,7 @@ OPTIONS:
                          (default: /run/panafanpwr.sock; empty disables the guard)
     --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
     --no-ppd        do not follow power-profiles-daemon
+    --log-raw-writes  log the EC's raw reply to every write (diagnostic; TASKS S12)
     -h, --help      this text
     -V, --version   print the version
 
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
     // The profile -> fan-profile map lives where the operator already keeps it; it is read
     // read-only (never written: see ROADMAP §15.5 defect 7).
     let mut profile_config_path = PathBuf::from("/etc/sv-profiles.conf");
+    let mut log_raw_writes = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -82,6 +84,7 @@ fn main() -> ExitCode {
                 Some(v) => overrides.acpi = Some(PathBuf::from(v)),
                 None => return usage_error("--acpi needs a path"),
             },
+            "--log-raw-writes" => log_raw_writes = true,
             "--shadow" => overrides.mode = Some(RunMode::Shadow),
             "--live" => overrides.mode = Some(RunMode::Live),
             "--other-socket" => match args.next() {
@@ -234,7 +237,8 @@ fn main() -> ExitCode {
         .with_power_state(sv_hw::server::PowerState {
             tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
-        });
+        })
+        .with_raw_write_log(log_raw_writes);
     if let Some(file) = rapl {
         server = server.with_rapl(file);
     }

@@ -97,8 +97,15 @@ impl Params {
     /// * `bootstrap_at` not strictly ascending: a later point can fire first.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-        if self.interval == 0 {
-            errors.push("interval must be > 0 (else the loop is a busy loop)".to_owned());
+        // TASKS S10: an UPPER bound is as load-bearing as the lower one. `interval=600`
+        // used to be accepted, which makes the loop sleep past the sentinel's 150 s stale
+        // window: the sentinel restarts the governor, which sleeps again, forever.
+        if !(2..=60).contains(&self.interval) {
+            errors.push(format!(
+                "interval ({}) must be in 2..=60 s (the sentinel declares the governor stale \
+                 after 150 s)",
+                self.interval
+            ));
         }
         if self.gap_reset == 0 {
             errors.push(
@@ -110,6 +117,12 @@ impl Params {
             errors.push(format!(
                 "gap_reset ({}) must be >= interval ({}) (else every tick looks like a resume)",
                 self.gap_reset, self.interval
+            ));
+        }
+        if self.gap_reset > 600 {
+            errors.push(format!(
+                "gap_reset ({}) must be <= 600 s (a longer window misses a real resume)",
+                self.gap_reset
             ));
         }
         if self.reassert_cool == 0 {
@@ -126,6 +139,20 @@ impl Params {
                     .to_owned(),
             );
         }
+        if self.reassert_cool > 3600 {
+            errors.push(format!(
+                "reassert_cool ({}) must be <= 3600 s (a longer cool heartbeat is not a \
+                 heartbeat)",
+                self.reassert_cool
+            ));
+        }
+        if self.reassert_quiet > 7200 {
+            errors.push(format!(
+                "reassert_quiet ({}) must be <= 7200 s (a longer quiet heartbeat is not a \
+                 heartbeat)",
+                self.reassert_quiet
+            ));
+        }
         if self.pl_reassert == 0 {
             errors.push(
                 "pl_reassert must be > 0 (else the power-limit heartbeat fires every tick)"
@@ -138,6 +165,20 @@ impl Params {
                 self.pl_reassert, self.interval
             ));
         }
+        if self.pl_reassert > 3600 {
+            errors.push(format!(
+                "pl_reassert ({}) must be <= 3600 s (a longer power-limit heartbeat is not a \
+                 heartbeat)",
+                self.pl_reassert
+            ));
+        }
+        if self.pl_step_interval > 3600 {
+            errors.push(format!(
+                "pl_step_interval ({}) must be <= 3600 s (a slower envelope loop cannot \
+                 follow the VR)",
+                self.pl_step_interval
+            ));
+        }
         if self.pl_step_interval == 0 {
             errors.push(
                 "pl_step_interval must be > 0 (else the closed loop moves every tick)".to_owned(),
@@ -147,6 +188,12 @@ impl Params {
                 "pl_step_interval ({}) must be >= interval ({}) (else the closed loop \
                  moves every tick)",
                 self.pl_step_interval, self.interval
+            ));
+        }
+        if let Some(point) = self.bootstrap_at.iter().find(|point| **point > 3600) {
+            errors.push(format!(
+                "bootstrap_at point {point}s must be <= 3600 s (a cold-boot catch-up later \
+                 than an hour is not a catch-up)"
             ));
         }
         if self.bootstrap_at.windows(2).any(|w| w[0] >= w[1]) {

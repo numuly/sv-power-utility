@@ -86,6 +86,21 @@ pub trait ProfileSource: Send {
     fn active_profile(&self) -> Result<Profile, String>;
 }
 
+/// What one `next_change` call saw (TASKS S7).
+///
+/// The old `Option<Profile>` collapsed "no signal yet" and "the stream is gone" into the same
+/// `None`, so after PPD restarted the subscription loop spun on `Err(Disconnected)` -- a full
+/// core, forever, with no error visible anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// A new profile was signalled.
+    Changed(Profile),
+    /// Nothing arrived before the timeout; the caller should keep waiting.
+    Timeout,
+    /// The signal stream ended (PPD exited or the bus went away): stop waiting on it.
+    Closed,
+}
+
 /// A source that can **wait** for a change instead of being polled.
 ///
 /// The Python backend subscribes to `PropertiesChanged`; polling was this executor's
@@ -94,11 +109,12 @@ pub trait ProfileSource: Send {
 /// daemon" is the same *mechanism* on both sides, so a switch cannot be missed for up to
 /// an interval and the two implementations cannot drift apart in behaviour.
 pub trait ProfileWatcher: Send {
-    /// Block until the profile changes, or `timeout` elapses. `None` means "no change yet".
+    /// Block until the profile changes, or `timeout` elapses.
     ///
     /// A timeout rather than an indefinite block, so the observer can still notice `stop`
-    /// and exit; the caller loops.
-    fn next_change(&mut self, timeout: std::time::Duration) -> Option<Profile>;
+    /// and exit; the caller loops. A closed stream is reported distinctly, so the caller can
+    /// stop instead of spinning (TASKS S7).
+    fn next_change(&mut self, timeout: std::time::Duration) -> Watch;
 }
 
 /// The real source: the property @ActiveProfile@ on the system bus.
@@ -190,10 +206,16 @@ impl ZbusProfileWatcher {
 
 #[cfg(feature = "ppd")]
 impl ProfileWatcher for ZbusProfileWatcher {
-    fn next_change(&mut self, timeout: std::time::Duration) -> Option<Profile> {
+    fn next_change(&mut self, timeout: std::time::Duration) -> Watch {
         // A genuine timeout: this returns within `timeout` even when no signal ever
-        // arrives, which is what lets the observer's periodic re-read run.
-        self.rx.recv_timeout(timeout).ok()
+        // arrives, which is what lets the observer's periodic re-read run. `Disconnected`
+        // is NOT a timeout: the feeder thread ends when PPD's stream ends, and spinning on
+        // a disconnected channel would burn a core (TASKS S7).
+        match self.rx.recv_timeout(timeout) {
+            Ok(profile) => Watch::Changed(profile),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Watch::Timeout,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Watch::Closed,
+        }
     }
 }
 
@@ -208,37 +230,51 @@ pub struct PpdView {
 }
 
 impl PpdView {
+    /// True while either lock carries a poison marker (a panic happened while it was held).
+    ///
+    /// `Mutex::is_poisoned` never clears, which is the right answer here: a state we know was
+    /// torn by a panic is not something to start trusting again by itself.
+    #[must_use]
+    pub fn poisoned(&self) -> bool {
+        self.intent.is_poisoned() || self.error.is_poisoned()
+    }
+
+    /// Take the guard, recovering the plain data on poison instead of dropping the write
+    /// (TASKS S16: `if let Ok` made a poisoned observer look like "no PPD support").
+    fn recover<'a, T>(lock: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn set_intent(&self, intent: Intent) {
-        if let Ok(mut slot) = self.intent.lock() {
-            *slot = Some(intent);
-        }
-        if let Ok(mut slot) = self.error.lock() {
-            *slot = None;
-        }
+        *Self::recover(&self.intent) = Some(intent);
+        *Self::recover(&self.error) = None;
     }
 
     pub fn set_error(&self, message: &str) {
-        if let Ok(mut slot) = self.error.lock() {
-            *slot = Some(message.to_owned());
-        }
+        *Self::recover(&self.error) = Some(message.to_owned());
         // A failed observation must not leave the last good profile standing: the status
         // would then report a stale profile even as it reports the error (HISTORY §31.1:
         // `ppd` said power-saver while the system was balanced). Keeping the invariant
         // "`intent()` is `Some` only while the latest observation succeeded" is what makes
         // the reported value truth-or-unknown instead of a stale claim.
-        if let Ok(mut slot) = self.intent.lock() {
-            *slot = None;
-        }
+        *Self::recover(&self.intent) = None;
     }
 
     #[must_use]
     pub fn intent(&self) -> Option<Intent> {
-        self.intent.lock().ok().and_then(|slot| *slot)
+        if self.poisoned() {
+            return None;
+        }
+        *Self::recover(&self.intent)
     }
 
     #[must_use]
     pub fn error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|slot| slot.clone())
+        if self.poisoned() {
+            return Some("PPD state lock poisoned".to_owned());
+        }
+        Self::recover(&self.error).clone()
     }
 }
 
@@ -276,14 +312,24 @@ pub fn observe(
             let mut watcher = watcher;
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    // A watcher that honours its contract returns within `period`; one that
-                    // returns early just spins here, harmlessly isolated from the re-read.
-                    let Some(profile) = watcher.next_change(period) else {
-                        continue;
-                    };
-                    let intent = intent_for(profile);
-                    if view.intent() != Some(intent) {
-                        view.set_intent(intent);
+                    match watcher.next_change(period) {
+                        Watch::Changed(profile) => {
+                            let intent = intent_for(profile);
+                            if view.intent() != Some(intent) {
+                                view.set_intent(intent);
+                            }
+                        }
+                        // A watcher that honours its contract returns within `period`; one
+                        // that returns early just spins here, harmlessly isolated from the
+                        // re-read.
+                        Watch::Timeout => {}
+                        // TASKS S7: the stream is gone. Say so (the status must not read as
+                        // "no PPD support") and stop: the re-read thread below is the truth
+                        // and a later success clears the error.
+                        Watch::Closed => {
+                            view.set_error("PPD subscription closed");
+                            break;
+                        }
                     }
                 }
             });
@@ -398,6 +444,30 @@ mod tests {
         assert!(view.error().is_some());
     }
 
+    /// TASKS S16: a poisoned lock used to be dropped on the floor (`if let Ok`), so the status
+    /// quietly said "PPD not supported" while the observer was merely broken.
+    #[test]
+    fn a_poisoned_view_reports_the_poison_instead_of_looking_absent() {
+        let view = PpdView::default();
+        view.set_intent(intent_for(Profile::Performance));
+        let shared = view.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.intent.lock().expect("fresh lock");
+            panic!("poison the intent lock");
+        })
+        .join();
+        assert_eq!(
+            view.intent(),
+            None,
+            "a poisoned profile is unknown, not a guess"
+        );
+        assert_eq!(view.error().as_deref(), Some("PPD state lock poisoned"));
+        // Recovery does not panic, and the poison stays visible.
+        view.set_intent(intent_for(Profile::Balanced));
+        assert_eq!(view.intent(), None);
+        assert_eq!(view.error().as_deref(), Some("PPD state lock poisoned"));
+    }
+
     #[test]
     fn the_view_records_intent_and_clears_a_previous_error() {
         let view = PpdView::default();
@@ -434,13 +504,13 @@ mod tests {
             cell: Cell,
         }
         impl ProfileWatcher for ScriptedWatcher {
-            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Watch {
                 self.asked.fetch_add(1, Ordering::SeqCst);
                 let next = self.queue.pop_front();
                 if let Some(p) = next {
                     *self.cell.lock().unwrap() = Some(p);
                 }
-                next
+                next.map_or(Watch::Timeout, Watch::Changed)
             }
         }
 
@@ -497,8 +567,8 @@ mod tests {
         }
         struct NoSignal;
         impl ProfileWatcher for NoSignal {
-            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
-                None
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Watch {
+                Watch::Timeout
             }
         }
 
@@ -552,11 +622,11 @@ mod tests {
         /// Ignores its timeout entirely and blocks until released -- the historical bug.
         struct BlockingWatcher(Arc<AtomicBool>);
         impl ProfileWatcher for BlockingWatcher {
-            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Watch {
                 while !self.0.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                None
+                Watch::Timeout
             }
         }
 
@@ -589,6 +659,50 @@ mod tests {
         );
     }
 
+    /// TASKS S7: a closed stream must stop the subscription thread and be visible in the view,
+    /// not spin on `Err(Disconnected)` for the life of the process.
+    #[test]
+    fn a_closed_stream_stops_the_subscription_and_records_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct ClosedWatcher(Arc<AtomicUsize>);
+        impl ProfileWatcher for ClosedWatcher {
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Watch {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Watch::Closed
+            }
+        }
+
+        let view = PpdView::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let handle = observe(
+            view.clone(),
+            Box::new(FixedProfileSource(Some(Profile::Balanced))),
+            Box::new(ClosedWatcher(Arc::clone(&asked))),
+            std::time::Duration::from_millis(5),
+            Arc::clone(&stop),
+        );
+        // Give the subscription thread time to see `Closed` and exit, then let the re-read
+        // thread record one successful read (which clears the error attached to it).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while asked.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {}
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let calls = asked.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("observer thread");
+        assert_eq!(
+            calls, 1,
+            "a closed stream must be polled once, not in a loop"
+        );
+        assert_eq!(
+            view.error(),
+            None,
+            "the successful re-read is the truth and clears the subscription error"
+        );
+    }
+
     #[test]
     fn a_watcher_that_says_nothing_leaves_the_seed_in_place() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -596,8 +710,8 @@ mod tests {
 
         struct SilentWatcher;
         impl ProfileWatcher for SilentWatcher {
-            fn next_change(&mut self, _timeout: std::time::Duration) -> Option<Profile> {
-                None
+            fn next_change(&mut self, _timeout: std::time::Duration) -> Watch {
+                Watch::Timeout
             }
         }
 

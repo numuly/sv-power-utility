@@ -47,6 +47,9 @@ impl Journal for VecJournal {
 // Fake world
 // ---------------------------------------------------------------------------
 
+/// The fake boot id the harness writes into every manual marker (TASKS S13 requires one).
+const MANUAL_BOOT: &str = "test-boot";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventKind {
     ProfileChange,
@@ -210,7 +213,10 @@ fn apply_event(state: &mut State, kind: EventKind) {
             // human's fan (TASKS S1b).
             std::fs::write(
                 &state.manual_fan_file,
-                format!("source=fan-speed\nspeed=50\nboottime={}\n", state.clock_t),
+                format!(
+                    "source=fan-speed\nspeed=50\nboottime={}\nboot_id={}\n",
+                    state.clock_t, MANUAL_BOOT
+                ),
             )
             .expect("write the manual marker");
             state.fan = "override:50".to_owned();
@@ -277,7 +283,7 @@ impl Host for FakeHost {
     fn manual_fan(&self, now: u64) -> ManualFan {
         let path = self.0.lock().unwrap().manual_fan_file.clone();
         match std::fs::read_to_string(path) {
-            Ok(text) => classify_manual_fan(Some(&text), None, now),
+            Ok(text) => classify_manual_fan(Some(&text), Some(MANUAL_BOOT), now),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManualFan::Inactive,
             Err(err) => ManualFan::Invalid(err.to_string()),
         }
@@ -1167,7 +1173,7 @@ fn a_manual_marker_publishes_manual_even_with_an_auto_claim() {
     let s = setup(vec![35], BTreeMap::new(), 10, None, None);
     std::fs::write(
         &s.config.manual_fan_file,
-        "source=fan-speed\nspeed=50\nboottime=999\n",
+        "source=fan-speed\nspeed=50\nboottime=999\nboot_id=test-boot\n",
     )
     .expect("write the manual marker");
     let source_file = s.config.fan_source_file.clone();
@@ -1176,6 +1182,20 @@ fn a_manual_marker_publishes_manual_even_with_an_auto_claim() {
     assert!(
         text.contains("source=manual"),
         "a live marker must win over the claim: {text}"
+    );
+}
+
+/// TASKS S9: the reader treats a source older than 180 s as `unknown`, so an UNCHANGED value
+/// must still be re-stamped -- otherwise a healthy idle governor would look dead after three
+/// minutes.
+#[test]
+fn an_unchanged_fan_source_is_still_refreshed() {
+    let s = setup(vec![35], BTreeMap::new(), 26, None, None); // 130 s at 5 s
+    let (state, log) = drive(s);
+    let writes = state.lock().unwrap().fan_source_writes;
+    assert!(
+        writes >= 2,
+        "the source must be re-stamped on the 60 s heartbeat, got {writes}: {log}"
     );
 }
 

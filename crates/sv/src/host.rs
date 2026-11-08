@@ -65,7 +65,10 @@ impl Host for FileHost {
     }
 
     fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
-        let text = format!("source={source}\nboottime={boot_time}");
+        // TASKS S9/S13: the boot id is what lets a reader reject a file from an earlier boot
+        // (BOOTTIME alone restarts at zero, so a stamp is not a boot identity).
+        let boot_id = boot_id().unwrap_or_default();
+        let text = format!("source={source}\nboottime={boot_time}\nboot_id={boot_id}");
         sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
     }
@@ -83,17 +86,16 @@ impl Host for FileHost {
     }
 
     fn on_battery(&self) -> Option<bool> {
+        // TASKS S8: the classifier is in `sv-core` so `sv`, `sv-hw` and `sv-epp.sh` cannot
+        // disagree, and it keys on `type=Mains` rather than the directory name.
         let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
-        for entry in entries.flatten() {
-            if !entry.file_name().to_string_lossy().starts_with("AC") {
-                continue;
-            }
-            if let Ok(value) = std::fs::read_to_string(entry.path().join("online")) {
-                if value.trim() == "0" {
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
+        let supplies = entries.flatten().map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+            let online = std::fs::read_to_string(path.join("online")).ok();
+            (name, kind, online)
+        });
+        sv_core::on_battery_from(supplies)
     }
 }

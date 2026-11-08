@@ -44,24 +44,21 @@ pub struct PowerState {
     pub power_supply_dir: std::path::PathBuf,
 }
 
-/// Whether the AC adapter reports `online == 0` in `dir` (i.e. the machine is on battery).
-/// Best-effort, matching the governor's `on_battery`: an unreadable dir is treated as AC (the
-/// safe default, so the cap is not applied on unknown state).
-fn ac_off(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("AC") {
-            continue;
-        }
-        if let Ok(value) = std::fs::read_to_string(entry.path().join("online")) {
-            if value.trim() == "0" {
-                return true;
-            }
-        }
-    }
-    false
+/// Whether the machine is on battery, read from the power-supply nodes in `dir` (TASKS S8).
+///
+/// One classifier for the whole stack (`sv_core::on_battery_from`, keyed on `type=Mains`).
+/// `None` (unknown) is treated as AC by the caller: this field is a DISPLAY value, and
+/// claiming "on battery" from an unreadable directory would show a cap that is not applied.
+fn on_battery(dir: &Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let supplies = entries.flatten().map(|entry| {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        let online = std::fs::read_to_string(path.join("online")).ok();
+        (name, kind, online)
+    });
+    sv_core::on_battery_from(supplies)
 }
 
 /// Where the server records what it decided (and, in shadow, what it skipped).
@@ -158,9 +155,9 @@ pub struct Server<A: Acpi, J: Journal> {
     /// The power mode this executor last applied. Distinct from what PPD reports: a client
     /// can apply a mode directly, and then the two disagree.
     applied_mode: Option<sv_core::Spp>,
-    /// Previous RAPL sample, so the status can report a power RATE.
-    rapl: Option<(u64, std::time::Instant)>,
-    last_watts: Option<f64>,
+    /// Previous RAPL sample `(energy_uj, CLOCK_BOOTTIME seconds)`, so the status can report a
+    /// power RATE across suspend as well as across ticks (TASKS S15).
+    rapl: Option<(u64, f64)>,
     /// The RAPL counter, opened while still privileged and held open.
     ///
     /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
@@ -174,6 +171,9 @@ pub struct Server<A: Acpi, J: Journal> {
     /// The injected reads for the DISPLAY-only `effective_tier` field (SV-TASKS §7.2). `None`
     /// (the default) makes the field `null`; the real binary attaches the machine's paths.
     power_state: Option<PowerState>,
+    /// TASKS S12: log the EC's raw reply to every successful write (off by default; a
+    /// diagnostic for establishing what "success" looks like on this BIOS).
+    log_raw_writes: bool,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -193,6 +193,13 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         self.power_state = Some(state);
         self
     }
+
+    /// Log the raw reply of every successful write (TASKS S12). Diagnostic only.
+    #[must_use]
+    pub fn with_raw_write_log(mut self, on: bool) -> Self {
+        self.log_raw_writes = on;
+        self
+    }
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -208,10 +215,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             applied_limits: None,
             applied_mode: None,
             rapl: None,
-            last_watts: None,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
+            log_raw_writes: false,
         }
     }
 
@@ -254,6 +261,18 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         };
         let planned = plan(&request, &self.ctx);
         let execution = run(&mut self.acpi, &planned, self.mode);
+        if self.log_raw_writes && self.mode == RunMode::Live {
+            for (expr, reply) in &execution.write_replies {
+                // The shape is the point: `(empty)`, `(0x0)` and `Error: ...` must be
+                // distinguishable in the journal, not trimmed into each other.
+                let shown = if reply.is_empty() {
+                    "(empty)".to_owned()
+                } else {
+                    format!("{reply:?}")
+                };
+                self.journal.event(&format!("raw write {expr} -> {shown}"));
+            }
+        }
         // The claim follows what was ACTUALLY written: shadow never reaches the EC, and a
         // failed write did not happen either -- adopting a claim for it would report
         // telemetry for something that never occurred.
@@ -340,22 +359,18 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         file.seek(SeekFrom::Start(0)).ok()?;
         let n = file.read(&mut buf).ok()?;
         let energy: u64 = std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()?;
-        let now = std::time::Instant::now();
-        if let Some((previous, then)) = self.rapl {
-            let seconds = now.duration_since(then).as_secs_f64();
-            if seconds > 0.1 {
-                // A counter that went backwards means it wrapped; treat the reading as the
-                // delta rather than reporting a negative rate.
-                let delta = if energy >= previous {
-                    energy - previous
-                } else {
-                    energy
-                };
-                self.last_watts = Some(delta as f64 / 1e6 / seconds);
-            }
+        let now = boottime_seconds()?;
+        let Some((previous, then)) = self.rapl else {
+            self.rapl = Some((energy, now));
+            return None;
+        };
+        let watts = rapl_watts(previous, then, energy, now);
+        // Rebase only when the sample is usable; a too-short interval keeps the older
+        // baseline so the next call measures over a longer, meaningful window.
+        if now - then >= RAPL_MIN_INTERVAL_S {
+            self.rapl = Some((energy, now));
         }
-        self.rapl = Some((energy, now));
-        self.last_watts
+        watts
     }
 
     /// The tier whose OS lever is actually in force, for DISPLAY only (SV-TASKS §7.2): the
@@ -368,7 +383,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         let raw = std::fs::read_to_string(&paths.tier_file).ok()?;
         let tier = sv_core::Spp::parse(raw.trim()).ok()?;
         Some(
-            sv_core::effective_tier(tier, ac_off(&paths.power_supply_dir))
+            sv_core::effective_tier(tier, on_battery(&paths.power_supply_dir).unwrap_or(false))
                 .name()
                 .to_owned(),
         )
@@ -707,6 +722,34 @@ pub fn parse_gid(etc_group: &str, group: &str) -> Option<u32> {
     })
 }
 
+/// The shortest interval a RAPL rate is computed over, in seconds (TASKS S15).
+const RAPL_MIN_INTERVAL_S: f64 = 0.5;
+
+/// `CLOCK_BOOTTIME` with sub-second resolution (`/proc/uptime`), so the rate survives a
+/// suspend that `Instant` (CLOCK_MONOTONIC) would silently skip.
+fn boottime_seconds() -> Option<f64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Package power in watts for one RAPL sample pair, or `None` when the sample says nothing.
+///
+/// `None` for an interval shorter than [`RAPL_MIN_INTERVAL_S`] (the quantisation dominates)
+/// and for a counter that went BACKWARDS. The old code treated that as "the delta is the whole
+/// counter", which reported a huge spike on every suspend/resume.
+#[must_use]
+pub fn rapl_watts(previous_uj: u64, previous_at_s: f64, energy_uj: u64, now_s: f64) -> Option<f64> {
+    let seconds = now_s - previous_at_s;
+    if seconds < RAPL_MIN_INTERVAL_S || energy_uj < previous_uj {
+        return None;
+    }
+    Some((energy_uj - previous_uj) as f64 / 1e6 / seconds)
+}
+
 #[must_use]
 pub fn encode(reply: &Reply) -> String {
     serde_json::to_string(reply).unwrap_or_else(|err| {
@@ -728,6 +771,18 @@ mod tests {
             mode,
             VecJournal::default(),
         )
+    }
+
+    #[test]
+    fn the_rapl_rate_is_unknown_on_a_wrap_or_a_too_short_window() {
+        // 12 W over 2 s: 24 J.
+        let watts = rapl_watts(1_000_000, 100.0, 25_000_000, 102.0).expect("a usable pair");
+        assert!((watts - 12.0).abs() < 1e-9, "{watts}");
+        // Counter went backwards (wrap, or a suspend that reset the read): unknown, never a
+        // spike made of the whole counter.
+        assert_eq!(rapl_watts(50_000_000, 100.0, 1_000, 102.0), None);
+        // Sub-half-second windows are dominated by the counter's quantisation.
+        assert_eq!(rapl_watts(1_000_000, 100.0, 1_100_000, 100.1), None);
     }
 
     #[test]

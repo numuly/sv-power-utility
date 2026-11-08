@@ -98,6 +98,18 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
 
     // 2. The governor. Its ExecStopPost hands the curve back to the firmware.
     systemctl(&["stop", "sv.service"], dry_run, &mut report)?;
+    if !dry_run {
+        // TASKS S9: the published fan source describes a LIVE governor. Leaving it behind
+        // makes `sv status` report the closed loop indefinitely, and the soak sampler records
+        // it as if the loop were still running.
+        match std::fs::remove_file(cli::FAN_SOURCE_PATH) {
+            Ok(()) => report.lines.push("removed the stale fan source".to_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => report
+                .warnings
+                .push(format!("cannot remove {}: {err}", cli::FAN_SOURCE_PATH)),
+        }
+    }
 
     // 3. Stop the timers AND their oneshot services. A timer stop does not interrupt a run
     //    that is already in flight; leaving it running would have it reach for the socket
@@ -300,26 +312,16 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         return Err(CliError::error("executor answered with a non-status reply"));
     };
 
-    // H3: `restore` hands the fan back, so the manual marker must not outlive it.
-    match cli::clear_manual_fan(&config.manual_fan_file) {
-        Ok(true) => report
-            .lines
-            .push("cleared the manual fan marker".to_owned()),
-        Ok(false) => {}
-        Err(err) => report.warnings.push(format!(
-            "cannot clear the manual fan marker {}: {err}",
-            config.manual_fan_file.display()
-        )),
-    }
-
     let mut failures: Vec<String> = Vec::new();
 
     // 1. Fan override: anything that is not `auto*` means the executor pinned a duty.
-    if fan.starts_with("auto") {
+    let mut fan_released = fan.starts_with("auto");
+    if fan_released {
         report.lines.push("already no fan override".to_owned());
     } else {
         let outcome = client.set_fan_speed(0);
         if outcome.ok {
+            fan_released = true;
             report
                 .lines
                 .push(format!("released the fan override (was {fan})"));
@@ -333,6 +335,28 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
                 ),
             );
         }
+    }
+
+    // H3/TASKS S11: the manual marker is the CLI's claim that a human owns the fan. It may
+    // only go once the fan is actually free -- clearing it before a REFUSED release left the
+    // human's `_FSL` in place with no marker, and the governor then treated that fan as its
+    // own and overwrote it.
+    if fan_released {
+        match cli::clear_manual_fan(&config.manual_fan_file) {
+            Ok(true) => report
+                .lines
+                .push("cleared the manual fan marker".to_owned()),
+            Ok(false) => {}
+            Err(err) => report.warnings.push(format!(
+                "cannot clear the manual fan marker {}: {err}",
+                config.manual_fan_file.display()
+            )),
+        }
+    } else {
+        report.warnings.push(format!(
+            "kept the manual fan marker {}: the fan is still overridden",
+            config.manual_fan_file.display()
+        ));
     }
 
     // 2. Custom PL: `Some` means `0xCA/0xCB` hold our cap instead of the firmware's table.

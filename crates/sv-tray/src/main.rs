@@ -49,6 +49,13 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sv_client::paths::{mode_index, socket_from_config, tier_index};
+
+/// Sentinel index for "no radio item is selected" (TASKS S14).
+///
+/// `ksni::menu::RadioGroup` carries a plain `usize`, so there is no `None`; an index past the
+/// end selects nothing, which is what an INVALID policy file must show. Highlighting a
+/// fallback while the label says `invalid` claims a state the file does not have.
+const NO_SELECTION: usize = usize::MAX;
 use sv_client::paths::{
     DEFAULT_GOVERNOR_CONFIG as CONF, DEFAULT_INTENT_FILE as INTENT, DEFAULT_MODE_FILE as MODE,
 };
@@ -397,8 +404,29 @@ struct Tray {
 impl Tray {
     fn refresh(&self) {
         let fresh = read_view(&self.socket);
-        if let Ok(mut view) = self.view.lock() {
-            *view = fresh;
+        match self.view.lock() {
+            Ok(mut view) => *view = fresh,
+            // TASKS S16: a poisoned lock (a panic while another thread held it) must not be
+            // papered over with a default view -- keep what the guard still holds and say so.
+            Err(err) => {
+                let mut view = err.into_inner();
+                view.reachable = false;
+                view.error = "state lock poisoned".to_owned();
+            }
+        }
+    }
+
+    /// The view for rendering. A poisoned lock keeps the last known values and carries the
+    /// error, instead of silently turning into an empty "unreachable" panel (TASKS S16).
+    fn snapshot(&self) -> View {
+        match self.view.lock() {
+            Ok(view) => view.clone(),
+            Err(err) => {
+                let mut view = err.into_inner().clone();
+                view.reachable = false;
+                view.error = "state lock poisoned".to_owned();
+                view
+            }
         }
     }
 
@@ -469,7 +497,7 @@ impl ksni::Tray for Tray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let view = self.view.lock().map(|v| v.clone()).unwrap_or_default();
+        let view = self.snapshot();
         let t = text();
         let description = if !view.reachable {
             format!("{}: {}", t.unreachable_prefix, view.error)
@@ -502,7 +530,7 @@ impl ksni::Tray for Tray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let view = self.view.lock().map(|v| v.clone()).unwrap_or_default();
+        let view = self.snapshot();
         let t = text();
         // The tiers are the CLOSED LOOP's knobs: inert while the firmware owns the fan/PL/EPP
         // (`system`), so gray them out rather than let a click look effective (TASKS T3).
@@ -543,9 +571,14 @@ impl ksni::Tray for Tray {
         if view.control.source == PolicySource::Invalid {
             items.push(item(t.mode_invalid, false, |_| {}));
         }
+        let mode_selected = if view.control.source == PolicySource::Invalid {
+            NO_SELECTION
+        } else {
+            mode_index(view.control.name().unwrap_or("system"))
+        };
         items.push(
             RadioGroup {
-                selected: mode_index(view.control.name().unwrap_or("system")),
+                selected: mode_selected,
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     tray.set_mode(if i == 0 { "system" } else { "sv" });
                 }),
@@ -564,9 +597,14 @@ impl ksni::Tray for Tray {
         if view.tier.source == PolicySource::Invalid {
             items.push(item(t.tier_invalid, false, |_| {}));
         }
+        let tier_selected = if view.tier.source == PolicySource::Invalid {
+            NO_SELECTION
+        } else {
+            tier_index(view.tier.name().unwrap_or("balanced"))
+        };
         items.push(
             RadioGroup {
-                selected: tier_index(view.tier.name().unwrap_or("balanced")),
+                selected: tier_selected,
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     if let Some(tier) = TIERS.get(i) {
                         tray.set_tier(tier);
@@ -1397,7 +1435,7 @@ mod menu_refresh_tests {
     }
 
     #[test]
-    fn invalid_policy_files_warn_in_the_menu_and_keep_the_default_selection() {
+    fn invalid_policy_files_warn_in_the_menu_and_select_nothing() {
         let view = View {
             tier: classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
             control: classify_control(sv_core::PolicyRead::Value("s v".to_owned())),
@@ -1427,7 +1465,38 @@ mod menu_refresh_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(selected, vec![0, 1], "defaults: system / balanced");
+        assert_eq!(
+            selected,
+            vec![NO_SELECTION, NO_SELECTION],
+            "an invalid file must not highlight a fallback while the label says invalid"
+        );
+    }
+
+    /// TASKS S16: a poisoned view lock must keep the last values and say so, not render a
+    /// default panel that looks like a dead executor.
+    #[test]
+    fn a_poisoned_view_keeps_the_last_values_and_says_so() {
+        let (signals, _rx) = mpsc::channel();
+        let view = Arc::new(Mutex::new(View {
+            reachable: true,
+            ..View::default()
+        }));
+        let poison = Arc::clone(&view);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().expect("fresh lock");
+            panic!("poison the view lock");
+        })
+        .join();
+        let tray = Tray {
+            view,
+            socket: PathBuf::from("/tmp/does-not-matter"),
+            signals,
+        };
+        let snap = tray.snapshot();
+        assert!(!snap.reachable);
+        assert!(snap.error.contains("poisoned"), "{}", snap.error);
+        // Rendering must still work (no panic, no empty menu).
+        assert!(!tray.menu().is_empty());
     }
 
     #[test]

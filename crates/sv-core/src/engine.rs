@@ -122,6 +122,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// The fan source last published, so the state file is rewritten only when it changes
     /// (2026-11-07 R2).
     last_fan_source: Option<crate::FanSource>,
+    /// When it was last published: the file also carries a freshness stamp (TASKS S9), so it
+    /// is refreshed on a slow heartbeat even when the value does not change.
+    last_fan_source_at: Option<crate::BootTime>,
     /// `mode=system` hand-back: whether the fan release / PL clear actually landed, so a
     /// refusal is retried on the cool heartbeat until both succeed (TASKS S1).
     system_fan_released: bool,
@@ -146,6 +149,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// The last heartbeat write error, so a broken beacon is named once instead of being
     /// swallowed (TASKS S6). `None` = the last write worked (or there is no beacon).
     last_heartbeat_error: Option<String>,
+    /// Whether the unreadable power-supply state has been reported (TASKS S8: `None` is
+    /// treated as AC, never as a cap on battery, but the operator hears about it once).
+    battery_unknown: bool,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -209,6 +215,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             dormant: false,
             last_firmware: None,
             last_fan_source: None,
+            last_fan_source_at: None,
             system_fan_released: false,
             system_pl_released: false,
             last_system_release: None,
@@ -219,6 +226,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // Start one backoff in the past, so the first Apply is attempted immediately.
             last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(RETRY_BACKOFF_S)),
             last_heartbeat_error: None,
+            battery_unknown: false,
         }
     }
 
@@ -876,10 +884,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if self.config.dry_run {
             return;
         }
-        if self.last_fan_source == Some(source) {
+        // TASKS S9: a reader treats a source older than FAN_SOURCE_MAX_AGE_S as `unknown`, so
+        // an unchanged value still needs its stamp refreshed -- otherwise a healthy idle
+        // governor would look dead after three minutes.
+        let changed = self.last_fan_source != Some(source);
+        let due = self
+            .last_fan_source_at
+            .is_none_or(|at| now.saturating_since(at) >= crate::FAN_SOURCE_REFRESH_S);
+        if !changed && !due {
             return;
         }
         self.last_fan_source = Some(source);
+        self.last_fan_source_at = Some(now);
         if let Err(err) = self.host.write_fan_source(source.as_str(), now.0) {
             self.journal
                 .warn(&format!("cannot publish fan source: {err}"));
@@ -1255,7 +1271,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// transitions only, so the log tells the truth on a plug/unplug without repeating every
     /// tick. Display/journal only -- the policy itself still reads `self.intent`.
     fn note_effective_tier(&mut self) {
-        let effective = crate::effective_tier(self.intent, self.on_battery());
+        let battery = self.host.on_battery();
+        if battery.is_none() && !self.battery_unknown {
+            self.battery_unknown = true;
+            self.journal.warn(
+                "power-supply state unreadable; assuming AC (the battery cap is NOT applied)",
+            );
+        }
+        let effective = crate::effective_tier(self.intent, battery.unwrap_or(false));
         if self.last_effective == Some(effective) {
             return;
         }

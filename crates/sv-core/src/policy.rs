@@ -209,12 +209,34 @@ pub fn classify_tier(read: PolicyRead) -> TierRead {
     }
 }
 
+/// How long a published fan source may go without a refresh before it is `unknown`
+/// (TASKS S9). The governor rewrites it at least every [`FAN_SOURCE_REFRESH_S`] seconds, so a
+/// file older than this can only mean the writer is gone.
+pub const FAN_SOURCE_MAX_AGE_S: u64 = 180;
+
+/// How often the governor re-writes the fan source even when its value has not changed
+/// (TASKS S9). Must be well under [`FAN_SOURCE_MAX_AGE_S`], or a live governor would be
+/// classified as dead between refreshes.
+pub const FAN_SOURCE_REFRESH_S: u64 = 60;
+
 /// Interpret the governor's published fan source.
 ///
-/// `now` is `CLOCK_BOOTTIME`; a stamp in the future is stale (a writer from an earlier boot),
-/// so it is treated as "not published this boot" (`Missing`), not as a corrupt file.
+/// Every stamp is checked (TASKS S9/S13), because a stale file reads exactly like a live one:
+///
+/// * `boottime` (CLOCK_BOOTTIME) must be present and not in the future;
+/// * `boot_id` must be present and, when the caller knows it, from THIS boot;
+/// * `max_age` bounds how old the stamp may be, so `systemctl stop sv` stops claiming the
+///   closed loop is running.
+///
+/// A file that fails one of these is `Missing` (the writer is not alive); one that is
+/// malformed is `Invalid`. Neither is ever reported as a live source.
 #[must_use]
-pub fn classify_fan_source_read(read: PolicyRead, now: Option<u64>) -> FanSourceRead {
+pub fn classify_fan_source_read(
+    read: PolicyRead,
+    current_boot_id: Option<&str>,
+    now: Option<u64>,
+    max_age: Option<u64>,
+) -> FanSourceRead {
     match read {
         PolicyRead::Missing => FanSourceRead {
             value: None,
@@ -228,12 +250,16 @@ pub fn classify_fan_source_read(read: PolicyRead, now: Option<u64>) -> FanSource
         },
         PolicyRead::Value(text) => {
             let mut source = None;
-            let mut boottime = None;
+            let mut boottime: Option<Result<u64, ()>> = None;
+            let mut boot_id = None;
             for line in text.lines() {
                 if let Some(value) = line.strip_prefix("source=") {
                     source = Some(value.trim().to_owned());
                 } else if let Some(value) = line.strip_prefix("boottime=") {
-                    boottime = value.trim().parse::<u64>().ok();
+                    boottime = Some(value.trim().parse::<u64>().map_err(|_| ()));
+                } else if let Some(value) = line.strip_prefix("boot_id=") {
+                    let value = value.trim();
+                    boot_id = (!value.is_empty()).then(|| value.to_owned());
                 }
             }
             let Some(source) = source else {
@@ -252,8 +278,47 @@ pub fn classify_fan_source_read(read: PolicyRead, now: Option<u64>) -> FanSource
                     )),
                 };
             }
-            if let (Some(stamp), Some(now)) = (boottime, now) {
-                if stamp > now.saturating_add(2) {
+            let Some(boottime) = boottime else {
+                return FanSourceRead {
+                    value: None,
+                    source: PolicySource::Invalid,
+                    error: Some("fan source file invalid: no boottime".to_owned()),
+                };
+            };
+            let Ok(boottime) = boottime else {
+                return FanSourceRead {
+                    value: None,
+                    source: PolicySource::Invalid,
+                    error: Some("fan source file invalid: bad boottime".to_owned()),
+                };
+            };
+            if boot_id.is_none() {
+                return FanSourceRead {
+                    value: None,
+                    source: PolicySource::Invalid,
+                    error: Some("fan source file invalid: no boot_id".to_owned()),
+                };
+            }
+            if let Some(now) = now {
+                if boottime > now.saturating_add(2) {
+                    return FanSourceRead {
+                        value: None,
+                        source: PolicySource::Missing,
+                        error: None,
+                    };
+                }
+            }
+            if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id) {
+                if stamp != current {
+                    return FanSourceRead {
+                        value: None,
+                        source: PolicySource::Missing,
+                        error: None,
+                    };
+                }
+            }
+            if let (Some(now), Some(max_age)) = (now, max_age) {
+                if now.saturating_sub(boottime) > max_age {
                     return FanSourceRead {
                         value: None,
                         source: PolicySource::Missing,
@@ -267,6 +332,49 @@ pub fn classify_fan_source_read(read: PolicyRead, now: Option<u64>) -> FanSource
                 error: None,
             }
         }
+    }
+}
+
+/// Whether the machine is on battery, from the power-supply nodes it exposes (TASKS S8).
+///
+/// `supplies` yields `(name, type, online)` for each `/sys/class/power_supply/*` entry, with
+/// `None` for a value that could not be read. Returns `Some(true)` on battery, `Some(false)`
+/// on AC, and `None` when the state cannot be determined.
+///
+/// **`type` is the authority, not the name.** The old code matched the directory name against
+/// `AC*`, so an adapter called `ADP1`/`ACAD` silently disappeared and the governor kept
+/// applying a power cap on battery. The name prefixes are only a fallback for kernels that do
+/// not report `Mains`.
+///
+/// A `Mains` node whose `online` cannot be read is **unknown**, not AC: guessing AC there is
+/// exactly the "silently apply the cap on battery" failure, so the caller decides (and warns).
+#[must_use]
+pub fn on_battery_from<I>(supplies: I) -> Option<bool>
+where
+    I: IntoIterator<Item = (String, String, Option<String>)>,
+{
+    let supplies: Vec<(String, String, Option<String>)> = supplies.into_iter().collect();
+    let adapter = supplies
+        .iter()
+        .find(|(_, kind, _)| kind.trim().eq_ignore_ascii_case("Mains"))
+        .or_else(|| {
+            supplies.iter().find(|(name, _, _)| {
+                let name = name.trim().to_ascii_uppercase();
+                name.starts_with("AC") || name.starts_with("ADP")
+            })
+        });
+    match adapter {
+        Some((_, _, online)) => match online.as_deref().map(str::trim) {
+            Some("0") => Some(true),
+            Some("1") => Some(false),
+            _ => None,
+        },
+        // No adapter node at all. If the machine reports a battery it is necessarily running
+        // on it; with neither an adapter nor a battery nothing can be said.
+        None => supplies
+            .iter()
+            .any(|(_, kind, _)| kind.trim().eq_ignore_ascii_case("Battery"))
+            .then_some(true),
     }
 }
 
@@ -324,6 +432,12 @@ pub fn classify_manual_fan(
     };
     if boottime > now.saturating_add(2) {
         return ManualFan::Inactive;
+    }
+    // TASKS S13: without a boot id the marker cannot be proven to be from this boot (BOOTTIME
+    // restarts at zero, so an old marker's stamp can easily be smaller than today's). That is
+    // NOT a manual fan: the governor keeps the fan (heat-safe) and warns.
+    if boot_id.is_none() {
+        return ManualFan::Invalid("no boot_id".to_owned());
     }
     if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id) {
         if stamp != current {
@@ -408,8 +522,13 @@ mod tests {
         );
         // future stamp
         assert_eq!(
-            classify_manual_fan(Some("boottime=200\n"), None, 100),
+            classify_manual_fan(Some("boottime=200\nboot_id=now\n"), None, 100),
             ManualFan::Inactive
+        );
+        // TASKS S13: a stamp without a boot id cannot be proven to be from this boot.
+        assert_eq!(
+            classify_manual_fan(Some("boottime=50\n"), Some("now"), 100),
+            ManualFan::Invalid("no boot_id".to_owned())
         );
         // valid marker
         assert_eq!(
@@ -423,27 +542,130 @@ mod tests {
     }
 
     #[test]
-    fn fan_source_is_three_state_and_rejects_garbage() {
+    fn the_charger_is_found_by_type_not_by_its_directory_name() {
+        let supply = |name: &str, kind: &str, online: Option<&str>| {
+            (name.to_owned(), kind.to_owned(), online.map(str::to_owned))
+        };
+        // The production shape: `type=Mains` (the machine's AC node is in fact named AC, but
+        // a rename must not change the answer).
         assert_eq!(
-            classify_fan_source_read(PolicyRead::Missing, None).source,
+            on_battery_from([supply("AC", "Mains", Some("1\n"))]),
+            Some(false)
+        );
+        assert_eq!(
+            on_battery_from([supply("ADP1", "Mains", Some("0\n"))]),
+            Some(true)
+        );
+        // No Mains type: fall back to the historical names, not to every node.
+        assert_eq!(
+            on_battery_from([
+                supply("BAT1", "Battery", None),
+                supply("ACAD", "Unknown", Some("0"))
+            ]),
+            Some(true)
+        );
+        // A battery and no adapter: it must be running on it.
+        assert_eq!(
+            on_battery_from([supply("BAT1", "Battery", None)]),
+            Some(true)
+        );
+        // Nothing that looks like a power supply: unknown, never a guess.
+        assert_eq!(on_battery_from([]), None);
+        // An unreadable `online` is unknown, even when the name matches.
+        assert_eq!(
+            on_battery_from([
+                supply("BAT1", "Battery", None),
+                supply("ADP1", "Mains", None)
+            ]),
+            None
+        );
+        // A battery's `online` never stands in for the adapter's (BAT1 reports 0 while
+        // discharging on some firmware, and 1 while charging on others).
+        assert_eq!(
+            on_battery_from([
+                supply("BAT1", "Battery", Some("1")),
+                supply("ADP1", "Mains", Some("1"))
+            ]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn fan_source_is_three_state_and_rejects_garbage() {
+        let read = |text: &str| PolicyRead::from_text(text);
+        let boot = Some("boot");
+        assert_eq!(
+            classify_fan_source_read(PolicyRead::Missing, boot, Some(20), None).source,
             PolicySource::Missing
         );
         assert_eq!(
-            classify_fan_source_read(PolicyRead::from_text(""), None).source,
+            classify_fan_source_read(read(""), boot, Some(20), None).source,
             PolicySource::Invalid
         );
         assert_eq!(
-            classify_fan_source_read(PolicyRead::from_text("source=nonsense"), None).source,
+            classify_fan_source_read(read("source=nonsense"), boot, Some(20), None).source,
             PolicySource::Invalid
         );
-        let valid =
-            classify_fan_source_read(PolicyRead::from_text("source=ec\nboottime=10"), Some(20));
+        // TASKS S13: both stamps are required; a file without them is not evidence.
+        let no_boottime = classify_fan_source_read(read("source=ec"), boot, Some(20), None);
+        assert_eq!(no_boottime.source, PolicySource::Invalid);
+        assert!(no_boottime.error.unwrap().contains("no boottime"));
+        let no_boot_id =
+            classify_fan_source_read(read("source=ec\nboottime=10"), boot, Some(20), None);
+        assert_eq!(no_boot_id.source, PolicySource::Invalid);
+        assert!(no_boot_id.error.unwrap().contains("no boot_id"));
+        let bad = classify_fan_source_read(
+            read("source=ec\nboottime=soon\nboot_id=boot"),
+            boot,
+            Some(20),
+            None,
+        );
+        assert_eq!(bad.source, PolicySource::Invalid);
+        assert!(bad.error.unwrap().contains("bad boottime"));
+
+        let valid = classify_fan_source_read(
+            read("source=ec\nboottime=10\nboot_id=boot"),
+            boot,
+            Some(20),
+            None,
+        );
         assert_eq!(valid.value.as_deref(), Some("ec"));
         assert_eq!(valid.source, PolicySource::File);
+
         // A stamp from the future is stale, not corrupt.
-        let stale =
-            classify_fan_source_read(PolicyRead::from_text("source=ec\nboottime=999"), Some(20));
+        let future = classify_fan_source_read(
+            read("source=ec\nboottime=999\nboot_id=boot"),
+            boot,
+            Some(20),
+            None,
+        );
+        assert_eq!(future.source, PolicySource::Missing);
+        assert_eq!(future.value, None);
+
+        // TASKS S9: another boot is not this boot, however plausible the stamp.
+        let other = classify_fan_source_read(
+            read("source=continuous\nboottime=10\nboot_id=old"),
+            boot,
+            Some(20),
+            None,
+        );
+        assert_eq!(other.source, PolicySource::Missing);
+        assert_eq!(other.value, None);
+
+        // TASKS S9: a file the writer stopped refreshing is `unknown`, not a live claim.
+        let stale = classify_fan_source_read(
+            read("source=continuous\nboottime=10\nboot_id=boot"),
+            boot,
+            Some(1000),
+            Some(FAN_SOURCE_MAX_AGE_S),
+        );
         assert_eq!(stale.source, PolicySource::Missing);
-        assert_eq!(stale.value, None);
+        let fresh = classify_fan_source_read(
+            read("source=continuous\nboottime=900\nboot_id=boot"),
+            boot,
+            Some(1000),
+            Some(FAN_SOURCE_MAX_AGE_S),
+        );
+        assert_eq!(fresh.source, PolicySource::File);
     }
 }
