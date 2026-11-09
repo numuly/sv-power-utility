@@ -13,30 +13,6 @@
 use crate::port::{HwClient, Journal};
 use crate::{classify_fan_source, BootTime, FanDutyCfg, FanSource};
 
-/// The ownership view a human (or `sv status`) should see. Derived, never a second truth.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FanView {
-    /// A live manual marker owns the fan; the loop writes nothing.
-    Manual,
-    /// The governor owns the fan at this confirmed duty.
-    Owned { duty: u8 },
-    /// The EC curve owns the fan (or the governor is not driving it).
-    Released,
-    /// Our release is still unconfirmed and a positive claim may be someone else's.
-    Unknown,
-}
-
-/// How our recorded duty relates to the executor's claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimView {
-    /// The claim is exactly our own `override:<duty>`.
-    Own,
-    /// A positive override that is not ours (a human or another client).
-    External,
-    /// `auto:*`, `override:0`, or unreadable.
-    Unknown,
-}
-
 /// What one tick's fan evaluation wants the daemon to do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanStep {
@@ -122,37 +98,6 @@ impl FanController {
     #[must_use]
     pub fn own_duty(&self, fan_continuous: bool, claim: &str, manual: bool) -> bool {
         fan_continuous && !manual && self.duty > 0 && claim == format!("override:{}", self.duty)
-    }
-
-    /// The executor's claim, reduced to the only three cases the loop cares about.
-    #[must_use]
-    pub fn claim_view(&self, fan_continuous: bool, claim: &str, manual: bool) -> ClaimView {
-        if manual {
-            return ClaimView::External;
-        }
-        if self.own_duty(fan_continuous, claim, manual) {
-            ClaimView::Own
-        } else if claim.starts_with("override:") && claim != "override:0" {
-            ClaimView::External
-        } else {
-            ClaimView::Unknown
-        }
-    }
-
-    /// The published/derived ownership view. `source` below is the single decision input;
-    /// this is a human-facing projection of the same fields.
-    #[must_use]
-    pub fn view(&self, fan_continuous: bool, claim: &str, manual: bool) -> FanView {
-        if manual {
-            return FanView::Manual;
-        }
-        if self.own_duty(fan_continuous, claim, manual) {
-            return FanView::Owned { duty: self.duty };
-        }
-        if self.release_pending && claim.starts_with("override:") && claim != "override:0" {
-            return FanView::Unknown;
-        }
-        FanView::Released
     }
 
     /// The ONE ownership classifier (`classify_fan_source`), fed from this controller's state.
@@ -372,33 +317,33 @@ mod tests {
         }
     }
 
+    /// Round 31 S2: `FanSource` is the ONE ownership truth. This matrix pins every state,
+    /// including the third-party override that the deleted view type got wrong.
     #[test]
-    fn the_view_and_the_source_agree_on_the_four_states() {
-        let mut fan = FanController::default();
-        // Fresh process: release pending, nothing owned.
-        assert_eq!(fan.view(true, "auto:cool", false), FanView::Released);
+    fn the_source_matrix_is_the_only_ownership_truth() {
+        // Fresh process: release pending, duty 0.
+        let fan = FanController::default();
         assert_eq!(fan.source(true, "auto:cool", false), FanSource::Released);
-        // A confirmed duty equal to our own claim is Owned.
-        fan = owned(40);
-        assert_eq!(
-            fan.view(true, "override:40", false),
-            FanView::Owned { duty: 40 }
-        );
+        // Our own confirmed duty.
+        let fan = owned(40);
         assert_eq!(
             fan.source(true, "override:40", false),
             FanSource::Continuous
         );
-        // Someone else's override is External, and the classifier calls it Manual.
-        assert_eq!(
-            fan.claim_view(true, "override:70", false),
-            ClaimView::External
-        );
+        // A third-party positive override (this is where the deleted view said Released).
         assert_eq!(fan.source(true, "override:70", false), FanSource::Manual);
-        // A pending release with a positive claim is the truthful Unknown (not Manual).
-        fan.release_pending = true;
-        assert_eq!(fan.view(true, "override:70", false), FanView::Unknown);
-        // A live manual marker outranks everything.
-        assert_eq!(fan.view(true, "auto:cool", true), FanView::Manual);
+        // A pending release with a positive claim is still Released (classify's current rule).
+        let mut pending = owned(40);
+        pending.release_pending = true;
+        assert_eq!(
+            pending.source(true, "override:70", false),
+            FanSource::Released
+        );
+        // A live manual marker.
+        assert_eq!(fan.source(true, "auto:cool", true), FanSource::Manual);
+        // Curve mode: the EC owns the fan, a positive override is manual.
+        assert_eq!(fan.source(false, "auto:cool", false), FanSource::Ec);
+        assert_eq!(fan.source(false, "override:70", false), FanSource::Manual);
     }
 
     #[test]
