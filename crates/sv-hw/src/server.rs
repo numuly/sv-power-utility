@@ -79,11 +79,43 @@ fn governor_uid() -> Option<u32> {
         .map(|user| user.uid.as_raw())
 }
 
+/// Round 31 S8: the EC-writing requests. Everything else in the protocol is read-only.
+///
+/// The socket is `0660 root:sv-ctl`, so every member of `sv-ctl` can connect; only root and the
+/// governor's service account may actually write. This is a request gate, not a second writer:
+/// the EC sequence, the planner and the single-writer lock are untouched.
+fn requires_admin(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::SetFanProfile { .. }
+            | Request::ReleaseFanSpeed
+            | Request::SetFanSpeed { .. }
+            | Request::ApplySystemPowerProfile { .. }
+            | Request::Reset
+            | Request::Resume
+            | Request::SetPowerLimits { .. }
+            | Request::ClearPowerLimits { .. }
+            | Request::PinDurableCurve
+    )
+}
+
 /// The peer's uid, via `SO_PEERCRED` (the kernel's word, not the client's).
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
         .ok()
         .map(|cred| cred.uid())
+}
+
+/// Whether `peer_uid` may issue an EC write: root, or the governor's service account.
+///
+/// An unknown peer uid (credentials unavailable) is refused for writes and allowed to read;
+/// when the `sv` user does not exist, only root may write.
+fn may_write(peer_uid: Option<u32>) -> bool {
+    match peer_uid {
+        Some(0) => true,
+        Some(uid) => governor_uid() == Some(uid),
+        None => false,
+    }
 }
 
 /// Admit with priority: the governor is never refused while it has a reserved slot, so a flood
@@ -371,7 +403,17 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// Never panics and never disconnects on bad input: a malformed request is a
     /// refusal, which is a reply like any other.
     pub fn handle_line(&mut self, line: &str) -> String {
-        self.handle_line_with_close(line).0
+        // Tests and in-process callers are root; the production path uses the peer variant.
+        self.handle_line_with_peer(line, Some(0))
+    }
+
+    /// Handle one request line from a peer with `peer_uid` (round 31 S8).
+    ///
+    /// Reads are allowed for every connected client; writes only for root and the governor's
+    /// service account. A refusal happens before `plan()`/`run()`, so it cannot touch the EC,
+    /// the claim or the applied limits.
+    pub fn handle_line_with_peer(&mut self, line: &str, peer_uid: Option<u32>) -> String {
+        self.handle_line_with_close_peer(line, peer_uid).0
     }
 
     /// Handle one request line, returning `(reply, close)`.
@@ -381,6 +423,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// with one thread per connection a shared flag would let two clients close each other's
     /// sockets (TASKS S8).
     pub fn handle_line_with_close(&mut self, line: &str) -> (String, bool) {
+        self.handle_line_with_close_peer(line, Some(0))
+    }
+
+    fn handle_line_with_close_peer(&mut self, line: &str, peer_uid: Option<u32>) -> (String, bool) {
         if line.len() > MAX_LINE {
             let note = format!("request line too long ({} > {MAX_LINE} bytes)", line.len());
             self.journal.event(&note);
@@ -396,6 +442,16 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 return (encode(&Reply::Refused { note }), false);
             }
         };
+        // Round 31 S8: the gate is BEFORE the plan/run, so a refused write produces no ACPI
+        // action and changes no state. `event` (not `warn`): a user's permission refusal is
+        // not a governor fault and must not inflate the soak's `journal_errors`.
+        if requires_admin(&request) && !may_write(peer_uid) {
+            let note = format!(
+                "write request refused: requires root or the sv service account (peer uid {peer_uid:?})"
+            );
+            self.journal.event(&note);
+            return (encode(&Reply::Refused { note }), false);
+        }
         let planned = plan(&request, &self.ctx);
         let execution = run(&mut self.acpi, &planned, self.mode);
         if self.log_raw_writes && self.mode == RunMode::Live {
@@ -768,7 +824,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let priority = governor.is_some_and(|uid| peer_uid(&stream) == Some(uid));
+                    // Round 31 S8: capture the peer uid ONCE, for the priority slot and for
+                    // the write gate.
+                    let peer = peer_uid(&stream);
+                    let priority = governor.is_some_and(|uid| peer == Some(uid));
                     if !try_admit_priority(&live, &governor_live, priority) {
                         // TASKS S9: refuse promptly instead of spawning an unbounded thread.
                         // No "error" word: a flood is a client problem, not a daemon fault.
@@ -799,7 +858,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                     // `stop` between reads and exits on its own.
                     std::thread::spawn(move || {
                         let _guard = guard;
-                        handle_connection(server, stream, &stop);
+                        handle_connection(server, stream, &stop, peer);
                     });
                 }
                 // A spurious wake (the flag was for a connection another path consumed):
@@ -865,6 +924,7 @@ fn handle_connection<A: Acpi, J: Journal>(
     server: Arc<Mutex<Server<A, J>>>,
     mut stream: UnixStream,
     stop: &AtomicBool,
+    peer_uid: Option<u32>,
 ) {
     let mut reader = match stream.try_clone() {
         Ok(clone) => BufReader::new(clone),
@@ -896,7 +956,8 @@ fn handle_connection<A: Acpi, J: Journal>(
         if line.trim().is_empty() {
             continue;
         }
-        let (reply, close) = lock_server(&server).handle_line_with_close(line.trim_end());
+        let (reply, close) =
+            lock_server(&server).handle_line_with_close_peer(line.trim_end(), peer_uid);
         let written = stream
             .write_all(reply.as_bytes())
             .and_then(|()| stream.write_all(b"\n"))
@@ -1716,7 +1777,7 @@ mod tests {
         let s = server(RunMode::Shadow, &[]);
         let server = Arc::new(Mutex::new(s));
         let stop = AtomicBool::new(false);
-        handle_connection(Arc::clone(&server), server_stream, &stop);
+        handle_connection(Arc::clone(&server), server_stream, &stop, Some(0));
 
         let lines = lock_server(&server).journal.lines();
         assert!(
@@ -1884,6 +1945,71 @@ mod tests {
             "dropping the lock must release it (a stale lock does not block)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 31 S8: the EC-write gate. Reads are open to every connected client; writes only
+    /// to root and the governor's service account, and a refusal happens before the plan/run
+    /// (zero ACPI actions, claim/limits untouched).
+    #[test]
+    fn only_root_and_the_governor_may_write() {
+        let governor = governor_uid().expect("the sv service account exists");
+        let writes = [
+            r#"{"command":"set-fan-profile","name":"cool"}"#,
+            r#"{"command":"release-fan-speed"}"#,
+            r#"{"command":"set-fan-speed","value":40}"#,
+            r#"{"command":"apply-system-power-profile","spp":"balanced"}"#,
+            r#"{"command":"reset"}"#,
+            r#"{"command":"resume"}"#,
+            r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#,
+            r#"{"command":"clear-power-limits","curve":"cool"}"#,
+            r#"{"command":"pin-durable-curve"}"#,
+        ];
+        let reads = [
+            r#"{"command":"status"}"#,
+            r#"{"command":"power-modes"}"#,
+            r#"{"command":"fan-profiles"}"#,
+            r#"{"command":"state"}"#,
+            r#"{"command":"snapshot"}"#,
+            r#"{"command":"state-telemetry"}"#,
+            r#"{"command":"snapshot-lean"}"#,
+        ];
+        for uid in [Some(0), Some(governor), Some(1000), None] {
+            let allowed = uid == Some(0) || uid == Some(governor);
+            for line in writes {
+                let mut s = server(RunMode::Live, &[]);
+                let reply = s.handle_line_with_peer(line, uid);
+                if allowed {
+                    assert!(
+                        !reply.contains("requires root or the sv service account"),
+                        "{line} uid {uid:?} must be allowed: {reply}"
+                    );
+                } else {
+                    assert!(
+                        reply.contains("requires root or the sv service account"),
+                        "{line} uid {uid:?} must be refused: {reply}"
+                    );
+                    assert_eq!(
+                        s.acpi.calls.len(),
+                        0,
+                        "a refused write must not touch the EC ({line}, uid {uid:?})"
+                    );
+                    let status = s.handle_line_with_peer(r#"{"command":"status"}"#, uid);
+                    let value: serde_json::Value = serde_json::from_str(&status).unwrap();
+                    assert_eq!(value["fan"], "auto", "claim untouched: {line}");
+                    assert!(value["limits"].is_null(), "limits untouched: {line}");
+                }
+            }
+        }
+        for uid in [Some(1000), None] {
+            for line in reads {
+                let mut s = server(RunMode::Live, &[]);
+                let reply = s.handle_line_with_peer(line, uid);
+                assert!(
+                    !reply.contains("requires root or the sv service account"),
+                    "{line} must be readable by uid {uid:?}: {reply}"
+                );
+            }
+        }
     }
 
     /// TASKS S9: the connection cap admits exactly MAX_CONNECTIONS, refuses the next one, and

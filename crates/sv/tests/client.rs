@@ -91,6 +91,27 @@ fn apply_sends_exactly_one_set_fan_profile() {
 }
 
 #[test]
+fn apply_carries_the_refusal_reason() {
+    // Round 31 S9: the write gate refuses `SetFanProfile` for an unprivileged peer; the CLI
+    // must print the reason, not an empty bracket.
+    let refused = Some(Reply::Refused {
+        note: "write request refused: requires root or the sv service account".to_owned(),
+    });
+    let (transport, _) = Scripted::new(vec![refused]);
+    let client = Client::new(transport);
+    let outcome = client.apply_profile(Curve::Quiet);
+    assert!(!outcome.ok);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("requires root or the sv service account")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn apply_failure_is_reported() {
     let refused = Some(Reply::Refused {
         note: "nope".to_owned(),

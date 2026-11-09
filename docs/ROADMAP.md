@@ -52,6 +52,14 @@
 > `sensor-loss` 少一次 `apply_profile`（已 review）。最终 20 min 冒烟见
 > `ec/evidence/r30-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
+> **2026-11-09 第三十一轮（清零）**：A 段清结构债——trace 增加 `clear_curves` 与
+> `system-handback` 场景（6 个旧 fixture 只多一个键）、删除第二套所有权视图、接线唯一的
+> 传感器失联边沿、`mode=system` hand-back 收成一条 `clear_power_limits` 序列、`DaemonError`/
+> `RETRY_BACKOFF_S` 移到 crate 顶层并加 `check-core-layering.sh`、两份释放状态只加不变量
+> 注释与测试。B 段收紧 `sv-ctl`：写请求只允许 root 和 `sv` 服务账号（uid 970），读请求
+> 不变；`apply_profile` 带出拒绝原因，帮助与文档标明 root。C 段一次部署 + 权限/`sv off/on`
+> 真机 drill + 20 min 冒烟见 `ec/evidence/r31-smoke-20261109.md`；**仍未开 24 h 窗口**。
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。

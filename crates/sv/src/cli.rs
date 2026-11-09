@@ -284,7 +284,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "pl",
         args: "[<pl1> [pl2] | --reset | --clear]",
-        summary: "read, set, re-apply or clear the custom power limits (watts)",
+        summary: "read/set/re-apply/clear the power limits (write: root)",
         notes: "With no argument it prints the limits in force (read-only): `<pl1>/<pl2> W` \
                 or `firmware default`. `<pl1>` alone sets both limits to that value; \
                 `pl <pl1> <pl2>` sets them separately -- PL1 is the sustained limit (0xCA), \
@@ -296,6 +296,8 @@ pub const COMMANDS: &[Command] = &[
                 the firmware and leaves the loop running. BOTH hand-backs release the fan \
                 (`_FSL=0`, the curve is re-asserted): a manual `fan-speed` marker is cleared \
                 with them, and the continuous loop re-acquires the fan on its next tick. \
+                With no argument it is read-only; every writing form (`<pl1>`, `--reset`, \
+                `--clear`) needs root or the `sv` service account (the socket's write gate). \
                 With `pl_per_tier` enabled (the production default) the governor re-asserts \
                 its own envelope every step, so a manual cap is transient until the governor \
                 stops.",
@@ -306,12 +308,15 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "fan-profile",
         args: "[<quiet|cool> | list]",
-        summary: "read the executor's fan claim, list the curves, or select one",
+        summary:
+            "read the executor's fan claim, list the curves, or select one (selecting needs root)",
         notes: "With no argument it prints the executor's CLAIM: what the executor last \
                 told the EC to do. EC 0x79 (the curve) is write-only, so this is NOT an EC \
                 read-back and must never be presented as one. `list` prints the firmware \
                 curves. `cool` is the fail-safe baseline; the governor re-asserts \
-                its own curve every tick while it owns the fan.",
+                its own curve every tick while it owns the fan. Selecting a curve is a WRITE: \
+                it needs root or the `sv` service account (the no-argument read and `list` are \
+                open to every connected client).",
         action: Action::FanProfile,
         group: Group::Control,
         hidden: false,
@@ -319,8 +324,9 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "fan-speed",
         args: "<0-100>",
-        summary: "override the fan speed; 0 releases it back to the curve",
-        notes: "A non-zero value makes the EC ignore the firmware curve until it is released.",
+        summary: "override the fan speed; 0 releases (root)",
+        notes: "A non-zero value makes the EC ignore the firmware curve until it is released. \
+                This is a WRITE: it needs root or the `sv` service account.",
         action: Action::Request(fan_speed_request),
         group: Group::Control,
         hidden: false,

@@ -97,10 +97,6 @@ impl<T: Transport> Client<T> {
         self.transport.request(&request)
     }
 
-    fn request_acked(&self, request: Request) -> bool {
-        matches!(self.send(request), Some(Reply::Ack))
-    }
-
     /// The executor's status, reduced to what the governor reads.
     ///
     /// `None` means unreachable, refused, or a reply that is not a status — all of which
@@ -212,11 +208,23 @@ impl<T: Transport> Client<T> {
     pub fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         // Round 26 S13: `SetFanProfile` already starts with `Fsl(0)`; the extra
         // `ReleaseFanSpeed` was a second release (two round trips, same effect).
-        let ok = self.request_acked(Request::SetFanProfile { name: curve });
-        ApplyOutcome {
-            ok,
-            warnings: Vec::new(),
-        }
+        // Round 31 S9: a `Refused` note is carried out (the write gate's reason must be
+        // readable), exactly like `set_fan_speed`.
+        let mut warnings = Vec::new();
+        let ok = match self.send(Request::SetFanProfile { name: curve }) {
+            Some(Reply::Ack) => true,
+            Some(Reply::Refused { note }) if !note.is_empty() => {
+                warnings.push(note);
+                false
+            }
+            _ => {
+                warnings.push(format!(
+                    "set-fan-profile {curve} refused or executor unreachable"
+                ));
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
     }
 
     /// Set the fan-speed override (`0x77`); `0` releases it back to the curve.

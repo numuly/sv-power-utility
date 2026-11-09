@@ -45,6 +45,17 @@ journalctl -u sv.service -f
 换位置后加 `SV_BUILD_DIR=<checkout>`（详见 `REPRODUCIBLE.md`）；manifest 与 checkout 不一致
 也会 warn，不再静默（round 29 S5/S6）。
 
+### 调试写权限（round 31）
+
+- socket 仍是 `0660 root:sv-ctl`：`sv-ctl` 组成员可以**读**（`sv status`、`sv sensors`、
+  `sv pl`（无参数）、`sv policy`、`sv doctor`）。
+- **写**请求（`sv fan-profile <curve>`、`sv fan-speed`、`sv pl <n>`/`--reset`/`--clear`，
+  以及 `sv restore` 里的 EC 部分）只有 **root** 或 **`sv` 服务账号（uid 970）** 能发。
+  `sv-hw` 在 `plan()/run()` 之前拒绝其他 peer，回 `Refused` 并带原因；被拒绝的请求不产生
+  任何 ACPI 动作，也不改 claim/limits。
+- 这不是新组、不是 polkit、也不是第二个 EC 写者：执行器仍是唯一写者，单写者锁不变。
+  需要调试时用 `sudo`，不要把用户加进 `sv-ctl` 当授权。
+
 Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 `systemctl restart sv.service` 前先恢复单元）。
 

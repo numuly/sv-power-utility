@@ -80,6 +80,10 @@ hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「
 - `claim == desired` 只抑制本轮立即写，绝不抑制心跳；`Unknown` 一律触发写。
 - 计时用 `CLOCK_BOOTTIME`（现读 `/proc/uptime`），**不要**换 `std::Instant`（挂起不走）。
 
+- **`sv-ctl` 不是写权限**（round 31）：组成员能连 socket 读状态，但只有 root 和 `sv`
+  服务账号（uid 970）能发 EC 写请求；`sv-hw` 在 `plan()/run()` 之前拒绝其他 peer 并回
+  `Refused` 带原因。不要把“在 `sv-ctl` 组里”当成授权，也不要为调试放宽它。
+
 ## 写代码的规矩
 
 - **不引入 `unsafe`**。lib crate 已有 `#![forbid(unsafe_code)]`，二进制入口没有，更靠自觉。
