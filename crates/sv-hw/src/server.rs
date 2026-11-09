@@ -284,8 +284,14 @@ pub struct Server<A: Acpi, J: Journal> {
     /// can apply a mode directly, and then the two disagree.
     applied_mode: Option<sv_core::Spp>,
     /// Previous RAPL sample `(energy_uj, CLOCK_BOOTTIME seconds)`, so the status can report a
-    /// power RATE across suspend as well as across ticks (TASKS S15).
+    /// power RATE across suspend as well as across ticks (TASKS S15). This is the DISPLAY
+    /// baseline (`sv status`, tray, soak).
     rapl: Option<(u64, f64)>,
+    /// Round 29 E1: the governor's own RAPL baseline, kept apart from the display one. A
+    /// user `sv status` between two governor ticks used to rebase the shared window, which
+    /// made the governor's `power_w` `None` (a missing skin-trust/PL input) instead of a
+    /// full-tick rate.
+    rapl_telemetry: Option<(u64, f64)>,
     /// The RAPL counter, opened while still privileged and held open.
     ///
     /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
@@ -343,6 +349,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             applied_limits: None,
             applied_mode: None,
             rapl: None,
+            rapl_telemetry: None,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
@@ -520,7 +527,17 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// Sampled here rather than in the client: `energy_uj` is `0400 root:root`, so an
     /// unprivileged UI cannot read it, and a rate needs two samples plus a time delta -- which
     /// a long-lived process has and a one-shot client does not.
-    fn sample_watts(&mut self) -> Option<f64> {
+    ///
+    /// Round 29 E1: `telemetry` selects the governor's baseline. Display queries (`status`,
+    /// `snapshot`) share one window and stay allowed to say `None`; the governor's lean read
+    /// keeps its own, so a user `sv status` cannot shorten the tick it measures.
+    fn sample_watts(&mut self, telemetry: bool) -> Option<f64> {
+        let now = boottime_seconds()?;
+        self.sample_watts_at(telemetry, now)
+    }
+
+    /// [`Self::sample_watts`] with an explicit clock, so the two baselines are testable.
+    fn sample_watts_at(&mut self, telemetry: bool, now: f64) -> Option<f64> {
         use std::io::{Read, Seek, SeekFrom};
         let file = self.rapl_file.as_mut()?;
         // One read into a fixed buffer, not read_to_string: sysfs reports a 4096-byte size,
@@ -530,16 +547,28 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         file.seek(SeekFrom::Start(0)).ok()?;
         let n = file.read(&mut buf).ok()?;
         let energy: u64 = std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()?;
-        let now = boottime_seconds()?;
-        let Some((previous, then)) = self.rapl else {
-            self.rapl = Some((energy, now));
+        let previous = if telemetry {
+            self.rapl_telemetry
+        } else {
+            self.rapl
+        };
+        let Some((previous, then)) = previous else {
+            if telemetry {
+                self.rapl_telemetry = Some((energy, now));
+            } else {
+                self.rapl = Some((energy, now));
+            }
             return None;
         };
         let watts = rapl_watts(previous, then, energy, now);
         // Rebase only when the sample is usable; a too-short interval keeps the older
         // baseline so the next call measures over a longer, meaningful window.
         if now - then >= RAPL_MIN_INTERVAL_S {
-            self.rapl = Some((energy, now));
+            if telemetry {
+                self.rapl_telemetry = Some((energy, now));
+            } else {
+                self.rapl = Some((energy, now));
+            }
         }
         watts
     }
@@ -578,7 +607,12 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     }
 
     /// The executor's status reply, shared by `Status` and the `Snapshot` half.
-    fn status_reply(&mut self) -> Reply {
+    ///
+    /// Round 29 E2: `telemetry` is the governor's lean read. It skips the DISPLAY-only fields
+    /// (`ppd`, `limits`, `power_mode`, `effective_tier`) -- the engine uses only `fan`,
+    /// `profile_config` and `power_watts` -- so a governor tick no longer reads
+    /// `/var/lib/sv/mode` or `/sys/class/power_supply` (the governor reads AC itself once).
+    fn status_reply(&mut self, telemetry: bool) -> Reply {
         Reply::Status {
             mode: match self.mode {
                 RunMode::Shadow => "shadow".to_owned(),
@@ -587,27 +621,45 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             authoritative: self.mode == RunMode::Live,
             // `None` here means "PPD not enabled", a different statement from "PPD
             // has no profile" -- hence the separate error field.
-            ppd: self
-                .ppd
-                .as_ref()
-                .and_then(|view| view.intent().map(|i| i.profile.name().to_owned())),
-            ppd_error: self.ppd.as_ref().and_then(|view| view.error()),
+            ppd: if telemetry {
+                None
+            } else {
+                self.ppd
+                    .as_ref()
+                    .and_then(|view| view.intent().map(|i| i.profile.name().to_owned()))
+            },
+            ppd_error: if telemetry {
+                None
+            } else {
+                self.ppd.as_ref().and_then(|view| view.error())
+            },
             fan: self.claim.clone(),
             profile_config: self.profile_config.clone(),
             // Reported from the executor's own context: it is the only place that knows
             // what was actually written to 0xCA/0xCB (both registers are write-only).
-            limits: self
-                .applied_limits
-                .map(|limits| sv_ipc::typed::LimitsInForce {
-                    pl1: limits.pl1(),
-                    pl2: limits.pl2(),
-                }),
+            limits: if telemetry {
+                None
+            } else {
+                self.applied_limits
+                    .map(|limits| sv_ipc::typed::LimitsInForce {
+                        pl1: limits.pl1(),
+                        pl2: limits.pl2(),
+                    })
+            },
             // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
             // what the daemon reports and may disagree once a client applies a mode
             // directly, so a UI needs this one to say what is in force.
-            power_mode: self.applied_mode.map(|spp| spp.name().to_owned()),
-            power_watts: self.sample_watts(),
-            effective_tier: self.effective_tier(),
+            power_mode: if telemetry {
+                None
+            } else {
+                self.applied_mode.map(|spp| spp.name().to_owned())
+            },
+            power_watts: self.sample_watts(telemetry),
+            effective_tier: if telemetry {
+                None
+            } else {
+                self.effective_tier()
+            },
         }
     }
 
@@ -648,15 +700,15 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 self.journal.event(&format!("reply: {other:?}"));
                 other.clone()
             }
-            ReplyPlan::Read(ReadKind::Status) => self.status_reply(),
-            ReplyPlan::Read(ReadKind::Snapshot) => {
+            ReplyPlan::Read(ReadKind::Status) => self.status_reply(false),
+            ReplyPlan::Read(kind @ (ReadKind::Telemetry | ReadKind::Snapshot)) => {
                 if let Some((expr, err)) = execution.failed.first() {
                     self.journal.event(&format!(
                         "state read: a register failed ({expr}: {err}); reporting it as a per-sensor unknown"
                     ));
                 }
                 Reply::Snapshot {
-                    status: Box::new(self.status_reply()),
+                    status: Box::new(self.status_reply(*kind == ReadKind::Telemetry)),
                     state: state_from_readings(&execution.readings),
                 }
             }
@@ -1016,6 +1068,44 @@ mod tests {
         assert_eq!(rapl_watts(1_000_000, 100.0, 1_100_000, 100.1), None);
     }
 
+    /// Round 29 E1: a display query must not rebase the governor's RAPL window. Under the old
+    /// single baseline, the `status` at 104.9 would move the shared sample, and the governor's
+    /// read at 105.0 would see a 0.1 s window -> `None` (a missing skin-trust/PL input).
+    #[test]
+    fn a_display_query_cannot_shorten_the_governors_power_window() {
+        let path = std::env::temp_dir().join(format!(
+            "sv-rapl-split-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "1000000\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut s = server(RunMode::Live, &[]).with_rapl(file);
+
+        // The governor's first tick only establishes its baseline.
+        assert!(s.sample_watts_at(true, 100.0).is_none());
+        // A user `sv status` 4.9 s later only touches the display baseline.
+        assert!(s.sample_watts_at(false, 104.9).is_none());
+        // The governor's next tick (5 s after its own sample) still gets a full-tick rate:
+        // 5 000 000 uJ over 5 s = 1 W.
+        std::fs::write(&path, "6000000\n").unwrap();
+        let watts = s
+            .sample_watts_at(true, 105.0)
+            .expect("the display query must not make the governor's power None");
+        assert!((watts - 1.0).abs() < 0.01, "{watts}");
+        // And the display path still works on its own window.
+        std::fs::write(&path, "7000000\n").unwrap();
+        let display = s
+            .sample_watts_at(false, 105.9)
+            .expect("the display window keeps its own baseline");
+        // 6 000 000 uJ over 1.0 s = 6 W.
+        assert!((display - 6.0).abs() < 0.01, "{display}");
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn resolves_a_gid_from_the_group_file_format() {
         let etc = "root:x:0:\ndaemon:x:1:\nsv-ctl:x:986:\nsv:x:987:\n";
@@ -1127,6 +1217,47 @@ mod tests {
             "{:?}",
             s.acpi.calls
         );
+    }
+
+    /// Round 29 E2: the governor's lean telemetry does not compute the DISPLAY-only fields.
+    /// With a valid power state attached, `status` reports the tier while `state-telemetry`
+    /// reports null -- proof that the lean path skipped those file reads.
+    #[test]
+    fn state_telemetry_skips_the_display_only_status_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-telemetry-lean-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let power_supply = dir.join("power_supply");
+        std::fs::create_dir_all(power_supply.join("AC")).unwrap();
+        std::fs::write(dir.join("tier"), "performance\n").unwrap();
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(power_supply.join("AC").join("online"), "1\n").unwrap();
+        let paths = PowerState {
+            tier_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            power_supply_dir: power_supply,
+        };
+        let mut s = server(RunMode::Live, &[]).with_power_state(paths);
+
+        let full: serde_json::Value =
+            serde_json::from_str(&s.handle_line(r#"{"command":"status"}"#)).unwrap();
+        assert_eq!(full["effective_tier"], serde_json::json!("performance"));
+
+        let lean: serde_json::Value =
+            serde_json::from_str(&s.handle_line(r#"{"command":"state-telemetry"}"#)).unwrap();
+        assert!(lean["status"]["effective_tier"].is_null(), "{lean}");
+        assert!(lean["status"]["ppd"].is_null(), "{lean}");
+        assert!(lean["status"]["limits"].is_null(), "{lean}");
+        assert!(lean["status"]["power_mode"].is_null(), "{lean}");
+        // The fields the governor actually uses are still there.
+        assert!(lean["status"]["fan"].is_string(), "{lean}");
+        assert!(lean["status"]["profile_config"].is_object(), "{lean}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1834,8 +1965,8 @@ mod tests {
         );
     }
 
-    /// TASKS S12 (round 26): the governor's lean read performs 7 ACPI actions (5 temperatures
-    /// + CEFM/EPLE), not the 11 of the full `state`.
+    /// TASKS S12 (round 26) + E3 (round 29): the governor's lean read and the tray/soak lean
+    /// snapshot both perform 7 ACPI actions; the full `snapshot` stays at 11.
     #[test]
     fn state_telemetry_reads_seven_registers() {
         let mut s = server(RunMode::Live, &[]);
@@ -1846,8 +1977,19 @@ mod tests {
             "lean read must be 7 actions: {:?}",
             s.acpi.calls
         );
+        let mut lean = server(RunMode::Live, &[]);
+        lean.handle_line(r#"{"command":"snapshot-lean"}"#);
+        assert_eq!(
+            lean.acpi.calls.len(),
+            7,
+            "the tray/soak lean snapshot must be 7 actions: {:?}",
+            lean.acpi.calls
+        );
         let mut full = server(RunMode::Live, &[]);
         full.handle_line(r#"{"command":"state"}"#);
         assert_eq!(full.acpi.calls.len(), 11, "the full read stays 11");
+        let mut snap = server(RunMode::Live, &[]);
+        snap.handle_line(r#"{"command":"snapshot"}"#);
+        assert_eq!(snap.acpi.calls.len(), 11, "the full snapshot stays 11");
     }
 }

@@ -81,6 +81,27 @@ impl Snapshot {
     }
 }
 
+/// Read the tray/soak snapshot (round 29 E3): the FULL status plus the LEAN EC state (5
+/// temperatures + `CEFM`/`EPLE` = 7 EC reads instead of 11).
+///
+/// Falls back to [`read`] for an executor that predates `SnapshotLean`: it answers `Refused`,
+/// which is a legal reply, not a transport failure. A transport failure returns at once so the
+/// tray's menu deadline is not tripled.
+///
+/// # Errors
+/// The executor could not be reached, or answered something that is not status + state.
+pub fn read_lean(socket: &Path, timeout: Duration) -> Result<Snapshot, String> {
+    let client = Client::new(UnixTransport::with_timeout(socket, timeout));
+    match client.send(Request::SnapshotLean) {
+        Some(Reply::Snapshot { status, state }) => Ok(Snapshot {
+            status: *status,
+            state,
+        }),
+        None => Err(format!("no usable answer from {socket:?}")),
+        Some(_) => read(socket, timeout),
+    }
+}
+
 /// Read a snapshot, falling back to the two old requests for an executor that predates
 /// `Snapshot`.
 ///

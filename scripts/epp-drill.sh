@@ -187,6 +187,26 @@ for cpu in cpu0 cpu1; do
   echo balance_performance > "$SB/sys/$cpu/cpufreq/energy_performance_preference"
 done
 
+# --- TASKS S4 (round 29): a missing no_turbo node is not a confirmed hand-back ---------
+reset_case
+echo "== case: system hand-back with no no_turbo node"
+if ! env bash "$SCRIPT"; then
+  fail "the first system hand-back should succeed"
+fi
+rm -f "$SV_NO_TURBO_PATH"
+if env bash "$SCRIPT"; then
+  fail "a missing no_turbo must exit non-zero in system mode"
+else
+  ok "missing no_turbo exited non-zero"
+fi
+expect_applied error balance_performance "missing no_turbo is not delegated"
+if grep -q "no_turbo is missing" "$DRILL_LOG"; then
+  ok "the missing no_turbo is logged"
+else
+  fail "the missing no_turbo was not logged"
+fi
+echo 1 > "$SV_NO_TURBO_PATH"
+
 # --- mode=sv: the tier's lever ------------------------------------------------------
 printf 'sv\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
@@ -266,4 +286,4 @@ if [ "$FAILS" -ne 0 ]; then
   exit 1
 fi
 rm -rf "$SB"
-echo "EPP DRILL OK (12 cases)"
+echo "EPP DRILL OK (13 cases)"

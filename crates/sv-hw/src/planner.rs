@@ -24,6 +24,10 @@ pub enum ReadKind {
     Status,
     /// The status plus the EC telemetry, taken in one handling (round-20 P5).
     Snapshot,
+    /// The governor's lean telemetry (round 29 E1/E2): the same `Snapshot` shape, but the
+    /// status is the lean one (no display-only reads) and the RAPL baseline is the
+    /// governor's own.
+    Telemetry,
 }
 
 /// A decided plan: the ordered actions, plus how to answer.
@@ -132,13 +136,21 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         },
         Request::StateTelemetry => Plan {
             // Round 26 S12: the governor's lean read (5 temperatures + CEFM/EPLE = 7 actions).
+            // Round 29 E1/E2: a separate read kind, so the reply skips the display-only fields
+            // and measures power on the governor's own RAPL baseline.
             actions: platform::governor_state_actions(),
-            reply: ReplyPlan::Read(ReadKind::Snapshot),
+            reply: ReplyPlan::Read(ReadKind::Telemetry),
         },
         Request::Snapshot => Plan {
             // The status needs no EC access; only the state half reads. Both replies are built
             // from this one execution, under the same server lock, so they share an instant.
             actions: platform::state_actions(),
+            reply: ReplyPlan::Read(ReadKind::Snapshot),
+        },
+        Request::SnapshotLean => Plan {
+            // Round 29 E3: the tray/soak read. Full status (the tray shows it) + the lean EC
+            // state (5 temperatures + CEFM/EPLE), so a 5 s tray poll costs 7 reads, not 11.
+            actions: platform::governor_state_actions(),
             reply: ReplyPlan::Read(ReadKind::Snapshot),
         },
         Request::SetFanProfile { name } => ack(platform::fan_profile_actions(*name)),

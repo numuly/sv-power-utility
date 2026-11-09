@@ -5,6 +5,10 @@ Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
 
 [Service]
 Type=oneshot
+# Round 29 S1: the WHOLE trip must fit inside this budget, not just one stop. Worst case:
+# fallback start 10 + socket wait 5 + governor stop 30 + cool 5 + restart 10 + socket 5 +
+# cool 5 + executor stop 30 ≈ 100 s, plus a little polling. 180 s leaves a wide margin.
+TimeoutStartSec=180
 ExecStart=/usr/local/lib/sv/sv-sentinel.sh
 # Heartbeat file written by sv.service (--heartbeat). A stale file means the
 # governor is hung but alive. Unit-state (systemctl is-active) remains the

@@ -12,6 +12,9 @@ Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
 
 [Service]
 Type=simple
+# Round 29 S1: bounded stop for the governor. `ExecStopPost` still runs; 15 s is enough for
+# the process to exit and leaves the sentinel's 30 s stop budget room.
+TimeoutStopSec=15
 # `--heartbeat` touches /run/sv-sentinel/heartbeat every tick; the thermal
 # sentinel treats a stale file as "hung but alive" (§11.3(a)). /run is writable
 # despite ProtectSystem=strict (it is exempt, like /proc).

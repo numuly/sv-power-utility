@@ -68,11 +68,16 @@ fn read(path: &Path) -> PolicyRead {
 /// here means the marker has one reader and the CLI no longer touches policy files itself.
 #[must_use]
 pub fn manual_fan(path: &Path, now: u64) -> sv_core::ManualFan {
+    manual_fan_with_boot(path, now, boot_id().as_deref())
+}
+
+/// [`manual_fan`] with the boot id supplied by the caller (round 29 E4: the governor caches
+/// it, because it is constant for a boot).
+#[must_use]
+pub fn manual_fan_with_boot(path: &Path, now: u64, boot: Option<&str>) -> sv_core::ManualFan {
     match read(path) {
         PolicyRead::Missing => sv_core::ManualFan::Inactive,
-        PolicyRead::Value(text) => {
-            sv_core::classify_manual_fan(Some(&text), boot_id().as_deref(), now)
-        }
+        PolicyRead::Value(text) => sv_core::classify_manual_fan(Some(&text), boot, now),
         PolicyRead::Invalid(reason) => sv_core::ManualFan::Invalid(reason),
     }
 }

@@ -45,6 +45,18 @@ scripts/repro-build.sh --once   # 只构建 + 打印校验和
 
 首次构建约 1–2 分钟；第二次（仅清 `sv` crate）更快。
 
+## 校验“部署 == 构建”（`sv doctor` 的 `deploy` 项）
+
+- **本机 / 有 checkout**：`sv doctor` 默认用**编译这个二进制时的 checkout** 的
+  `target/release/` 比对；checkout 换了位置时用
+  `SV_BUILD_DIR=<checkout> sudo sv doctor --all`（指向含 `target/` 的仓库根）。
+- **打包/无 checkout（非 root 也能用）**：`deploy.sh` 安装时会写
+  `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本），
+  `sv doctor` 用它真比对。没有 manifest 又读不到 checkout 时，`deploy` 是 **warn**
+  （“cannot verify the deployed set”），不是 `ok`。
+- 两处参考（checkout 与 manifest）不一致时：若安装的二进制仍等于 checkout → **warn**
+  （manifest 是旧的，重跑 `deploy.sh`）；若安装的二进制不等于 checkout → **fail**。
+
 ## 局限（诚实声明）
 
 - **工具链与依赖仍是信任基**：`rustc`、`zbus`/`serde` 等 crate 内部可能含

@@ -36,6 +36,10 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
+# Round 29 S1: an explicit, short stop budget. The sentinel's direct fallback waits up to
+# 30 s for this unit; a hung executor must not keep `_FSL` for the 90 s default. Past 10 s
+# systemd SIGKILLs it, and the sentinel's next poll sees it inactive.
+TimeoutStopSec=10
 # NO `ExecStartPre=modprobe acpi_call` here (removed 2026-11-06). `ProtectKernelModules=yes`
 # below hides the module tree from this unit, so that fallback could only ever fail: it
 # logged `modprobe: FATAL: Module acpi_call not found` at every start (39 times since

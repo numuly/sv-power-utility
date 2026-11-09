@@ -27,9 +27,15 @@
 # Direct EC fallback (the last resort, when `sv fan-profile cool` fails AND the executor is
 # confirmed stopped): release `_FSL 0` first, then pin the `cool` curve (`0x79 0x00`). The
 # release alone would hand the fan back to whatever curve the executor died on (`quiet` is
-# hotter). Both writes happen only after the executor is confirmed inactive; the stop is
-# bounded by SV_SENTINEL_STOP_WAIT_SECS (default 45 s), so the worst case in this path is
-# ~STOP_WAIT_SECS + 1 s of polling, and a unit that will not stop is left alone.
+# hotter). Both writes happen only after the executor is confirmed inactive.
+#
+# Time budget (round 29 S1): `sv-sentinel.service` sets TimeoutStartSec=180 because the WHOLE
+# trip, not one stop, must fit: fallback start 10 + socket wait 5 + governor stop 30 + cool 5
+# + restart 10 + socket wait 5 + cool 5 + executor stop 30 ≈ 100 s. The executor's own
+# TimeoutStopSec=10 (sv-hw.service) is what makes the 30 s stop budget realistic: systemd
+# SIGKILLs a hung executor at 10 s, so the sentinel sees it inactive well inside its budget.
+# A failed direct write is remembered in the state dir and retried on later ticks while the
+# executor stays inactive -- a give-up is never silent.
 set -uo pipefail
 
 CEIL_C="${SV_SENTINEL_CEIL_C:-90}"          # hard ceiling
@@ -49,9 +55,9 @@ EXECUTOR_COOLDOWN_SECS="${SV_SENTINEL_EXECUTOR_COOLDOWN_SECS:-60}"
 EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/sv/control.sock}"
 SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
 # A bounded stop for the executor (round 28 S3). `systemctl stop` on a hung unit blocks
-# until TimeoutStopSec (90 s), which can outlive this oneshot and starve the next tick.
-# Worst case in the direct-release path is STOP_WAIT_SECS + 1 s of polling.
-STOP_WAIT_SECS="${SV_SENTINEL_STOP_WAIT_SECS:-45}"
+# until TimeoutStopSec; sv-hw.service sets 10 s (round 29 S1), so 30 s is a generous bound
+# that still leaves room inside the sentinel's TimeoutStartSec=180.
+STOP_WAIT_SECS="${SV_SENTINEL_STOP_WAIT_SECS:-30}"
 # The EC mailbox. Overridable so the drill can prove the direct-_FSL fallback without
 # touching the real hardware (round 27 S11).
 ACPI_CALL="${SV_SENTINEL_ACPI_CALL:-/proc/acpi/call}"
@@ -137,6 +143,10 @@ RUN_STAMP="$STATE_DIR/last_run"
 EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
 # Last executor state signature, so a crash loop does not re-log the same line every tick.
 EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
+# A direct fail-safe write that did not land (round 29 S1): retried on later ticks while the
+# executor stays inactive, and logged once per executor state otherwise.
+DIRECT_PENDING_FILE="$STATE_DIR/direct_pending"
+DIRECT_SIG_FILE="$STATE_DIR/direct_state"
 # The module's mailbox. Only read to NAME the cause when the executor crash-loops; the
 # sentinel never writes it (that stays sv-hw's job).
 ACPI_PROC="${SV_SENTINEL_ACPI_PROC:-/proc/acpi/call}"
@@ -191,7 +201,9 @@ hotest_temp() {
 activate_fallback() {
   if [ -n "$FALLBACK_UNIT" ]; then
     log "starting fallback unit $FALLBACK_UNIT"
-    systemctl start "$FALLBACK_UNIT" 2>/dev/null || true
+    # Bounded like every other systemctl call in the trip path (round 29 S1): a start that
+    # blocks would eat the whole TimeoutStartSec before the cool write even begins.
+    timeout 10 systemctl start "$FALLBACK_UNIT" 2>/dev/null || true
     # Bringing the unit up is NOT the same as being able to write: the executor binds
     # its socket during startup, and `systemctl start` returns before that. Wait
     # (bounded) for the socket so the cool write below can actually land, and say so
@@ -236,7 +248,9 @@ mailbox_write() {
   if [ -n "$ACPI_TRACE" ]; then
     printf '%s\n' "$1" >> "$ACPI_TRACE" 2>/dev/null || true
   fi
-  printf '%s' "$1" > "$ACPI_CALL" 2>/dev/null
+  # The group keeps a failed redirection (missing /proc/acpi/call) out of the journal: the
+  # caller logs the ERROR with the reason.
+  { printf '%s' "$1" > "$ACPI_CALL"; } 2>/dev/null
 }
 
 # Fail-safe direct writes, legal ONLY when the executor is confirmed NOT running (two writers
@@ -246,15 +260,21 @@ mailbox_write() {
 # `quiet`, the EC falls back to quiet -- hotter than the fail-safe baseline. So the order is
 # release, then pin `cool` (`0x79 0x00`). A failed cool write is an ERROR but the release
 # still stands: the EC owns the fan again, it may just sit on the previous curve.
+#
+# Round 29 S1: a release that did NOT land leaves a pending marker, and every later tick
+# retries it while the executor is still inactive. A give-up is never silent.
 direct_release() {
   if ! mailbox_write '\_SB.PC00.LPCB.EC0.TFN1._FSL 0'; then
-    log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized"
+    log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized (a direct retry stays pending)"
+    state_write "$DIRECT_PENDING_FILE" 1
     return 1
   fi
   if ! cat "$ACPI_CALL" >/dev/null 2>&1; then
-    log "ERROR: direct _FSL write issued but the mailbox did not answer"
+    log "ERROR: direct _FSL write issued but the mailbox did not answer (a direct retry stays pending)"
+    state_write "$DIRECT_PENDING_FILE" 1
     return 1
   fi
+  rm -f "$DIRECT_PENDING_FILE"
   log "released the fan directly (_FSL 0)"
   if mailbox_write '\_SB.PC00.LPCB.EC0.EC88 0xB5 0x79 0x00 0x00' \
      && cat "$ACPI_CALL" >/dev/null 2>&1; then
@@ -263,6 +283,27 @@ direct_release() {
     log "ERROR: direct cool-curve write failed; the EC may keep the previous curve (the _FSL release stands)"
   fi
   return 0
+}
+
+# Retry a direct release left pending by an earlier trip (round 29 S1). Only ever writes when
+# the executor is CONFIRMED inactive; a unit that is up again keeps the marker for later.
+retry_direct_pending() {
+  [ -e "$DIRECT_PENDING_FILE" ] || return 0
+  local state
+  state=$(systemctl is-active "$EXECUTOR_UNIT" 2>/dev/null || true)
+  case "$state" in
+    inactive|failed)
+      log "retrying the direct fail-safe write left pending by an earlier trip"
+      direct_release || true
+      ;;
+    *)
+      # Log once per state, not every 20 s.
+      if [ "$(cat "$DIRECT_SIG_FILE" 2>/dev/null || true)" != "${state:-unknown}" ]; then
+        log "ERROR: a direct fail-safe write is still pending; $EXECUTOR_UNIT is '${state:-unknown}', so the EC must not be written"
+      fi
+      state_write "$DIRECT_SIG_FILE" "${state:-unknown}"
+      ;;
+  esac
 }
 
 # Stop the executor with a hard bound, then poll until it is inactive. Returns 0 only when
@@ -326,7 +367,8 @@ trip() {
           if stop_executor_bounded; then
             direct_release || true
           else
-            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly"
+            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
+            state_write "$DIRECT_PENDING_FILE" 1
           fi
         fi
         ;;
@@ -338,8 +380,10 @@ trip() {
             ;;
           *)
             # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
-            # worse than a seized fan (AGENTS §1.2-7), so leave the EC alone and say so.
-            log "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly"
+            # worse than a seized fan (AGENTS §1.2-7), so leave the EC alone and say so. The
+            # pending marker lets a later tick finish once the unit is confirmed inactive.
+            log "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly (the retry stays pending)"
+            state_write "$DIRECT_PENDING_FILE" 1
             ;;
         esac
         ;;
@@ -349,6 +393,11 @@ trip() {
 }
 
 # Checks ----------------------------------------------------------------------
+
+# Round 29 S1: finish a direct release that an earlier trip could not land. This runs before
+# the temperature/heartbeat checks and is independent of them: after a trip the governor is
+# stopped, so no new trigger will fire, but the fan may still be seized.
+retry_direct_pending
 
 temp="$(hotest_temp)"
 if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then

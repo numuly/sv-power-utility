@@ -249,12 +249,16 @@ pub const COMMANDS: &[Command] = &[
         name: "doctor",
         args: "",
         summary: "check the stack end to end (read-only)",
-        notes: "Eight checks, one line each: executor, single EC writer, units, socket \
-                permissions, heartbeat age, policy files, version drift and configuration. \
-                By default only the problems (warn/fail) are printed, plus the summary; \
-                `--all` lists every check, and `--json` always carries all eight. Exit code \
-                1 when any check fails; warnings do not change it. It sends no write \
-                request, starts or stops nothing, and needs no root.",
+        notes: "Eleven checks, one line each: executor, single EC writer, units, socket \
+                permissions, heartbeat age, policy files, the OS lever, executor privileges, \
+                the deployed hashes, version drift and configuration. By default only the \
+                problems (warn/fail) are printed, plus the summary; `--all` lists every \
+                check, and `--json` always carries all eleven. Exit code 1 when any check \
+                fails; warnings do not change it. The `deploy` check compares the installed \
+                binaries with /usr/local/lib/sv/manifest.sha256 (written by deploy.sh) and, \
+                for root/dev, with the checkout's target/release; set SV_BUILD_DIR=<checkout> \
+                to point at a different build tree. It sends no write request, starts or \
+                stops nothing, and needs no root.",
         action: Action::Doctor,
         group: Group::Telemetry,
         hidden: false,
@@ -1064,6 +1068,7 @@ pub fn is_write(request: &Request) -> bool {
         | Request::State
         | Request::Snapshot
         | Request::StateTelemetry
+        | Request::SnapshotLean
         | Request::PowerModes
         | Request::FanProfiles => false,
         Request::SetFanProfile { .. }

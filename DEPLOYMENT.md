@@ -41,7 +41,9 @@ journalctl -u sv.service -f
 
 `deploy.sh` 还会写 `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本），
 `sv doctor` 用它让**非 root** 也能真比对“部署 == 构建”；没有 manifest 又读不到 checkout 时
-`deploy` 项是 `warn`，不再谎报 `ok`（round 28 S1）。
+`deploy` 项是 `warn`，不再谎报 `ok`（round 28 S1）。有 checkout 时默认用**编译时的仓库根**，
+换位置后加 `SV_BUILD_DIR=<checkout>`（详见 `REPRODUCIBLE.md`）；manifest 与 checkout 不一致
+也会 warn，不再静默（round 29 S5/S6）。
 
 Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
 `systemctl restart sv.service` 前先恢复单元）。

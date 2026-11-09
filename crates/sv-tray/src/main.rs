@@ -317,7 +317,9 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
         control: policy.control_read(),
         ..View::default()
     };
-    let snapshot = match sv_client::snapshot::read(socket, timeout) {
+    // Round 29 E3: full status + the LEAN EC state (7 reads instead of 11). An older executor
+    // refuses `snapshot-lean` and the client falls back to `snapshot`.
+    let snapshot = match sv_client::snapshot::read_lean(socket, timeout) {
         Ok(snapshot) => snapshot,
         Err(err) => {
             view.error = err;

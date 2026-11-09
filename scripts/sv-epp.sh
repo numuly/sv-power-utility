@@ -97,6 +97,17 @@ record_applied() { # <control> <want_turbo> <want_epp>
     # Round 28 S6: handing EPP back is `delegated` only when the nodes are actually present
     # and agree. `missing`/`mixed`/`unknown` means the hand-back cannot be confirmed, and a
     # cheerful `delegated` would hide a broken lever from `sv doctor` and `sv policy`.
+    # Round 29 S4: `no_turbo` must be readable too -- a "successful" hand-back with no
+    # turbo node is just as unconfirmed.
+    case "$got_turbo" in
+      0|1) ;;
+      *)
+        log "ERROR: EPP hand-back cannot be confirmed: no_turbo is $got_turbo"
+        write_applied error "$control" "$got_turbo" "$got_epp" \
+          "EPP hand-back cannot be confirmed: no_turbo is $got_turbo"
+        return 1
+        ;;
+    esac
     case "$got_epp" in
       missing|mixed|unknown)
         log "ERROR: EPP hand-back cannot be confirmed: nodes are $got_epp"

@@ -205,9 +205,10 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 
 ### soak 证据的字段语义（round 26）
 
-- `sv-soak.timer` 每 5 min 写一行 `ec/evidence/soak.jsonl`；一行用**一个 `snapshot` 请求**
-  取状态 + EC 读数；旧执行器会拒绝 `snapshot`，此时回退 `status`+`state` 两个请求，行里
-  `read=two-requests`（回退也用同一个 reducer，温度不会丢）。
+- `sv-soak.timer` 每 5 min 写一行 `ec/evidence/soak.jsonl`；一行用**一个 `snapshot-lean`
+  请求**取状态 + EC 读数（7 个寄存器，round 29 E3；托盘同样用它）；旧执行器会拒绝它，此时
+  回退 `snapshot`（11 读），再回退 `status`+`state` 两个请求，行里分别记
+  `read=snapshot-lean` / `snapshot` / `two-requests`（回退也用同一个 reducer，温度不会丢）。
 - `reachable`：这一行有没有拿到执行器的回答（`false` 是采集失败，不是机器故障）。
 - `journal_errors`：窗内 `sv`/`sv-hw` 的 **warning 及以上**日志行数（按 syslog priority，
   不再用 `error|failed` 英文关键词）。

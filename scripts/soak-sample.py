@@ -139,11 +139,21 @@ def main() -> int:
         # TASKS S15 (round 26): ONE `snapshot` request, so the status and the EC state in a
         # row describe the same instant. The fallback keeps an older executor (which has no
         # `snapshot`) usable; the row says which path was taken.
+        # Round 29 E3: `snapshot-lean` is the same reply with the lean state (7 EC reads
+        # instead of 11); the soak never uses PEN1/PEN2/PWRS/S0IX.
         try:
-            snap = ask(sock, '{"command":"snapshot"}')
+            snap = ask(sock, '{"command":"snapshot-lean"}')
+            lean = True
             # An old executor answers the unknown command with a legal `{"reply":"refused"}`,
             # NOT an exception. Treating that as a snapshot wrote `reachable=true` with empty
             # temperatures (round 27 S3), so validate the reply shape and fall back.
+            if (
+                snap.get("reply") != "snapshot"
+                or not isinstance(snap.get("status"), dict)
+                or not isinstance(snap.get("state"), dict)
+            ):
+                snap = ask(sock, '{"command":"snapshot"}')
+                lean = False
             if (
                 snap.get("reply") != "snapshot"
                 or not isinstance(snap.get("status"), dict)
@@ -154,7 +164,7 @@ def main() -> int:
             # `Reply::Snapshot` carries the EC state DIRECTLY under "state"; `Reply::State`
             # (the fallback) nests it one level deeper.
             state = snap["state"]
-            row["read"] = "snapshot"
+            row["read"] = "snapshot-lean" if lean else "snapshot"
         except Exception:  # noqa: BLE001 -- fallback for an executor without Snapshot
             status = ask(sock, '{"command":"status"}')
             state = ask(sock, '{"command":"state"}').get("state") or {}

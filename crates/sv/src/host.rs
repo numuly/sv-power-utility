@@ -20,6 +20,9 @@ pub struct FileHost {
     manual_fan_file: PathBuf,
     fan_source_file: PathBuf,
     heartbeat: Option<PathBuf>,
+    /// Round 29 E4: the boot id is constant for a boot, so read it once instead of on every
+    /// tick that has a manual marker / writes the fan source.
+    boot_id: BootIdCache,
 }
 
 impl FileHost {
@@ -32,12 +35,33 @@ impl FileHost {
             manual_fan_file: config.manual_fan_file.clone(),
             fan_source_file: config.fan_source_file.clone(),
             heartbeat: config.heartbeat.clone(),
+            boot_id: BootIdCache::default(),
         }
+    }
+
+    /// The cached boot id, or `None` when it cannot be read (a failed read is not cached).
+    fn boot_id(&self) -> Option<&str> {
+        self.boot_id.get_with(read_boot_id)
+    }
+}
+
+/// A once-per-boot cache for the kernel boot id.
+#[derive(Clone, Debug, Default)]
+struct BootIdCache(std::sync::OnceLock<String>);
+
+impl BootIdCache {
+    fn get_with(&self, read: impl FnOnce() -> Option<String>) -> Option<&str> {
+        if let Some(id) = self.0.get() {
+            return Some(id.as_str());
+        }
+        let id = read()?;
+        let _ = self.0.set(id);
+        self.0.get().map(String::as_str)
     }
 }
 
 /// The kernel's boot id, or `None` when it cannot be read (the boot-time check still applies).
-fn boot_id() -> Option<String> {
+fn read_boot_id() -> Option<String> {
     let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = text.trim();
     (!id.is_empty()).then(|| id.to_owned())
@@ -53,7 +77,7 @@ impl Host for FileHost {
     }
 
     fn manual_fan(&self, now: u64) -> ManualFan {
-        sv_client::state::manual_fan(&self.manual_fan_file, now)
+        sv_client::state::manual_fan_with_boot(&self.manual_fan_file, now, self.boot_id())
     }
 
     fn clear_manual_fan(&self) -> Result<bool, String> {
@@ -63,7 +87,7 @@ impl Host for FileHost {
     fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
         // TASKS S9/S13: the boot id is what lets a reader reject a file from an earlier boot
         // (BOOTTIME alone restarts at zero, so a stamp is not a boot identity).
-        let boot_id = boot_id().unwrap_or_default();
+        let boot_id = self.boot_id().unwrap_or_default();
         let text = format!("source={source}\nboottime={boot_time}\nboot_id={boot_id}");
         sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
@@ -93,5 +117,55 @@ impl Host for FileHost {
             (name, kind, online)
         });
         sv_core::on_battery_from(supplies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BootIdCache;
+
+    /// Round 29 E4: the boot id is read once per boot; a failed read is not cached, so a
+    /// later tick can still succeed.
+    #[test]
+    fn the_boot_id_is_read_once_and_a_failure_is_not_cached() {
+        let cache = BootIdCache::default();
+        let mut reads = 0;
+        let first = cache
+            .get_with(|| {
+                reads += 1;
+                Some("boot-a".to_owned())
+            })
+            .map(str::to_owned);
+        assert_eq!(first.as_deref(), Some("boot-a"));
+        let second = cache
+            .get_with(|| {
+                reads += 1;
+                Some("boot-b".to_owned())
+            })
+            .map(str::to_owned);
+        assert_eq!(second.as_deref(), Some("boot-a"), "the cache wins");
+        assert_eq!(reads, 1, "the kernel is asked exactly once");
+
+        let failing = BootIdCache::default();
+        let mut attempts = 0;
+        assert!(failing
+            .get_with(|| {
+                attempts += 1;
+                None
+            })
+            .is_none());
+        assert_eq!(attempts, 1);
+        // A failure must not be remembered as "no boot id forever".
+        assert_eq!(
+            failing
+                .get_with(|| {
+                    attempts += 1;
+                    Some("boot-late".to_owned())
+                })
+                .map(str::to_owned)
+                .as_deref(),
+            Some("boot-late")
+        );
+        assert_eq!(attempts, 2);
     }
 }

@@ -121,7 +121,8 @@ reset_case() {
   : > "$DRILL_LOG"
   : > "$DRILL_SENTINEL_LOG"
   rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
-        "$SB/state/executor_last_start" "$SB/state/executor_state"
+        "$SB/state/executor_last_start" "$SB/state/executor_state" \
+        "$SB/state/direct_pending" "$SB/state/direct_state"
 }
 
 expect_actions() {
@@ -448,7 +449,8 @@ else
   fail "the direct writes were not release-then-cool"
 fi
 
-# --- TASKS S3 (round 28): a stop that needs ~3 s still lands inside STOP_WAIT_SECS -------
+# --- TASKS S3 (round 28) + S1 (round 29): a stop that needs 6 s still lands inside a 10 s
+# budget (sv-hw.service's own TimeoutStopSec is 10 s, so this is the realistic worst case) ---
 reset_case
 printf '0' > "$SB/state/heartbeat"
 rm -f "$SB/state/exec-stopped" "$SB/acpi-call" "$SB/acpi-trace"
@@ -466,15 +468,15 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
     DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
     DRILL_EXEC_STOPPED="$SB/state/exec-stopped" \
-    DRILL_STOP_DELAY=3 \
+    DRILL_STOP_DELAY=6 \
     bash "$SENTINEL"; then
   fail "sentinel exited non-zero (slow stop)"
 fi
 elapsed=$(( $(date +%s) - started ))
 if [ "$elapsed" -le 10 ]; then
-  ok "a 3 s stop still finished inside STOP_WAIT_SECS (${elapsed}s)"
+  ok "a 6 s stop still finished inside the 10 s budget (${elapsed}s)"
 else
-  fail "the slow stop took ${elapsed}s, past STOP_WAIT_SECS"
+  fail "the slow stop took ${elapsed}s, past the 10 s budget"
 fi
 expect_log "released the fan directly" "a slow stop still reaches the direct release"
 
@@ -513,9 +515,64 @@ else
   fail "the give-up took ${elapsed}s, past STOP_WAIT_SECS"
 fi
 
+# --- TASKS S1 (round 29): a direct write that did not land is retried on a later tick ---
+# Tick 1: trip, executor already inactive, mailbox unreachable -> the release stays pending.
+reset_case
+printf '0' > "$SB/state/heartbeat"
+rm -f "$SB/acpi-call" "$SB/acpi-trace" "$SB/state/direct_pending"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_SENTINEL_ACPI_CALL="$SB/no-such-dir/call" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (pending direct write)"
+fi
+expect_log "a direct retry stays pending" "the failed direct write is remembered"
+if [ -f "$SB/state/direct_pending" ]; then
+  ok "the pending marker survived the failed tick"
+else
+  fail "no pending marker after a failed direct write"
+fi
+
+# Tick 2: no trigger at all (cool machine, fresh heartbeat); the pending retry must finish.
+: > "$DRILL_LOG"
+: > "$DRILL_SENTINEL_LOG"
+printf '%s' "$now_boot" > "$SB/state/heartbeat"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive \
+    DRILL_EXEC_UNIT="drill-executor.service" \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (pending retry)"
+fi
+expect_log "retrying the direct fail-safe write" "the later tick retries"
+expect_log "released the fan directly" "the retry lands the release"
+expect_log "pinned the cool curve directly" "the retry lands the cool curve"
+if [ -e "$SB/state/direct_pending" ]; then
+  fail "the pending marker was not cleared after a successful retry"
+else
+  ok "the pending marker is cleared after the retry"
+fi
+if grep -q "_FSL 0" "$SB/acpi-trace" && grep -q "EC88 0xB5 0x79 0x00 0x00" "$SB/acpi-trace"; then
+  ok "the retry wrote release + cool"
+else
+  fail "the retry did not write both commands"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (21 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (22 cases); sandbox: $SB"

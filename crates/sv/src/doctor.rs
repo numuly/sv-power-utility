@@ -693,15 +693,18 @@ fn check_privileges(snap: &Snapshot) -> Check {
     }
 }
 
-/// Round 27 S12 / round 28 S1/S5: the deployed set matches what was built or what
-/// `deploy.sh` recorded in the manifest, and exactly one LIVE executor runs.
+/// Round 27 S12 / round 28 S1/S5 / round 29 S2/S5: the deployed set matches what was built
+/// or what `deploy.sh` recorded in the manifest, and the detail names the ACTUAL number of
+/// live writers.
 ///
 /// The truth rules: a comparison that did not happen is never reported as `ok`. With no
 /// checkout and no readable manifest the check is a `warn`, so the default (problems-only)
-/// view shows it instead of hiding an unverified deploy behind `11 ok`.
+/// view shows it instead of hiding an unverified deploy behind `11 ok`. A checkout and a
+/// manifest that disagree are never silent either (round 29 S5).
 fn check_deploy(snap: &Snapshot) -> Check {
     let mut problems = Vec::new();
     let mut unverified = Vec::new();
+    let mut manifest_notes = Vec::new();
     let mut checked = 0usize;
     for bin in &snap.binary_hashes {
         let Some(installed) = &bin.installed else {
@@ -709,6 +712,19 @@ fn check_deploy(snap: &Snapshot) -> Check {
             continue;
         };
         match (&bin.built, &bin.manifest) {
+            // Round 29 S5: a checkout and a manifest that disagree mean one of them is
+            // stale. The installed binary decides the severity: a real deployed!=built is a
+            // failure, otherwise it is a warning ("re-run deploy.sh") -- never silent.
+            (Some(built), Some(manifest)) if built != manifest => {
+                if installed != built {
+                    problems.push(format!("{} deployed != built", bin.name));
+                } else {
+                    manifest_notes.push(format!(
+                        "{}: manifest records a different build (re-run deploy.sh)",
+                        bin.name
+                    ));
+                }
+            }
             // A checkout is the strongest reference (root/dev): it catches a manifest that
             // was written for a different build.
             (Some(built), _) => {
@@ -751,10 +767,17 @@ fn check_deploy(snap: &Snapshot) -> Check {
             ),
         );
     }
-    let mut detail = format!(
-        "deployed == built ({} binaries); one executor process",
-        checked
-    );
+    if !manifest_notes.is_empty() {
+        return warn("deploy", manifest_notes.join("; "));
+    }
+    // Round 29 S2: describe the ACTUAL number of live writers; "one executor process" was a
+    // lie when the executor was stopped and only a shadow was running.
+    let mut detail = format!("deployed == built ({} binaries); ", checked);
+    match snap.executor_processes {
+        0 => detail.push_str("no live executor"),
+        1 => detail.push_str("1 live executor process"),
+        n => detail.push_str(&format!("{n} live executor processes")),
+    }
     if snap.executor_shadows > 0 {
         detail.push_str(&format!(", {} shadow (read-only)", snap.executor_shadows));
     }
@@ -848,10 +871,12 @@ fn probe_restarts() -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Live (`--live`) and shadow (`--shadow`) `sv-hw` processes.
+/// Live (`--live`) and shadow (`--shadow` / no flag) `sv-hw` processes.
 ///
-/// Round 28 S5: `comm` alone cannot tell them apart. Only a live executor writes the EC, so
-/// a shadow replay is counted separately (and never fails the single-writer check).
+/// Round 28 S5 / round 29 S3: only an EXPLICIT `--live` writes the EC. `sv-hw` defaults to
+/// shadow when neither flag is given, so a bare `sv-hw` (or `--shadow`) is counted as shadow,
+/// never as a second writer. An unreadable/empty cmdline falls back to "live": over-counting
+/// a writer is a warning, under-counting one is the lie that matters.
 fn count_executor_processes() -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return (0, 0);
@@ -864,19 +889,26 @@ fn count_executor_processes() -> (usize, usize) {
         if !std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|c| c.trim() == "sv-hw") {
             continue;
         }
-        // An unreadable cmdline falls back to "live": over-counting a writer is a warning,
-        // under-counting one is the lie that matters.
         let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        let is_shadow = cmdline
-            .split(|byte| *byte == 0)
-            .any(|arg| arg == b"--shadow");
-        if is_shadow {
-            shadow += 1;
-        } else {
+        if is_live_executor(&cmdline) {
             live += 1;
+        } else {
+            shadow += 1;
         }
     }
     (live, shadow)
+}
+
+/// Whether a `sv-hw` cmdline is the EC-writing (`--live`) instance (round 29 S3).
+///
+/// `sv-hw` defaults to shadow, so only an explicit `--live` counts. An empty cmdline is
+/// treated as live (we cannot tell; over-counting is the safe direction).
+fn is_live_executor(cmdline: &[u8]) -> bool {
+    let args: Vec<&[u8]> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    args.is_empty() || args.iter().any(|arg| *arg == b"--live")
 }
 
 /// Installed vs manifest vs `target/release` sha256 for the three binaries.
@@ -1622,7 +1654,76 @@ mod tests {
             .find(|check| check.name == "deploy")
             .expect("deploy check");
         assert!(check.detail.contains("1 shadow"), "{}", check.detail);
+        assert!(
+            check.detail.contains("1 live executor process"),
+            "{}",
+            check.detail
+        );
         snap.executor_shadows = 0;
+    }
+
+    /// Round 29 S2: the detail must describe the actual live count, including zero.
+    #[test]
+    fn deploy_detail_names_the_live_executor_count() {
+        let mut snap = healthy();
+        snap.executor_processes = 0;
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+        assert!(
+            check.detail.contains("no live executor"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("one executor process"),
+            "{}",
+            check.detail
+        );
+        snap.executor_processes = 1;
+        snap.executor_shadows = 2;
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert!(
+            check.detail.contains("1 live executor process") && check.detail.contains("2 shadow"),
+            "{}",
+            check.detail
+        );
+    }
+
+    /// Round 29 S3: only an explicit `--live` writes the EC; a bare `sv-hw` is shadow.
+    #[test]
+    fn only_an_explicit_live_flag_counts_as_a_writer() {
+        assert!(!is_live_executor(b"sv-hw\0"));
+        assert!(!is_live_executor(b"/usr/local/bin/sv-hw\0--shadow\0"));
+        assert!(!is_live_executor(
+            b"/usr/local/bin/sv-hw\0--config\0/etc/sv-hw.conf\0"
+        ));
+        assert!(is_live_executor(b"/usr/local/bin/sv-hw\0--live\0--ppd\0"));
+        // Cannot tell (empty) -> live, the safe over-count.
+        assert!(is_live_executor(b""));
+    }
+
+    /// Round 29 S5: a checkout and a manifest that disagree are never silent. If the
+    /// installed binary still matches the build, it is a warning; if it does not, it fails.
+    #[test]
+    fn a_manifest_that_disagrees_with_the_build_warns() {
+        let mut snap = healthy();
+        snap.binary_hashes[1] = hash("sv-hw", "a", Some("b"), Some("a"));
+        assert_eq!(level(&snap, "deploy"), Level::Warn);
+        let out = render(&diagnose(&snap), false);
+        assert!(out.contains("warn  deploy"), "{out}");
+        assert!(out.contains("re-run deploy.sh"), "{out}");
+        // installed does NOT match the checkout: the deploy itself is wrong -> fail.
+        snap.binary_hashes[1] = hash("sv-hw", "a", Some("a"), Some("b"));
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+        // All three agree -> ok.
+        snap.binary_hashes[1] = hash("sv-hw", "a", Some("a"), Some("a"));
+        assert_eq!(level(&snap, "deploy"), Level::Ok);
     }
 
     /// Round 28 S1: with no checkout, the manifest is a real comparison; with neither, the
