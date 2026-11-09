@@ -26,6 +26,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod fan;
 pub mod governor;
 pub mod ini;
 pub mod model;

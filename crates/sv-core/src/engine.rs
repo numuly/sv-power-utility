@@ -66,18 +66,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     pl_current: Option<PowerLimits>,
     /// The VR/die envelope loop's current cap in W (`pl_per_tier` mode); `None` = not yet.
     pl_env_w: Option<u8>,
-    /// The continuous fan's current duty in percent (`fan_continuous` mode).
-    fan_duty: u8,
-    /// The continuous fan PI controller's integral term, in hundredths of a duty-percent. Owned
-    /// here so `fan_duty` stays a pure function; reset with `fan_duty` on release.
-    fan_integral: i32,
-    /// True when the fan's `_FSL` ownership is UNKNOWN: at process start, after an executor
-    /// reconnect, and on re-entering `sv` mode. The EC keeps `_FSL` across an executor restart
-    /// while the executor's claim resets to `auto` (server.rs), so "fan_duty == 0" does NOT
-    /// mean "released" -- a duty-0 tick must then send one explicit release.
-    /// Measured consequence without this: `systemctl restart sv-hw` left the fan spinning at
-    /// the old duty forever, because the fresh governor believed it had already released.
-    fan_release_pending: bool,
+    /// The continuous fan's ownership state (round 30 S2): confirmed duty, PI integral,
+    /// pending release, refusal backoff and the fallback window in one place.
+    fan: crate::fan::FanController,
     /// Whether the EC skin readings may be trusted this tick, and why they may not
     /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
     skin_trust: crate::SkinTrust,
@@ -109,13 +100,6 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// Round 26 S13: the AC state read ONCE per tick, shared by the PL envelope, the battery
     /// cap and the effective-tier journal (it used to be re-read 2-3 times per tick).
     battery_now: Option<bool>,
-    /// Round 27 S7: consecutive refused fan writes, and when the last attempt was made, so a
-    /// permanently refusing executor cannot become a 5 s EC write + WARN storm.
-    fan_refused: u8,
-    last_fan_attempt: Option<crate::BootTime>,
-    /// After 3 refusals the loop leaves the fan to the EC curve until this BOOTTIME, then
-    /// tries again (bounded fallback, not a permanent give-up).
-    fan_fallback_until: Option<crate::BootTime>,
     /// TASKS S3 (N1): the bootstrap point whose deferral (the continuous fan owns the fan) has
     /// already been journalled, so a point pending for minutes is reported once, not every 5 s.
     last_deferred_boot: Option<u64>,
@@ -199,11 +183,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_pl_send: None,
             pl_current,
             pl_env_w: None,
-            fan_duty: 0,
-            fan_integral: 0,
-            // A fresh process cannot know whether the EC still holds `_FSL` from a previous
-            // executor's lifetime; start by assuming it does and release on the first duty-0 tick.
-            fan_release_pending: true,
+            fan: crate::fan::FanController::default(),
             skin_trust: crate::SkinTrust::new(),
             last_pl_step: None,
             pending_resume: false,
@@ -219,9 +199,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_manual: None,
             manual_active: false,
             battery_now: None,
-            fan_refused: 0,
-            last_fan_attempt: None,
-            fan_fallback_until: None,
             last_deferred_boot: None,
             dormant: false,
             last_firmware: None,
@@ -323,7 +300,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                         // it, so re-run the self-check and force one release/reconcile.
                         self.checked = false;
                         self.pending_resume = true;
-                        self.fan_release_pending = true;
+                        self.fan.on_resume();
                         self.sensor_cool_ok = false;
                     }
                     if let Err(err) = self.step_and_act(t, now) {
@@ -391,7 +368,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // A resume is a re-entry to the loop: re-run the protocol self-check and rebind
             // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
             // `_FSL` is likewise unknowable after the release/absence window, so force one.
-            self.fan_release_pending = true;
+            self.fan.on_resume();
             self.checked = false;
             self.gov.ledger.bootstrap.reset(now);
             // The skin/die moved while dormant; judging the first tick against the old
@@ -414,9 +391,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // The executor restarted: its claim is back to bare `auto`, but the EC registers
             // (including `_FSL`) survived. Our recorded duty is no longer evidence of anything,
             // so force one release on the next duty-0 tick.
-            self.fan_release_pending = true;
-            self.fan_refused = 0;
-            self.fan_fallback_until = None;
+            self.fan.on_reconnect();
             self.checked = false; // re-run self-check after reconnect
                                   // Erratum B6: a reconnect means the executor (and thus the EC
                                   // lifecycle) restarted, so rebind the cold-boot schedule.
@@ -479,40 +454,29 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // The source is an OBSERVATION, not a control input (2026-11-07 R2): the executor's
         // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
         // governor publishes what it knows for `sv status` and the soak evidence.
-        let claim = telemetry.status.fan.as_str();
+        // Round 30 S2: the controller reads the claim; a clone keeps the later `status` move
+        // valid (the string is a few bytes).
+        let claim = telemetry.status.fan.clone();
         // H3: a manual `fan-speed` with the same number as our continuous duty is
         // indistinguishable from our own claim, so the CLI leaves a marker. The governor only
         // reads it (the file lives on `/`, which `ProtectSystem=strict` keeps read-only here).
-        let manual = self.manual_active;
         // TASKS S4 (round 26): an external writer (`sv fan-profile`, `sv pl --clear/--reset`,
         // a raw client) releases `_FSL` without telling us; the claim moves to `auto:*` while
         // our recorded duty still says we own the fan. Treat the claim as fact, drop the stale
         // duty and let this tick re-acquire -- otherwise the continuous loop idles until the
         // duty happens to change. Key on the CLAIM, not `fan_source`: the classifier also
         // requires `!release_pending`, which a refused release leaves false.
-        if self.config.fan_continuous && !self.manual_active && self.fan_duty > 0 {
-            let own_claim = claim
-                .strip_prefix("override:")
-                .and_then(|raw| raw.parse::<u8>().ok())
-                == Some(self.fan_duty);
-            // Round 27 S7: while our own write is being refused, the claim returning to
-            // `auto` is OUR doing, not an external release -- keep the audit honest.
-            if !own_claim && self.fan_refused == 0 {
-                self.journal.event(&format!(
-                    "claim no longer matches our duty ({claim}); re-acquiring the fan"
-                ));
-                self.fan_release_pending = true;
-                self.fan_duty = 0;
-                self.fan_integral = 0;
-            }
+        if self
+            .fan
+            .reconcile_claim(self.config.fan_continuous, &claim, self.manual_active)
+        {
+            self.journal.event(&format!(
+                "claim no longer matches our duty ({claim}); re-acquiring the fan"
+            ));
         }
-        let fan_source = crate::classify_fan_source(
-            self.config.fan_continuous,
-            self.fan_release_pending,
-            self.fan_duty,
-            claim,
-            manual,
-        );
+        let fan_source = self
+            .fan
+            .source(self.config.fan_continuous, &claim, self.manual_active);
         self.publish_fan_source(fan_source, now);
         let skin_sample = crate::SkinSample {
             skin1,
@@ -521,7 +485,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             vr_c: vr,
             power_w,
             fan_duty_pct: (fan_source == crate::FanSource::Continuous)
-                .then_some(f64::from(self.fan_duty)),
+                .then_some(f64::from(self.fan.duty())),
             fan_source: Some(fan_source),
         };
         let was_trusted = self.skin_trust.trusted();
@@ -602,17 +566,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // `FanSource::Continuous`, which also requires `!release_pending` and would miss a
         // refused release. The point stays pending; once the fan is released the claim becomes
         // `auto`/`override:0` and the catch-up write happens then.
-        let own_duty = self.config.fan_continuous
-            && !self.manual_active
-            && self.fan_duty > 0
-            && value.fan == format!("override:{}", self.fan_duty);
+        let own_duty =
+            self.fan
+                .own_duty(self.config.fan_continuous, &value.fan, self.manual_active);
         let boot = match self.gov.due_bootstrap(now) {
             Some(at) if own_duty => {
                 if self.last_deferred_boot != Some(at) {
                     self.journal.event(&format!(
                         "temp={t}C bootstrap@{at}s deferred: the continuous fan owns the fan \
                          (duty {}%)",
-                        self.fan_duty
+                        self.fan.duty()
                     ));
                     self.last_deferred_boot = Some(at);
                 }
@@ -669,140 +632,42 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
         }
 
-        // Stage 2: the continuous fan (`0x77`). It takes the fan from the EC's curve, which is
-        // why it is opt-in and why the sentinel must release it (measured: the EC HOLDS `_FSL`
-        // if the writer dies). While `_FSL!=0` the curve writes are ignored, so the curve is the
-        // release-state fallback -- and `duty=0` IS a release, which is exactly the idle state.
-        if self.config.fan_continuous && !self.manual_active && !self.fan_fallback_active(now) {
-            let cfg = crate::FanDutyCfg {
-                duty_min: self.config.fan_duty_min,
-                duty_max: self.config.fan_duty_max,
-                target_c: self.config.fan_target_c,
-                deadband_c: self.config.fan_deadband_c,
-                kp_pct_c: self.config.fan_kp_pct_c,
-                rate_pct: self.config.fan_rate_pct,
-                die_target_c: self.config.fan_die_target_c,
-                die_scale: self.config.fan_die_scale,
-                ki_centi_pct_c: self.config.fan_ki_centi_pct_c,
-                release_bleed_centi_pct: self.config.fan_release_bleed_centi_pct,
-            };
-            let skin = skin_for_fan;
-            // Keep the previous integral so a write the EC REJECTS does not advance the loop's
-            // state as if it had landed (see the outcome check below).
-            let prev_integral = self.fan_integral;
-            let out = crate::fan_duty(skin, Some(t), self.fan_duty, self.fan_integral, &cfg);
-            self.fan_integral = out.integral_centi;
-            let mut duty = out.duty;
-            // One-way only BRIEFLY: while the skin is untrusted the fan is driven by the
-            // die-based estimate, which is trustworthy evidence, so it must not be pinned at the
-            // peak for the whole recovery window (2026-10-11: a false trip pinned 100% for five
-            // minutes). Hold the peak for at most SKIN_LATCH_MAX_S.
-            let latched = envelope
-                && duty < self.fan_duty
-                && self
-                    .skin_trust
-                    .untrusted_for(now)
-                    .is_some_and(|s| s < crate::SKIN_LATCH_MAX_S);
-            if latched {
-                duty = self.fan_duty;
-            }
-            // OWNERSHIP.md §2.1: `_FSL` is the ownership token -- journal each acquire/release
-            // so "who owns the fan, from when" is auditable rather than implicit state.
-            if self.fan_duty == 0 && duty > 0 {
-                self.journal.event(&format!(
-                    "_FSL acquired: sv now owns the fan (duty 0% -> {duty}%)"
-                ));
-            } else if self.fan_duty > 0 && duty == 0 {
-                self.journal
-                    .event("_FSL released: the EC curve owns the fan again (duty -> 0%)");
-            }
-            // Overriding (duty>0): re-assert after any curve write, which RELEASES `_FSL`
-            // (platform.rs) and would otherwise cancel the fan silently.
-            // Releasing (duty==0): write at most ONCE. A per-tick `set-fan-speed 0` would flip
-            // the executor's claim to `override:0` (parsed as Unknown), and the governor would
-            // then reconcile -- rewriting the curve -- every tick, i.e. permanent EC churn.
-            let force_release = duty == 0 && self.fan_release_pending;
-            let needs_write = if duty > 0 {
-                duty != self.fan_duty || applied
-            } else {
-                self.fan_duty != 0 || force_release
-            };
-            // Round 27 S7: a bounded retry. After a refusal, wait RETRY_BACKOFF_S before
-            // trying again instead of writing every 5 s (a permanently refusing executor must
-            // not become a WARN/write storm).
-            let backing_off = self.fan_refused > 0
-                && self
-                    .last_fan_attempt
-                    .is_some_and(|last| now.saturating_since(last) < RETRY_BACKOFF_S);
-            if needs_write && !backing_off {
-                // Shadow mode must cover the fan too: an ungated write here would seize `_FSL`
-                // in a run the operator asked to be non-mutating (the curve and PL are gated).
-                if self.config.dry_run {
-                    self.journal.event(&format!(
-                        "[dry-run] would set fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
-                        self.fan_duty
-                    ));
-                    self.fan_duty = duty;
-                    self.fan_release_pending = false;
-                } else {
-                    let outcome = self.hw.set_fan_speed(duty);
-                    for warning in &outcome.warnings {
-                        self.journal.warn(warning);
-                    }
-                    if outcome.ok {
-                        self.journal.event(&format!(
-                            "fan duty: {}% -> {duty}% (skin={skin:?} die={t} trusted={trusted})",
-                            self.fan_duty
-                        ));
-                        self.fan_duty = duty;
-                        self.fan_release_pending = false;
-                        self.fan_refused = 0;
-                        self.fan_fallback_until = None;
-                    } else {
-                        // A refused write must NOT be recorded as applied: keep the last
-                        // CONFIRMED duty and roll the integral back so the bounded retry
-                        // recomputes instead of pretending it landed.
-                        let first = self.fan_refused == 0;
-                        self.fan_refused = self.fan_refused.saturating_add(1);
-                        self.last_fan_attempt = Some(now);
-                        self.fan_integral = prev_integral;
-                        if first {
-                            self.journal.warn(&format!(
-                                "fan duty write {}% -> {duty}% was REFUSED; keeping {}% (bounded retry)",
-                                self.fan_duty, self.fan_duty
-                            ));
-                        }
-                        if self.fan_refused >= 3 {
-                            // Fallback in the SAFE direction: hand the fan back to the EC
-                            // curve (pinned cool), stop fighting the executor, and try again
-                            // after one cool heartbeat.
-                            self.journal.warn(
-                                "fan writes refused 3 times; falling back to the EC curve (cool)",
-                            );
-                            // Round 28 S4: only a CONFIRMED curve write may clear the pending
-                            // release. The fallback curve starts with `Fsl(0)`, so a success
-                            // means the EC released `_FSL`; a failure leaves the old duty
-                            // seized. Recording it as released anyway would make the next tick
-                            // read our own stale `override:<old>` + duty 0 as `manual`.
-                            self.fan_integral = 0;
-                            self.fan_refused = 0;
-                            self.fan_fallback_until = Some(crate::BootTime(
-                                now.0.saturating_add(self.gov.params.reassert_cool),
-                            ));
-                            if self.apply(Curve::Cool, WriteCause::Reconcile).ok {
-                                self.fan_duty = 0;
-                                self.fan_release_pending = false;
-                            } else {
-                                self.fan_duty = 0;
-                                self.fan_release_pending = true;
-                                self.journal.warn(
-                                    "fallback curve write failed; _FSL may still be held (the release stays pending)",
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        // Stage 2: the continuous fan (`0x77`). The FanController owns the `_FSL` bookkeeping
+        // and performs at most one write; a refused write that trips the fallback comes back
+        // as `FallbackCool`, and the daemon applies the safe curve here (fan -> curve stays a
+        // one-way edge) before reporting the outcome back.
+        let cfg = crate::FanDutyCfg {
+            duty_min: self.config.fan_duty_min,
+            duty_max: self.config.fan_duty_max,
+            target_c: self.config.fan_target_c,
+            deadband_c: self.config.fan_deadband_c,
+            kp_pct_c: self.config.fan_kp_pct_c,
+            rate_pct: self.config.fan_rate_pct,
+            die_target_c: self.config.fan_die_target_c,
+            die_scale: self.config.fan_die_scale,
+            ki_centi_pct_c: self.config.fan_ki_centi_pct_c,
+            release_bleed_centi_pct: self.config.fan_release_bleed_centi_pct,
+        };
+        let input = crate::fan::FanInput {
+            fan_continuous: self.config.fan_continuous,
+            skin: skin_for_fan,
+            die: t,
+            envelope,
+            trusted,
+            applied,
+            manual: self.manual_active,
+            claim: &claim,
+            now,
+            untrusted_for: self.skin_trust.untrusted_for(now),
+            reassert_cool: self.gov.params.reassert_cool,
+            dry_run: self.config.dry_run,
+            cfg: &cfg,
+        };
+        if self.fan.step(input, &mut self.hw, &mut self.journal)
+            == crate::fan::FanStep::FallbackCool
+        {
+            let ok = self.apply(Curve::Cool, WriteCause::Reconcile).ok;
+            self.fan.note_fallback(ok, &mut self.journal);
         }
 
         // Custom PL rides the curve's write events (they share their clobber
@@ -985,11 +850,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.battery_now.unwrap_or(false)
     }
 
-    /// Whether the loop is in the post-refusal fallback window (round 27 S7).
-    fn fan_fallback_active(&self, now: crate::BootTime) -> bool {
-        self.fan_fallback_until.is_some_and(|until| now < until)
-    }
-
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
     ///
     /// Best-effort observation: a failed write is journalled but never stops the loop. The
@@ -1117,11 +977,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // nothing, so our duty and integral are stale -- discard them and force one explicit
         // `_FSL` re-acquire instead of trusting "duty == 0 means released".
         if self.manual_active && !active {
-            self.fan_release_pending = true;
-            self.fan_duty = 0;
-            self.fan_integral = 0;
-            self.fan_refused = 0;
-            self.fan_fallback_until = None;
+            self.fan.on_manual_cleared();
         }
         self.manual_active = active;
     }
@@ -1207,9 +1063,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.journal.warn(warning);
             }
             if fan.ok {
-                self.fan_duty = 0;
-                self.fan_integral = 0;
-                self.fan_release_pending = false;
+                self.fan.on_system_release(true);
                 self.system_fan_released = true;
             } else {
                 // The release did NOT land: keep what we believe the EC holds (so re-entering
@@ -1218,7 +1072,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.journal.warn(
                     "fan release was REFUSED; the EC may still hold _FSL -- will retry on the cool heartbeat",
                 );
-                self.fan_release_pending = true;
+                self.fan.on_system_release(false);
                 self.system_fan_released = false;
             }
         }
@@ -1334,16 +1188,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal.warn(warning);
         }
         if curve.ok && pl.ok {
-            self.fan_duty = 0;
-            self.fan_integral = 0;
-            self.fan_release_pending = false;
+            self.fan.on_released();
             self.sensor_cool_ok = true;
             self.journal.event("sensor lost: fail-safe cool + release");
             self.publish_fan_source(crate::FanSource::Ec, now);
         } else {
             // Truthful pending state: the release may not have landed, so the fan source
             // cannot claim the EC owns it. Retried on the cool heartbeat.
-            self.fan_release_pending = true;
+            self.fan.mark_release_pending();
             self.journal.warn(
                 "sensor lost: fail-safe cool + release was REFUSED; retrying on the cool heartbeat",
             );
