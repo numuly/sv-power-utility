@@ -43,7 +43,7 @@
 > `ec/evidence/r29-smoke-20261109.md`；**仍未开 24 h 窗口**。
 >
 > **2026-11-09 第三十轮（行为保持型重构）**：先建 `sv-sim` 的 characterization trace
-> （6 场景逐拍 journal/samples/writes，`UPDATE_TRACE=1` 才可改写），再把 `sv-core` 的运行时
+> （6 场景逐拍 journal/samples/writes，`UPDATE_TRACE=1` 才可改写；round 31 增至 7），再把 `sv-core` 的运行时
 > 状态拆成 `fan`/`pl`/`curve`/`policy_state`/`publish_state`/`sensor_runtime` 六个控制器，
 > `Daemon` 只剩 14 步编排（`step_and_act` 26 行、14 个字段）。S8 的冗余收口：传感器失联只发
 > 一次 `clear_power_limits(Some(Cool))`、`sv off`/`restore` 共用 `hand_back`（成功路径不再
@@ -433,7 +433,8 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：**第二十六轮**（ownership 族修复；2026-11-08 的 24 h 窗已由 owner 作废，未认证）。
+本文件只留历史、证据与遗留，不写任务。当前任务书：**第三十二轮**（认证收口；窗口起算与判读见
+`ec/evidence/soak-window-open-20261109-24h.md`）。
 `sv-soak.timer` 5 min 采样继续（唯一跨天轨迹）；该窗口已作废，不作为认证证据。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
