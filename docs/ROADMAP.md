@@ -15,6 +15,13 @@
 > `0xffff0000` 的 truth 修正（S10）、拒绝 `run_as=root`（S11）、治理器 7 读 lean snapshot（S12）、
 > 冗余 RPC/轮询/AC 读取（S13）、死代码与文档漂移（S14）、soak/verdict 证据卫生（S15）。
 > **本文件不据此宣布 24 h 认证**；新窗口须 owner 明确批准。
+>
+> **2026-11-09 第二十七轮（收口）**：`epp-applied` 改为组/普通用户可读（S1）；`mode=system`
+> 记录 `delegated`，PPD 之后改档不算写失败（S2）；采样器对旧执行器的 `refused` 回退到
+> status+state（S3）；风扇写被拒有界重试、3 次后回落 cool 曲线（S7）；`--live` 按 uid 拒绝
+> root、连接洪泛保留 governor 槽、pin/部分写与 fake 对齐、verdict 的 manual+auto 记 unknown、
+> doctor 增至 11 项（Uid/CapEff/NRestarts/哈希/第二执行器）；sentinel 在重启失败后有界 stop
+> 再直写 `_FSL`。最终 20 min 冒烟见 `ec/evidence/r27-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
