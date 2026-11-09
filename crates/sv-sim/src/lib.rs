@@ -23,6 +23,7 @@ pub mod open;
 pub mod plant;
 pub mod replay;
 pub mod scenario;
+pub mod trace;
 pub mod world;
 
 pub use open::{replay_decisions, DecisionReport};

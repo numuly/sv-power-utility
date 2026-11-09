@@ -62,6 +62,8 @@ pub struct Outcome {
     pub fan_calls: Vec<u8>,
     /// The last published fan source (`continuous`/`manual`/`released`/`ec`).
     pub fan_source: Option<String>,
+    /// How many heartbeat writes the governor made (round 30 S1: the characterization trace).
+    pub heartbeat_writes: u64,
     /// Assertions that failed; empty means the scenario passed.
     pub failures: Vec<String>,
 }
@@ -302,6 +304,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
         pl_writes: world.pl_writes.clone(),
         fan_calls: world.fan_calls.clone(),
         fan_source: world.fan_source.clone(),
+        heartbeat_writes: world.heartbeat_writes,
         failures: Vec::new(),
     };
     Ok(evaluate(scenario, &outcome))
