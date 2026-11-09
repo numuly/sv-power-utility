@@ -12,14 +12,9 @@
 use std::time::Duration;
 
 use crate::config::{ControlMode, GovernorConfig};
-use crate::observe::{
-    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
-    StatusView,
-};
-use crate::port::{ApplyOutcome, Clock, Host, HwClient, Journal, TempSource};
-use crate::{
-    plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits, Verdict, WriteCause,
-};
+use crate::observe::parse_observed;
+use crate::port::{Clock, Host, HwClient, Journal, TempSource};
+use crate::{Curve, Governor, Observed, PowerLimits, WriteCause};
 
 /// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
 ///
@@ -56,9 +51,7 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     journal: J,
     host: Hs,
     config: GovernorConfig,
-    gov: Governor,
     last_tick: Option<crate::BootTime>,
-    last_reassert: crate::BootTime,
     /// The custom power-limit state (round 30 S3): current cap, envelope value, send/step times.
     pl: crate::pl::PlController,
     /// The continuous fan's ownership state (round 30 S2): confirmed duty, PI integral,
@@ -70,23 +63,17 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     pending_resume: bool,
     daemon_down: bool,
     sensor_down: bool,
-    checked: bool,
-    last_fp: Option<String>,
     /// The policy-file state (round 30 S4): intent, mode, manual marker and their dedup
     /// signatures. The loop reads `policy.intent`/`policy.mode`/`policy.manual_active`.
     policy: crate::policy_state::PolicyState,
     /// Round 26 S13: the AC state read ONCE per tick, shared by the PL envelope, the battery
     /// cap and the effective-tier journal (it used to be re-read 2-3 times per tick).
     battery_now: Option<bool>,
-    /// TASKS S3 (N1): the bootstrap point whose deferral (the continuous fan owns the fan) has
-    /// already been journalled, so a point pending for minutes is reported once, not every 5 s.
-    last_deferred_boot: Option<u64>,
+    /// The desired-curve ledger, reconcile/bootstrap bookkeeping and the durable-curve pin
+    /// state (round 30 S5).
+    curve: crate::curve::CurveController,
     /// True while `system` mode has released everything and is dormant (no writes).
     dormant: bool,
-    /// The last COMPLETE `(CEFM, EPLE)` pair read from the EC, for the external-writer drift
-    /// check (OWNERSHIP.md §2.4). `None` = nothing complete read yet; a partial read leaves the
-    /// previous pair in place (TASKS S4).
-    last_firmware: Option<(String, String)>,
     /// The outward-facing state (round 30 S4): published fan source + heartbeat error dedup.
     publish: crate::publish_state::PublishState,
     /// `mode=system` hand-back: whether the fan release / PL clear actually landed, so a
@@ -101,15 +88,6 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// tick.
     sensor_cool_ok: bool,
     last_sensor_cool: Option<crate::BootTime>,
-    /// Whether the last durable-curve pin failed; a failure is retried on the cool heartbeat
-    /// rather than skipped until the firmware drifts (TASKS S2).
-    pin_failed: bool,
-    /// When the durable curve was last pinned or attempted, for the same retry bound.
-    last_pin_attempt: Option<crate::BootTime>,
-    /// When a FAILED reconcile was last attempted (TASKS S3). A permanently refusing action
-    /// (e.g. a BIOS where `SEPL` answers `AE_NOT_FOUND`) must not become a per-tick EC write
-    /// storm: the retry is bounded by `RETRY_BACKOFF_S`, independent of the heartbeat.
-    last_reconcile_attempt: crate::BootTime,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -118,7 +96,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Daemon")
             .field("config", &self.config)
-            .field("ledger", &self.gov.ledger)
+            .field("ledger", &self.curve.gov.ledger)
             .field("pending_resume", &self.pending_resume)
             .finish_non_exhaustive()
     }
@@ -144,33 +122,27 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             hw,
             journal,
             host,
-            gov: Governor::new(start, desired, config.params.clone()),
+            curve: crate::curve::CurveController::new(
+                Governor::new(start, desired, config.params.clone()),
+                start,
+            ),
             config,
             last_tick: None,
-            last_reassert: start,
             pl: crate::pl::PlController::new(pl_current),
             fan: crate::fan::FanController::default(),
             skin_trust: crate::SkinTrust::new(),
             pending_resume: false,
             daemon_down: false,
             sensor_down: false,
-            checked: false,
-            last_fp: None,
             policy: crate::policy_state::PolicyState::default(),
             battery_now: None,
-            last_deferred_boot: None,
             dormant: false,
-            last_firmware: None,
             publish: crate::publish_state::PublishState::default(),
             system_fan_released: false,
             system_pl_released: false,
             last_system_release: None,
             sensor_cool_ok: false,
             last_sensor_cool: None,
-            pin_failed: false,
-            last_pin_attempt: None,
-            // Start one backoff in the past, so the first Apply is attempted immediately.
-            last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(RETRY_BACKOFF_S)),
         }
     }
 
@@ -179,15 +151,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let retired = retired_suffix(&self.config.warnings);
         self.journal.event(&format!(
             "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={}{retired}",
-            self.gov.ledger.desired,
-            self.gov.params.low,
-            self.gov
-                .params
+            self.curve.desired(),
+            self.curve.params().low,
+            self.curve
+                .params()
                 .skin_gate_c
                 .map_or("off".to_owned(), |g| format!("{g}C")),
-            self.gov.params.skin_gate_hyst_c,
-            self.gov.params.interval,
-            self.gov.params.bootstrap_at,
+            self.curve.params().skin_gate_hyst_c,
+            self.curve.params().interval,
+            self.curve.params().bootstrap_at,
             self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
         ));
         let mut ticks: u64 = 0;
@@ -204,12 +176,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             let now = self.clock.boot_time();
             if let Some(last) = self.last_tick {
                 let gap = now.saturating_since(last);
-                if gap > self.gov.params.gap_reset {
+                if gap > self.curve.params().gap_reset {
                     self.journal.event(&format!(
                         "gap {gap}s > {}s (suspend/resume?), resetting cold timer",
-                        self.gov.params.gap_reset
+                        self.curve.params().gap_reset
                     ));
-                    self.gov.note_gap();
+                    self.curve.note_gap();
                     // A resume moves every sensor at once: restart the skin settle window so the
                     // transient is not judged as a sensor fault (SKIN-THERMAL §9.4-3).
                     self.skin_trust.note_gap(now);
@@ -254,7 +226,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                         self.sensor_down = false;
                         // A resume is the same shape: the world moved while we could not see
                         // it, so re-run the self-check and force one release/reconcile.
-                        self.checked = false;
+                        self.curve.require_self_check();
                         self.pending_resume = true;
                         self.fan.on_resume();
                         self.sensor_cool_ok = false;
@@ -270,7 +242,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
 
             self.clock
-                .sleep(Duration::from_secs(self.gov.params.interval));
+                .sleep(Duration::from_secs(self.curve.params().interval));
             ticks += 1;
         }
         Ok(())
@@ -291,9 +263,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             } else if self.system_release_pending() {
                 // A refused release is retried on the cool heartbeat, NEVER per tick: `0x77` is
                 // an EC write and a refusing executor must not see a 5 s storm (TASKS S1).
-                let due = self
-                    .last_system_release
-                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+                let due = self.last_system_release.is_none_or(|last| {
+                    now.saturating_since(last) >= self.curve.params().reassert_cool
+                });
                 if due {
                     self.journal
                         .event("mode=system: retrying the hand-back (fan/PL not confirmed)");
@@ -325,8 +297,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
             // `_FSL` is likewise unknowable after the release/absence window, so force one.
             self.fan.on_resume();
-            self.checked = false;
-            self.gov.ledger.bootstrap.reset(now);
+            self.curve.require_self_check();
+            self.curve.reset_bootstrap(now);
             // The skin/die moved while dormant; judging the first tick against the old
             // last_skin/last_die could fake a freeze (2026-11-07 R3).
             self.skin_trust.note_gap(now);
@@ -348,10 +320,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // (including `_FSL`) survived. Our recorded duty is no longer evidence of anything,
             // so force one release on the next duty-0 tick.
             self.fan.on_reconnect();
-            self.checked = false; // re-run self-check after reconnect
-                                  // Erratum B6: a reconnect means the executor (and thus the EC
-                                  // lifecycle) restarted, so rebind the cold-boot schedule.
-            self.gov.ledger.bootstrap.reset(now);
+            self.curve.require_self_check(); // re-run self-check after reconnect
+                                             // Erratum B6: a reconnect means the executor (and thus the EC
+                                             // lifecycle) restarted, so rebind the cold-boot schedule.
+            self.curve.reset_bootstrap(now);
             // The vote reads a single snapshot; a reconnect is a fresh start, not a sensor
             // fault, so restart the settle window (§9.1/§9.4).
             self.skin_trust.note_gap(now);
@@ -369,43 +341,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS S4: the same holds for a SINGLE failed register. `state_from_readings` omits
         // only the key that failed, so requiring BOTH CEFM and EPLE here is what keeps a
         // one-register hiccup from looking like an external writer moved the policy.
-        let firmware = telemetry.aml.as_ref().and_then(|aml| {
-            let cefm = aml.get("CEFM").cloned();
-            let eple = aml.get("EPLE").cloned();
-            match (cefm, eple) {
-                (Some(cefm), Some(eple)) => Some((cefm, eple)),
-                _ => None,
-            }
-        });
-        let mut pin_now = false;
-        let mut firmware_drift = false;
-        if let Some(cur) = firmware {
-            firmware_drift = self.last_firmware.as_ref().is_some_and(|prev| *prev != cur);
-            if firmware_drift {
-                self.journal.event(&format!(
-                    "firmware policy moved (CEFM={:?} EPLE={:?}); re-pinning and reconciling",
-                    cur.0, cur.1
-                ));
-            }
-            // Pin on the first KNOWN tick and on any drift. Only a DRIFT forces the reconcile:
-            // at startup the cold-boot bootstrap already re-applies the curve, and a forced
-            // re-assert there would double the write in a steady state.
-            pin_now = self.last_firmware.is_none() || firmware_drift;
-            self.last_firmware = Some(cur);
-        }
-        // A pin that was REFUSED is retried on the cool heartbeat (TASKS S2). Advancing
-        // `last_firmware` above must not turn one refusal into "never pinned": the retry is
-        // throttled by the attempt time, so it is neither per-tick nor silent.
-        if self.pin_failed
-            && !pin_now
-            && self
-                .last_pin_attempt
-                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool)
-        {
-            pin_now = true;
-        }
-        if pin_now {
-            self.pin_durable_curve(now);
+        let reassert_cool = self.curve.params().reassert_cool;
+        let firmware = self.curve.firmware.observe(
+            telemetry.aml.as_ref(),
+            now,
+            reassert_cool,
+            &mut self.journal,
+        );
+        let firmware_drift = firmware.drift;
+        if firmware.pin_now {
+            self.curve.firmware.pin_if_needed(
+                now,
+                &mut self.hw,
+                &mut self.journal,
+                self.config.dry_run,
+                reassert_cool,
+            );
         }
         // The source is an OBSERVATION, not a control input (2026-11-07 R2): the executor's
         // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
@@ -484,7 +435,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             None => telemetry.skin_raw_c,
         };
 
-        let prev = self.gov.ledger.desired;
+        let prev = self.curve.desired();
         // Skin-first: safety branches pin Cool; otherwise the red line + hysteresis decide, and
         // a released curve is Quiet. §10②: decide on the TRUST-VALIDATED skin, not the raw
         // sensor reading.
@@ -495,9 +446,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         };
         let want_raw = crate::skin_desired(
             inputs,
-            self.gov.params.die_reflex_c,
-            self.gov.params.skin_gate_c,
-            self.gov.params.skin_gate_hyst_c,
+            self.curve.params().die_reflex_c,
+            self.curve.params().skin_gate_c,
+            self.curve.params().skin_gate_hyst_c,
             prev,
         );
         // While the skin is untrusted we cannot confirm the surface is cool, so the curve
@@ -508,54 +459,33 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 "skin-first: skin={skin:?}C die={t}C trusted={trusted}: {prev} -> {want}"
             ));
         }
-        self.gov.ledger.desired = want;
+        self.curve.set_desired(want);
         let value = telemetry.status;
 
-        let fp = status_fingerprint(&value);
-        if !self.checked || self.last_fp.as_deref() != Some(fp.as_str()) {
-            self.preflight(&value)?;
-            self.checked = true;
-            self.last_fp = Some(fp);
-        }
-
-        let cur = parse_observed(&value);
-        // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty. It is not a
-        // human takeover, so it must not consume a bootstrap point (and must not be journalled
-        // as "manual override"). Key on the CLAIM and our recorded duty -- NOT on
-        // `FanSource::Continuous`, which also requires `!release_pending` and would miss a
-        // refused release. The point stays pending; once the fan is released the claim becomes
-        // `auto`/`override:0` and the catch-up write happens then.
+        // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty; the curve
+        // controller uses this to defer a bootstrap point instead of treating it as manual.
         let own_duty = self.fan.own_duty(
             self.config.fan_continuous,
             &value.fan,
             self.policy.manual_active,
         );
-        let boot = match self.gov.due_bootstrap(now) {
-            Some(at) if own_duty => {
-                if self.last_deferred_boot != Some(at) {
-                    self.journal.event(&format!(
-                        "temp={t}C bootstrap@{at}s deferred: the continuous fan owns the fan \
-                         (duty {}%)",
-                        self.fan.duty()
-                    ));
-                    self.last_deferred_boot = Some(at);
-                }
-                None
-            }
-            other => {
-                self.last_deferred_boot = None;
-                other
-            }
-        };
-        let periodic =
-            now.saturating_since(self.last_reassert) >= self.gov.reassert_period(Some(t));
-        let external = self.pending_resume || periodic || firmware_drift;
-        let desired = self.gov.ledger.desired;
-        let (verdict, disposition) = plan_action(cur, desired, boot, external);
-        let applied = self.execute(cur, t, verdict, disposition, now);
+        let applied = self.curve.plan_and_apply(
+            crate::curve::CurveInput {
+                t,
+                value: &value,
+                desired: self.curve.desired(),
+                own_duty,
+                fan_duty: self.fan.duty(),
+                resume: self.pending_resume,
+                external: firmware_drift,
+                now,
+                dry_run: self.config.dry_run,
+            },
+            &mut self.hw,
+            &mut self.journal,
+        )?;
         if applied {
             self.pending_resume = false;
-            self.last_reassert = now;
         }
 
         let mut pl_moved = false;
@@ -574,7 +504,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     envelope,
                     intent: self.policy.intent,
                     battery: self.on_battery(),
-                    step_interval: self.gov.params.pl_step_interval,
+                    step_interval: self.curve.params().pl_step_interval,
                     now,
                 },
                 &mut self.journal,
@@ -609,14 +539,21 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             claim: &claim,
             now,
             untrusted_for: self.skin_trust.untrusted_for(now),
-            reassert_cool: self.gov.params.reassert_cool,
+            reassert_cool: self.curve.params().reassert_cool,
             dry_run: self.config.dry_run,
             cfg: &cfg,
         };
         if self.fan.step(input, &mut self.hw, &mut self.journal)
             == crate::fan::FanStep::FallbackCool
         {
-            let ok = self.apply(Curve::Cool, WriteCause::Reconcile).ok;
+            let ok = crate::curve::CurveController::apply(
+                Curve::Cool,
+                WriteCause::Reconcile,
+                &mut self.hw,
+                &mut self.journal,
+                self.config.dry_run,
+            )
+            .ok;
             self.fan.note_fallback(ok, &mut self.journal);
         }
 
@@ -629,10 +566,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if let Some(limits) = self.pl_limits() {
             let due = applied
                 || pl_moved
-                || self
-                    .pl
-                    .last_send()
-                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_reassert);
+                || self.pl.last_send().is_none_or(|last| {
+                    now.saturating_since(last) >= self.curve.params().pl_reassert
+                });
             if due {
                 // Journal the decision (with its cause) before performing it: for a
                 // write-only register, "why we wrote" is the only audit trail there is.
@@ -652,114 +588,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
         }
         Ok(())
-    }
-
-    fn execute(
-        &mut self,
-        cur: Observed,
-        t: i32,
-        verdict: Verdict,
-        disposition: BootstrapDisposition,
-        now: crate::BootTime,
-    ) -> bool {
-        match verdict {
-            Verdict::Yield => {
-                // A manual override consumes a pending bootstrap point without
-                // re-issuing it later (A6); otherwise clearing the override
-                // would trigger a surprise write at an arbitrary time.
-                if let BootstrapDisposition::Consumed(at) = disposition {
-                    self.journal.event(&format!(
-                        "temp={t}C bootstrap@{at}s: manual override active, skipping"
-                    ));
-                    self.gov.ledger.bootstrap.mark_done(at);
-                }
-                false
-            }
-            Verdict::Noop => false,
-            Verdict::Apply(desired) => {
-                // TASKS S3: a failed reconcile is retried on a BACKOFF, not on the loop. The
-                // heartbeat only advances on success, so without this gate one permanently
-                // failing action (e.g. a BIOS where `SEPL` answers `AE_NOT_FOUND`) rewrites
-                // `0x79` every 5 s forever. The attempt time is recorded whether it succeeds
-                // or not, so a refusal cannot bypass the bound.
-                if now.saturating_since(self.last_reconcile_attempt) < RETRY_BACKOFF_S {
-                    return false;
-                }
-                self.last_reconcile_attempt = now;
-                match disposition {
-                    BootstrapDisposition::Attempt(at) => {
-                        self.journal.event(&format!(
-                            "temp={t}C bootstrap@{at}s: forcing desired={desired}"
-                        ));
-                        let outcome = self.apply(desired, WriteCause::Bootstrap);
-                        if outcome.ok {
-                            self.gov.ledger.bootstrap.mark_done(at);
-                            true
-                        } else {
-                            self.journal.event(&format!(
-                                "bootstrap@{at}s apply failed; will retry next loop"
-                            ));
-                            false
-                        }
-                    }
-                    _ => {
-                        self.journal.event(&format!(
-                            "temp={t}C reconcile: cur={cur} -> desired={desired}"
-                        ));
-                        let outcome = self.apply(desired, WriteCause::Reconcile);
-                        if !outcome.ok {
-                            self.journal
-                                .event("apply_profile failed (daemon not ready?)");
-                        }
-                        outcome.ok
-                    }
-                }
-            }
-            Verdict::Reassert(desired) => {
-                // TASKS S3: the same bound as an apply. `last_reassert` only advances on
-                // success, so a re-assert that keeps failing would otherwise be re-scheduled
-                // by the very heartbeat it failed to satisfy -- the same per-tick storm.
-                if now.saturating_since(self.last_reconcile_attempt) < RETRY_BACKOFF_S {
-                    return false;
-                }
-                self.last_reconcile_attempt = now;
-                let resume = self.pending_resume;
-                let why = if resume {
-                    "resume"
-                } else {
-                    "periodic re-assert"
-                };
-                let cause = if resume {
-                    WriteCause::Resume
-                } else {
-                    WriteCause::Reassert
-                };
-                self.journal
-                    .event(&format!("temp={t}C {why}: forcing desired={desired}"));
-                let outcome = self.apply(desired, cause);
-                if !outcome.ok {
-                    self.journal
-                        .event(&format!("{why}: apply failed; will retry next loop"));
-                }
-                outcome.ok
-            }
-        }
-    }
-
-    fn apply(&self, curve: Curve, cause: WriteCause) -> ApplyOutcome {
-        if self.config.dry_run {
-            self.journal
-                .event(&format!("would apply {curve} (cause={cause})"));
-            return ApplyOutcome {
-                ok: true,
-                warnings: Vec::new(),
-            };
-        }
-        let outcome = self.hw.apply_profile(curve);
-        for warning in &outcome.warnings {
-            self.journal.warn(warning);
-        }
-        outcome
     }
 
     /// The PL the governor currently wants, if PL control is enabled at all.
@@ -800,33 +628,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
-    }
-
-    /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3), so the firmware re-derives
-    /// `0x79` to the safe `cool` curve on any `WAK`/`SEFM`. Best-effort: a refusal is journalled,
-    /// not fatal -- the closed loop still runs on its own curve writes -- but it is remembered
-    /// (`pin_failed`) so the caller retries on the cool heartbeat (TASKS S2).
-    fn pin_durable_curve(&mut self, now: crate::BootTime) {
-        self.last_pin_attempt = Some(now);
-        if self.config.dry_run {
-            self.journal
-                .event("[dry-run] would pin CEFM=0 (durable cool)");
-            return;
-        }
-        let outcome = self.hw.pin_durable_curve();
-        for warning in &outcome.warnings {
-            self.journal.warn(warning);
-        }
-        if outcome.ok {
-            self.pin_failed = false;
-            self.journal.event("durable curve pinned: CEFM=0 (ok=true)");
-        } else {
-            self.pin_failed = true;
-            self.journal.event(&format!(
-                "pin_failed: CEFM=0 was refused (ok=false); retrying in {}s",
-                self.gov.params.reassert_cool
-            ));
-        }
     }
 
     /// Send custom PL, honouring dry-run, and remember the attempt.
@@ -1006,9 +807,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.clear_manual_marker();
                 self.release_to_system(now, true, true, false);
             } else if self.system_release_pending() {
-                let due = self
-                    .last_system_release
-                    .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+                let due = self.last_system_release.is_none_or(|last| {
+                    now.saturating_since(last) >= self.curve.params().reassert_cool
+                });
                 if due {
                     let manual = self.policy.manual_active;
                     let fan = !self.system_fan_released && !manual;
@@ -1033,7 +834,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let due = first
             || self
                 .last_sensor_cool
-                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
+                .is_none_or(|last| now.saturating_since(last) >= self.curve.params().reassert_cool);
         if !due {
             return;
         }
@@ -1094,33 +895,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     fn note_effective_tier(&mut self) {
         self.policy
             .note_effective_tier(self.battery_now, &mut self.journal);
-    }
-
-    fn preflight(&self, value: &StatusView) -> Result<(), DaemonError> {
-        if let Err(why) = check_protocol(value) {
-            self.journal.fatal(&format!(
-                "protocol check failed: {why} — refusing to drive the fan"
-            ));
-            return Err(DaemonError::Protocol(why));
-        }
-        let (covered, missing) = check_fan_profile_covers_profiles(value);
-        if !covered {
-            if missing.is_empty() {
-                self.journal.warn(
-                    "daemon exposes no profile_config; cannot confirm every profile sets \
-                     fan_profile (0x79 is write-only, REFM can overwrite)",
-                );
-            } else {
-                self.journal.warn(&format!(
-                    "these power profiles have no fan_profile: {} — on a switch REFM overwrites \
-                     EC 0x79 with the firmware default. The governor still re-asserts on the next \
-                     profile change (state goes back to 'auto'), but set fan_profile on ALL \
-                     profiles in /etc/sv-profiles.conf to keep the baseline pinned.",
-                    missing.join(", ")
-                ));
-            }
-        }
-        Ok(())
     }
 }
 

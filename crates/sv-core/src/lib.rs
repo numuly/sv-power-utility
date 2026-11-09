@@ -25,6 +25,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod config;
+pub mod curve;
 pub mod engine;
 pub mod fan;
 pub mod governor;
