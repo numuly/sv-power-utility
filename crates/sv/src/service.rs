@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use sv_core::{Curve, Spp};
+use sv_core::{Curve, Intent};
 use sv_ipc::typed::{Reply, Request};
 
 use crate::cli::{self, CliError};
@@ -277,7 +277,7 @@ fn tray_login_state(xdg_config_home: Option<&Path>) -> (String, String) {
 /// Hand every knob back to the firmware, in one idempotent command.
 ///
 /// Five steps, each judged against the executor's own answer: release the fan override,
-/// clear the custom PL, select the `cool` curve, write `mode=system`, write `tier=balanced`.
+/// clear the custom PL, select the `cool` curve, write `mode=system`, write `tier=auto`.
 /// It never stops a unit, never edits `/etc/sv.conf`, and needs no root.
 ///
 /// The order matters: under `mode=sv` the governor re-asserts its own PL every step, so
@@ -418,16 +418,16 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     let tier_now = sv_core::classify_tier(sv_client::paths::read_policy_state(&config.intent_file))
         .name()
         .map(str::to_owned);
-    let tier_is_balanced =
-        tier_now.as_deref().and_then(|raw| Spp::parse(raw).ok()) == Some(Spp::Balanced);
-    if tier_is_balanced {
-        report.lines.push("already tier=balanced".to_owned());
+    // Round 33 S3: the neutral default is now `auto` (the governor then picks balanced/
+    // performance from the AC load); restoring `balanced` would silently pin a manual tier.
+    let tier_is_auto =
+        tier_now.as_deref().and_then(|raw| Intent::parse(raw).ok()) == Some(Intent::Auto);
+    if tier_is_auto {
+        report.lines.push("already tier=auto".to_owned());
     } else {
         let was = tier_now.as_deref().unwrap_or("unset");
-        match cli::write_policy_file(&config.intent_file, Spp::Balanced.name()) {
-            Ok(()) => report
-                .lines
-                .push(format!("wrote tier=balanced (was {was})")),
+        match cli::write_policy_file(&config.intent_file, Intent::Auto.name()) {
+            Ok(()) => report.lines.push(format!("wrote tier=auto (was {was})")),
             Err(err) => fail_step(
                 &mut report,
                 &mut failures,
@@ -471,7 +471,7 @@ fn plan_restore(config: &GovernorConfig, report: &mut Report) {
     report.lines.push("would select the cool curve".to_owned());
     for (path, value, label) in [
         (&config.mode_file, "system", "policy mode"),
-        (&config.intent_file, Spp::Balanced.name(), "tier"),
+        (&config.intent_file, Intent::Auto.name(), "tier"),
     ] {
         if read_policy_text(path).as_deref() == Some(value) {
             report.lines.push(format!("already {label}={value}"));
@@ -648,11 +648,11 @@ mod tests {
         assert_eq!(report.lines[2], "would write policy mode=system");
 
         std::fs::write(&config.mode_file, "system\n").expect("mode file");
-        std::fs::write(&config.intent_file, "balanced\n").expect("intent file");
+        std::fs::write(&config.intent_file, "auto\n").expect("intent file");
         let mut report = Report::default();
         plan_restore(&config, &mut report);
         assert_eq!(report.lines[2], "already policy mode=system");
-        assert_eq!(report.lines[3], "already tier=balanced");
+        assert_eq!(report.lines[3], "already tier=auto");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -336,7 +336,7 @@ pub const COMMANDS: &[Command] = &[
         args: "",
         summary: "hand every knob back to the firmware (fan, PL, curve, tier, mode)",
         notes: "Five idempotent steps: release the fan override, clear the custom PL, select \
-                the cool curve, write mode=system and write tier=balanced. It does NOT stop \
+                the cool curve, write mode=system and write tier=auto. It does NOT stop \
                 the services (use `sv off` for that) and does NOT change autostart (use \
                 `sv autostart off`). To come back to the closed loop, run `sv mode sv`.",
         action: Action::Restore,
