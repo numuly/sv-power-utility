@@ -85,13 +85,26 @@ write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
 
 # `sv` mode enforces the lever, so the actual value must match. `system` mode hands EPP back
 # to PPD: the hand-back itself succeeding is the contract, and a later PPD change is EXPECTED,
-# not a failed write (round 27 S2). The actual values are still recorded for display.
+# not a failed write (round 27 S2). The actual values are still recorded for display -- but
+# only when the EPP nodes exist and agree: `missing`/`mixed` cannot be confirmed and are
+# recorded as `error` (round 28 S6).
 record_applied() { # <control> <want_turbo> <want_epp>
   local control="$1" want_turbo="$2" want_epp="$3"
   local got_turbo got_epp
   got_turbo="$(cat "$NO_TURBO" 2>/dev/null || printf 'missing')"
   got_epp="$(consensus_epp)"
   if [ "$control" = system ]; then
+    # Round 28 S6: handing EPP back is `delegated` only when the nodes are actually present
+    # and agree. `missing`/`mixed`/`unknown` means the hand-back cannot be confirmed, and a
+    # cheerful `delegated` would hide a broken lever from `sv doctor` and `sv policy`.
+    case "$got_epp" in
+      missing|mixed|unknown)
+        log "ERROR: EPP hand-back cannot be confirmed: nodes are $got_epp"
+        write_applied error "$control" "$got_turbo" "$got_epp" \
+          "EPP hand-back cannot be confirmed: nodes are $got_epp"
+        return 1
+        ;;
+    esac
     write_applied delegated "$control" "$got_turbo" "$got_epp"
     return
   fi

@@ -1581,10 +1581,54 @@ fn repeated_fan_refusals_fall_back_to_the_cool_curve() {
     );
 }
 
-/// 2026-11-05 (`31421f9`): the EC keeps `_FSL` across an executor restart while the fresh
-/// executor's claim resets to `auto`. A cool machine (duty 0) must therefore send one explicit
-/// release after the reconnect, or the fan spins at the old duty forever. Fails if the
-/// reconnect branch stops setting `fan_release_pending`.
+/// TASKS S4 (round 28): if the fallback's cool write is REFUSED too, the EC still holds the
+/// old `_FSL`. The loop must keep the release pending and publish `released` -- recording a
+/// release that never landed would make the next tick read our own `override:<old>` + duty 0
+/// as a false `manual`.
+#[test]
+fn a_refused_fallback_curve_keeps_the_release_pending() {
+    let mut s = setup(vec![50], BTreeMap::new(), 40, None, None);
+    enable_fan(&mut s);
+    let source_file = s.config.fan_source_file.clone();
+    {
+        let mut state = s.state.lock().unwrap();
+        state.skin_c = Some(40);
+        state.fan_ok = false;
+        state.apply_ok = false;
+    }
+    let (state, log) = drive(s);
+
+    assert!(
+        log.contains("fallback curve write failed"),
+        "the failed fallback must be named: {log}"
+    );
+    assert!(
+        log.contains("_FSL may still be held"),
+        "the journal must not imply a release that did not land: {log}"
+    );
+    assert_eq!(
+        published_fan_source(&source_file),
+        "source=released",
+        "a refused fallback must not become a false `manual`: {log}"
+    );
+    assert!(
+        !log.contains("external release"),
+        "our own stale override is not an external release: {log}"
+    );
+    assert_eq!(
+        fan_duty(&state),
+        None,
+        "a refused curve write confirms nothing"
+    );
+    // Bounded: one attempt per RETRY_BACKOFF_S, then the failed fallback -- not a 5 s storm.
+    assert_eq!(
+        fan_calls(&state).len(),
+        3,
+        "the fallback must not become a write storm: {:?}\n{log}",
+        fan_calls(&state)
+    );
+}
+
 #[test]
 fn a_reconnect_forces_a_release_even_when_the_duty_is_zero() {
     let mut s = setup(vec![35], BTreeMap::new(), 8, None, None);

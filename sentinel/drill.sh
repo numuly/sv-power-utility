@@ -21,6 +21,9 @@
 #  12. trip + live executor + refused cool -> must NOT write _FSL directly (two-writer race)
 #  13. torn streak file        -> must not abort the watchdog (counts as 0)
 #  14. planted symlink         -> state writes must not follow it (TASKS S2)
+#  15. direct fallback         -> release `_FSL` THEN pin the cool curve (round 28 S2)
+#  16. slow stop (3 s)         -> still lands inside STOP_WAIT_SECS (round 28 S3)
+#  17. stop never succeeds     -> bounded give-up, NO direct write (round 28 S3)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -91,9 +94,15 @@ if [ "$1" = "is-active" ]; then
   esac
 fi
 # A successful `stop <executor>` is recorded, so the fallback's direct write is reachable in
-# the drill without touching /proc/acpi/call (round 27 S11).
+# the drill without touching /proc/acpi/call (round 27 S11). DRILL_STOP_DELAY models a stop
+# that needs a few seconds; DRILL_STOP_NEVER models a unit that refuses to stop (round 28 S3).
 if [ "$1" = "stop" ] && [ "$2" = "${DRILL_EXEC_UNIT:-sv-hw.service}" ] && [ -n "${DRILL_EXEC_STOPPED:-}" ]; then
-  : > "$DRILL_EXEC_STOPPED"
+  if [ -n "${DRILL_STOP_NEVER:-}" ]; then
+    : # the unit stays active; the sentinel must give up within STOP_WAIT_SECS
+  else
+    [ -n "${DRILL_STOP_DELAY:-}" ] && sleep "$DRILL_STOP_DELAY"
+    : > "$DRILL_EXEC_STOPPED"
+  fi
 fi
 echo "systemctl $*" >> "$DRILL_LOG"
 EOF
@@ -301,7 +310,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active DRILL_EXEC_UNIT="drill-executor.service" \
-    DRILL_SV_FAIL=1 SV_SENTINEL_SOCKET_WAIT_SECS=0 \
+    DRILL_SV_FAIL=1 SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
     bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
@@ -314,7 +323,7 @@ if grep -q "systemctl restart drill-executor.service" "$DRILL_LOG"; then
 else
   fail "no bounded restart recorded"
 fi
-expect_log "still active after the bounded stop; NOT writing _FSL directly" "the second writer is still refused"
+expect_log "still active after the bounded stop" "the second writer is still refused"
 
 echo "== case: torn streak file (a corrupt counter must not abort the watchdog)"
 reset_case
@@ -353,7 +362,8 @@ fi
 
 # --- TASKS S2: the sentinel must still arm when `sv policy` cannot run ------------
 run_case "policy CLI broken, mode=sv (must still arm)" \
-  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1 \
+  SV_SENTINEL_STOP_WAIT_SECS=1
 # Round 26 S8: the cool attempt fails while the executor is ACTIVE, so the bounded restart
 # path runs too (stop + refused cool + reset-failed + restart + retry).
 expect_actions 6 "forced cool + stop + restart + retry + bounded stop (the watchdog outlives its own CLI)"
@@ -377,6 +387,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
     SV_SENTINEL_CEIL_C=999 \
     SV_SENTINEL_SOCKET_WAIT_SECS=0 \
+    SV_SENTINEL_STOP_WAIT_SECS=1 \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
     DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
@@ -396,10 +407,11 @@ else
   ok "no second-writer path was taken"
 fi
 
-# --- TASKS S11 (round 27): restart + retry fail, stop succeeds -> direct _FSL release ---
+# --- TASKS S11 (round 27) + S2/S3 (round 28): restart + retry fail, stop succeeds ---
+# The direct fallback must release `_FSL` AND pin the cool curve, in that order.
 reset_case
 printf '0' > "$SB/state/heartbeat"
-rm -f "$SB/state/exec-stopped" "$SB/acpi-call"
+rm -f "$SB/state/exec-stopped" "$SB/acpi-call" "$SB/acpi-trace"
 if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
     SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
@@ -407,6 +419,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_CEIL_C=999 \
     SV_SENTINEL_SOCKET_WAIT_SECS=1 \
     SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
     SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
     DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
     DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
@@ -416,10 +429,88 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
 fi
 expect_log "stopping drill-executor.service for a direct release" "the fallback stops the executor"
 expect_log "released the fan directly" "the direct _FSL release happened"
-if grep -q "_FSL 0" "$SB/acpi-call" 2>/dev/null; then
-  ok "the direct write reached the mailbox"
+expect_log "pinned the cool curve directly" "the cool curve was pinned after the release"
+if grep -q "_FSL 0" "$SB/acpi-trace" 2>/dev/null; then
+  ok "the direct _FSL write reached the mailbox"
 else
   fail "the direct _FSL write did not happen"
+fi
+if grep -q "EC88 0xB5 0x79 0x00 0x00" "$SB/acpi-trace" 2>/dev/null; then
+  ok "the direct cool-curve write reached the mailbox"
+else
+  fail "the direct cool-curve write did not happen"
+fi
+# Order matters: releasing `_FSL` first is what lets the EC accept `0x79`.
+if [ "$(sed -n 1p "$SB/acpi-trace")" = '\_SB.PC00.LPCB.EC0.TFN1._FSL 0' ] \
+   && [ "$(sed -n 2p "$SB/acpi-trace")" = '\_SB.PC00.LPCB.EC0.EC88 0xB5 0x79 0x00 0x00' ]; then
+  ok "release came before the cool curve"
+else
+  fail "the direct writes were not release-then-cool"
+fi
+
+# --- TASKS S3 (round 28): a stop that needs ~3 s still lands inside STOP_WAIT_SECS -------
+reset_case
+printf '0' > "$SB/state/heartbeat"
+rm -f "$SB/state/exec-stopped" "$SB/acpi-call" "$SB/acpi-trace"
+started=$(date +%s)
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=1 \
+    SV_SENTINEL_STOP_WAIT_SECS=10 \
+    SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
+    DRILL_EXEC_STOPPED="$SB/state/exec-stopped" \
+    DRILL_STOP_DELAY=3 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (slow stop)"
+fi
+elapsed=$(( $(date +%s) - started ))
+if [ "$elapsed" -le 10 ]; then
+  ok "a 3 s stop still finished inside STOP_WAIT_SECS (${elapsed}s)"
+else
+  fail "the slow stop took ${elapsed}s, past STOP_WAIT_SECS"
+fi
+expect_log "released the fan directly" "a slow stop still reaches the direct release"
+
+# --- TASKS S3 (round 28): a unit that NEVER stops -> bounded give-up, no direct write ----
+reset_case
+printf '0' > "$SB/state/heartbeat"
+rm -f "$SB/state/exec-stopped" "$SB/acpi-call" "$SB/acpi-trace"
+started=$(date +%s)
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=1 \
+    SV_SENTINEL_STOP_WAIT_SECS=3 \
+    SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
+    DRILL_EXEC_STOPPED="$SB/state/exec-stopped" \
+    DRILL_STOP_NEVER=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (never-stopping unit)"
+fi
+elapsed=$(( $(date +%s) - started ))
+expect_log "still active after the bounded stop (3s); NOT writing the EC directly" "the give-up is named"
+if [ -s "$SB/acpi-trace" ]; then
+  fail "the direct write happened while the executor was still active"
+else
+  ok "no direct write while the unit stayed active"
+fi
+if [ "$elapsed" -le 6 ]; then
+  ok "the give-up stayed bounded (${elapsed}s for a 3 s budget)"
+else
+  fail "the give-up took ${elapsed}s, past STOP_WAIT_SECS"
 fi
 
 echo
@@ -427,4 +518,4 @@ if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (18 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (21 cases); sandbox: $SB"

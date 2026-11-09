@@ -19,6 +19,7 @@
 #   /usr/local/lib/sv/sv-sentinel.sh      (thermal sentinel)
 #   /etc/systemd/system/sv-sentinel.{service,timer}
 #   /usr/local/lib/sv/sv-acpi-guard.sh     (acpi_call repair; ordered Before=sv-hw)
+#   /usr/local/lib/sv/manifest.sha256      (installed hashes; read by `sv doctor`)
 #   /etc/systemd/system/sv-acpi-guard.service
 #   /etc/udev/rules.d/64-sv-epp-power.rules (power-state -> sv-epp.service)
 #   /etc/tmpfiles.d/sv-sentinel.conf        (heartbeat dir)
@@ -82,6 +83,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
         /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
   rm -f /usr/local/lib/sv/sv-epp.sh
   rm -f /usr/local/lib/sv/sv-acpi-guard.sh
+  rm -f /usr/local/lib/sv/manifest.sha256
   rm -f /etc/systemd/system/sv-acpi-guard.service
   rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
         /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-soak.service \
@@ -120,6 +122,18 @@ install -m 0755 "$ROOT/target/release/sv-hw" /usr/local/bin/sv-hw
 # sync with the source it shares -- the tray reads /etc/sv.conf and writes the intent files.
 save /usr/local/bin/sv-tray
 install -m 0755 "$ROOT/target/release/sv-tray" /usr/local/bin/sv-tray
+# Round 28 S1: record what was just installed, world-readable, so `sv doctor` can verify the
+# deployed set even when the caller has no build checkout (fedora/root both read this).
+# Only hashes and the version: no paths, no host names.
+install -d -m 0755 /usr/local/lib/sv
+manifest_tmp="$(mktemp /usr/local/lib/sv/.manifest.XXXXXX)"
+{
+  echo "# written by scripts/deploy.sh"
+  echo "version=$(awk -F'"' '/^version = /{print $2; exit}' "$ROOT/Cargo.toml")"
+  ( cd /usr/local/bin && sha256sum sv sv-hw sv-tray )
+} > "$manifest_tmp"
+chmod 0644 "$manifest_tmp"
+mv -f "$manifest_tmp" /usr/local/lib/sv/manifest.sha256
 # The unit files point at this copy (TASKS D4: no development-machine paths in unit files).
 install -d -m 0755 /usr/local/share/doc/sv
 install -m 0644 "$ROOT/DESIGN.md" "$ROOT/README.md" /usr/local/share/doc/sv/

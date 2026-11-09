@@ -64,6 +64,9 @@ systemctl disable --now sv-epp.timer 2>/dev/null || true
 systemctl disable --now sv-soak.timer 2>/dev/null || true
 rm -f /etc/udev/rules.d/64-sv-epp-power.rules
 udevadm control --reload-rules 2>/dev/null || true
+# The deploy manifest describes the Rust binaries this rollback is abandoning: drop it so
+# `sv doctor` reports "cannot verify the deployed set" instead of a false mismatch.
+rm -f /usr/local/lib/sv/manifest.sha256
 
 restore() {
   local dest="$1"

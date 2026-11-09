@@ -779,16 +779,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                             self.journal.warn(
                                 "fan writes refused 3 times; falling back to the EC curve (cool)",
                             );
-                            self.fan_duty = 0;
+                            // Round 28 S4: only a CONFIRMED curve write may clear the pending
+                            // release. The fallback curve starts with `Fsl(0)`, so a success
+                            // means the EC released `_FSL`; a failure leaves the old duty
+                            // seized. Recording it as released anyway would make the next tick
+                            // read our own stale `override:<old>` + duty 0 as `manual`.
                             self.fan_integral = 0;
-                            self.fan_release_pending = false;
                             self.fan_refused = 0;
                             self.fan_fallback_until = Some(crate::BootTime(
                                 now.0.saturating_add(self.gov.params.reassert_cool),
                             ));
-                            if !self.apply(Curve::Cool, WriteCause::Reconcile).ok {
+                            if self.apply(Curve::Cool, WriteCause::Reconcile).ok {
+                                self.fan_duty = 0;
+                                self.fan_release_pending = false;
+                            } else {
+                                self.fan_duty = 0;
+                                self.fan_release_pending = true;
                                 self.journal.warn(
-                                    "fallback curve write did not land; the EC keeps its last curve",
+                                    "fallback curve write failed; _FSL may still be held (the release stays pending)",
                                 );
                             }
                         }

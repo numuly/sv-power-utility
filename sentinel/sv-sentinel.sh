@@ -23,6 +23,13 @@
 # hotter than the Python baseline by more than SV_SENTINEL_ROLLBACK_MARGIN_C
 # for ROLLBACK_STREAK consecutive checks, it stops the governor and (if
 # SV_SENTINEL_FALLBACK is set) starts the fallback Python unit.
+#
+# Direct EC fallback (the last resort, when `sv fan-profile cool` fails AND the executor is
+# confirmed stopped): release `_FSL 0` first, then pin the `cool` curve (`0x79 0x00`). The
+# release alone would hand the fan back to whatever curve the executor died on (`quiet` is
+# hotter). Both writes happen only after the executor is confirmed inactive; the stop is
+# bounded by SV_SENTINEL_STOP_WAIT_SECS (default 45 s), so the worst case in this path is
+# ~STOP_WAIT_SECS + 1 s of polling, and a unit that will not stop is left alone.
 set -uo pipefail
 
 CEIL_C="${SV_SENTINEL_CEIL_C:-90}"          # hard ceiling
@@ -41,9 +48,17 @@ EXECUTOR_COOLDOWN_SECS="${SV_SENTINEL_EXECUTOR_COOLDOWN_SECS:-60}"
 # has bound its socket, so a cool write issued immediately would silently miss.
 EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/sv/control.sock}"
 SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
+# A bounded stop for the executor (round 28 S3). `systemctl stop` on a hung unit blocks
+# until TimeoutStopSec (90 s), which can outlive this oneshot and starve the next tick.
+# Worst case in the direct-release path is STOP_WAIT_SECS + 1 s of polling.
+STOP_WAIT_SECS="${SV_SENTINEL_STOP_WAIT_SECS:-45}"
 # The EC mailbox. Overridable so the drill can prove the direct-_FSL fallback without
 # touching the real hardware (round 27 S11).
 ACPI_CALL="${SV_SENTINEL_ACPI_CALL:-/proc/acpi/call}"
+# DRILL ONLY: a regular-file mailbox keeps only the LAST write (each `>` truncates), so the
+# drill records every command here to prove both the release and the cool curve were sent
+# (round 28 S2). Unset in production.
+ACPI_TRACE="${SV_SENTINEL_ACPI_TRACE:-}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 # The governor's socket is configured in /etc/sv.conf; without passing it the
 # fail-safe would force cool through a default socket path (ROADMAP §15.6).
@@ -215,19 +230,52 @@ executor_start_allowed() {
   [ "$last" -eq 0 ] || [ $((now - last)) -ge "$EXECUTOR_COOLDOWN_SECS" ]
 }
 
-# Write `_FSL 0` straight to the mailbox. Only legal when the executor is NOT running
-# (two writers on the write-then-read mailbox interleave; AGENTS §1.2-7).
+# One write to the EC mailbox. The trace hook exists only so the drill can see every command
+# (a regular-file `$ACPI_CALL` keeps just the last one); production leaves it unset.
+mailbox_write() {
+  if [ -n "$ACPI_TRACE" ]; then
+    printf '%s\n' "$1" >> "$ACPI_TRACE" 2>/dev/null || true
+  fi
+  printf '%s' "$1" > "$ACPI_CALL" 2>/dev/null
+}
+
+# Fail-safe direct writes, legal ONLY when the executor is confirmed NOT running (two writers
+# on the write-then-read mailbox interleave; AGENTS §1.2-7).
+#
+# Round 28 S2: releasing `_FSL` is not enough. If the executor died while the curve was
+# `quiet`, the EC falls back to quiet -- hotter than the fail-safe baseline. So the order is
+# release, then pin `cool` (`0x79 0x00`). A failed cool write is an ERROR but the release
+# still stands: the EC owns the fan again, it may just sit on the previous curve.
 direct_release() {
-  if printf '%s' '\_SB.PC00.LPCB.EC0.TFN1._FSL 0' > "$ACPI_CALL" 2>/dev/null; then
-    if cat "$ACPI_CALL" >/dev/null 2>&1; then
-      log "released the fan directly (_FSL 0)"
-      return 0
-    fi
+  if ! mailbox_write '\_SB.PC00.LPCB.EC0.TFN1._FSL 0'; then
+    log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized"
+    return 1
+  fi
+  if ! cat "$ACPI_CALL" >/dev/null 2>&1; then
     log "ERROR: direct _FSL write issued but the mailbox did not answer"
     return 1
   fi
-  log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized"
-  return 1
+  log "released the fan directly (_FSL 0)"
+  if mailbox_write '\_SB.PC00.LPCB.EC0.EC88 0xB5 0x79 0x00 0x00' \
+     && cat "$ACPI_CALL" >/dev/null 2>&1; then
+    log "pinned the cool curve directly (0x79 0x00)"
+  else
+    log "ERROR: direct cool-curve write failed; the EC may keep the previous curve (the _FSL release stands)"
+  fi
+  return 0
+}
+
+# Stop the executor with a hard bound, then poll until it is inactive. Returns 0 only when
+# the unit is CONFIRMED stopped; the whole call stays within STOP_WAIT_SECS + 1 s.
+stop_executor_bounded() {
+  local deadline
+  deadline=$(( $(date +%s) + STOP_WAIT_SECS ))
+  timeout "$STOP_WAIT_SECS" systemctl stop "$EXECUTOR_UNIT" 2>/dev/null || true
+  while systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null \
+    && [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 1
+  done
+  ! systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null
 }
 
 trip() {
@@ -244,7 +292,7 @@ trip() {
   #   * and a failed write is logged instead of being swallowed by `|| true`.
   log "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
   activate_fallback
-  systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
+  timeout "$STOP_WAIT_SECS" systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
   if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
     log "forced cool via $SV_BIN"
   else
@@ -271,26 +319,29 @@ trip() {
           log "forced cool after the bounded restart of $EXECUTOR_UNIT"
         else
           # Round 27 S11: the bounded restart did not restore the cool path. Stop the unit
-          # (bounded), confirm it is gone, and only then write `_FSL 0` directly. A unit that
-          # refuses to stop is left alone: a second writer is worse than a seized fan.
+          # (bounded, round 28 S3), confirm it is gone, and only then write `_FSL 0` + the
+          # cool curve directly. A unit that refuses to stop is left alone: a second writer
+          # is worse than a seized fan.
           log "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
-          systemctl stop "$EXECUTOR_UNIT" 2>/dev/null || true
-          waited=0
-          while [ "$waited" -lt "$SOCKET_WAIT_SECS" ] \
-            && systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null; do
-            sleep 1
-            waited=$((waited + 1))
-          done
-          if systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null; then
-            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop; NOT writing _FSL directly"
-          else
+          if stop_executor_bounded; then
             direct_release || true
+          else
+            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly"
           fi
         fi
         ;;
       *)
-        log "WARN: forcing cool failed and $EXECUTOR_UNIT is ${exec_state:-unknown} -- writing _FSL 0 directly"
-        direct_release || true
+        case "$exec_state" in
+          inactive|failed)
+            log "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
+            direct_release || true
+            ;;
+          *)
+            # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
+            # worse than a seized fan (AGENTS §1.2-7), so leave the EC alone and say so.
+            log "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly"
+            ;;
+        esac
         ;;
     esac
   fi

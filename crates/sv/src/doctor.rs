@@ -40,6 +40,15 @@ pub const HEARTBEAT_STALE_SECS: u64 = sv_core::HEARTBEAT_STALE_S;
 /// The sentinel's resume grace, same source (TASKS C5).
 pub const HEARTBEAT_GRACE_SECS: u64 = sv_core::GRACE_S;
 
+/// The manifest `deploy.sh` writes next to the installed binaries (round 28 S1). It is
+/// world-readable on purpose: an unprivileged `sv doctor` can then verify the deployed set
+/// against what was installed, without access to a build checkout.
+pub const DEPLOY_MANIFEST: &str = "/usr/local/lib/sv/manifest.sha256";
+
+/// Where a root/dev run looks for the binaries it built. `SV_BUILD_DIR` overrides the
+/// checkout compiled into this binary (round 28 S5: no hard-coded `/root/...`).
+const BUILD_DIR_ENV: &str = "SV_BUILD_DIR";
+
 /// The units `doctor` reports on, in output order.
 const UNITS: [&str; 6] = [
     "sv.service",
@@ -102,6 +111,20 @@ pub struct SocketInfo {
     pub mode: u32,
 }
 
+/// Installed vs reference hashes for one binary (round 28 S1/S5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryHash {
+    pub name: &'static str,
+    /// sha256 of `/usr/local/bin/<name>`.
+    pub installed: Option<String>,
+    /// sha256 recorded by `deploy.sh` in [`DEPLOY_MANIFEST`]; `None` when the file is missing,
+    /// unreadable or has no valid line for this binary.
+    pub manifest: Option<String>,
+    /// sha256 in the build checkout's `target/release`; `None` when there is no checkout
+    /// (a packaged install is not a failure).
+    pub built: Option<String>,
+}
+
 /// Everything `diagnose` needs, gathered by [`collect`]. Every field is "None = could not
 /// read", never a guess.
 #[derive(Debug, Default)]
@@ -135,11 +158,13 @@ pub struct Snapshot {
     pub executor_privileges: Option<(u32, String)>,
     /// `sv-hw`'s `NRestarts` (round 27 S12).
     pub executor_restarts: Option<u32>,
-    /// How many live `sv-hw` processes exist (single-writer evidence, round 27 S12).
+    /// How many live (`--live`) `sv-hw` processes exist (single-writer evidence).
     pub executor_processes: usize,
-    /// `(binary, installed sha256, built sha256)`: `built` is `None` when there is no
-    /// `target/release` checkout to compare against (a packaged install is not a failure).
-    pub binary_hashes: Vec<(&'static str, Option<String>, Option<String>)>,
+    /// How many `sv-hw --shadow` processes exist: a read-only replay, not a second writer
+    /// (round 28 S5).
+    pub executor_shadows: usize,
+    /// Per-binary installed/manifest/built hashes (round 28 S1/S5).
+    pub binary_hashes: Vec<BinaryHash>,
     /// The OS-lever applier's own read-back (round 26 S7 / round 27 S2):
     /// `(status, no_turbo, epp)`. `None` = no record yet (the timer has not run).
     pub epp_applied: Option<(sv_core::policy::EppApplied, Option<String>, Option<String>)>,
@@ -160,6 +185,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
             .exists()
             .then(|| PathBuf::from(DEFAULT_HEARTBEAT))
     });
+    let (executor_processes, executor_shadows) = count_executor_processes();
     Snapshot {
         status,
         units: probe_units(),
@@ -180,7 +206,8 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         legacy_writer: legacy_writer_running(),
         executor_privileges: probe_privileges(),
         executor_restarts: probe_restarts(),
-        executor_processes: count_executor_processes(),
+        executor_processes,
+        executor_shadows,
         binary_hashes: probe_hashes(),
         epp_applied: std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .ok()
@@ -666,32 +693,70 @@ fn check_privileges(snap: &Snapshot) -> Check {
     }
 }
 
-/// Round 27 S12: deployed == built (when a checkout exists) and exactly one executor process.
+/// Round 27 S12 / round 28 S1/S5: the deployed set matches what was built or what
+/// `deploy.sh` recorded in the manifest, and exactly one LIVE executor runs.
+///
+/// The truth rules: a comparison that did not happen is never reported as `ok`. With no
+/// checkout and no readable manifest the check is a `warn`, so the default (problems-only)
+/// view shows it instead of hiding an unverified deploy behind `11 ok`.
 fn check_deploy(snap: &Snapshot) -> Check {
     let mut problems = Vec::new();
-    let mut notes = Vec::new();
-    for (name, installed, built) in &snap.binary_hashes {
-        match (installed, built) {
-            (Some(installed), Some(built)) if installed != built => {
-                problems.push(format!("{name} deployed != built"));
+    let mut unverified = Vec::new();
+    let mut checked = 0usize;
+    for bin in &snap.binary_hashes {
+        let Some(installed) = &bin.installed else {
+            problems.push(format!("{} not installed", bin.name));
+            continue;
+        };
+        match (&bin.built, &bin.manifest) {
+            // A checkout is the strongest reference (root/dev): it catches a manifest that
+            // was written for a different build.
+            (Some(built), _) => {
+                if installed != built {
+                    problems.push(format!("{} deployed != built", bin.name));
+                } else {
+                    checked += 1;
+                }
             }
-            (Some(_), Some(_)) => {}
-            (None, _) => problems.push(format!("{name} not installed")),
-            (Some(_), None) => notes.push(format!("{name}: no target/release to compare")),
+            (None, Some(manifest)) => {
+                if installed != manifest {
+                    problems.push(format!("{} deployed != manifest", bin.name));
+                } else {
+                    checked += 1;
+                }
+            }
+            (None, None) => unverified.push(format!(
+                "{}: hash not checked (no readable manifest or build)",
+                bin.name
+            )),
         }
     }
     if snap.executor_processes > 1 {
         problems.push(format!(
-            "{} sv-hw processes (single writer broken)",
+            "{} live sv-hw processes (single writer broken)",
             snap.executor_processes
         ));
     }
     if !problems.is_empty() {
         return fail("deploy", problems.join("; "));
     }
-    let mut detail = "deployed == built; one executor process".to_owned();
-    if !notes.is_empty() {
-        detail.push_str(&format!(" ({})", notes.join("; ")));
+    if !unverified.is_empty() {
+        return warn(
+            "deploy",
+            format!(
+                "cannot verify the deployed set ({} of {} checked); {}",
+                checked,
+                snap.binary_hashes.len(),
+                unverified.join("; ")
+            ),
+        );
+    }
+    let mut detail = format!(
+        "deployed == built ({} binaries); one executor process",
+        checked
+    );
+    if snap.executor_shadows > 0 {
+        detail.push_str(&format!(", {} shadow (read-only)", snap.executor_shadows));
     }
     ok("deploy", detail)
 }
@@ -783,24 +848,40 @@ fn probe_restarts() -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Live `sv-hw` processes (single-writer evidence, round 27 S12).
-fn count_executor_processes() -> usize {
+/// Live (`--live`) and shadow (`--shadow`) `sv-hw` processes.
+///
+/// Round 28 S5: `comm` alone cannot tell them apart. Only a live executor writes the EC, so
+/// a shadow replay is counted separately (and never fails the single-writer check).
+fn count_executor_processes() -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
+        return (0, 0);
     };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|comm| comm.trim() == "sv-hw")
-        })
-        .count()
+    let (mut live, mut shadow) = (0, 0);
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        if !std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|c| c.trim() == "sv-hw") {
+            continue;
+        }
+        // An unreadable cmdline falls back to "live": over-counting a writer is a warning,
+        // under-counting one is the lie that matters.
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let is_shadow = cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--shadow");
+        if is_shadow {
+            shadow += 1;
+        } else {
+            live += 1;
+        }
+    }
+    (live, shadow)
 }
 
-/// Installed vs `target/release` sha256 for the three binaries (round 27 S12).
-fn probe_hashes() -> Vec<(&'static str, Option<String>, Option<String>)> {
-    fn sha(path: &str) -> Option<String> {
+/// Installed vs manifest vs `target/release` sha256 for the three binaries.
+fn probe_hashes() -> Vec<BinaryHash> {
+    fn sha(path: &Path) -> Option<String> {
         let out = Command::new("sha256sum").arg(path).output().ok()?;
         if !out.status.success() {
             return None;
@@ -810,17 +891,60 @@ fn probe_hashes() -> Vec<(&'static str, Option<String>, Option<String>)> {
             .next()
             .map(str::to_owned)
     }
-    [
-        ("sv", "/usr/local/bin/sv"),
-        ("sv-hw", "/usr/local/bin/sv-hw"),
-        ("sv-tray", "/usr/local/bin/sv-tray"),
-    ]
-    .into_iter()
-    .map(|(name, installed)| {
-        let built = format!("/root/sv1/sv/target/release/{name}");
-        (name, sha(installed), sha(&built))
-    })
-    .collect()
+    let manifest = read_deploy_manifest();
+    let build_dir = build_dir();
+    ["sv", "sv-hw", "sv-tray"]
+        .into_iter()
+        .map(|name| {
+            let installed = sha(Path::new("/usr/local/bin").join(name).as_path());
+            let built = build_dir.as_ref().and_then(|dir| sha(&dir.join(name)));
+            BinaryHash {
+                name,
+                installed,
+                manifest: manifest.get(name).cloned(),
+                built,
+            }
+        })
+        .collect()
+}
+
+/// The build checkout root's `target/release`, or `None`.
+///
+/// `SV_BUILD_DIR` wins; otherwise the checkout this binary was compiled in (not a literal
+/// `/root/...`, so a moved checkout only needs a rebuild or the env var).
+fn build_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(BUILD_DIR_ENV) {
+        return Some(PathBuf::from(dir).join("target/release"));
+    }
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    Some(checkout.join("target/release"))
+}
+
+/// Parse `deploy.sh`'s manifest: `<sha256>  <name>` lines, `#` comments and `key=value`
+/// header lines ignored. A torn or corrupt line is skipped, never guessed.
+fn read_deploy_manifest() -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(DEPLOY_MANIFEST) else {
+        return BTreeMap::new();
+    };
+    let mut hashes = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.contains('=') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if fields.next().is_some()
+            || hash.len() != 64
+            || !hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        hashes.insert(name.to_owned(), hash.to_ascii_lowercase());
+    }
+    hashes
 }
 
 fn probe_units() -> BTreeMap<String, UnitState> {
@@ -1051,6 +1175,20 @@ mod tests {
         serde_json::from_str(&raw).expect("a status reply")
     }
 
+    fn hash(
+        name: &'static str,
+        installed: &str,
+        manifest: Option<&str>,
+        built: Option<&str>,
+    ) -> BinaryHash {
+        BinaryHash {
+            name,
+            installed: Some(installed.to_owned()),
+            manifest: manifest.map(str::to_owned),
+            built: built.map(str::to_owned),
+        }
+    }
+
     fn healthy() -> Snapshot {
         let mut units = BTreeMap::new();
         for unit in UNITS {
@@ -1096,10 +1234,11 @@ mod tests {
             executor_privileges: Some((969, "0000000000000000".to_owned())),
             executor_restarts: Some(0),
             executor_processes: 1,
+            executor_shadows: 0,
             binary_hashes: vec![
-                ("sv", Some("a".to_owned()), Some("a".to_owned())),
-                ("sv-hw", Some("b".to_owned()), Some("b".to_owned())),
-                ("sv-tray", Some("c".to_owned()), Some("c".to_owned())),
+                hash("sv", "a", Some("a"), Some("a")),
+                hash("sv-hw", "b", Some("b"), Some("b")),
+                hash("sv-tray", "c", Some("c"), Some("c")),
             ],
             epp_applied: Some((
                 sv_core::policy::EppApplied::Ok,
@@ -1464,22 +1603,54 @@ mod tests {
         assert_eq!(level(&snap, "privileges"), Level::Warn);
     }
 
-    /// Round 27 S12: hash drift and a second executor process fail `deploy`; no checkout is
-    /// a note, not a failure.
+    /// Round 27 S12 / round 28 S1: hash drift and a second executor process fail `deploy`; a
+    /// comparison that did not happen is a WARN (visible in the default view), never an `ok`.
     #[test]
     fn deploy_mismatch_and_second_writer_fail() {
         let mut snap = healthy();
-        snap.binary_hashes[1] = (
-            "sv-hw",
-            Some("installed".to_owned()),
-            Some("built".to_owned()),
-        );
+        snap.binary_hashes[1] = hash("sv-hw", "installed", Some("installed"), Some("built"));
         assert_eq!(level(&snap, "deploy"), Level::Fail);
-        snap.binary_hashes[1] = ("sv-hw", Some("b".to_owned()), Some("b".to_owned()));
+        snap.binary_hashes[1] = hash("sv-hw", "b", Some("b"), Some("b"));
         snap.executor_processes = 2;
         assert_eq!(level(&snap, "deploy"), Level::Fail);
         snap.executor_processes = 1;
-        snap.binary_hashes[1] = ("sv-hw", Some("b".to_owned()), None);
+        // A shadow replay is not a second writer: ok, and the detail says so.
+        snap.executor_shadows = 1;
         assert_eq!(level(&snap, "deploy"), Level::Ok);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert!(check.detail.contains("1 shadow"), "{}", check.detail);
+        snap.executor_shadows = 0;
+    }
+
+    /// Round 28 S1: with no checkout, the manifest is a real comparison; with neither, the
+    /// check warns instead of claiming `deployed == built`.
+    #[test]
+    fn deploy_uses_the_manifest_and_warns_when_it_cannot_compare() {
+        let mut snap = healthy();
+        // Non-root without a checkout: the manifest is the only readable reference.
+        snap.binary_hashes = vec![
+            hash("sv", "a", Some("a"), None),
+            hash("sv-hw", "b", Some("b"), None),
+            hash("sv-tray", "c", Some("c"), None),
+        ];
+        assert_eq!(level(&snap, "deploy"), Level::Ok);
+        // A manifest that disagrees with the installed binary is a real failure.
+        snap.binary_hashes[1] = hash("sv-hw", "b", Some("other"), None);
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+        // No manifest and no checkout: warn, and the default view must show it.
+        snap.binary_hashes = vec![hash("sv", "a", None, None)];
+        assert_eq!(level(&snap, "deploy"), Level::Warn);
+        let out = render(&diagnose(&snap), false);
+        assert!(out.contains("warn  deploy"), "{out}");
+        assert!(!out.contains("deployed == built"), "{out}");
+        // A partial comparison is not "deployed == built" either.
+        snap.binary_hashes = vec![
+            hash("sv", "a", Some("a"), None),
+            hash("sv-hw", "b", None, None),
+        ];
+        assert_eq!(level(&snap, "deploy"), Level::Warn);
     }
 }

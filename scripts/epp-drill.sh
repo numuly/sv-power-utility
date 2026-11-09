@@ -148,6 +148,45 @@ expect_applied_readable
 [ "$(cat "$SV_EPP_STATE")" = system ] && ok "state remembered as system" \
   || fail "state file not written"
 
+# --- TASKS S6 (round 28): `delegated` needs the nodes to exist and agree -------------
+# A split set (one node moved after the hand-back) is not a confirmed hand-back.
+printf 'system\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+reset_case
+echo "== case: system hand-back with mixed EPP nodes"
+if ! env bash "$SCRIPT"; then
+  fail "the first system hand-back should succeed"
+fi
+echo power-saver > "$SB/sys/cpu1/cpufreq/energy_performance_preference"
+if env bash "$SCRIPT"; then
+  fail "a mixed EPP set must exit non-zero in system mode"
+else
+  ok "mixed EPP set exited non-zero"
+fi
+expect_applied error mixed "mixed EPP set is not delegated"
+if grep -q "cannot be confirmed" "$DRILL_LOG"; then
+  ok "the unconfirmed hand-back is logged"
+else
+  fail "the unconfirmed hand-back was not logged"
+fi
+
+# No EPP nodes at all is `missing`, also not a confirmed hand-back.
+reset_case
+echo "== case: system hand-back with no EPP nodes"
+if ! env bash "$SCRIPT"; then
+  fail "the first system hand-back should succeed"
+fi
+rm -f $SB/sys/cpu*/cpufreq/energy_performance_preference
+if env bash "$SCRIPT"; then
+  fail "a missing EPP set must exit non-zero in system mode"
+else
+  ok "missing EPP set exited non-zero"
+fi
+expect_applied error missing "missing EPP set is not delegated"
+for cpu in cpu0 cpu1; do
+  echo balance_performance > "$SB/sys/$cpu/cpufreq/energy_performance_preference"
+done
+
 # --- mode=sv: the tier's lever ------------------------------------------------------
 printf 'sv\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
@@ -227,4 +266,4 @@ if [ "$FAILS" -ne 0 ]; then
   exit 1
 fi
 rm -rf "$SB"
-echo "EPP DRILL OK (11 cases)"
+echo "EPP DRILL OK (12 cases)"

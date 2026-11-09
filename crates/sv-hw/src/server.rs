@@ -66,6 +66,11 @@ fn try_admit(live: &std::sync::atomic::AtomicUsize) -> bool {
 /// slot even when ordinary clients fill the cap (round 27 S6).
 const GOVERNOR_USER: &str = "sv";
 
+/// Round 28 S7: the governor's reserved slots are bounded too. The governor sends one request
+/// at a time, so one slot covers it; the second leaves room for a manual `sv status` run as
+/// the same user. Without the bound, a process running as `sv` could open connections forever.
+pub const MAX_GOVERNOR_CONNECTIONS: usize = 2;
+
 /// The uid of the governor's user, looked up once per serve().
 fn governor_uid() -> Option<u32> {
     nix::unistd::User::from_name(GOVERNOR_USER)
@@ -81,24 +86,59 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         .map(|cred| cred.uid())
 }
 
-/// Admit with priority: the governor is never refused, so a flood cannot starve its
-/// `status`/`snapshot` (the ordinary cap still bounds everything else).
-fn try_admit_priority(live: &std::sync::atomic::AtomicUsize, governor: bool) -> bool {
+/// Admit with priority: the governor is never refused while it has a reserved slot, so a flood
+/// cannot starve its `status`/`snapshot` (the ordinary cap still bounds everything else).
+/// Round 28 S7: its own slots are bounded by [`MAX_GOVERNOR_CONNECTIONS`].
+fn try_admit_priority(
+    live: &std::sync::atomic::AtomicUsize,
+    governor_live: &std::sync::atomic::AtomicUsize,
+    governor: bool,
+) -> bool {
     use std::sync::atomic::Ordering;
-    if governor {
+    if !governor {
+        return try_admit(live);
+    }
+    if governor_live.fetch_add(1, Ordering::SeqCst) < MAX_GOVERNOR_CONNECTIONS {
         live.fetch_add(1, Ordering::SeqCst);
         true
     } else {
-        try_admit(live)
+        governor_live.fetch_sub(1, Ordering::SeqCst);
+        false
     }
 }
 
-/// Decrements the live-connection counter when a worker exits (including a panicking one).
-struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+/// Decrements the live-connection counter(s) when a worker exits (including a panicking one).
+struct ConnGuard {
+    live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `Some` for a governor connection, so its reserved slot is released too.
+    governor_live: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl ConnGuard {
+    fn ordinary(live: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            live,
+            governor_live: None,
+        }
+    }
+
+    fn governor(
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        governor_live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            live,
+            governor_live: Some(governor_live),
+        }
+    }
+}
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(governor_live) = &self.governor_live {
+            governor_live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -655,6 +695,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         listener.set_nonblocking(true)?;
         let server = Arc::new(Mutex::new(self));
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let governor_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let governor = governor_uid();
         while !stop.load(Ordering::SeqCst) {
             use std::os::fd::AsFd;
@@ -674,13 +715,19 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let priority = governor.is_some_and(|uid| peer_uid(&stream) == Some(uid));
-                    if !try_admit_priority(&live, priority) {
+                    if !try_admit_priority(&live, &governor_live, priority) {
                         // TASKS S9: refuse promptly instead of spawning an unbounded thread.
                         // No "error" word: a flood is a client problem, not a daemon fault.
                         let _ = stream.set_nonblocking(true);
                         log_event(
                             &server,
-                            format!("connection refused: {MAX_CONNECTIONS} already open"),
+                            if priority {
+                                format!(
+                                    "connection refused: {MAX_GOVERNOR_CONNECTIONS} governor slots in use"
+                                )
+                            } else {
+                                format!("connection refused: {MAX_CONNECTIONS} already open")
+                            },
                         );
                         continue;
                     }
@@ -688,7 +735,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                     let _ = stream.set_read_timeout(Some(CONN_TIMEOUT));
                     let server = Arc::clone(&server);
                     let stop = Arc::clone(stop);
-                    let guard = ConnGuard(Arc::clone(&live));
+                    let guard = if priority {
+                        ConnGuard::governor(Arc::clone(&live), Arc::clone(&governor_live))
+                    } else {
+                        ConnGuard::ordinary(Arc::clone(&live))
+                    };
                     // Detached on purpose: an idle client may hold its socket until
                     // CONN_TIMEOUT, and shutdown must not wait for it. The worker checks
                     // `stop` between reads and exits on its own.
@@ -1710,7 +1761,7 @@ mod tests {
         let mut guards = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             assert!(try_admit(&live));
-            guards.push(ConnGuard(Arc::clone(&live)));
+            guards.push(ConnGuard::ordinary(Arc::clone(&live)));
         }
         assert!(!try_admit(&live), "one past the cap must be refused");
         assert_eq!(
@@ -1727,17 +1778,60 @@ mod tests {
     #[test]
     fn the_governor_keeps_a_reserved_slot() {
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let governor_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut guards = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             assert!(try_admit(&live));
-            guards.push(ConnGuard(Arc::clone(&live)));
+            guards.push(ConnGuard::ordinary(Arc::clone(&live)));
         }
         assert!(!try_admit(&live), "ordinary clients are at the cap");
         assert!(
-            try_admit_priority(&live, true),
+            try_admit_priority(&live, &governor_live, true),
             "the governor must still be admitted"
         );
         guards.clear();
+    }
+
+    /// TASKS S7 (round 28): the governor's reserved slots are bounded too. Past the cap the
+    /// priority path is refused like any other client, and a refusal leaks no slot.
+    #[test]
+    fn the_governor_slots_are_bounded() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let governor_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_GOVERNOR_CONNECTIONS {
+            assert!(try_admit_priority(&live, &governor_live, true));
+            guards.push(ConnGuard::governor(
+                Arc::clone(&live),
+                Arc::clone(&governor_live),
+            ));
+        }
+        assert!(
+            !try_admit_priority(&live, &governor_live, true),
+            "one past the governor cap must be refused"
+        );
+        assert_eq!(
+            governor_live.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_GOVERNOR_CONNECTIONS,
+            "a refusal must not leak a governor slot"
+        );
+        // The ordinary cap still admits clients alongside the governor's reserved slots.
+        assert!(try_admit(&live), "ordinary clients keep their own cap");
+        guards.pop();
+        assert!(
+            try_admit_priority(&live, &governor_live, true),
+            "an exited governor worker frees its slot"
+        );
+        guards.push(ConnGuard::governor(
+            Arc::clone(&live),
+            Arc::clone(&governor_live),
+        ));
+        guards.clear();
+        assert_eq!(
+            governor_live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropping the guards releases every governor slot"
+        );
     }
 
     /// TASKS S12 (round 26): the governor's lean read performs 7 ACPI actions (5 temperatures
