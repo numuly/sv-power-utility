@@ -216,6 +216,8 @@ pub struct PowerState {
     pub mode_file: std::path::PathBuf,
     /// The power-supply class dir (e.g. `/sys/class/power_supply`).
     pub power_supply_dir: std::path::PathBuf,
+    /// The governor's published auto tier (round 33 S3); `None` in tests (→ balanced).
+    pub auto_tier_file: Option<std::path::PathBuf>,
 }
 
 /// Whether the machine is on battery, read from the power-supply nodes in `dir` (TASKS S8).
@@ -674,9 +676,29 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         let read = sv_core::classify_tier(sv_core::PolicyRead::from_io(std::fs::read_to_string(
             &paths.tier_file,
         )));
-        if read.source != sv_core::PolicySource::File {
+        if read.source == sv_core::PolicySource::Invalid {
             return None;
         }
+        // Round 33 S3: with `intent=auto` the governor publishes the chosen tier; read it
+        // (current boot, fresh) and fall back to the safe fixed `balanced` when absent.
+        let tier = match read.effective() {
+            sv_core::Intent::Manual(tier) => tier,
+            sv_core::Intent::Auto => paths
+                .auto_tier_file
+                .as_ref()
+                .and_then(|path| {
+                    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+                    let now = boottime_seconds().map(|seconds| seconds as u64);
+                    sv_core::classify_auto_tier(
+                        sv_core::PolicyRead::from_io(std::fs::read_to_string(path)),
+                        boot.as_deref().map(str::trim),
+                        now,
+                        Some(sv_core::policy::AUTO_TIER_MAX_AGE_S),
+                    )
+                    .tier
+                })
+                .unwrap_or(sv_core::Spp::Balanced),
+        };
         // Round 26 S6: the control mode is part of the effective lever. `mode=system` hands
         // EPP back to PPD (`balance_performance`), so claiming the user's performance tier
         // there was a lie. An invalid/missing mode classifies as `system` (the safe default).
@@ -685,7 +707,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         ));
         Some(
             sv_core::effective_tier(
-                read.effective(),
+                tier,
                 on_battery(&paths.power_supply_dir).unwrap_or(false),
                 control.effective(),
             )
@@ -1338,6 +1360,7 @@ mod tests {
             tier_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             power_supply_dir: power_supply,
+            auto_tier_file: None,
         };
         let mut s = server(RunMode::Live, &[]).with_power_state(paths);
 
@@ -1374,6 +1397,7 @@ mod tests {
             tier_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             power_supply_dir: power_supply.clone(),
+            auto_tier_file: None,
         };
         let tier_of = |s: &mut Server<MockAcpi, VecJournal>| {
             let reply = s.handle_line(r#"{"command":"status"}"#);

@@ -74,6 +74,10 @@ fan_continuous = true
 # matters only when the continuous fan is on, which the shipped /etc/sv.conf enables.
 # A SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it.
 fan_target_c = 34
+# Round 33 S2: the performance tier's own target. The S1 measurement (2026-11-09) showed 32 °C
+# keeps the 15 W/20 W envelope cooler (VR peak 51.8 vs 52.8 °C) and avoids the skin-trust false
+# trips the 34 °C runs produced. Other tiers keep fan_target_c (idle/battery noise unchanged).
+fan_target_c_performance = 32
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # Kp = 6 duty-%/C is the production value (1/|b|); Kp 4 is the older, softer loop.

@@ -13,7 +13,8 @@ pub use sv_core::config::{
 };
 
 /// The three tiers in menu order (`power-saver` .. `performance`).
-pub const TIERS: [&str; 3] = ["power-saver", "balanced", "performance"];
+/// The tier menu: `auto` (round 33 S3) plus the three fixed presets.
+pub const TIERS: [&str; 4] = ["auto", "power-saver", "balanced", "performance"];
 
 /// Menu index of the control mode: 0 = `system` (firmware), 1 = `sv` (closed loop).
 ///
@@ -23,10 +24,18 @@ pub fn mode_index(mode: &str) -> usize {
     usize::from(mode == "sv")
 }
 
-/// Menu index of the tier; an unrecorded intent falls back to balanced (index 1).
+/// Menu index of the tier; an unrecorded intent falls back to balanced.
 #[must_use]
 pub fn tier_index(intent: &str) -> usize {
-    TIERS.iter().position(|&tier| tier == intent).unwrap_or(1)
+    TIERS
+        .iter()
+        .position(|&tier| tier == intent)
+        .unwrap_or_else(|| {
+            TIERS
+                .iter()
+                .position(|&tier| tier == "balanced")
+                .unwrap_or(0)
+        })
 }
 
 /// The control socket from a governor config file, falling back to [`DEFAULT_SOCKET`].

@@ -23,8 +23,8 @@
 use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
 use sv_core::{
-    classify_control, classify_tier, ControlRead, Curve, FanSourceRead, PolicySource, PowerLimits,
-    Spp, TierRead,
+    classify_control, classify_tier, ControlRead, Curve, FanSourceRead, Intent, PolicySource,
+    PowerLimits, TierRead,
 };
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
@@ -809,6 +809,8 @@ pub fn format_status(
     intent: &TierRead,
     fan_source: &FanSourceRead,
     control: &ControlRead,
+    auto_load: Option<f64>,
+    auto_reason: Option<&str>,
 ) -> Option<String> {
     let Reply::Status {
         mode,
@@ -878,6 +880,17 @@ pub fn format_status(
         // An invalid file is unknown, not the default: say so without inventing a tier.
         PolicySource::Invalid => {
             format!("{} (intent file invalid)", effective.unwrap_or("unknown"))
+        }
+        // Round 33 S3: `auto` shows the tier the governor picked from the load, with the
+        // measured power/reason (`auto: performance (load 12.3W)`-style).
+        _ if intent.name() == Some("auto") => {
+            let load =
+                auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1}W"));
+            let why = auto_reason.unwrap_or("auto");
+            match effective {
+                Some(tier) => format!("auto: {tier} ({why}; {load})"),
+                None => format!("auto ({why}; {load})"),
+            }
         }
         // A missing file is classified as the normal default, so `effective` is `Some`;
         // only a real disagreement with the intent still gets the user-intent suffix. When
@@ -1007,6 +1020,22 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             snapshot.intent_source.as_str()
         ),
         format!("effective tier {}", snapshot.effective_tier.name()),
+        // Round 33 S3: with `auto`, say WHY the effective tier is what it is.
+        format!(
+            "auto           {}",
+            if snapshot.intent.name() == "auto" {
+                let load = snapshot
+                    .auto_load
+                    .map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1}W"));
+                format!(
+                    "{} ({load}; {})",
+                    snapshot.effective_tier.name(),
+                    snapshot.auto_reason.as_deref().unwrap_or("auto")
+                )
+            } else {
+                "off (manual intent)".to_owned()
+            }
+        ),
         format!("manual fan     {}", snapshot.manual_fan.name()),
         format!(
             "fan source     {} ({})",
@@ -1278,7 +1307,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
         [] => {
             let read = classify_tier(sv_client::paths::read_policy_state(&config.intent_file));
             match read.source {
-                PolicySource::Missing => Spp::Balanced,
+                PolicySource::Missing => Intent::Auto,
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
                     if json {
@@ -1301,7 +1330,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
             }
         }
         [tier] => {
-            let parsed = Spp::parse(tier).map_err(CliError::usage)?;
+            let parsed = Intent::parse(tier).map_err(CliError::usage)?;
             if config.dry_run {
                 return Ok(format_policy_dry_run(
                     &config.intent_file,
@@ -1319,7 +1348,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
         }
         _ => {
             return Err(CliError::usage(
-                "intent takes at most one tier: power-saver|balanced|performance",
+                "intent takes at most one value: auto|power-saver|balanced|performance",
             ))
         }
     };
@@ -1412,6 +1441,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use sv_client::policy::unique_suffix;
+    use sv_core::Spp;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -1827,7 +1857,9 @@ mod tests {
             None,
             &TierRead::default(),
             &FanSourceRead::default(),
-            &ControlRead::default()
+            &ControlRead::default(),
+            None,
+            None,
         )
         .is_some());
     }
@@ -1947,10 +1979,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = temp_config(&dir);
 
-        assert_eq!(
-            intent(&config, &[], true).unwrap(),
-            r#"{"intent":"balanced"}"#
-        );
+        assert_eq!(intent(&config, &[], true).unwrap(), r#"{"intent":"auto"}"#);
         assert_eq!(
             intent(&config, &args(&["performance"]), true).unwrap(),
             r#"{"intent":"performance"}"#
@@ -2170,6 +2199,8 @@ mod tests {
             &TierRead::default(),
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
@@ -2202,6 +2233,8 @@ mod tests {
             &TierRead::default(),
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
@@ -2226,6 +2259,8 @@ mod tests {
             &tier("performance"),
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status");
         assert!(
@@ -2241,23 +2276,24 @@ mod tests {
             &tier("power-saver"),
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status");
         assert!(!same.contains("user intent"), "{same}");
 
-        // Missing participates as `balanced`, so a power-saver effective tier now differs.
+        // Missing is the new `auto` default; a power-saver effective tier is the load policy.
         let missing = format_status(
             &status,
             None,
             &TierRead::default(),
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status");
-        assert!(
-            missing.contains("tier    power-saver (user intent: balanced)"),
-            "{missing}"
-        );
+        assert!(missing.contains("tier    auto: power-saver"), "{missing}");
         // Invalid is unknown, never the default.
         let invalid = format_status(
             &status,
@@ -2269,6 +2305,8 @@ mod tests {
             },
             &FanSourceRead::default(),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status");
         assert!(
@@ -2332,6 +2370,8 @@ mod tests {
             &TierRead::default(),
             &fan_source(Some("continuous")),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status renders");
         assert!(text.contains("fan src continuous"), "{text}");
@@ -2347,6 +2387,8 @@ mod tests {
             &TierRead::default(),
             &fan_source(Some("released")),
             &control("sv"),
+            None,
+            None,
         )
         .expect("status renders");
         assert!(

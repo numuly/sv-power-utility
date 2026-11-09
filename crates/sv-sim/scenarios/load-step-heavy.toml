@@ -55,7 +55,11 @@ kind = "trust_lost_at_most"
 min = 0
 max = 0
 
-# The fan must hand back to the EC curve after the load stops.
+# The fan must fall back to a trickle after the load stops. Round 33 S2 gave the performance
+# tier a 32 °C target (S1: cooler VR, no trust false trips), so at 1490 s the skin sits at the
+# target and the PI holds a few percent instead of a hard 0; the old 34 °C target released.
 [[assert]]
 at = 1490
-kind = "released_after"
+kind = "duty_between"
+min = 0
+max = 5

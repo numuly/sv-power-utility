@@ -341,9 +341,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             let intent = policy.tier_read();
             let fan_source = policy.fan_source_read();
             let control = policy.control_read();
-            if let Some(text) =
-                cli::format_status(&reply, state.as_ref(), &intent, &fan_source, &control)
-            {
+            if let Some(text) = cli::format_status(
+                &reply,
+                state.as_ref(),
+                &intent,
+                &fan_source,
+                &control,
+                policy.auto_load,
+                policy.auto_reason.as_deref(),
+            ) {
                 println!("{text}");
             }
             reply_outcome(&reply)?;

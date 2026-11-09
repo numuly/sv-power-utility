@@ -106,6 +106,10 @@ struct World {
     journal_events: Vec<JournalEvent>,
     samples: Vec<Sample>,
     fan_source: Option<String>,
+    /// The last published auto tier (`tier=...` text), for the trace/tests (round 33 S3).
+    auto_tier: Option<String>,
+    /// Sim-only: report `power_watts = None` (round 33 S3's unknown-evidence hold).
+    power_none: bool,
     heartbeat_writes: u64,
 }
 
@@ -151,6 +155,8 @@ impl World {
             journal_events: Vec::new(),
             samples: Vec::new(),
             fan_source: None,
+            auto_tier: None,
+            power_none: false,
             heartbeat_writes: 0,
         };
         world.plant.pl_w = world.pl_w;
@@ -220,6 +226,13 @@ impl World {
             // out of it are covered by the characterization trace. Production reads the file.
             "mode_system" => self.mode = "system".to_owned(),
             "mode_sv" => self.mode = "sv".to_owned(),
+            // Sim-only (round 33 S3): the intent file content and a missing power reading.
+            "tier_auto" => self.tier = "auto".to_owned(),
+            "tier_balanced" => self.tier = "balanced".to_owned(),
+            "tier_performance" => self.tier = "performance".to_owned(),
+            "tier_power_saver" => self.tier = "power-saver".to_owned(),
+            "power_none" => self.power_none = true,
+            "power_ok" => self.power_none = false,
             // A human ran `sv fan-speed 50`.
             "manual_fan" => {
                 self.manual_marker = Some(format!(
@@ -269,6 +282,12 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "external_release"
                 | "mode_system"
                 | "mode_sv"
+                | "tier_auto"
+                | "tier_balanced"
+                | "tier_performance"
+                | "tier_power_saver"
+                | "power_none"
+                | "power_ok"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -605,7 +624,7 @@ impl HwClient for SimHw {
         let skin2 = world.plant.skin2_c.round() as i32;
         Some(Telemetry {
             status: StatusView::new(world.claim.clone(), world.profile_config.clone()),
-            power_watts: Some(world.plant.power_w()),
+            power_watts: (!world.power_none).then(|| world.plant.power_w()),
             skin1: Some(skin1),
             skin2: Some(skin2),
             skin_raw_c: Some(world.plant.skin1_c.max(world.plant.skin2_c) as f32),
@@ -765,6 +784,21 @@ impl Host for SimHost {
     fn write_fan_source(&self, source: &str, _boot_time: u64) -> Result<(), String> {
         let mut world = self.0.lock().map_err(|err| err.to_string())?;
         world.fan_source = Some(source.to_owned());
+        Ok(())
+    }
+
+    fn write_auto_tier(
+        &self,
+        tier: &str,
+        load: Option<f64>,
+        reason: &str,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        let text = format!("tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}");
+        if let Ok(mut world) = self.0.lock() {
+            world.auto_tier = Some(text);
+        }
         Ok(())
     }
 

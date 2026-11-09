@@ -159,6 +159,14 @@ struct State {
     heartbeat_fails: bool,
     /// How many times the host published the fan source (the engine dedupes by value).
     fan_source_writes: u64,
+    /// The intent file content (`auto` or a fixed tier; round 33 S3).
+    intent: String,
+    /// The last auto tier the governor published, for the auto tests.
+    auto_tier: Option<String>,
+    /// The package power the fake telemetry reports (`None` = unreadable).
+    power_w: Option<f64>,
+    /// The AC state the fake host reports (`Some(false)` = AC).
+    on_battery: Option<bool>,
 }
 
 impl State {
@@ -291,8 +299,11 @@ impl Host for FakeHost {
     }
 
     fn read_intent(&self) -> PolicyRead {
-        // The harness points this at a nonexistent path: the normal "missing" default.
-        PolicyRead::Missing
+        // Hermetic: the file content lives in the test State, never on the machine. The default
+        // is a fixed `balanced` so the pre-auto tests keep their manual semantics; the auto
+        // tests set `intent = "auto"` explicitly.
+        let value = self.0.lock().unwrap().intent.clone();
+        PolicyRead::from_text(&value)
     }
 
     fn manual_fan(&self, now: u64) -> ManualFan {
@@ -322,6 +333,20 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    fn write_auto_tier(
+        &self,
+        tier: &str,
+        load: Option<f64>,
+        reason: &str,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        self.0.lock().unwrap().auto_tier = Some(format!(
+            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}"
+        ));
+        Ok(())
+    }
+
     fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
         if self.0.lock().unwrap().heartbeat_fails {
             return Err("/run/sv-sentinel/heartbeat: read-only (fake)".to_owned());
@@ -330,7 +355,7 @@ impl Host for FakeHost {
     }
 
     fn on_battery(&self) -> Option<bool> {
-        Some(false)
+        self.0.lock().unwrap().on_battery
     }
 }
 
@@ -397,7 +422,7 @@ impl HwClient for FakeHw {
         }
         Some(Telemetry {
             status: StatusView::new(state.fan.clone(), state.profile_config.clone()),
-            power_watts: None,
+            power_watts: state.power_w,
             skin1: state.skin_c,
             skin2: state.skin_c,
             skin_raw_c: state.skin_c.map(|c| c as f32),
@@ -550,6 +575,10 @@ fn setup(
         manual_fan_file: std::path::PathBuf::new(),
         fan_source_writes: 0,
         heartbeat_fails: false,
+        intent: "balanced".to_owned(),
+        auto_tier: None,
+        power_w: None,
+        on_battery: Some(false),
     }));
     let mut params = Params {
         interval,
@@ -1874,5 +1903,112 @@ fn an_external_release_is_detected_and_reacquired() {
             .iter()
             .any(|(tick, pct)| (10..30).contains(tick) && *pct != 16),
         "a steady demand must not churn the fan: {calls:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 33 S3: the `auto` intent (AC load -> performance, battery -> power-saver)
+// ---------------------------------------------------------------------------
+
+fn auto_setup(max_iters: u64, power: Option<f64>, intent: &str, battery: bool) -> Setup {
+    let mut s = setup(vec![35], BTreeMap::new(), max_iters, None, None);
+    // The tier's envelope is what the auto layer switches; the production config has this on.
+    s.config.pl_per_tier = true;
+    {
+        let mut state = s.state.lock().unwrap();
+        state.intent = intent.to_owned();
+        state.power_w = power;
+        state.on_battery = Some(battery);
+    }
+    s
+}
+
+#[test]
+fn auto_idle_stays_balanced_and_publishes_the_choice() {
+    let s = auto_setup(6, Some(3.0), "auto", false);
+    let (state, log) = drive(s);
+    assert_eq!(
+        state.lock().unwrap().auto_tier.as_deref(),
+        Some("tier=balanced\nload=3.00\nreason=idle\nboottime=1000"),
+        "{log}"
+    );
+    assert_eq!(
+        state.lock().unwrap().pl_writes.last().copied(),
+        Some((15, 15)),
+        "balanced keeps the 15 W envelope: {log}"
+    );
+    assert!(!log.contains("auto: performance"), "{log}");
+}
+
+#[test]
+fn auto_load_upgrades_to_performance_after_the_entry_window() {
+    // 14 W: above the 13 W entry. 6 ticks = 30 s, then the dwell is already satisfied.
+    let s = auto_setup(9, Some(14.0), "auto", false);
+    let (state, log) = drive(s);
+    assert!(
+        log.contains("auto: performance (load 14.0W; load)"),
+        "{log}"
+    );
+    let st = state.lock().unwrap();
+    assert!(
+        st.auto_tier
+            .as_deref()
+            .unwrap_or("")
+            .contains("tier=performance"),
+        "{:?}",
+        st.auto_tier
+    );
+    assert_eq!(
+        st.pl_writes.last().copied(),
+        Some((15, 20)),
+        "performance's short cap: {log}"
+    );
+}
+
+#[test]
+fn auto_manual_intent_is_never_overridden() {
+    // A fixed `balanced` at 20 W must stay balanced: the auto layer only runs for `auto`.
+    let s = auto_setup(12, Some(20.0), "balanced", false);
+    let (state, log) = drive(s);
+    assert!(!log.contains("auto: performance"), "{log}");
+    let st = state.lock().unwrap();
+    assert!(
+        st.auto_tier.is_none(),
+        "a manual intent publishes no auto choice"
+    );
+    assert!(st.pl_writes.iter().all(|w| w.0 <= 15), "{:?}", st.pl_writes);
+}
+
+#[test]
+fn auto_unknown_power_holds_the_safe_tier() {
+    let s = auto_setup(12, None, "auto", false);
+    let (state, log) = drive(s);
+    assert!(!log.contains("auto: performance"), "{log}");
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .auto_tier
+            .as_deref()
+            .unwrap_or("")
+            .contains("tier=balanced"),
+        "{log}"
+    );
+}
+
+#[test]
+fn auto_on_battery_forces_power_saver_and_never_upgrades() {
+    let s = auto_setup(12, Some(20.0), "auto", true);
+    let (state, log) = drive(s);
+    assert!(!log.contains("auto: performance"), "{log}");
+    assert!(
+        log.contains("effective tier: power-saver"),
+        "the battery override still applies: {log}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.pl_writes.last().copied(),
+        Some((10, 10)),
+        "battery cap: {log}"
     );
 }

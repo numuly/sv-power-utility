@@ -39,6 +39,9 @@ pub struct PlController {
     last_send: Option<BootTime>,
     /// When the envelope loop last stepped.
     last_step: Option<BootTime>,
+    /// The last tier ceiling seen (round 33 S3): a change clamps a downgrade and jumps an
+    /// upgrade, and forces one PL re-assert.
+    tier_ceiling: Option<u8>,
 }
 
 impl PlController {
@@ -49,12 +52,29 @@ impl PlController {
             env_w: None,
             last_send: None,
             last_step: None,
+            tier_ceiling: None,
         }
     }
 
     #[must_use]
     pub fn last_send(&self) -> Option<BootTime> {
         self.last_send
+    }
+
+    /// React to a tier ceiling change (round 33 S3).
+    ///
+    /// Downgrade: clamp the envelope in the same tick (no high-power tail). Upgrade: jump to
+    /// the new ceiling (the chosen policy; the VR/die envelope then protects). Returns true
+    /// when the ceiling changed, so the caller re-asserts the limits with `SetPowerLimits`.
+    pub fn apply_tier(&mut self, ceiling: u8, _now: BootTime) -> bool {
+        let previous = self.tier_ceiling.replace(ceiling);
+        if previous == Some(ceiling) {
+            return false;
+        }
+        if self.env_w.is_some() {
+            self.env_w = Some(ceiling);
+        }
+        true
     }
 
     /// The PL the governor currently wants, if PL control is enabled at all.
@@ -135,5 +155,48 @@ impl PlController {
         for warning in &outcome.warnings {
             journal.warn(warning);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestJournal;
+    impl crate::port::Journal for TestJournal {
+        fn event(&self, _msg: &str) {}
+        fn warn(&self, _msg: &str) {}
+        fn fatal(&self, _msg: &str) {}
+    }
+
+    #[test]
+    fn a_tier_change_clamps_a_downgrade_and_jumps_an_upgrade() {
+        let now = BootTime(100);
+        let mut pl = PlController::new(None);
+        // Establish the envelope at performance's ceiling (20 W) and jump down to balanced.
+        assert!(pl.apply_tier(20, now));
+        let input = || PlInput {
+            t: 40,
+            vr: Some(45),
+            skin: Some(30),
+            envelope: false,
+            intent: Spp::Performance,
+            battery: false,
+            step_interval: 0,
+            now,
+        };
+        // The first step seeds `env_w` from the ceiling.
+        pl.step(input(), &mut TestJournal);
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 15);
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
+        // Downgrade: the same-tick clamp leaves no 20 W tail.
+        assert!(pl.apply_tier(15, now));
+        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 15);
+        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl2(), 15);
+        // Upgrade: jump straight to the new ceiling (the chosen policy).
+        assert!(pl.apply_tier(20, now));
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
+        // No change: no re-assert.
+        assert!(!pl.apply_tier(20, now));
     }
 }

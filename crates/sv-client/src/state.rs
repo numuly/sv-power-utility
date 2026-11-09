@@ -107,8 +107,30 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         Some(FAN_SOURCE_MAX_AGE_S),
     );
     let power = on_battery();
-    let intent_tier = intent.effective();
+    let intent_value = intent.effective();
     let control_mode = control.effective();
+    // Round 33 S3: with `intent=auto` the governor publishes the tier it selected; read that
+    // (current boot, fresh) and fall back to the safe fixed `balanced` when absent/stale.
+    let auto = if intent_value == sv_core::Intent::Auto {
+        sv_core::classify_auto_tier(
+            read(&config.auto_tier_file),
+            boot.as_deref(),
+            now,
+            Some(sv_core::policy::AUTO_TIER_MAX_AGE_S),
+        )
+    } else {
+        sv_core::AutoTierRead {
+            tier: None,
+            load: None,
+            reason: None,
+            source: sv_core::PolicySource::Missing,
+            error: None,
+        }
+    };
+    let ac_tier = match intent_value {
+        sv_core::Intent::Manual(tier) => tier,
+        sv_core::Intent::Auto => auto.tier.unwrap_or(sv_core::Spp::Balanced),
+    };
     let (epp_applied, epp_actual_no_turbo, epp_actual_epp) =
         std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .map(|text| sv_core::policy::parse_epp_applied(&text))
@@ -117,10 +139,12 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         control: control.effective(),
         control_source: control.source,
         control_error: control.error,
-        intent: intent_tier,
+        intent: intent_value,
         intent_source: intent.source,
         intent_error: intent.error,
-        effective_tier: sv_core::effective_tier(intent_tier, power == Some(true), control_mode),
+        effective_tier: sv_core::effective_tier(ac_tier, power == Some(true), control_mode),
+        auto_load: auto.load,
+        auto_reason: auto.reason,
         manual_fan: ManualFanState::from_manual(&manual),
         fan_source: fan_source
             .value
@@ -147,6 +171,7 @@ mod tests {
             intent_file: dir.join("tier"),
             manual_fan_file: dir.join("manual-fan"),
             fan_source_file: dir.join("fan-source"),
+            auto_tier_file: dir.join("auto-tier"),
             socket: PathBuf::from("/run/sv/control.sock"),
             ..GovernorConfig::default()
         }
@@ -178,7 +203,7 @@ mod tests {
         assert_eq!(snap.control.name(), "system");
         assert_eq!(snap.control_source, sv_core::PolicySource::Missing);
         assert_eq!(snap.control_error, None);
-        assert_eq!(snap.intent.name(), "balanced");
+        assert_eq!(snap.intent.name(), "auto");
         assert_eq!(snap.intent_source, sv_core::PolicySource::Missing);
         assert_eq!(snap.manual_fan, sv_core::ManualFanState::Inactive);
         assert_eq!(snap.fan_source, None);
@@ -234,6 +259,45 @@ mod tests {
         let snap = read_policy_snapshot(&cfg);
         assert_eq!(snap.fan_source, None);
         assert_eq!(snap.fan_source_source, sv_core::PolicySource::Missing);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Round 33 S3: `intent=auto` uses the governor's published tier for the effective tier
+    /// and the OS lever, so `sv-epp` writes the EPP that matches the PL actually applied.
+    #[test]
+    fn auto_uses_the_published_tier_for_the_lever() {
+        let dir = scratch("auto");
+        let cfg = config(&dir);
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(dir.join("tier"), "auto\n").unwrap();
+        std::fs::write(
+            dir.join("auto-tier"),
+            "tier=performance\nload=14.00\nreason=load\n",
+        )
+        .unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.intent.name(), "auto");
+        assert_eq!(snap.effective_tier.name(), "performance");
+        assert_eq!(snap.lever(), (0, "performance"));
+        assert_eq!(snap.auto_load, Some(14.0));
+        assert_eq!(snap.auto_reason.as_deref(), Some("load"));
+
+        // No published tier: the safe fixed `balanced` (never a guess).
+        std::fs::remove_file(dir.join("auto-tier")).unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.intent.name(), "auto");
+        assert_eq!(snap.effective_tier.name(), "balanced");
+        assert_eq!(snap.lever(), (1, "balance_performance"));
+
+        // A record from another boot is unknown, not trusted.
+        std::fs::write(
+            dir.join("auto-tier"),
+            "tier=performance\nboot_id=another-boot\n",
+        )
+        .unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.effective_tier.name(), "balanced");
 
         std::fs::remove_dir_all(&dir).ok();
     }

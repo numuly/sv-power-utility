@@ -94,6 +94,7 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "fan_release_bleed_centi_pct",
     "fan_rate_pct",
     "fan_target_c",
+    "fan_target_c_performance",
     "fan_deadband_c",
     "fan_die_target_c",
     "fan_die_scale",
@@ -156,6 +157,9 @@ pub struct GovernorConfig {
     /// for `sv status` and the soak sampler (2026-11-07 R2). Not an INI key; tests override it
     /// so a replay cannot write the production path.
     pub fan_source_file: PathBuf,
+    /// Where the governor publishes the auto tier it selected (round 33 S3), read by
+    /// `sv policy`/`sv-epp`. Not an INI key; tests override it.
+    pub auto_tier_file: PathBuf,
     /// Where `sv fan-speed` records a manual override (2026-11-07 H3). Not an INI key; tests
     /// override it so a replay can never pick up (or clear) the production marker.
     pub manual_fan_file: PathBuf,
@@ -201,6 +205,11 @@ pub struct GovernorConfig {
     pub fan_rate_pct: u8,
     /// The fan controller's skin target in °C.
     pub fan_target_c: i32,
+    /// The continuous fan's target when the EFFECTIVE tier is `performance` (round 33 S2).
+    /// The S1 measurement showed 32 °C keeps the 15 W/20 W envelope cooler (VR 51.8 vs 52.8)
+    /// without the skin-trust false trips the 34 °C runs produced. Other tiers keep
+    /// `fan_target_c` (the idle/battery noise is not re-tuned here).
+    pub fan_target_c_performance: i32,
     /// Hold the fan duty while the error is within this many °C (stops target chatter).
     pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
@@ -223,6 +232,7 @@ impl Default for GovernorConfig {
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
             fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
+            auto_tier_file: PathBuf::from(crate::policy::AUTO_TIER_FILE),
             manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
             dry_run: false,
             max_ticks: None,
@@ -237,6 +247,7 @@ impl Default for GovernorConfig {
             fan_release_bleed_centi_pct: 0,
             fan_rate_pct: 5,
             fan_target_c: 41,
+            fan_target_c_performance: 34,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
@@ -388,6 +399,12 @@ impl GovernorConfig {
         );
         cfg.fan_rate_pct = get_u8(ini, "fan_rate_pct", cfg.fan_rate_pct, &mut warnings);
         cfg.fan_target_c = get_i32(ini, "fan_target_c", cfg.fan_target_c, &mut warnings);
+        cfg.fan_target_c_performance = get_i32(
+            ini,
+            "fan_target_c_performance",
+            cfg.fan_target_c_performance,
+            &mut warnings,
+        );
         cfg.fan_deadband_c = get_i32(ini, "fan_deadband_c", cfg.fan_deadband_c, &mut warnings);
         cfg.fan_die_target_c =
             get_i32(ini, "fan_die_target_c", cfg.fan_die_target_c, &mut warnings);
@@ -532,6 +549,12 @@ impl GovernorConfig {
             errors.push(format!(
                 "[governor] fan_target_c={} must be in 5..=60 C",
                 self.fan_target_c
+            ));
+        }
+        if !(5..=60).contains(&self.fan_target_c_performance) {
+            errors.push(format!(
+                "[governor] fan_target_c_performance={} must be in 5..=60 C",
+                self.fan_target_c_performance
             ));
         }
         if !(60..=110).contains(&self.fan_die_target_c) {

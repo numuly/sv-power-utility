@@ -6,7 +6,7 @@
 //! `doctor`, so the four surfaces cannot drift apart again.
 
 use crate::config::ControlMode;
-use crate::model::Spp;
+use crate::model::{Intent, Spp};
 use crate::skin_trust::FanSource;
 use std::path::PathBuf;
 
@@ -102,11 +102,11 @@ impl ControlRead {
     }
 }
 
-/// The user tier with its provenance.
+/// The user intent with its provenance (round 33 S3: `auto` is a fourth intent value).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TierRead {
-    /// `None` only when the file is invalid; missing resolves to the safe default (`balanced`).
-    pub value: Option<Spp>,
+    /// `None` only when the file is invalid; missing resolves to the safe default (`auto`).
+    pub value: Option<Intent>,
     pub source: PolicySource,
     pub error: Option<String>,
 }
@@ -114,7 +114,7 @@ pub struct TierRead {
 impl Default for TierRead {
     fn default() -> Self {
         Self {
-            value: Some(Spp::Balanced),
+            value: Some(Intent::Auto),
             source: PolicySource::Missing,
             error: None,
         }
@@ -122,15 +122,16 @@ impl Default for TierRead {
 }
 
 impl TierRead {
-    /// The tier the governor will actually use (`balanced` when unknown).
+    /// The intent the governor will actually use. An invalid file falls back to the
+    /// conservative fixed `balanced` (never an automatic upgrade from a corrupt file).
     #[must_use]
-    pub fn effective(&self) -> Spp {
-        self.value.unwrap_or(Spp::Balanced)
+    pub fn effective(&self) -> Intent {
+        self.value.unwrap_or(Intent::Manual(Spp::Balanced))
     }
 
     #[must_use]
     pub fn name(&self) -> Option<&'static str> {
-        self.value.map(Spp::name)
+        self.value.map(Intent::name)
     }
 }
 
@@ -187,7 +188,9 @@ pub fn classify_control(read: PolicyRead) -> ControlRead {
 pub fn classify_tier(read: PolicyRead) -> TierRead {
     match read {
         PolicyRead::Missing => TierRead {
-            value: Some(Spp::Balanced),
+            // Round 33 S3: the new default is `auto`; the policy layer then picks a tier from
+            // the AC load (on battery it is still forced to power-saver).
+            value: Some(Intent::Auto),
             source: PolicySource::Missing,
             error: None,
         },
@@ -196,9 +199,9 @@ pub fn classify_tier(read: PolicyRead) -> TierRead {
             source: PolicySource::Invalid,
             error: Some(format!("intent file invalid: {reason}")),
         },
-        PolicyRead::Value(raw) => match Spp::parse(&raw) {
-            Ok(tier) => TierRead {
-                value: Some(tier),
+        PolicyRead::Value(raw) => match Intent::parse(&raw) {
+            Ok(intent) => TierRead {
+                value: Some(intent),
                 source: PolicySource::File,
                 error: None,
             },
@@ -215,6 +218,94 @@ pub fn classify_tier(read: PolicyRead) -> TierRead {
 /// (TASKS S9). The governor rewrites it at least every [`FAN_SOURCE_REFRESH_S`] seconds, so a
 /// file older than this can only mean the writer is gone.
 pub const FAN_SOURCE_MAX_AGE_S: u64 = 180;
+
+/// The auto controller's published choice (round 33 S3): the tier it selected from the AC
+/// load, with the measured power and the reason. `sv-epp` and the CLI read this (via
+/// `sv policy`) so the OS lever follows the tier the governor actually applied.
+pub const AUTO_TIER_FILE: &str = "/run/sv-sentinel/auto-tier";
+/// How old the published auto choice may be before a reader treats it as `unknown` (the
+/// governor refreshes it every tick while the intent is `auto`).
+pub const AUTO_TIER_MAX_AGE_S: u64 = 180;
+
+/// The published auto choice, with provenance (round 33 S3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoTierRead {
+    /// The AC tier the governor picked; `None` = no usable record (fall back to balanced).
+    pub tier: Option<Spp>,
+    /// The package power the decision used, when recorded.
+    pub load: Option<f64>,
+    /// Why (`idle`/`load`/`hold`/`battery`/`manual`), when recorded.
+    pub reason: Option<String>,
+    pub source: PolicySource,
+    pub error: Option<String>,
+}
+
+/// Parse and validate the governor's auto-tier file.
+///
+/// A record from another boot or older than `max_age` is `Invalid` (not a guess): the reader
+/// then falls back to the safe fixed `balanced`, exactly like a missing file.
+#[must_use]
+pub fn classify_auto_tier(
+    read: PolicyRead,
+    boot: Option<&str>,
+    now: Option<u64>,
+    max_age: Option<u64>,
+) -> AutoTierRead {
+    let invalid = |reason: String| AutoTierRead {
+        tier: None,
+        load: None,
+        reason: None,
+        source: PolicySource::Invalid,
+        error: Some(format!("auto-tier file invalid: {reason}")),
+    };
+    match read {
+        PolicyRead::Missing => AutoTierRead {
+            tier: None,
+            load: None,
+            reason: None,
+            source: PolicySource::Missing,
+            error: None,
+        },
+        PolicyRead::Invalid(reason) => invalid(reason),
+        PolicyRead::Value(text) => {
+            let (mut tier, mut load, mut reason, mut boot_id, mut boottime) =
+                (None, None, None, None, None);
+            for line in text.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                match key.trim() {
+                    "tier" => tier = Spp::parse(value).ok(),
+                    "load" => load = value.trim().parse::<f64>().ok(),
+                    "reason" => reason = Some(value.trim().to_owned()),
+                    "boot_id" => boot_id = Some(value.trim().to_owned()),
+                    "boottime" => boottime = value.trim().parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+            let Some(tier) = tier else {
+                return invalid("missing or unknown tier".to_owned());
+            };
+            if let (Some(want), Some(have)) = (boot, boot_id.as_deref()) {
+                if want != have {
+                    return invalid("different boot".to_owned());
+                }
+            }
+            if let (Some(now), Some(then), Some(max_age)) = (now, boottime, max_age) {
+                if now.saturating_sub(then) > max_age {
+                    return invalid(format!("stale ({}s old)", now.saturating_sub(then)));
+                }
+            }
+            AutoTierRead {
+                tier: Some(tier),
+                load,
+                reason,
+                source: PolicySource::File,
+                error: None,
+            }
+        }
+    }
+}
 
 /// How often the governor re-writes the fan source even when its value has not changed
 /// (TASKS S9). Must be well under [`FAN_SOURCE_MAX_AGE_S`], or a live governor would be
@@ -399,16 +490,21 @@ impl ManualFanState {
 /// Every consumer that used to parse `/var/lib/sv/{mode,tier}`, `/run/sv-sentinel/fan-source`
 /// and the AC node itself now goes through `sv policy`, which builds this. The values are the
 /// EFFECTIVE ones (invalid → the safe fallback), so a shell script never decides a fallback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PolicySnapshot {
     pub control: ControlMode,
     pub control_source: PolicySource,
     pub control_error: Option<String>,
-    pub intent: Spp,
+    pub intent: Intent,
     pub intent_source: PolicySource,
     pub intent_error: Option<String>,
-    /// The tier whose OS lever is actually in force (on battery: `power-saver`).
+    /// The tier whose OS lever is actually in force (on battery: `power-saver`). For `auto`
+    /// this is the tier the governor picked from the load (see `auto_load`/`auto_reason`).
     pub effective_tier: Spp,
+    /// The package power the auto controller last used, when the intent is `auto`.
+    pub auto_load: Option<f64>,
+    /// Why the auto controller is on `effective_tier` (`idle`/`load`/`hold`/...).
+    pub auto_reason: Option<String>,
     pub manual_fan: ManualFanState,
     pub fan_source: Option<FanSource>,
     pub fan_source_source: PolicySource,
@@ -512,7 +608,14 @@ impl PolicySnapshot {
     /// The OS lever this snapshot implies: `(no_turbo, epp)`.
     #[must_use]
     pub fn lever(&self) -> (u8, &'static str) {
-        epp_for(self.control, self.intent, self.on_ac.unwrap_or(true))
+        // Round 33 S3: the lever follows the EFFECTIVE tier, not the raw intent. With
+        // `intent=auto` the governor may have selected `performance` from the load; writing
+        // balanced's EPP there would be a lie (and would fight the PL it just applied).
+        epp_for(
+            self.control,
+            self.effective_tier,
+            self.on_ac.unwrap_or(true),
+        )
     }
 
     /// One `key=value` line per field, for the shell (TASKS C1).
@@ -544,6 +647,15 @@ impl PolicySnapshot {
             (
                 "effective_tier".to_owned(),
                 self.effective_tier.name().to_owned(),
+            ),
+            (
+                "auto_load".to_owned(),
+                self.auto_load
+                    .map_or_else(String::new, |watts| format!("{watts:.2}")),
+            ),
+            (
+                "auto_reason".to_owned(),
+                self.auto_reason.clone().unwrap_or_default(),
             ),
             ("manual_fan".to_owned(), self.manual_fan.name().to_owned()),
             (
@@ -593,7 +705,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 20)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 22)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -601,6 +713,8 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("intent_source", self.intent_source.as_str())?;
         st.serialize_field("intent_error", &self.intent_error)?;
         st.serialize_field("effective_tier", self.effective_tier.name())?;
+        st.serialize_field("auto_load", &self.auto_load)?;
+        st.serialize_field("auto_reason", &self.auto_reason)?;
         st.serialize_field("manual_fan", self.manual_fan.name())?;
         st.serialize_field("fan_source", &self.fan_source.map(|source| source.as_str()))?;
         st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
@@ -770,7 +884,7 @@ mod tests {
     #[test]
     fn tier_reads_follow_the_same_three_states() {
         let missing = classify_tier(PolicyRead::Missing);
-        assert_eq!(missing.effective(), Spp::Balanced);
+        assert_eq!(missing.effective(), Intent::Auto, "the default is auto");
         assert_eq!(missing.source, PolicySource::Missing);
         assert_eq!(
             classify_tier(PolicyRead::from_text("")).source,
@@ -781,8 +895,11 @@ mod tests {
             PolicySource::Invalid
         );
         let valid = classify_tier(PolicyRead::from_text("performance"));
-        assert_eq!(valid.effective(), Spp::Performance);
+        assert_eq!(valid.effective(), Intent::Manual(Spp::Performance));
         assert_eq!(valid.source, PolicySource::File);
+        let auto = classify_tier(PolicyRead::from_text("auto"));
+        assert_eq!(auto.effective(), Intent::Auto);
+        assert_eq!(auto.source, PolicySource::File);
     }
 
     #[test]
@@ -861,10 +978,12 @@ mod tests {
             control: ControlMode::Sv,
             control_source: PolicySource::File,
             control_error: None,
-            intent: Spp::PowerSaver,
+            intent: Intent::Manual(Spp::PowerSaver),
             intent_source: PolicySource::Invalid,
             intent_error: Some("intent file invalid: bad\nvalue".to_owned()),
             effective_tier: Spp::PowerSaver,
+            auto_load: None,
+            auto_reason: None,
             manual_fan: ManualFanState::Inactive,
             fan_source: Some(crate::skin_trust::FanSource::Released),
             fan_source_source: PolicySource::File,
@@ -887,6 +1006,8 @@ mod tests {
                 "intent_source",
                 "intent_error",
                 "effective_tier",
+                "auto_load",
+                "auto_reason",
                 "manual_fan",
                 "fan_source",
                 "fan_source_source",
@@ -926,10 +1047,12 @@ mod tests {
             control: ControlMode::System,
             control_source: PolicySource::Missing,
             control_error: None,
-            intent: Spp::Balanced,
+            intent: Intent::Auto,
             intent_source: PolicySource::Missing,
             intent_error: None,
             effective_tier: Spp::Balanced,
+            auto_load: Some(3.5),
+            auto_reason: Some("idle".to_owned()),
             manual_fan: ManualFanState::Invalid,
             fan_source: None,
             fan_source_source: PolicySource::Missing,
@@ -944,7 +1067,10 @@ mod tests {
         assert_eq!(value["control"], "system");
         assert_eq!(value["control_source"], "missing");
         assert!(value["control_error"].is_null());
-        assert_eq!(value["intent"], "balanced");
+        assert_eq!(value["intent"], "auto");
+        assert_eq!(value["effective_tier"], "balanced");
+        assert_eq!(value["auto_load"], 3.5);
+        assert_eq!(value["auto_reason"], "idle");
         assert_eq!(value["manual_fan"], "invalid");
         assert!(value["fan_source"].is_null(), "unknown is null, not a word");
         assert!(value["on_ac"].is_null());

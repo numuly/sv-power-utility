@@ -16,9 +16,43 @@ pub struct PublishState {
     last_fan_source_at: Option<BootTime>,
     /// The last heartbeat write error, so a broken beacon is named once.
     last_heartbeat_error: Option<String>,
+    /// The last published auto tier `(tier, reason)`, so the file is rewritten on change or
+    /// every 60 s (round 33 S3).
+    last_auto_tier: Option<(crate::Spp, String)>,
+    last_auto_at: Option<BootTime>,
 }
 
 impl PublishState {
+    /// Publish the auto controller's tier for `sv-epp`/the CLI (round 33 S3).
+    ///
+    /// A dry run publishes nothing (a shadow run must not rewrite the policy evidence). The
+    /// file is refreshed every 60 s even when unchanged, so a reader can reject a stale record.
+    pub fn publish_auto<H: Host, J: Journal>(
+        &mut self,
+        outcome: &crate::policy_state::AutoOutcome,
+        now: BootTime,
+        host: &H,
+        journal: &mut J,
+        dry_run: bool,
+    ) {
+        let (tier, load, reason) = (outcome.tier, outcome.load, outcome.reason.as_str());
+        if dry_run {
+            return;
+        }
+        let changed = self.last_auto_tier.as_ref() != Some(&(tier, reason.to_owned()));
+        let due = self
+            .last_auto_at
+            .is_none_or(|at| now.saturating_since(at) >= 60);
+        if !changed && !due {
+            return;
+        }
+        self.last_auto_tier = Some((tier, reason.to_owned()));
+        self.last_auto_at = Some(now);
+        if let Err(err) = host.write_auto_tier(tier.name(), load, reason, now.0) {
+            journal.warn(&format!("cannot publish the auto tier: {err}"));
+        }
+    }
+
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
     ///
     /// A dry run must not touch this file: it is the soak sampler's evidence, so a shadow run

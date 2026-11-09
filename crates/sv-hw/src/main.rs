@@ -252,6 +252,7 @@ fn main() -> ExitCode {
             tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
             mode_file: sv_core::config::DEFAULT_MODE_FILE.into(),
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
+            auto_tier_file: Some(sv_core::policy::AUTO_TIER_FILE.into()),
         })
         .with_raw_write_log(log_raw_writes);
     if let Some(file) = rapl {

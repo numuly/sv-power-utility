@@ -40,6 +40,8 @@ struct TickContext {
     own_duty: bool,
     applied: bool,
     pl_moved: bool,
+    /// The tier ceiling changed this tick (manual or auto), so the PL must be re-asserted.
+    tier_changed: bool,
 }
 
 /// The governor.
@@ -229,11 +231,33 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let Some(telemetry) = self.telemetry_step(now) else {
             return Ok(());
         };
+        // Round 33 S3: choose the tier from the AC load BEFORE the PL/curve steps, publish it
+        // for `sv-epp`/the CLI, and react to a tier-ceiling change.
+        let auto = self.policy.step_auto(
+            now,
+            telemetry.power_watts,
+            self.loop_state.battery_now,
+            self.sensor.is_down(),
+            &mut self.journal,
+        );
+        if self.policy.intent == crate::Intent::Auto {
+            self.publish.publish_auto(
+                &auto,
+                now,
+                &self.host,
+                &mut self.journal,
+                self.config.dry_run,
+            );
+        }
+        let ceiling =
+            crate::pl_loop_ceiling(self.policy.ac_tier().pl_envelope_w(), self.on_battery());
+        let tier_changed = self.pl.apply_tier(ceiling, now);
         // Step 5: firmware drift + the durable-curve pin.
         let firmware_drift = self.firmware_step(&telemetry, now);
         // Steps 6-8: claim reconciliation, classification + publish, skin-trust vote.
         let mut ctx = self.observe_step(t, now, telemetry);
         ctx.firmware_drift = firmware_drift;
+        ctx.tier_changed = tier_changed;
         // Steps 9-11: curve want, preflight, N1 deferral, bootstrap/periodic/external, apply.
         self.curve_step(&mut ctx)?;
         // Step 12: the VR/die PL envelope.
@@ -419,6 +443,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             own_duty: false,
             applied: false,
             pl_moved: false,
+            tier_changed: false,
         }
     }
 
@@ -492,7 +517,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 vr: ctx.telemetry.vr_c,
                 skin: ctx.skin_control,
                 envelope: ctx.envelope,
-                intent: self.policy.intent,
+                intent: self.policy.ac_tier(),
                 battery: self.on_battery(),
                 step_interval: self.curve.params().pl_step_interval,
                 now: ctx.now,
@@ -505,10 +530,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Step 13: the continuous fan. A refused write that trips the fallback comes back as
     /// `FallbackCool`; the daemon applies the safe curve and reports the outcome.
     fn fan_step(&mut self, ctx: &mut TickContext) {
+        // Round 33 S2: the performance tier uses its own fan target (the S1 measurement's 32 °C
+        // kept the VR/skin cooler without the 34 °C trust false trips); other tiers keep the
+        // global target so idle/battery noise is unchanged.
+        let tier = self.policy.effective_tier(self.loop_state.battery_now);
+        let target_c = if tier == crate::Spp::Performance {
+            self.config.fan_target_c_performance
+        } else {
+            self.config.fan_target_c
+        };
         let cfg = crate::FanDutyCfg {
             duty_min: self.config.fan_duty_min,
             duty_max: self.config.fan_duty_max,
-            target_c: self.config.fan_target_c,
+            target_c,
             deadband_c: self.config.fan_deadband_c,
             kp_pct_c: self.config.fan_kp_pct_c,
             rate_pct: self.config.fan_rate_pct,
@@ -551,6 +585,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if let Some(limits) = self.pl_limits() {
             let due = ctx.applied
                 || ctx.pl_moved
+                || ctx.tier_changed
                 || self.pl.last_send().is_none_or(|last| {
                     ctx.now.saturating_since(last) >= self.curve.params().pl_reassert
                 });
@@ -585,7 +620,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // moves VR). Otherwise the configured cap / closed loop stands.
         self.pl.limits(
             self.config.pl_per_tier,
-            self.policy.intent,
+            self.policy.ac_tier(),
             self.on_battery(),
         )
     }
@@ -969,6 +1004,15 @@ mod tests {
             Ok(false)
         }
         fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_auto_tier(
+            &self,
+            _tier: &str,
+            _load: Option<f64>,
+            _reason: &str,
+            _boot_time: u64,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {

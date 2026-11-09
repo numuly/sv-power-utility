@@ -1,0 +1,29 @@
+# Round 33 S3/S5: a manual tier selected while `auto` was active wins immediately.
+duration = 300
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "auto"
+fan_continuous = false
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+[[events]]
+at = 90
+kind = "tier_balanced"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "intent: balanced"
+[[assert]]
+at = 200
+kind = "pl_between"
+min = 15
+max = 15

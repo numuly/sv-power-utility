@@ -156,6 +156,18 @@ pub trait Host: Send + Sync {
     /// # Errors
     /// The file could not be written (the caller journals a warning).
     fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String>;
+    /// Publish the auto controller's chosen tier for `sv-epp`/the CLI (round 33 S3), with the
+    /// measured power, the reason and the boot time.
+    ///
+    /// # Errors
+    /// The file could not be written (the caller journals a warning).
+    fn write_auto_tier(
+        &self,
+        tier: &str,
+        load: Option<f64>,
+        reason: &str,
+        boot_time: u64,
+    ) -> Result<(), String>;
 
     /// Touch the liveness beacon with the current BOOTTIME, when one is configured.
     ///

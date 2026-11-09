@@ -630,6 +630,9 @@ fn check_policy(snap: &Snapshot) -> Check {
     }
     if snap.tier.source == sv_core::PolicySource::File {
         match (intent, effective) {
+            // Round 33 S3: with `auto` the effective tier is chosen from the load, so a
+            // difference is the feature, not a drift.
+            (Some("auto"), _) => {}
             (Some(intent), Some(effective)) if intent != effective => problems.push(format!(
                 "intent={intent} effective={effective} (battery: the OS lever is forced)"
             )),
@@ -1380,7 +1383,7 @@ mod tests {
             .find(|check| check.name == "policy")
             .expect("policy");
         assert_eq!(check.level, Level::Ok);
-        assert!(check.detail.contains("intent=balanced"), "{}", check.detail);
+        assert!(check.detail.contains("intent=auto"), "{}", check.detail);
     }
 
     #[test]

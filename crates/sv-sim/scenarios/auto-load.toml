@@ -1,0 +1,34 @@
+# Round 33 S3/S5: `intent=auto` upgrades on sustained AC load and downgrades when it goes away.
+duration = 600
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "auto"
+fan_continuous = false
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+
+[[events]]
+at = 300
+kind = "load"
+watts = 0
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "auto: performance (load"
+[[assert]]
+kind = "journal_contains"
+text = "auto: balanced (load"
+[[assert]]
+at = 120
+kind = "pl_between"
+min = 15
+max = 20

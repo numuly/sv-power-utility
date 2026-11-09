@@ -236,6 +236,55 @@ impl fmt::Display for Spp {
     }
 }
 
+/// What the user asked for: a fixed tier, or `auto` (round 33 S3).
+///
+/// `auto` is a POLICY layer, not a fourth `Spp`: the controller still picks one of the three
+/// tiers from the AC load, and every consumer of "the tier" keeps using [`Spp`]. The raw intent
+/// is only for display ("the user chose auto/manual"); the effective tier is what drives PL
+/// and EPP.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Intent {
+    Auto,
+    Manual(Spp),
+}
+
+impl Intent {
+    /// The wire/display name (`auto` or the tier name).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual(tier) => tier.name(),
+        }
+    }
+
+    /// The fixed tier, or `None` for `auto`.
+    #[must_use]
+    pub const fn manual(self) -> Option<Spp> {
+        match self {
+            Self::Auto => None,
+            Self::Manual(tier) => Some(tier),
+        }
+    }
+
+    /// Parse the intent file: `auto`, or any [`Spp`] name/official alias.
+    ///
+    /// # Errors
+    /// Returns the offending string when it is neither `auto` nor a known tier.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.trim() == "auto" {
+            return Ok(Self::Auto);
+        }
+        Spp::parse(raw).map(Self::Manual)
+    }
+}
+
+impl fmt::Display for Intent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The executor's **claim** about the current fan state (DESIGN.md §4.3).
 ///
 /// * `Quiet`/`Cool` — the executor *believes* it last selected this curve.

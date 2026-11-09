@@ -319,6 +319,16 @@ impl Host for ReplayHost {
         Ok(())
     }
 
+    fn write_auto_tier(
+        &self,
+        _tier: &str,
+        _load: Option<f64>,
+        _reason: &str,
+        _boot_time: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
         Ok(())
     }

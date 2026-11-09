@@ -1,0 +1,29 @@
+# Round 33 S3/S5: a missing package-power reading holds the safe tier (never upgrades).
+duration = 300
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "auto"
+fan_continuous = false
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+[[events]]
+at = 60
+kind = "power_none"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_not_contains"
+text = "auto: performance"
+[[assert]]
+at = 200
+kind = "pl_between"
+min = 15
+max = 15

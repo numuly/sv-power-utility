@@ -61,7 +61,7 @@ pub use governor::{
 };
 pub use ini::Ini;
 pub use model::{
-    BootTime, Curve, Observed, PowerLimitError, PowerLimitField, PowerLimits, RunMode, Spp,
+    BootTime, Curve, Intent, Observed, PowerLimitError, PowerLimitField, PowerLimits, RunMode, Spp,
     Verdict, WriteCause,
 };
 pub use observe::{
@@ -69,8 +69,9 @@ pub use observe::{
     ProfileFanConfig, StatusView,
 };
 pub use policy::{
-    classify_control, classify_fan_source_read, classify_manual_fan, classify_tier, ControlRead,
-    FanSourceRead, ManualFan, PolicyRead, PolicySource, TierRead,
+    classify_auto_tier, classify_control, classify_fan_source_read, classify_manual_fan,
+    classify_tier, AutoTierRead, ControlRead, FanSourceRead, ManualFan, PolicyRead, PolicySource,
+    TierRead,
 };
 pub use policy::{
     epp_for, on_battery_from, ManualFanState, PolicySnapshot, FAN_SOURCE_MAX_AGE_S,

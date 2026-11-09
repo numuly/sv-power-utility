@@ -6,7 +6,214 @@
 //! grow a second copy of "which tier/mode are we in".
 
 use crate::port::{Host, Journal};
-use crate::{ControlMode, ManualFan, PolicySource, Spp};
+use crate::{BootTime, ControlMode, Intent, ManualFan, PolicySource, Spp};
+
+/// Auto-tier thresholds (round 33 S1 calibration, 2026-11-09).
+///
+/// The measured AC distribution: idle ~3 W, video ~8 W (peak 12.5), incremental compile
+/// ~6-9 W, 8-thread/3D 12-20 W. The entry sits above the video peak and the exit above idle,
+/// with a 6 W gap so a VR-limited power drop does not look like "load gone".
+pub const AUTO_ENTRY_W: f64 = 13.0;
+pub const AUTO_EXIT_W: f64 = 7.0;
+/// How long the load must stay above entry before the upgrade.
+pub const AUTO_ENTRY_S: u64 = 30;
+/// How long the load must stay below exit before the downgrade.
+pub const AUTO_EXIT_S: u64 = 60;
+/// Minimum time on a tier before the auto controller may switch again.
+pub const AUTO_MIN_DWELL_S: u64 = 60;
+
+/// What the auto controller decided this tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoOutcome {
+    /// The AC tier the controller wants (`balanced`/`performance`; battery is applied later).
+    pub tier: Spp,
+    pub changed: bool,
+    pub reason: String,
+    /// The package power the decision used, when readable.
+    pub load: Option<f64>,
+}
+
+/// The AC-load auto-tier state machine (round 33 S3).
+///
+/// It only chooses between `balanced` and `performance` on AC; battery is forced to
+/// `power-saver` by [`crate::effective_tier`], and a manual intent bypasses the machine
+/// entirely. `mode=system`, a missing power reading and a sensor loss HOLD the current tier
+/// (never upgrade on unknown evidence).
+#[derive(Clone, Debug)]
+pub struct AutoTier {
+    tier: Spp,
+    /// When `tier` last changed.
+    since: Option<BootTime>,
+    entry_since: Option<BootTime>,
+    exit_since: Option<BootTime>,
+    reason: String,
+    load: Option<f64>,
+}
+
+impl Default for AutoTier {
+    fn default() -> Self {
+        Self {
+            tier: Spp::Balanced,
+            since: None,
+            entry_since: None,
+            exit_since: None,
+            reason: "idle".to_owned(),
+            load: None,
+        }
+    }
+}
+
+impl AutoTier {
+    #[must_use]
+    pub fn tier(&self) -> Spp {
+        self.tier
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    #[must_use]
+    pub fn load(&self) -> Option<f64> {
+        self.load
+    }
+
+    fn clear_timers(&mut self) {
+        self.entry_since = None;
+        self.exit_since = None;
+    }
+
+    /// A manual intent: the controller yields and the manual tier stands.
+    pub fn reset_manual(&mut self, tier: Spp) {
+        self.tier = tier;
+        self.since = None;
+        self.clear_timers();
+        self.reason = "manual".to_owned();
+        self.load = None;
+    }
+
+    /// `auto` was just selected: start from the safe `balanced`.
+    pub fn reset_auto(&mut self) {
+        self.tier = Spp::Balanced;
+        self.since = None;
+        self.clear_timers();
+        self.reason = "auto".to_owned();
+        self.load = None;
+    }
+
+    /// One tick of the AC-load controller. `manual` is the fixed tier when the intent is not
+    /// `auto`; `power` is the GOVERNOR's telemetry value (not the display one).
+    pub fn step(
+        &mut self,
+        now: BootTime,
+        power: Option<f64>,
+        manual: Option<Spp>,
+        battery: bool,
+        control: ControlMode,
+        sensor_down: bool,
+    ) -> AutoOutcome {
+        if let Some(tier) = manual {
+            self.reset_manual(tier);
+            return AutoOutcome {
+                tier,
+                changed: false,
+                reason: "manual".to_owned(),
+                load: None,
+            };
+        }
+        self.load = power;
+        // Hold on unknown/unsafe evidence: never upgrade from a missing reading, a sensor
+        // loss or while the governor is dormant in `system` mode.
+        if control == ControlMode::System || sensor_down || power.is_none() {
+            self.clear_timers();
+            self.reason = if control == ControlMode::System {
+                "hold (mode=system)"
+            } else if sensor_down {
+                "hold (sensor lost)"
+            } else {
+                "hold (no power)"
+            }
+            .to_owned();
+            return AutoOutcome {
+                tier: self.tier,
+                changed: false,
+                reason: self.reason.clone(),
+                load: power,
+            };
+        }
+        if battery {
+            // The AC tier is kept for the next AC plug; `effective_tier` forces power-saver.
+            self.clear_timers();
+            self.reason = "battery".to_owned();
+            return AutoOutcome {
+                tier: self.tier,
+                changed: false,
+                reason: self.reason.clone(),
+                load: power,
+            };
+        }
+        let load = power.unwrap_or(0.0);
+        let dwell_ok = self
+            .since
+            .is_none_or(|since| now.saturating_since(since) >= AUTO_MIN_DWELL_S);
+        let mut changed = false;
+        match self.tier {
+            Spp::Balanced => {
+                if load >= AUTO_ENTRY_W {
+                    let since = *self.entry_since.get_or_insert(now);
+                    self.exit_since = None;
+                    if dwell_ok && now.saturating_since(since) >= AUTO_ENTRY_S {
+                        self.tier = Spp::Performance;
+                        self.since = Some(now);
+                        self.entry_since = None;
+                        self.reason = "load".to_owned();
+                        changed = true;
+                    } else {
+                        self.reason = "load (entry pending)".to_owned();
+                    }
+                } else {
+                    self.entry_since = None;
+                    self.reason = if load < AUTO_EXIT_W {
+                        "idle".to_owned()
+                    } else {
+                        "between".to_owned()
+                    };
+                }
+            }
+            Spp::Performance => {
+                if load < AUTO_EXIT_W {
+                    let since = *self.exit_since.get_or_insert(now);
+                    self.entry_since = None;
+                    if dwell_ok && now.saturating_since(since) >= AUTO_EXIT_S {
+                        self.tier = Spp::Balanced;
+                        self.since = Some(now);
+                        self.exit_since = None;
+                        self.reason = "idle".to_owned();
+                        changed = true;
+                    } else {
+                        self.reason = "idle (exit pending)".to_owned();
+                    }
+                } else {
+                    self.exit_since = None;
+                    self.reason = "load".to_owned();
+                }
+            }
+            // The auto controller never selects these on AC; keep the state honest.
+            Spp::PowerSaver => {
+                self.tier = Spp::Balanced;
+                self.since = Some(now);
+                self.reason = "idle".to_owned();
+            }
+        }
+        AutoOutcome {
+            tier: self.tier,
+            changed,
+            reason: self.reason.clone(),
+            load: power,
+        }
+    }
+}
 
 /// What a manual-marker refresh did at an edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +228,12 @@ pub enum ManualEdge {
 /// The classified policy files plus their dedup signatures.
 #[derive(Clone, Debug)]
 pub struct PolicyState {
-    /// The user's tier (policy preset), read from the intent file each tick.
-    pub intent: Spp,
-    /// The last classified tier read, so a steady file is not re-decided.
-    last_tier: Option<(PolicySource, Option<Spp>, Option<String>)>,
+    /// The user's intent (`auto` or a fixed tier), read from the intent file each tick.
+    pub intent: Intent,
+    /// The last classified intent read, so a steady file is not re-decided.
+    last_tier: Option<(PolicySource, Option<Intent>, Option<String>)>,
+    /// The AC-load auto controller (used when `intent == Auto`).
+    pub auto: AutoTier,
     /// The effective tier last journalled (display only).
     last_effective: Option<Spp>,
     /// The control mode, read from the mode file each tick.
@@ -42,8 +251,12 @@ pub struct PolicyState {
 impl Default for PolicyState {
     fn default() -> Self {
         Self {
-            intent: Spp::Balanced,
+            // The pre-first-read value; the file (or its absence) decides on the first tick.
+            // A fixed `balanced` here keeps a steady manual file from logging a spurious
+            // transition (the trace's manual scenarios stay byte-identical).
+            intent: Intent::Manual(Spp::Balanced),
             last_tier: None,
+            auto: AutoTier::default(),
             last_effective: None,
             mode: ControlMode::default(),
             last_control: None,
@@ -68,23 +281,77 @@ impl PolicyState {
         self.last_tier = Some(signature);
         match read.source {
             PolicySource::Missing => {
-                self.intent = Spp::Balanced;
-                journal.event("intent: balanced (default)");
+                self.intent = Intent::Auto;
+                self.auto.reset_auto();
+                journal.event("intent: auto (default)");
             }
             PolicySource::Invalid => {
-                self.intent = Spp::Balanced;
+                // A corrupt intent file must never silently become `performance` (or auto):
+                // fall back to the fixed, conservative `balanced` and say so once.
+                self.intent = Intent::Manual(Spp::Balanced);
+                self.auto.reset_manual(Spp::Balanced);
                 if let Some(error) = &read.error {
                     journal.warn(&format!("{error}; using balanced (default)"));
                 }
             }
             PolicySource::File => {
-                let tier = read.effective();
-                if tier != self.intent {
-                    self.intent = tier;
-                    journal.event(&format!("intent: {tier}"));
+                let intent = read.effective();
+                if intent != self.intent {
+                    self.intent = intent;
+                    match intent {
+                        Intent::Manual(tier) => self.auto.reset_manual(tier),
+                        Intent::Auto => self.auto.reset_auto(),
+                    }
+                    journal.event(&format!("intent: {intent}"));
                 }
             }
         }
+    }
+
+    /// The AC tier currently in force: the manual tier, or the auto controller's choice.
+    #[must_use]
+    pub fn ac_tier(&self) -> Spp {
+        self.intent.manual().unwrap_or_else(|| self.auto.tier())
+    }
+
+    /// The effective tier for PL/EPP: battery forces power-saver, `system` folds to balanced.
+    #[must_use]
+    pub fn effective_tier(&self, battery: Option<bool>) -> Spp {
+        crate::effective_tier(self.ac_tier(), battery.unwrap_or(false), self.mode)
+    }
+
+    /// Run the auto controller for this tick and journal the tier decision once per change.
+    ///
+    /// Returns the outcome; the caller publishes it for `sv-epp`/the CLI.
+    pub fn step_auto<J: Journal>(
+        &mut self,
+        now: BootTime,
+        power: Option<f64>,
+        battery: Option<bool>,
+        sensor_down: bool,
+        journal: &mut J,
+    ) -> AutoOutcome {
+        let manual = self.intent.manual();
+        let outcome = self.auto.step(
+            now,
+            power,
+            manual,
+            battery.unwrap_or(false),
+            self.mode,
+            sensor_down,
+        );
+        if outcome.changed {
+            let load = outcome
+                .load
+                .map_or_else(|| "?".to_owned(), |watts| format!("{watts:.1}"));
+            journal.event(&format!(
+                "auto: {} (load {load}W; {})",
+                outcome.tier, outcome.reason
+            ));
+        }
+        // The effective-tier journal stays in `run()` (same place as before the auto layer);
+        // the `auto:` line above is the decision itself.
+        outcome
     }
 
     /// Read the control mode, three-state (round 22). Missing means the normal default
@@ -162,20 +429,20 @@ impl PolicyState {
                 "power-supply state unreadable; assuming AC (the battery cap is NOT applied)",
             );
         }
-        let effective = crate::effective_tier(self.intent, battery.unwrap_or(false), self.mode);
+        let effective = self.effective_tier(battery);
         if self.last_effective == Some(effective) {
             return;
         }
         self.last_effective = Some(effective);
-        if effective != self.intent {
+        let base = self.ac_tier();
+        if effective != base {
             let why = if self.mode == ControlMode::System {
                 "mode=system: EPP is handed back to PPD (balance_performance)"
             } else {
                 "on battery; the OS lever is forced to the power-saver personality"
             };
             journal.event(&format!(
-                "effective tier: {effective} (user {} -- {why})",
-                self.intent
+                "effective tier: {effective} (base {base} -- {why})"
             ));
         } else {
             journal.event(&format!("effective tier: {effective}"));
@@ -196,5 +463,113 @@ impl PolicyState {
         if let Err(err) = host.clear_manual_fan() {
             journal.warn(&format!("cannot clear the manual-fan marker: {err}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> BootTime {
+        BootTime(1000 + seconds)
+    }
+
+    fn step(auto: &mut AutoTier, t: u64, power: Option<f64>) -> AutoOutcome {
+        auto.step(at(t), power, None, false, ControlMode::Sv, false)
+    }
+
+    #[test]
+    fn auto_upgrades_only_after_entry_sustained_and_dwell() {
+        let mut auto = AutoTier::default();
+        // Idle: stays balanced.
+        assert_eq!(step(&mut auto, 0, Some(3.0)).tier, Spp::Balanced);
+        // Above entry for 29 s: still balanced.
+        assert_eq!(step(&mut auto, 10, Some(14.0)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 39, Some(14.0)).tier, Spp::Balanced);
+        // 30 s above entry: performance.
+        let out = step(&mut auto, 40, Some(14.0));
+        assert_eq!(out.tier, Spp::Performance);
+        assert!(out.changed);
+        assert_eq!(out.reason, "load");
+    }
+
+    #[test]
+    fn auto_downgrades_only_after_exit_sustained_and_dwell() {
+        let mut auto = AutoTier::default();
+        step(&mut auto, 0, Some(14.0));
+        step(&mut auto, 30, Some(14.0));
+        assert_eq!(auto.tier(), Spp::Performance);
+        // Below exit for 59 s: still performance.
+        assert_eq!(step(&mut auto, 61, Some(5.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 119, Some(5.0)).tier, Spp::Performance);
+        // 59 s below exit: still performance; 60 s: balanced.
+        assert_eq!(step(&mut auto, 120, Some(5.0)).tier, Spp::Performance);
+        let out = step(&mut auto, 121, Some(5.0));
+        assert_eq!(out.tier, Spp::Balanced);
+        assert!(out.changed);
+        assert_eq!(out.reason, "idle");
+    }
+
+    #[test]
+    fn auto_holds_between_the_thresholds_and_on_unknown_evidence() {
+        let mut auto = AutoTier::default();
+        // 7-13 W is the dead band: no upgrade, no downgrade.
+        assert_eq!(step(&mut auto, 0, Some(9.0)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 100, Some(9.0)).tier, Spp::Balanced);
+        // A missing reading must not upgrade (it holds the current tier).
+        assert_eq!(step(&mut auto, 200, None).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 201, None).reason, "hold (no power)");
+        // A sensor loss holds too.
+        let out = auto.step(at(300), Some(20.0), None, false, ControlMode::Sv, true);
+        assert_eq!(out.tier, Spp::Balanced);
+        assert!(!out.changed);
+        assert_eq!(out.reason, "hold (sensor lost)");
+        // `mode=system` holds.
+        let out = auto.step(at(400), Some(20.0), None, false, ControlMode::System, false);
+        assert_eq!(out.reason, "hold (mode=system)");
+    }
+
+    #[test]
+    fn auto_holds_performance_while_the_vr_suppressed_load_is_still_above_exit() {
+        let mut auto = AutoTier::default();
+        step(&mut auto, 0, Some(20.0));
+        step(&mut auto, 30, Some(20.0));
+        assert_eq!(auto.tier(), Spp::Performance);
+        // The VR envelope drops the cap to 12 W: still above the 7 W exit, so the tier holds.
+        assert_eq!(step(&mut auto, 60, Some(12.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 200, Some(12.0)).tier, Spp::Performance);
+    }
+
+    #[test]
+    fn auto_never_upgrades_on_battery_and_manual_wins() {
+        let mut auto = AutoTier::default();
+        let out = auto.step(at(0), Some(20.0), None, true, ControlMode::Sv, false);
+        assert_eq!(out.tier, Spp::Balanced);
+        assert!(!out.changed);
+        assert_eq!(out.reason, "battery");
+        // A manual intent bypasses the machine entirely.
+        let out = auto.step(
+            at(0),
+            Some(20.0),
+            Some(Spp::PowerSaver),
+            false,
+            ControlMode::Sv,
+            false,
+        );
+        assert_eq!(out.tier, Spp::PowerSaver);
+        assert_eq!(out.reason, "manual");
+    }
+
+    #[test]
+    fn auto_min_dwell_blocks_a_fast_bounce() {
+        let mut auto = AutoTier::default();
+        step(&mut auto, 0, Some(14.0));
+        step(&mut auto, 30, Some(14.0));
+        assert_eq!(auto.tier(), Spp::Performance);
+        // Drop below exit immediately: the 60 s dwell blocks the downgrade at 60 s.
+        assert_eq!(step(&mut auto, 61, Some(5.0)).tier, Spp::Performance);
+        // The exit timer started at 61; 60 s later (121) but the dwell (since 30) is met at 90,
+        // so the switch happens at 121.
+        assert_eq!(step(&mut auto, 121, Some(5.0)).tier, Spp::Balanced);
     }
 }

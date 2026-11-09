@@ -101,7 +101,7 @@ struct Text {
     max_temp: &'static str,
     pl_cap: &'static str,
     firmware_default: &'static str,
-    tier_labels: [&'static str; 3],
+    tier_labels: [&'static str; 4],
     mode_labels: [&'static str; 2],
     quit: &'static str,
 }
@@ -122,7 +122,12 @@ const EN: Text = Text {
     max_temp: "max (all)",
     pl_cap: "PL cap",
     firmware_default: "firmware default",
-    tier_labels: ["Best power efficiency", "Balanced", "Best performance"],
+    tier_labels: [
+        "Auto",
+        "Best power efficiency",
+        "Balanced",
+        "Best performance",
+    ],
     mode_labels: ["System default", "Smart control"],
     quit: "Quit tray",
 };
@@ -143,7 +148,7 @@ const ZH: Text = Text {
     max_temp: "最高（全部）",
     pl_cap: "功耗上限",
     firmware_default: "固件默认",
-    tier_labels: ["最佳能效", "平衡", "最佳性能"],
+    tier_labels: ["自动", "最佳能效", "平衡", "最佳性能"],
     mode_labels: ["系统默认", "智能调节（推荐）"],
     quit: "退出托盘",
 };
@@ -179,7 +184,7 @@ mod tests {
             "unknown language falls back to English"
         );
         assert_ne!(ZH.quit, EN.quit);
-        assert_eq!(ZH.tier_labels.len(), 3);
+        assert_eq!(ZH.tier_labels.len(), 4);
     }
 
     #[test]
@@ -191,9 +196,11 @@ mod tests {
             0,
             "no mode file means the safe system default"
         );
-        assert_eq!(tier_index("power-saver"), 0);
-        assert_eq!(tier_index("performance"), 2);
-        assert_eq!(tier_index(""), 1, "no intent means balanced");
+        assert_eq!(tier_index("auto"), 0);
+        assert_eq!(tier_index("power-saver"), 1);
+        assert_eq!(tier_index("balanced"), 2);
+        assert_eq!(tier_index("performance"), 3);
+        assert_eq!(tier_index(""), 2, "no intent means balanced");
         assert_eq!(text_for("zh_CN").control_mode, ZH.control_mode);
     }
 

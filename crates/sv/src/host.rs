@@ -19,6 +19,7 @@ pub struct FileHost {
     intent_file: PathBuf,
     manual_fan_file: PathBuf,
     fan_source_file: PathBuf,
+    auto_tier_file: PathBuf,
     heartbeat: Option<PathBuf>,
     /// Round 29 E4: the boot id is constant for a boot, so read it once instead of on every
     /// tick that has a manual marker / writes the fan source.
@@ -34,6 +35,7 @@ impl FileHost {
             intent_file: config.intent_file.clone(),
             manual_fan_file: config.manual_fan_file.clone(),
             fan_source_file: config.fan_source_file.clone(),
+            auto_tier_file: config.auto_tier_file.clone(),
             heartbeat: config.heartbeat.clone(),
             boot_id: BootIdCache::default(),
         }
@@ -91,6 +93,22 @@ impl Host for FileHost {
         let text = format!("source={source}\nboottime={boot_time}\nboot_id={boot_id}");
         sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
+    }
+
+    fn write_auto_tier(
+        &self,
+        tier: &str,
+        load: Option<f64>,
+        reason: &str,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        let boot_id = self.boot_id().unwrap_or_default();
+        let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        let text = format!(
+            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}\nboot_id={boot_id}"
+        );
+        sv_client::policy::write_policy_file(&self.auto_tier_file, &text)
+            .map_err(|err| format!("{}: {err}", self.auto_tier_file.display()))
     }
 
     fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
