@@ -66,7 +66,13 @@
 > `CurveController::reassert_period` 并修三处文档。一次部署后权限 re-drill、短 `sv off/on`、
 > 20 min 冒烟全过，见 `ec/evidence/r31.1-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
-> **2026-11-10 第三十三轮（真实功耗上限 + auto 档）**：S1 先在真机测了 9 个点
+> **2026-11-10 第三十三轮（真实功耗上限 + auto 档）**：r32 的 24 h 窗口**作废（VOID）**——
+> owner 明确要求停止，且窗口内 `/var/lib/sv/tier` 在 22:28:51 被改成 `performance`
+> （窗口内配置变更），样本只作诊断，不判读。调研结论：业界没有“通用 GPU 检测自动切 TDP”
+> 的可靠先例（SteamOS/Bazzite 是每游戏 profile，CachyOS 是启动包装器，Windows Game Mode
+> 不改 power mode，LLT 是 per-app，OmenMon 只有风扇/AC 电池 AutoConfig）；AC/电池自动切换
+> 是标准做法，但**只能有一个控制器**（TLP 与 PPD 会打架）——所以 sv 继续做唯一 PL/EPP
+> 写者，auto 只做 AC 负载 + 电池，不做 GPU/进程猜测。S1 先在真机测了 9 个点
 > （`ec/evidence/r33-measure-20261109.md`），结论 **B：保持 PL1=15 / PL2=20**，
 > `PL_CONTINUOUS_CEILING_W` 不提高——15 W 持续在 8 线程下也撑不住名义值，20 W@34 ℃ 的
 > “持续 20 W”只发生在 skin-trust 误报把风扇推满之后。performance 档因此拿到自己的
