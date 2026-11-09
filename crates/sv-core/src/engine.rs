@@ -18,8 +18,7 @@ use crate::observe::{
 };
 use crate::port::{ApplyOutcome, Clock, Host, HwClient, Journal, TempSource};
 use crate::{
-    plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits, Spp, Verdict,
-    WriteCause,
+    plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits, Verdict, WriteCause,
 };
 
 /// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
@@ -73,24 +72,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     sensor_down: bool,
     checked: bool,
     last_fp: Option<String>,
-    /// The user's tier (policy preset), read from `config.intent_file` each tick (TASKS T3).
-    intent: Spp,
-    /// The last classified tier read, so a steady file is not re-decided and an invalid one
-    /// warns once (round 22).
-    last_tier: Option<(crate::PolicySource, Option<Spp>, Option<String>)>,
-    /// The effective tier last journalled (SV-TASKS §7.2): `intent` on AC, but power-saver on
-    /// battery, where the OS lever is forced to `power`. Only for the journal -- the policy
-    /// itself reads `intent`.
-    last_effective: Option<Spp>,
-    /// The control mode (TASKS A), read from `config.mode_file` each tick.
-    mode: ControlMode,
-    /// The last classified control read, so a steady file is not re-decided and an invalid one
-    /// warns once (round 22).
-    last_control: Option<(crate::PolicySource, Option<ControlMode>, Option<String>)>,
-    /// The last manual-marker classification, so an invalid marker warns once.
-    last_manual: Option<crate::ManualFan>,
-    /// Whether a valid current-boot marker owns the fan this tick.
-    manual_active: bool,
+    /// The policy-file state (round 30 S4): intent, mode, manual marker and their dedup
+    /// signatures. The loop reads `policy.intent`/`policy.mode`/`policy.manual_active`.
+    policy: crate::policy_state::PolicyState,
     /// Round 26 S13: the AC state read ONCE per tick, shared by the PL envelope, the battery
     /// cap and the effective-tier journal (it used to be re-read 2-3 times per tick).
     battery_now: Option<bool>,
@@ -103,12 +87,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// check (OWNERSHIP.md §2.4). `None` = nothing complete read yet; a partial read leaves the
     /// previous pair in place (TASKS S4).
     last_firmware: Option<(String, String)>,
-    /// The fan source last published, so the state file is rewritten only when it changes
-    /// (2026-11-07 R2).
-    last_fan_source: Option<crate::FanSource>,
-    /// When it was last published: the file also carries a freshness stamp (TASKS S9), so it
-    /// is refreshed on a slow heartbeat even when the value does not change.
-    last_fan_source_at: Option<crate::BootTime>,
+    /// The outward-facing state (round 30 S4): published fan source + heartbeat error dedup.
+    publish: crate::publish_state::PublishState,
     /// `mode=system` hand-back: whether the fan release / PL clear actually landed, so a
     /// refusal is retried on the cool heartbeat until both succeed (TASKS S1).
     system_fan_released: bool,
@@ -130,12 +110,6 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// (e.g. a BIOS where `SEPL` answers `AE_NOT_FOUND`) must not become a per-tick EC write
     /// storm: the retry is bounded by `RETRY_BACKOFF_S`, independent of the heartbeat.
     last_reconcile_attempt: crate::BootTime,
-    /// The last heartbeat write error, so a broken beacon is named once instead of being
-    /// swallowed (TASKS S6). `None` = the last write worked (or there is no beacon).
-    last_heartbeat_error: Option<String>,
-    /// Whether the unreadable power-supply state has been reported (TASKS S8: `None` is
-    /// treated as AC, never as a cap on battery, but the operator hears about it once).
-    battery_unknown: bool,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -182,19 +156,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             sensor_down: false,
             checked: false,
             last_fp: None,
-            intent: Spp::Balanced,
-            last_tier: None,
-            last_effective: None,
-            mode: ControlMode::default(),
-            last_control: None,
-            last_manual: None,
-            manual_active: false,
+            policy: crate::policy_state::PolicyState::default(),
             battery_now: None,
             last_deferred_boot: None,
             dormant: false,
             last_firmware: None,
-            last_fan_source: None,
-            last_fan_source_at: None,
+            publish: crate::publish_state::PublishState::default(),
             system_fan_released: false,
             system_pl_released: false,
             last_system_release: None,
@@ -204,8 +171,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_pin_attempt: None,
             // Start one backoff in the past, so the first Apply is attempted immediately.
             last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(RETRY_BACKOFF_S)),
-            last_heartbeat_error: None,
-            battery_unknown: false,
         }
     }
 
@@ -315,7 +280,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Control mode (TASKS A): in `system` the governor is DORMANT -- it released the fan
         // and PL once on entry and now writes nothing, so the machine runs on the firmware /
         // PPD as if sv were not installed. EPP is likewise handed back by `sv-epp`.
-        if self.mode == ControlMode::System {
+        if self.policy.mode == ControlMode::System {
             if !self.dormant {
                 self.dormant = true;
                 // The manual marker is the CLI's claim, not the EC's: entering `system` means the
@@ -337,7 +302,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // claiming a manual fan that no longer exists (`manual` + `_FSL=0` is a lie),
                     // so leave their half alone and keep retrying only the PL. The marker stays;
                     // switching back to `sv` finds `manual` and `_FSL` in agreement.
-                    let manual = self.manual_active;
+                    let manual = self.policy.manual_active;
                     let fan = !self.system_fan_released && !manual;
                     // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
                     // (`platform::release_to_firmware_actions`), so retrying it while a human
@@ -457,17 +422,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // duty and let this tick re-acquire -- otherwise the continuous loop idles until the
         // duty happens to change. Key on the CLAIM, not `fan_source`: the classifier also
         // requires `!release_pending`, which a refused release leaves false.
-        if self
-            .fan
-            .reconcile_claim(self.config.fan_continuous, &claim, self.manual_active)
-        {
+        if self.fan.reconcile_claim(
+            self.config.fan_continuous,
+            &claim,
+            self.policy.manual_active,
+        ) {
             self.journal.event(&format!(
                 "claim no longer matches our duty ({claim}); re-acquiring the fan"
             ));
         }
-        let fan_source = self
-            .fan
-            .source(self.config.fan_continuous, &claim, self.manual_active);
+        let fan_source = self.fan.source(
+            self.config.fan_continuous,
+            &claim,
+            self.policy.manual_active,
+        );
         self.publish_fan_source(fan_source, now);
         let skin_sample = crate::SkinSample {
             skin1,
@@ -557,9 +525,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // `FanSource::Continuous`, which also requires `!release_pending` and would miss a
         // refused release. The point stays pending; once the fan is released the claim becomes
         // `auto`/`override:0` and the catch-up write happens then.
-        let own_duty =
-            self.fan
-                .own_duty(self.config.fan_continuous, &value.fan, self.manual_active);
+        let own_duty = self.fan.own_duty(
+            self.config.fan_continuous,
+            &value.fan,
+            self.policy.manual_active,
+        );
         let boot = match self.gov.due_bootstrap(now) {
             Some(at) if own_duty => {
                 if self.last_deferred_boot != Some(at) {
@@ -602,7 +572,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     vr,
                     skin: skin_control,
                     envelope,
-                    intent: self.intent,
+                    intent: self.policy.intent,
                     battery: self.on_battery(),
                     step_interval: self.gov.params.pl_step_interval,
                     now,
@@ -635,7 +605,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             envelope,
             trusted,
             applied,
-            manual: self.manual_active,
+            manual: self.policy.manual_active,
             claim: &claim,
             now,
             untrusted_for: self.skin_trust.untrusted_for(now),
@@ -801,8 +771,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Per-tier envelope mode (opt-in, off by default): the cap IS the tier's envelope, so
         // the tiers differ in watts and the VR/die constraint gets an actuator (the fan barely
         // moves VR). Otherwise the configured cap / closed loop stands.
-        self.pl
-            .limits(self.config.pl_per_tier, self.intent, self.on_battery())
+        self.pl.limits(
+            self.config.pl_per_tier,
+            self.policy.intent,
+            self.on_battery(),
+        )
     }
 
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
@@ -820,27 +793,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// written atomically with the policy-file helper (no symlink follow, 0644), and carries
     /// the boot time so a reader can reject a file from an earlier boot.
     fn publish_fan_source(&mut self, source: crate::FanSource, now: crate::BootTime) {
-        // TASKS S5: a dry run must not touch this file. It is the soak sampler's evidence, so
-        // a shadow run writing `released` would be indistinguishable from a live hand-back.
-        if self.config.dry_run {
-            return;
-        }
-        // TASKS S9: a reader treats a source older than FAN_SOURCE_MAX_AGE_S as `unknown`, so
-        // an unchanged value still needs its stamp refreshed -- otherwise a healthy idle
-        // governor would look dead after three minutes.
-        let changed = self.last_fan_source != Some(source);
-        let due = self
-            .last_fan_source_at
-            .is_none_or(|at| now.saturating_since(at) >= crate::FAN_SOURCE_REFRESH_S);
-        if !changed && !due {
-            return;
-        }
-        self.last_fan_source = Some(source);
-        self.last_fan_source_at = Some(now);
-        if let Err(err) = self.host.write_fan_source(source.as_str(), now.0) {
-            self.journal
-                .warn(&format!("cannot publish fan source: {err}"));
-        }
+        self.publish.publish(
+            source,
+            now,
+            &self.host,
+            &mut self.journal,
+            self.config.dry_run,
+        );
     }
 
     /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3), so the firmware re-derives
@@ -897,24 +856,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// BOOTTIME itself *includes* suspend time, so the sentinel must ALSO grant
     /// a grace window after a resume — see `sentinel/sv-sentinel.sh`.
     fn touch_heartbeat(&mut self, now: crate::BootTime) {
-        // TASKS S5: a dry run must not forge liveness. A shadow process that writes the beacon
-        // makes the sentinel believe a real governor is alive.
-        if self.config.dry_run {
-            return;
-        }
-        // TASKS S6: a beacon that cannot be written used to fail silently, and the only
-        // symptom was the sentinel restarting a healthy governor 150 s later with no journal
-        // entry. Name the FIRST failure of a run; a persisting broken path stays quiet so the
-        // log does not fill, and a recovery clears the record for the next one.
-        match self.host.heartbeat(now.0) {
-            Ok(()) => self.last_heartbeat_error = None,
-            Err(err) => {
-                if self.last_heartbeat_error.as_deref() != Some(err.as_str()) {
-                    self.journal.warn(&format!("heartbeat write failed: {err}"));
-                    self.last_heartbeat_error = Some(err);
-                }
-            }
-        }
+        self.publish
+            .heartbeat(now, &self.host, &mut self.journal, self.config.dry_run);
     }
 
     /// Refresh the manual-marker truth table once per tick (round 22 S4).
@@ -924,24 +867,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// this every tick (not only where the fan is written) also covers `system` mode, where the
     /// invalid marker would otherwise never be noticed.
     fn refresh_manual(&mut self, now: u64) {
-        let read = self.host.manual_fan(now);
-        if self.last_manual.as_ref() != Some(&read) {
-            if let crate::ManualFan::Invalid(reason) = &read {
-                self.journal.warn(&format!(
-                    "manual-fan marker invalid ({reason}); the governor keeps the fan"
-                ));
-            }
-            self.last_manual = Some(read.clone());
-        }
-        let active = read.is_active();
-        // TASKS S2: the human released the fan (`fan-speed 0`, `fan-profile`, `restore`, or a
-        // marker that stopped being valid). While the marker owned the fan the loop wrote
-        // nothing, so our duty and integral are stale -- discard them and force one explicit
-        // `_FSL` re-acquire instead of trusting "duty == 0 means released".
-        if self.manual_active && !active {
+        if self
+            .policy
+            .refresh_manual(&self.host, now, &mut self.journal)
+            == crate::policy_state::ManualEdge::Cleared
+        {
             self.fan.on_manual_cleared();
         }
-        self.manual_active = active;
     }
 
     /// Read the control mode from the mode file (TASKS A), three-state (round 22).
@@ -951,37 +883,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// takes effect as before. The classification is deduplicated, so a steady or persistently
     /// broken file costs nothing after its first tick.
     fn refresh_mode(&mut self) {
-        let read = crate::classify_control(self.host.read_mode());
-        let signature = (read.source, read.value, read.error.clone());
-        if self.last_control.as_ref() == Some(&signature) {
-            return;
-        }
-        self.last_control = Some(signature);
-        let previous = self.mode;
-        match read.source {
-            crate::PolicySource::Invalid => {
-                self.mode = ControlMode::System;
-                if previous != ControlMode::System {
-                    self.journal.event("mode: system");
-                }
-                if let Some(error) = &read.error {
-                    self.journal
-                        .warn(&format!("{error}; driving system mode (fail-safe)"));
-                }
-            }
-            crate::PolicySource::Missing => {
-                self.mode = ControlMode::System;
-                if previous != ControlMode::System {
-                    self.journal.event("mode: system (default; no mode file)");
-                }
-            }
-            crate::PolicySource::File => {
-                self.mode = read.effective();
-                if self.mode != previous {
-                    self.journal.event(&format!("mode: {}", self.mode.name()));
-                }
-            }
-        }
+        self.policy.refresh_mode(&self.host, &mut self.journal);
     }
 
     /// Hand the fan and PL back to the firmware (TASKS A: entering `system` mode).
@@ -1098,7 +1000,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     ///
     /// `first` is the loss edge: the heartbeat retry is the only other time we write.
     fn handle_sensor_loss(&mut self, now: crate::BootTime, first: bool) {
-        if self.mode == ControlMode::System {
+        if self.policy.mode == ControlMode::System {
             if !self.dormant {
                 self.dormant = true;
                 self.clear_manual_marker();
@@ -1108,7 +1010,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     .last_system_release
                     .is_none_or(|last| now.saturating_since(last) >= self.gov.params.reassert_cool);
                 if due {
-                    let manual = self.manual_active;
+                    let manual = self.policy.manual_active;
                     let fan = !self.system_fan_released && !manual;
                     // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
                     // (`platform::release_to_firmware_actions`), so retrying it while a human
@@ -1170,14 +1072,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Best-effort: a failure is a warning, never a reason to leave the dormant state. Both
     /// the CLI and the tray only write the mode file, so doing this here covers both paths.
     /// A dry run touches no state at all, not even this local marker (TASKS S1b).
-    fn clear_manual_marker(&self) {
-        if self.config.dry_run {
-            return;
-        }
-        if let Err(err) = self.host.clear_manual_fan() {
-            self.journal
-                .warn(&format!("cannot clear the manual-fan marker: {err}"));
-        }
+    fn clear_manual_marker(&mut self) {
+        self.policy
+            .clear_manual_marker(&self.host, &mut self.journal, self.config.dry_run);
     }
 
     /// Read the user's tier from the intent file (TASKS T3), three-state (round 22).
@@ -1186,65 +1083,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// tier), journalled once as `intent: balanced (default)`. Invalid does the same and warns
     /// once. A valid file keeps the old transition-only logging.
     fn refresh_intent(&mut self) {
-        let read = crate::classify_tier(self.host.read_intent());
-        let signature = (read.source, read.value, read.error.clone());
-        if self.last_tier.as_ref() == Some(&signature) {
-            return;
-        }
-        self.last_tier = Some(signature);
-        match read.source {
-            crate::PolicySource::Missing => {
-                self.intent = Spp::Balanced;
-                self.journal.event("intent: balanced (default)");
-            }
-            crate::PolicySource::Invalid => {
-                self.intent = Spp::Balanced;
-                if let Some(error) = &read.error {
-                    self.journal
-                        .warn(&format!("{error}; using balanced (default)"));
-                }
-            }
-            crate::PolicySource::File => {
-                let tier = read.effective();
-                if tier != self.intent {
-                    self.intent = tier;
-                    self.journal.event(&format!("intent: {tier}"));
-                }
-            }
-        }
+        self.policy.refresh_intent(&self.host, &mut self.journal);
     }
 
     /// Journal the effective tier (SV-TASKS §7.2): the tier whose OS lever (EPP/turbo) is
     /// actually in force. On AC it is the user's tier; on battery the OS lever is forced to
     /// `no_turbo=1` + `epp=power`, so the effective tier is power-saver. Journalled on
     /// transitions only, so the log tells the truth on a plug/unplug without repeating every
-    /// tick. Display/journal only -- the policy itself still reads `self.intent`.
+    /// tick. Display/journal only -- the policy itself still reads `self.policy.intent`.
     fn note_effective_tier(&mut self) {
-        let battery = self.battery_now;
-        if battery.is_none() && !self.battery_unknown {
-            self.battery_unknown = true;
-            self.journal.warn(
-                "power-supply state unreadable; assuming AC (the battery cap is NOT applied)",
-            );
-        }
-        let effective = crate::effective_tier(self.intent, battery.unwrap_or(false), self.mode);
-        if self.last_effective == Some(effective) {
-            return;
-        }
-        self.last_effective = Some(effective);
-        if effective != self.intent {
-            let why = if self.mode == crate::ControlMode::System {
-                "mode=system: EPP is handed back to PPD (balance_performance)"
-            } else {
-                "on battery; the OS lever is forced to the power-saver personality"
-            };
-            self.journal.event(&format!(
-                "effective tier: {effective} (user {} -- {why})",
-                self.intent
-            ));
-        } else {
-            self.journal.event(&format!("effective tier: {effective}"));
-        }
+        self.policy
+            .note_effective_tier(self.battery_now, &mut self.journal);
     }
 
     fn preflight(&self, value: &StatusView) -> Result<(), DaemonError> {
