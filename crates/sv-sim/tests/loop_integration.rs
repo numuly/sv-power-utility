@@ -79,6 +79,8 @@ enum EventKind {
     /// TASKS S3: the skin drops, so the continuous loop releases the fan (allows a deferred
     /// bootstrap point to fire).
     SkinCold,
+    /// Round 33.1 S1: the user switches the intent file to `balanced` mid-run (auto -> manual).
+    IntentBalanced,
     /// TASKS S4: an external writer (`sv fan-profile`, `pl --clear`, a raw client) released
     /// `_FSL`: the claim moves to `auto:<curve>` and the duty is gone, behind our back.
     ExternalRelease,
@@ -241,6 +243,7 @@ fn apply_event(state: &mut State, kind: EventKind) {
             state.fan_ok = true;
         }
         EventKind::SkinCold => state.skin_c = Some(20),
+        EventKind::IntentBalanced => state.intent = "balanced".to_owned(),
         EventKind::ExternalRelease => {
             state.fan = "auto:cool".to_owned();
             state.fan_duty = None;
@@ -1962,6 +1965,49 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
         st.pl_writes.last().copied(),
         Some((15, 20)),
         "performance's short cap: {log}"
+    );
+}
+
+#[test]
+fn auto_downgrade_has_no_high_power_tail() {
+    // 15 W load: auto upgrades to performance (20 W short cap) at tick 6. At tick 10 the user
+    // switches to the fixed `balanced`; the very next PL write must already be (15, 15), not a
+    // 20 W tail for one more interval (round 33.1 S1).
+    let mut events = BTreeMap::new();
+    events.insert(10, EventKind::IntentBalanced);
+    let mut s = setup(vec![35], events, 14, None, None);
+    s.config.pl_per_tier = true;
+    {
+        let mut state = s.state.lock().unwrap();
+        state.intent = "auto".to_owned();
+        state.power_w = Some(15.0);
+        state.on_battery = Some(false);
+    }
+    let (state, log) = drive(s);
+    let st = state.lock().unwrap();
+    assert!(
+        st.pl_writes.contains(&(15, 20)),
+        "the upgrade happened: {:?}",
+        st.pl_writes
+    );
+    let after: Vec<((u8, u8), u64)> = st
+        .pl_writes
+        .iter()
+        .copied()
+        .zip(st.pl_at.iter().copied())
+        .filter(|(_, at)| *at >= 1050)
+        .collect();
+    assert!(
+        !after.is_empty(),
+        "the downgrade re-asserted the PL: writes={:?} at={:?}",
+        st.pl_writes,
+        st.pl_at
+    );
+    assert!(
+        after
+            .iter()
+            .all(|(write, _)| write.0 <= 15 && write.1 <= 15),
+        "no write after the switch may exceed 15 W: {after:?} ({log})"
     );
 }
 

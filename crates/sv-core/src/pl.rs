@@ -71,8 +71,15 @@ impl PlController {
         if previous == Some(ceiling) {
             return false;
         }
-        if self.env_w.is_some() {
-            self.env_w = Some(ceiling);
+        if let Some(env) = self.env_w {
+            // A DOWNGRADE clamps: `min(env, new)` never raises an envelope the VR loop already
+            // pulled below the new ceiling (performance 20 -> VR 12 -> balanced 15 must stay
+            // 12, not hand 3 W back). An UPGRADE jumps to the new ceiling (the chosen policy;
+            // the VR/die envelope then protects from there).
+            self.env_w = Some(match previous {
+                Some(old) if ceiling < old => env.min(ceiling),
+                _ => ceiling,
+            });
         }
         true
     }
@@ -198,5 +205,54 @@ mod tests {
         assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
         // No change: no re-assert.
         assert!(!pl.apply_tier(20, now));
+    }
+
+    /// Round 33.1 S1: a downgrade CLAMPS, it must not raise an envelope the VR loop already
+    /// pulled below the new ceiling. The old code did `env_w = ceiling` unconditionally, so a
+    /// performance tier at 12 W (VR pressure) handed 3 W back when it switched to balanced.
+    #[test]
+    fn a_downgrade_never_raises_a_vr_suppressed_envelope() {
+        let now = BootTime(100);
+        let mut pl = PlController::new(None);
+        assert!(pl.apply_tier(20, now));
+        // Pull the envelope to 12 W through the VR pressure rule (8 x -1 W).
+        for step in 0..8 {
+            let input = PlInput {
+                t: 50,
+                vr: Some(51),
+                skin: Some(30),
+                envelope: false,
+                intent: Spp::Performance,
+                battery: false,
+                step_interval: 0,
+                now: BootTime(100 + step),
+            };
+            pl.step(input, &mut TestJournal);
+        }
+        let before = pl.limits(true, Spp::Performance, false).unwrap();
+        assert_eq!(
+            (before.pl1(), before.pl2()),
+            (12, 12),
+            "precondition: env 12"
+        );
+
+        // performance -> balanced: min(12, 15) = 12. The old code raised it to 15.
+        assert!(pl.apply_tier(15, now));
+        let clamped = pl.limits(true, Spp::Balanced, false).unwrap();
+        assert_eq!(
+            (clamped.pl1(), clamped.pl2()),
+            (12, 12),
+            "a downgrade must never hand power back"
+        );
+
+        // balanced -> performance: an upgrade jumps to the new ceiling (the chosen policy).
+        assert!(pl.apply_tier(20, now));
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
+
+        // The battery cap lifting 10 -> 15 is an upgrade: jump, do not clamp to 10.
+        assert!(pl.apply_tier(10, now));
+        assert_eq!(pl.limits(true, Spp::PowerSaver, true).unwrap().pl1(), 10);
+        assert!(pl.apply_tier(15, now));
+        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 15);
     }
 }
