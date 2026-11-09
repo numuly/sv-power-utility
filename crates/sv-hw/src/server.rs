@@ -506,7 +506,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // claiming `auto:cool` here would be telemetry that lies.
                 let holds_override =
                     self.claim.starts_with("override:") && self.claim != "override:0";
-                if !(matches!(request, Request::PinDurableCurve) && holds_override) {
+                if !(request == Request::PinDurableCurve && holds_override) {
                     self.claim = claim;
                 }
             }
@@ -529,7 +529,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // Pinning writes `SEFM(0)`; REFM then derives `0x79 = 0x00` (cool), so the curve
             // the executor would re-assert must be cool too -- otherwise a later reset/resume
             // restores the stale `quiet` while the claim says cool (TASKS S3).
-            if matches!(request, Request::PinDurableCurve) {
+            if request == Request::PinDurableCurve {
                 self.ctx.desired_curve = sv_core::Curve::Cool;
             }
             // Handing the registers back to the firmware is the inverse `set-power-limits`
