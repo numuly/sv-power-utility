@@ -59,6 +59,12 @@
 > 注释与测试。B 段收紧 `sv-ctl`：写请求只允许 root 和 `sv` 服务账号（uid 970），读请求
 > 不变；`apply_profile` 带出拒绝原因，帮助与文档标明 root。C 段一次部署 + 权限/`sv off/on`
 > 真机 drill + 20 min 冒烟见 `ec/evidence/r31-smoke-20261109.md`；**仍未开 24 h 窗口**。
+>
+> **2026-11-09 第三十一轮补丁（31.1）**：权限闸门改成 fail-closed——`requires_admin` 是
+> 穷举 `match`（新增 `Request` 变体不分类就编译失败），`may_write` 显式收 peer/governor 两个
+> uid、`serve` 只查一次；root 默认入口 `handle_line*` 退出生产 API（`#[cfg(test)]`）；删死方法
+> `CurveController::reassert_period` 并修三处文档。一次部署后权限 re-drill、短 `sv off/on`、
+> 20 min 冒烟全过，见 `ec/evidence/r31.1-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
