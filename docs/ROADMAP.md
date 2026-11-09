@@ -22,6 +22,14 @@
 > root、连接洪泛保留 governor 槽、pin/部分写与 fake 对齐、verdict 的 manual+auto 记 unknown、
 > doctor 增至 11 项（Uid/CapEff/NRestarts/哈希/第二执行器）；sentinel 在重启失败后有界 stop
 > 再直写 `_FSL`。最终 20 min 冒烟见 `ec/evidence/r27-smoke-20261109.md`；**仍未开 24 h 窗口**。
+>
+> **2026-11-09 第二十八轮（收口 P2/P3）**：`sv doctor` 的 `deploy` 不再在未比对时谎报
+> `deployed == built`——`deploy.sh` 写世界可读的 `manifest.sha256`，非 root 真比对，缺 manifest
+> 则 `warn`（S1）；doctor 只把 `--live` 算作写者、build 路径改 `SV_BUILD_DIR`/编译期 checkout
+> （S5）；哨兵直写兜底改为**先 `_FSL 0` 再钉 cool**（S2），stop 有界（45 s，S3）；fallback 曲线
+> 写失败时保留 `release_pending`，不再把自家旧 override 误判成 `manual`（S4）；`mode=system` 的
+> `delegated` 只在 EPP 节点齐全且一致时成立（S6）；governor 保留槽上限 2（S7）。最终 20 min
+> 冒烟见 `ec/evidence/r28-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
