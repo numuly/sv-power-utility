@@ -561,6 +561,68 @@ mod tests {
     }
 
     #[test]
+    fn auto_does_not_flap_on_ac_battery_bounces() {
+        let mut auto = AutoTier::default();
+        // Load is high enough to upgrade, but three AC->battery->AC bounces inside the entry
+        // window must each clear the timer, so the tier never leaves balanced.
+        for (i, battery) in [false, true, false, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let out = auto.step(
+                at(u64::try_from(i).unwrap() * 10),
+                Some(20.0),
+                None,
+                battery,
+                ControlMode::Sv,
+                false,
+            );
+            assert_eq!(out.tier, Spp::Balanced, "bounce {i} must not upgrade");
+            assert!(!out.changed);
+        }
+        // After the last AC edge the timer starts fresh: 30 s above entry upgrades.
+        assert_eq!(step(&mut auto, 70, Some(20.0)).tier, Spp::Balanced);
+        let out = step(&mut auto, 100, Some(20.0));
+        assert_eq!(out.tier, Spp::Performance);
+        assert!(out.changed);
+    }
+
+    #[test]
+    fn auto_does_not_flap_on_threshold_jitter() {
+        let mut auto = AutoTier::default();
+        // 13 W is the entry edge: +-0.5 W jitter for 5 min must not cross it often enough to
+        // upgrade (the timer clears on every dip below 13).
+        let mut t = 0;
+        while t < 300 {
+            let load = if (t / 5) % 2 == 0 { 13.5 } else { 12.5 };
+            let out = step(&mut auto, t, Some(load));
+            assert_eq!(out.tier, Spp::Balanced, "jitter at {t}s must not upgrade");
+            t += 5;
+        }
+        // Same on the exit side: a performance tier at 7 W +-0.5 W must not downgrade early.
+        let mut auto = AutoTier::default();
+        step(&mut auto, 0, Some(20.0));
+        step(&mut auto, 30, Some(20.0));
+        assert_eq!(auto.tier(), Spp::Performance);
+        let mut t = 31;
+        while t < 300 {
+            let load = if (t / 5) % 2 == 0 { 6.5 } else { 7.5 };
+            let out = step(&mut auto, t, Some(load));
+            assert_eq!(out.tier, Spp::Performance, "exit jitter at {t}s must hold");
+            t += 5;
+        }
+    }
+
+    #[test]
+    fn auto_holds_under_mode_system_even_with_load() {
+        let mut auto = AutoTier::default();
+        let out = auto.step(at(0), Some(20.0), None, false, ControlMode::System, false);
+        assert_eq!(out.tier, Spp::Balanced);
+        assert!(!out.changed);
+        assert_eq!(out.reason, "hold (mode=system)");
+    }
+
+    #[test]
     fn auto_min_dwell_blocks_a_fast_bounce() {
         let mut auto = AutoTier::default();
         step(&mut auto, 0, Some(14.0));
