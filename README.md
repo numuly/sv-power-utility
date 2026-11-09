@@ -60,11 +60,11 @@ cargo build --release --offline --locked -p sv
 sv --dry-run --once
 sv --dry-run pl 12          # [dry-run] would send pl 12（不写 0xCA/0xCB）
 sv --dry-run mode system    # [dry-run] would write /var/lib/sv/mode = system（不落盘）
-sv --dry-run intent balanced  # 同上：策略文件也只打印、不写
+sv --dry-run intent auto    # 同上：策略文件也只打印、不写
 sv --json --dry-run pl 12   # {"ok":true,"dry_run":true,"would_send":"pl","args":["12"]}
 sv --dry-run fan-speed 40   # 同形：fan-speed/reset/resume/fan-profile <curve> 都适用
 
-# 一键归位（幂等）：释放 fan 覆盖 → 清自定义 PL → cool 曲线 → mode=system → tier=balanced
+# 一键归位（幂等）：释放 fan 覆盖 → 清自定义 PL → cool 曲线 → mode=system → tier=auto
 sv --dry-run restore        # 只看五步计划，不改任何状态
 sv restore                  # 真跑；不停服务、不改 autostart、不删配置
 sv mode sv                  # 想回到闭环时
@@ -76,15 +76,22 @@ sv --config /etc/sv.conf
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
 sv status                  # 人话摘要：control/executor/fan claim/fan src/PL/power/ppd/tier/temps
                            # control 是控制方式（system|sv，与 sv mode 同轴；--json 同名字段）
-                           # 文件缺失 = 正常默认（control system / tier balanced）；坏值 = unknown，
+                           # 文件缺失 = 正常默认（control system / tier auto）；坏值 = unknown，
                            # --json 里 control/intent 为 null，并带 *_source (file|missing|invalid)
                            # 与 *_error；fan src 缺失不显示、坏值显示 unknown（--json null +
                            # fan_source_error）
                            # fan src 是 governor 发布的来源：continuous|manual|released|ec
                            # power 显示 unavailable 是正常的瞬时态：RAPL 速率需要 >=0.5 s 的
                            # 两次采样，刚启动/刚重启后的第一次 status 没有基线（S15）
-                           # tier 是生效档位；与用户档位文件不同（电池折叠成 power-saver；
-                           # mode=system 时是 balanced，因为 EPP 已交还 PPD）时括号注明
+                           # tier 是生效档位；intent=auto 时显示 governor 按 AC 负载选出的档位与
+                           # 依据（auto: performance (load; load 15.0W)）；与用户档位文件不同
+                           # （电池折叠成 power-saver；mode=system 时是 balanced，因为 EPP
+                           # 已交还 PPD）时括号注明
+sv intent                  # 读用户意图：auto | power-saver | balanced | performance
+sv intent auto             # 默认：AC 上按负载自动在 balanced/performance 间切换（entry 13W/30s，
+                           # exit 7W/60s，最小驻留 60s；电池强制 power-saver；mode=system、
+                           # 传感器失联或读不到功率时保持当前档，不升档）
+sv intent performance      # 手动钉死一档（手动档优先，auto 不再接管）
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用
                            # epp/no_turbo 是期望值；epp_applied/epp_actual_* 是 sv-epp 回读的实际值：

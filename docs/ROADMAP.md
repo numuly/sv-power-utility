@@ -66,6 +66,23 @@
 > `CurveController::reassert_period` 并修三处文档。一次部署后权限 re-drill、短 `sv off/on`、
 > 20 min 冒烟全过，见 `ec/evidence/r31.1-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
+> **2026-11-10 第三十三轮（真实功耗上限 + auto 档）**：S1 先在真机测了 9 个点
+> （`ec/evidence/r33-measure-20261109.md`），结论 **B：保持 PL1=15 / PL2=20**，
+> `PL_CONTINUOUS_CEILING_W` 不提高——15 W 持续在 8 线程下也撑不住名义值，20 W@34 ℃ 的
+> “持续 20 W”只发生在 skin-trust 误报把风扇推满之后。performance 档因此拿到自己的
+> `fan_target_c_performance = 32`（20 W 稳态 ~16 W、0 次 trust 误报；34 ℃ 的 15/18/20 W
+> 各出现 1 次）。S3 新增 `Intent { Auto, Manual(Spp) }`：`auto` 是默认的**策略层**，不是
+> 第四档；AC 上 entry 13 W/30 s、exit 7 W/60 s、最小驻留 60 s，电池强制 power-saver，
+> `mode=system`/传感器失联/无功率读数时保持当前档不升档，手动档优先。选中的档位发布到
+> `/run/sv-sentinel/auto-tier`，`sv policy`/`sv-epp`/`sv status`/doctor/托盘都读同一份；
+> `PolicySnapshot::lever()` 跟随 effective tier，`PlController::apply_tier` 降档同拍 clamp、
+> 升档直接跳到新 ceiling（只重发 `SetPowerLimits`，不碰 `_FSL`）。`sv restore` 改写
+> `tier=auto`（否则会静默钉死手动档）。S4/S5 有 auto 单测、5 条 sim 测试、11 场景 trace
+> （7 旧 + 4 auto；`battery-clamp` 的 “user performance”→“base performance”，
+> `load-step-heavy` 末段由 `released_after` 改为 `duty ≤ 5`）。部署后 20 min AC 8 线程冒烟、
+> `sv off/on`、`sv restore → sv on`、权限 drill 全过，见
+> `ec/evidence/r33-smoke-20261109.md`。**24 h 预 soak 尚未开始，正式窗口未开**。
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。

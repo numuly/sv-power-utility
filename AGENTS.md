@@ -58,7 +58,7 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 
 `sv-core` 的运行时状态按所有权拆成 6 个控制器（round 30 S2–S7）：`fan`（`_FSL`/PI/拒绝/fallback）、
 `pl`（cap/包络/重断言）、`curve`（ledger/bootstrap/preflight/钉曲线）、`policy_state`
-（intent/mode/manual）、`publish_state`（fan source/心跳）、`sensor_runtime`（皮肤信任/失联/
+（intent/auto 档/mode/manual）、`publish_state`（fan source/auto-tier/心跳）、`sensor_runtime`（皮肤信任/失联/
 hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「顺序约束」。行为基线是
 `crates/sv-sim/traces/`（`UPDATE_TRACE=1` 才能改写，平时只比较）。
 

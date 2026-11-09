@@ -20,8 +20,9 @@
 | 名字 | 在哪 | 是什么 |
 |---|---|---|
 | `Spp` | `crates/sv-core/src/model.rs:181` | 代码里的枚举：`Performance` / `Balanced` / `PowerSaver`。 |
-| `intent` | CLI `sv intent`；文件 `/var/lib/sv/tier` | 用户的选择，治理器每拍读。 |
+| `intent` | CLI `sv intent`；文件 `/var/lib/sv/tier` | 用户的选择，治理器每拍读：`auto`（默认，按 AC 负载切换）或钉死三档之一。 |
 | `tier` | `sv status` 的 `tier` 行；`--json` 的 `effective_tier` | 生效档位（电池上折叠成 `power-saver`）；与用户选择不同时 status 会括号注明。 |
+| `auto` | `sv intent auto`；`auto-tier` 文件 | 策略层，不是第四档：entry 13 W/30 s、exit 7 W/60 s、最小驻留 60 s；电池/`mode=system`/传感器失联/无功率读数时保持当前档。 |
 | 档位 | 托盘菜单标签 | 同一个轴的中文界面名。 |
 
 - **别混**：`intent` 是“我想要”，`tier`/`effective_tier` 是“实际生效”；两者在电池上可以不同。
