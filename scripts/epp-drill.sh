@@ -92,7 +92,25 @@ run_case() {
   fi
 }
 
-# expect_applied <applied=ok|error> <epp-or-empty> <label> (S7: the read-back record)
+# readable_applied: the unprivileged CLI must be able to read the record (round 27 S1).
+readable_applied() {
+  [ -f "$SV_EPP_APPLIED" ] || return 1
+  local mode group
+  mode="$(stat -c '%a' "$SV_EPP_APPLIED" 2>/dev/null)" || return 1
+  group="$(stat -c '%G' "$SV_EPP_APPLIED" 2>/dev/null)" || return 1
+  if [ "$mode" = "640" ] && [ "$group" = "sv-ctl" ]; then return 0; fi
+  [ "$mode" = "644" ]
+}
+
+expect_applied_readable() {
+  if readable_applied; then
+    ok "epp-applied is readable by the service group ($(stat -c '%a %U %G' "$SV_EPP_APPLIED"))"
+  else
+    fail "epp-applied is not group-readable ($(stat -c '%a %U %G' "$SV_EPP_APPLIED" 2>/dev/null))"
+  fi
+}
+
+# expect_applied <applied=ok|error|delegated> <epp-or-empty> <label> (S7/S2: the read-back record)
 expect_applied() {
   local want_status="$1" want_epp="$2" label="$3"
   if [ ! -f "$SV_EPP_APPLIED" ]; then
@@ -114,7 +132,19 @@ printf 'system\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 run_case "system -> neutral hand-back"
 expect_lever 1 balance_performance "system mode"
-expect_applied ok balance_performance "system hand-back"
+# Round 27 S2: `system` hands EPP back to PPD, so the record is `delegated`, not a strict ok.
+expect_applied delegated balance_performance "system hand-back"
+expect_applied_readable
+
+# PPD changes the profile AFTER the hand-back: this is expected, not a failed write.
+for f in $SV_EPP_GLOB; do echo power-saver > "$f"; done
+if env bash "$SCRIPT"; then
+  ok "PPD changing the lever after hand-back is not a failure"
+else
+  fail "a post-hand-back PPD change made sv-epp exit non-zero"
+fi
+expect_applied delegated power-saver "post-hand-back PPD change"
+expect_applied_readable
 [ "$(cat "$SV_EPP_STATE")" = system ] && ok "state remembered as system" \
   || fail "state file not written"
 
@@ -124,6 +154,7 @@ printf 'performance\n' > "$SB/tier"
 run_case "sv + AC + performance"
 expect_lever 0 performance "performance tier"
 expect_applied ok performance "performance write"
+expect_applied_readable
 [ -e "$SV_EPP_STATE" ] && fail "state should be cleared while sv owns EPP" \
   || ok "state cleared while sv owns EPP"
 
@@ -163,6 +194,14 @@ if grep -q "policy read failed" "$DRILL_LOG"; then
   ok "the failure is logged"
 else
   fail "policy failure was not logged"
+fi
+
+# --- the readability check itself must catch a root-only file (S1 self-proof) --------
+chmod 0600 "$SV_EPP_APPLIED"
+if readable_applied; then
+  fail "the readability check does not catch a 0600 file"
+else
+  ok "0600 is detected as not readable (self-proof)"
 fi
 
 # --- an unwritable lever must fail loudly and record it (S7) -------------------------

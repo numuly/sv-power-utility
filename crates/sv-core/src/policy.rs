@@ -415,9 +415,9 @@ pub struct PolicySnapshot {
     pub fan_source_error: Option<String>,
     /// `None` = unknown. Callers treat it as AC (no battery cap), but they no longer guess.
     pub on_ac: Option<bool>,
-    /// The applier's own read-back (round 26 S7). `None` = never written; `Some(false)` =
-    /// it ran and the nodes did not take the value (`applied=error`).
-    pub epp_applied_ok: Option<bool>,
+    /// The applier's own read-back (round 26 S7, extended round 27 S2). `None` = never
+    /// written; `Error` = it ran and the nodes did not take the value.
+    pub epp_applied: Option<EppApplied>,
     /// What `no_turbo` actually read after the write, when the applier recorded it.
     pub epp_actual_no_turbo: Option<String>,
     /// The EPP consensus actually read (`mixed`/`missing` are possible).
@@ -428,24 +428,53 @@ pub struct PolicySnapshot {
 /// The applier's read-back file (round 26 S7); written by `scripts/sv-epp.sh`.
 pub const EPP_APPLIED_FILE: &str = "/run/sv-sentinel/epp-applied";
 
-/// Parse `/run/sv-sentinel/epp-applied` into `(applied_ok, no_turbo, epp)`.
+/// The applier's read-back status (round 27 S2). `Delegated` is `system` mode: EPP was handed
+/// back to PPD, so the actual value may legitimately differ from the neutral one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EppApplied {
+    Ok,
+    Delegated,
+    Error,
+}
+
+impl EppApplied {
+    /// The KV/JSON word (`ok|delegated|error`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Delegated => "delegated",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Parse `/run/sv-sentinel/epp-applied` into `(status, no_turbo, epp)`.
 ///
-/// Missing/unknown keys stay `None`: this is evidence, never a guess.
+/// Missing/unknown keys stay `None`: this is evidence, never a guess. An old file with only
+/// `applied=ok|error` parses exactly as before.
 #[must_use]
-pub fn parse_epp_applied(text: &str) -> (Option<bool>, Option<String>, Option<String>) {
-    let (mut ok, mut no_turbo, mut epp) = (None, None, None);
+pub fn parse_epp_applied(text: &str) -> (Option<EppApplied>, Option<String>, Option<String>) {
+    let (mut status, mut no_turbo, mut epp) = (None, None, None);
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         match key.trim() {
-            "applied" => ok = Some(value.trim() == "ok"),
+            "applied" => {
+                status = match value.trim() {
+                    "ok" => Some(EppApplied::Ok),
+                    "delegated" => Some(EppApplied::Delegated),
+                    "error" => Some(EppApplied::Error),
+                    _ => None,
+                }
+            }
             "no_turbo" => no_turbo = Some(value.trim().to_owned()),
             "epp" => epp = Some(value.trim().to_owned()),
             _ => {}
         }
     }
-    (ok, no_turbo, epp)
+    (status, no_turbo, epp)
 }
 
 impl PolicySnapshot {
@@ -542,11 +571,8 @@ impl PolicySnapshot {
             ("epp".to_owned(), epp.to_owned()),
             (
                 "epp_applied".to_owned(),
-                match self.epp_applied_ok {
-                    Some(true) => "ok".to_owned(),
-                    Some(false) => "error".to_owned(),
-                    None => "missing".to_owned(),
-                },
+                self.epp_applied
+                    .map_or_else(|| "missing".to_owned(), |s| s.as_str().to_owned()),
             ),
             (
                 "epp_actual_no_turbo".to_owned(),
@@ -584,11 +610,7 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("epp", epp)?;
         st.serialize_field(
             "epp_applied",
-            &match self.epp_applied_ok {
-                Some(true) => "ok",
-                Some(false) => "error",
-                None => "missing",
-            },
+            &self.epp_applied.map_or("missing", EppApplied::as_str),
         )?;
         st.serialize_field("epp_actual_no_turbo", &self.epp_actual_no_turbo)?;
         st.serialize_field("epp_actual_epp", &self.epp_actual_epp)?;
@@ -848,7 +870,7 @@ mod tests {
             fan_source_source: PolicySource::File,
             fan_source_error: None,
             on_ac: Some(true),
-            epp_applied_ok: Some(true),
+            epp_applied: Some(EppApplied::Ok),
             epp_actual_no_turbo: Some("1".to_owned()),
             epp_actual_epp: Some("performance".to_owned()),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
@@ -913,7 +935,7 @@ mod tests {
             fan_source_source: PolicySource::Missing,
             fan_source_error: None,
             on_ac: None,
-            epp_applied_ok: None,
+            epp_applied: None,
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
             socket: std::path::PathBuf::from("/run/sv/control.sock"),

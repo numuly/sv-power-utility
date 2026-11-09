@@ -23,7 +23,7 @@ kind = "no_fatal"
 
 [[assert]]
 kind = "journal_contains"
-text = "external release detected"
+text = "claim no longer matches our duty"
 
 # The fan is running again after the release (a real re-acquire, not a bookkeeping change).
 [[assert]]

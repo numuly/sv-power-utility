@@ -41,6 +41,9 @@ EXECUTOR_COOLDOWN_SECS="${SV_SENTINEL_EXECUTOR_COOLDOWN_SECS:-60}"
 # has bound its socket, so a cool write issued immediately would silently miss.
 EXECUTOR_SOCKET="${SV_SENTINEL_SOCKET:-/run/sv/control.sock}"
 SOCKET_WAIT_SECS="${SV_SENTINEL_SOCKET_WAIT_SECS:-5}"
+# The EC mailbox. Overridable so the drill can prove the direct-_FSL fallback without
+# touching the real hardware (round 27 S11).
+ACPI_CALL="${SV_SENTINEL_ACPI_CALL:-/proc/acpi/call}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 # The governor's socket is configured in /etc/sv.conf; without passing it the
 # fail-safe would force cool through a default socket path (ROADMAP §15.6).
@@ -212,6 +215,21 @@ executor_start_allowed() {
   [ "$last" -eq 0 ] || [ $((now - last)) -ge "$EXECUTOR_COOLDOWN_SECS" ]
 }
 
+# Write `_FSL 0` straight to the mailbox. Only legal when the executor is NOT running
+# (two writers on the write-then-read mailbox interleave; AGENTS §1.2-7).
+direct_release() {
+  if printf '%s' '\_SB.PC00.LPCB.EC0.TFN1._FSL 0' > "$ACPI_CALL" 2>/dev/null; then
+    if cat "$ACPI_CALL" >/dev/null 2>&1; then
+      log "released the fan directly (_FSL 0)"
+      return 0
+    fi
+    log "ERROR: direct _FSL write issued but the mailbox did not answer"
+    return 1
+  fi
+  log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized"
+  return 1
+}
+
 trip() {
   local reason="$1"
   if ! trip_allowed; then
@@ -252,20 +270,27 @@ trip() {
         if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
           log "forced cool after the bounded restart of $EXECUTOR_UNIT"
         else
-          log "ERROR: forcing cool still failed after the bounded restart of $EXECUTOR_UNIT (the unit is running; still NOT writing _FSL directly)"
+          # Round 27 S11: the bounded restart did not restore the cool path. Stop the unit
+          # (bounded), confirm it is gone, and only then write `_FSL 0` directly. A unit that
+          # refuses to stop is left alone: a second writer is worse than a seized fan.
+          log "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
+          systemctl stop "$EXECUTOR_UNIT" 2>/dev/null || true
+          waited=0
+          while [ "$waited" -lt "$SOCKET_WAIT_SECS" ] \
+            && systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null; do
+            sleep 1
+            waited=$((waited + 1))
+          done
+          if systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null; then
+            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop; NOT writing _FSL directly"
+          else
+            direct_release || true
+          fi
         fi
         ;;
       *)
         log "WARN: forcing cool failed and $EXECUTOR_UNIT is ${exec_state:-unknown} -- writing _FSL 0 directly"
-        if printf '%s' '\_SB.PC00.LPCB.EC0.TFN1._FSL 0' > /proc/acpi/call 2>/dev/null; then
-          if cat /proc/acpi/call >/dev/null 2>&1; then
-            log "released the fan directly (_FSL 0)"
-          else
-            log "ERROR: direct _FSL write issued but the mailbox did not answer"
-          fi
-        else
-          log "ERROR: cannot reach /proc/acpi/call -- the fan may stay seized"
-        fi
+        direct_release || true
         ;;
     esac
   fi

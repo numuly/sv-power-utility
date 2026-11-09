@@ -274,29 +274,16 @@ impl<T: Transport> Client<T> {
             return telemetry_from(status, state);
         }
         // Fallback for an executor built before `Snapshot` (the CLI may run against an older
-        // unit even though deploy restarts sv-hw first): two requests, same shapes as before.
-        let (status, power_watts) = match self.send(Request::Status)? {
-            Reply::Status {
-                fan,
-                profile_config,
-                power_watts,
-                ..
-            } => (StatusView::new(fan, profile_config), power_watts),
-            _ => return None,
+        // unit even though deploy restarts sv-hw first): two requests. Round 27 S10: feed the
+        // state through the SAME reducer, so the temperatures are not thrown away (the read is
+        // torn across two requests, which is exactly why the newer paths exist).
+        let status @ Reply::Status { .. } = self.send(Request::Status)? else {
+            return None;
         };
-        let aml = match self.send(Request::State) {
-            Some(Reply::State { state }) => state.aml,
-            _ => return None,
+        let Reply::State { state } = self.send(Request::State)? else {
+            return None;
         };
-        Some(Telemetry {
-            status,
-            power_watts,
-            skin1: None,
-            skin2: None,
-            skin_raw_c: None,
-            vr_c: None,
-            aml: Some(aml),
-        })
+        telemetry_from(status, state)
     }
 }
 

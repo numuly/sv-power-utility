@@ -62,6 +62,37 @@ fn try_admit(live: &std::sync::atomic::AtomicUsize) -> bool {
     }
 }
 
+/// The governor's service user (`sv.service` `User=sv`): its connections keep a reserved
+/// slot even when ordinary clients fill the cap (round 27 S6).
+const GOVERNOR_USER: &str = "sv";
+
+/// The uid of the governor's user, looked up once per serve().
+fn governor_uid() -> Option<u32> {
+    nix::unistd::User::from_name(GOVERNOR_USER)
+        .ok()
+        .flatten()
+        .map(|user| user.uid.as_raw())
+}
+
+/// The peer's uid, via `SO_PEERCRED` (the kernel's word, not the client's).
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+        .ok()
+        .map(|cred| cred.uid())
+}
+
+/// Admit with priority: the governor is never refused, so a flood cannot starve its
+/// `status`/`snapshot` (the ordinary cap still bounds everything else).
+fn try_admit_priority(live: &std::sync::atomic::AtomicUsize, governor: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    if governor {
+        live.fetch_add(1, Ordering::SeqCst);
+        true
+    } else {
+        try_admit(live)
+    }
+}
+
 /// Decrements the live-connection counter when a worker exits (including a panicking one).
 struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -401,19 +432,33 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // Keeping the old claim/limits would report the pre-write truth as if it still
             // held. Bare `auto` is the in-vocabulary "unknown" (`Observed::Unknown`), so the
             // governor reconciles instead of trusting a lie.
-            let named = crate::planner::claim_for(&request, &self.ctx).is_some();
-            if named {
+            // Only a request that WRITES the fan/curve can invalidate the fan claim. A
+            // partial `set-power-limits` (or a pin, which only writes SEFM) leaves `_FSL`
+            // alone, so claiming `auto` there would be a new lie (round 27 S8).
+            let touches_fan = matches!(
+                request,
+                Request::SetFanProfile { .. }
+                    | Request::SetFanSpeed { .. }
+                    | Request::ClearPowerLimits { .. }
+                    | Request::ApplySystemPowerProfile { .. }
+                    | Request::Reset
+                    | Request::Resume
+            );
+            if touches_fan {
                 self.claim = "auto".to_owned();
             }
-            if matches!(request, Request::SetPowerLimits { .. }) {
+            if matches!(
+                request,
+                Request::SetPowerLimits { .. } | Request::ClearPowerLimits { .. }
+            ) {
                 self.applied_limits = None;
             }
             self.journal.event(&format!(
                 "partial write: {} action(s) not applied; claim={}{}",
                 execution.failed.len(),
                 self.claim,
-                if named {
-                    " (unknown, will reconcile)"
+                if touches_fan {
+                    " (fan unknown, will reconcile)"
                 } else {
                     ""
                 }
@@ -610,6 +655,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         listener.set_nonblocking(true)?;
         let server = Arc::new(Mutex::new(self));
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let governor = governor_uid();
         while !stop.load(Ordering::SeqCst) {
             use std::os::fd::AsFd;
             let mut fds = [nix::poll::PollFd::new(
@@ -627,7 +673,8 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if !try_admit(&live) {
+                    let priority = governor.is_some_and(|uid| peer_uid(&stream) == Some(uid));
+                    if !try_admit_priority(&live, priority) {
                         // TASKS S9: refuse promptly instead of spawning an unbounded thread.
                         // No "error" word: a flood is a client problem, not a daemon fault.
                         let _ = stream.set_nonblocking(true);
@@ -1599,22 +1646,39 @@ mod tests {
         assert_eq!(fan_of(&mut t), "auto:cool");
     }
 
-    /// TASKS S10 (round 26): a partial write (first action landed, second failed) must not
-    /// leave the status claiming the pre-write state. Bare `auto` is the governor's Unknown.
+    /// TASKS S10 (round 26) + S8 (round 27): a partial PL write must not report the old cap,
+    /// but it does NOT write the fan, so the override claim must survive.
     #[test]
-    fn a_partial_write_reports_an_unknown_claim_and_no_old_cap() {
+    fn a_partial_pl_write_keeps_the_fan_claim_and_drops_the_old_cap() {
         let mut s = server(RunMode::Live, &[]);
-        s.acpi.fail_at = Some(1); // the SECOND PL write fails
+        s.handle_line(r#"{"command":"set-fan-speed","value":60}"#);
+        s.acpi.fail_at = Some(2); // the first fan write is call 0; PL writes are calls 1,2
         let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":10,"pl2":10}"#);
         assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
         let status = s.handle_line(r#"{"command":"status"}"#);
         assert!(
-            status.contains(r#""fan":"auto""#),
-            "the claim must be unknown after a partial write: {status}"
+            status.contains(r#""fan":"override:60""#),
+            "a PL-only partial write must not invalidate the fan claim: {status}"
         );
         assert!(
             status.contains(r#""limits":null"#),
             "the old cap must not be reported after a partial write: {status}"
+        );
+    }
+
+    /// TASKS S8 (round 27): a partial pin (SEFM failed) leaves `_FSL` exactly as it was, so
+    /// the override claim must stay; only a fan/curve write may turn it into `auto`.
+    #[test]
+    fn a_partial_pin_keeps_the_override_claim() {
+        let mut s = server(RunMode::Live, &[]);
+        s.handle_line(r#"{"command":"set-fan-speed","value":60}"#);
+        s.acpi.fail_at = Some(1); // the pin's SEFM write
+        let reply = s.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
+        let status = s.handle_line(r#"{"command":"status"}"#);
+        assert!(
+            status.contains(r#""fan":"override:60""#),
+            "the fan is still ours after a failed SEFM write: {status}"
         );
     }
 
@@ -1656,6 +1720,24 @@ mod tests {
         );
         guards.pop();
         assert!(try_admit(&live), "an exited worker frees its slot");
+    }
+
+    /// TASKS S6 (round 27): the governor is admitted even with every ordinary slot taken,
+    /// so a connection flood cannot starve its `snapshot`.
+    #[test]
+    fn the_governor_keeps_a_reserved_slot() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            assert!(try_admit(&live));
+            guards.push(ConnGuard(Arc::clone(&live)));
+        }
+        assert!(!try_admit(&live), "ordinary clients are at the cap");
+        assert!(
+            try_admit_priority(&live, true),
+            "the governor must still be admitted"
+        );
+        guards.clear();
     }
 
     /// TASKS S12 (round 26): the governor's lean read performs 7 ACPI actions (5 temperatures

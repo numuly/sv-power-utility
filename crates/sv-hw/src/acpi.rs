@@ -57,6 +57,14 @@ mod tests {
             Err(AcpiError::Empty { .. })
         ));
     }
+
+    /// TASKS S11 (round 27): uid 0 is refused even though the name is not the literal "root"
+    /// check the config already performs (the name lookup is the injectable seam).
+    #[test]
+    fn drop_privileges_refuses_uid_zero() {
+        let err = super::drop_privileges("root").expect_err("uid 0 must be refused");
+        assert!(err.contains("uid 0"), "{err}");
+    }
 }
 
 /// One AML invocation, kept structured rather than pre-rendered so the call sites,
@@ -168,6 +176,13 @@ pub fn drop_privileges(name: &str) -> Result<(), String> {
     let user = User::from_name(name)
         .map_err(|e| format!("cannot look up user {name:?}: {e}"))?
         .ok_or_else(|| format!("user {name:?} does not exist"))?;
+    // TASKS S11 (round 27): reject by UID, not by the name. A aliased uid-0 account would
+    // otherwise keep Uid 0 / CapEff and the "drop" would be a no-op.
+    if user.uid.is_root() {
+        return Err(format!(
+            "run_as {name:?} resolves to uid 0: refusing (the privilege drop would keep root;              CapEff must be 0)"
+        ));
+    }
     // Drop the caller's SUPPLEMENTARY groups first: setgid/setuid alone leave root's groups in
     // place, an incomplete de-privilege (SV-TASKS §7.3 audit).
     setgroups(&[user.gid]).map_err(|e| format!("setgroups: {e}"))?;

@@ -50,16 +50,13 @@ consensus_epp() {
   if [ "$n" -eq 0 ]; then printf 'missing'; elif [ "$mixed" -eq 1 ]; then printf 'mixed'; else printf '%s' "$first"; fi
 }
 
-# Record what the nodes actually say after the write (S7). Temp + mv like the state file.
-record_applied() { # <control> <want_turbo> <want_epp>
-  local control="$1" want_turbo="$2" want_epp="$3"
-  local got_turbo got_epp status=ok reason=""
-  got_turbo="$(cat "$NO_TURBO" 2>/dev/null || printf 'missing')"
-  got_epp="$(consensus_epp)"
-  if [ "$got_turbo" != "$want_turbo" ] || [ "$got_epp" != "$want_epp" ]; then
-    status=error
-    reason="want no_turbo=$want_turbo epp=$want_epp, got no_turbo=$got_turbo epp=$got_epp"
-  fi
+# Record what the nodes actually say after the write (S7).
+#
+# The file must be readable by the unprivileged CLI (`sv policy`/`sv doctor` run as `sv` or
+# `fedora`), so it is group-readable and owned by `sv-ctl`; if that chown is unavailable it
+# falls back to 0644 rather than leaving a root-only file (round 27 S1).
+write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
+  local status="$1" control="$2" got_turbo="$3" got_epp="$4" reason="${5:-}"
   local tmp
   tmp="$(mktemp "${APPLIED_FILE}.XXXXXX" 2>/dev/null)" || {
     logger -t sv-epp -- "ERROR: cannot create $APPLIED_FILE"
@@ -71,12 +68,47 @@ record_applied() { # <control> <want_turbo> <want_epp>
     printf 'no_turbo=%s\n' "$got_turbo"
     printf 'epp=%s\n' "$got_epp"
     if [ -n "$reason" ]; then printf 'reason=%s\n' "$reason"; fi
-  } > "$tmp" && mv -f "$tmp" "$APPLIED_FILE" || {
+  } > "$tmp" || {
     rm -f "$tmp"
     logger -t sv-epp -- "ERROR: cannot write $APPLIED_FILE"
     return 1
   }
-  [ "$status" = ok ]
+  chmod 0640 "$tmp" 2>/dev/null || true
+  chown root:sv-ctl "$tmp" 2>/dev/null || chmod 0644 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$APPLIED_FILE" || {
+    rm -f "$tmp"
+    logger -t sv-epp -- "ERROR: cannot install $APPLIED_FILE"
+    return 1
+  }
+  [ "$status" = ok ] || [ "$status" = delegated ]
+}
+
+# `sv` mode enforces the lever, so the actual value must match. `system` mode hands EPP back
+# to PPD: the hand-back itself succeeding is the contract, and a later PPD change is EXPECTED,
+# not a failed write (round 27 S2). The actual values are still recorded for display.
+record_applied() { # <control> <want_turbo> <want_epp>
+  local control="$1" want_turbo="$2" want_epp="$3"
+  local got_turbo got_epp
+  got_turbo="$(cat "$NO_TURBO" 2>/dev/null || printf 'missing')"
+  got_epp="$(consensus_epp)"
+  if [ "$control" = system ]; then
+    write_applied delegated "$control" "$got_turbo" "$got_epp"
+    return
+  fi
+  if [ "$got_turbo" != "$want_turbo" ] || [ "$got_epp" != "$want_epp" ]; then
+    write_applied error "$control" "$got_turbo" "$got_epp" \
+      "want no_turbo=$want_turbo epp=$want_epp, got no_turbo=$got_turbo epp=$got_epp"
+    return 1
+  fi
+  write_applied ok "$control" "$got_turbo" "$got_epp"
+}
+
+# A hand-back whose WRITE failed is a real error even in `system` mode.
+record_error() { # <control> <reason>
+  local control="$1" reason="$2"
+  write_applied error "$control" \
+    "$(cat "$NO_TURBO" 2>/dev/null || printf 'missing')" "$(consensus_epp)" "$reason"
+  return 1
 }
 
 # The state file is the applier's memory of what it last set. A silent failure here would let a
@@ -143,7 +175,7 @@ if [ "$control" = system ]; then
     exit 0
   fi
   if ! set_epp 1 balance_performance; then
-    record_applied system 1 balance_performance
+    record_error system "hand-back write did not take"
     exit 1
   fi
   state_write system || exit 1
@@ -156,7 +188,7 @@ fi
 # back to `system` hand back again.
 state_clear || exit 1
 if ! set_epp "$no_turbo_want" "$epp_want"; then
-  record_applied sv "$no_turbo_want" "$epp_want"
+  record_error sv "lever write did not take"
   exit 1
 fi
 record_applied sv "$no_turbo_want" "$epp_want"

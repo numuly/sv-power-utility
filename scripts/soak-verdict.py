@@ -62,11 +62,19 @@ def ownership_conflicts(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     EC curve owns); `continuous` without `override:<duty>` means the published source and
     the claim disagree. Both are evidence defects, not thermal ones.
     """
+    # Round 27 S9: `manual + auto:*` is AMBIGUOUS, not a proven lie -- an executor restart
+    # legitimately resets the claim to `auto` while the marker and `_FSL` survive. Only
+    # `manual + override:0` (an explicit release claim) is a real contradiction.
     manual_auto = [
         r
         for r in rows
         if r.get("fan_source") == "manual"
         and str(r.get("claim", "")).startswith("auto:")
+    ]
+    manual_zero = [
+        r
+        for r in rows
+        if r.get("fan_source") == "manual" and str(r.get("claim", "")) == "override:0"
     ]
     continuous_bad = [
         r
@@ -74,7 +82,18 @@ def ownership_conflicts(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         if r.get("fan_source") == "continuous"
         and not str(r.get("claim", "")).startswith("override:")
     ]
-    return manual_auto, continuous_bad
+    return manual_auto, manual_zero, continuous_bad
+
+
+def ownership_verdict(
+    manual_auto: list[dict], manual_zero: list[dict], continuous_bad: list[dict]
+) -> bool | None:
+    """PASS / FAIL / unknown (`None`) for the source-vs-claim check (round 27 S9)."""
+    if manual_zero or continuous_bad:
+        return False
+    if manual_auto:
+        return None
+    return True
 
 
 def manual_log_false_positive(count: int, manual_rows: int) -> bool | None:
@@ -430,19 +449,29 @@ def _self_test() -> int:
     planted_manual = [
         {"fan_source": "manual", "claim": "auto:quiet"},
     ]
+    planted_zero = [
+        {"fan_source": "manual", "claim": "override:0"},
+    ]
     planted_continuous = [
         {"fan_source": "continuous", "claim": "auto:cool"},
     ]
     good_rows = [{"fan_source": "continuous", "claim": "override:35"}]
-    manual_auto, cont_bad = ownership_conflicts(planted_manual)
-    _, cont_bad2 = ownership_conflicts(planted_continuous)
-    manual_auto_good, cont_bad_good = ownership_conflicts(good_rows)
+    manual_auto, manual_zero, cont_bad = ownership_conflicts(planted_manual)
+    _, zero, _ = ownership_conflicts(planted_zero)
+    _, _, cont_bad2 = ownership_conflicts(planted_continuous)
+    good_auto, good_zero, good_cont = ownership_conflicts(good_rows)
     ownership_ok = (
         len(manual_auto) == 1
+        and not manual_zero
         and len(cont_bad) == 0
+        and len(zero) == 1
         and len(cont_bad2) == 1
-        and not manual_auto_good
-        and not cont_bad_good
+        and not good_auto
+        and not good_zero
+        and not good_cont
+        and ownership_verdict(manual_auto, manual_zero, cont_bad) is None
+        and ownership_verdict([], zero, []) is False
+        and ownership_verdict(good_auto, good_zero, good_cont) is True
     )
     fp_ok = (
         manual_log_false_positive(0, 0) is True
@@ -631,11 +660,12 @@ def main() -> int:
     check("every sampling gap is accounted for by a suspend",
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
 
-    manual_auto, continuous_bad = ownership_conflicts(rows)
+    manual_auto, manual_zero, continuous_bad = ownership_conflicts(rows)
     check(
         "fan source and claim agree",
-        not manual_auto and not continuous_bad,
-        f"{len(manual_auto)} manual+auto, {len(continuous_bad)} continuous without override",
+        ownership_verdict(manual_auto, manual_zero, continuous_bad),
+        f"{len(manual_auto)} manual+auto (unknown), {len(manual_zero)} manual+override:0, "
+        f"{len(continuous_bad)} continuous without override",
     )
 
     manual_rows = sum(1 for r in rows if r.get("fan_source") == "manual")

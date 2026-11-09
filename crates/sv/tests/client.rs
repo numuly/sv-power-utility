@@ -301,4 +301,7 @@ fn telemetry_falls_back_to_status_and_state_on_an_old_executor() {
     assert_eq!(sent[2], Request::Status);
     assert_eq!(sent[3], Request::State);
     assert_eq!(telemetry.status.fan, "auto:quiet");
+    // Round 27 S10: the two-request fallback keeps the temperatures (same reducer).
+    assert_eq!(telemetry.skin1, Some(36));
+    assert_eq!(telemetry.vr_c, None, "the fixture has no vr register");
 }

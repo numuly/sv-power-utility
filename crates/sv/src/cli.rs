@@ -1017,16 +1017,24 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
         format!(
             "OS applied     {}",
             match (
-                snapshot.epp_applied_ok,
+                snapshot.epp_applied,
                 snapshot.epp_actual_no_turbo.as_deref(),
                 snapshot.epp_actual_epp.as_deref(),
             ) {
-                // TASKS S7 (round 26): the applier's read-back, so "desired" cannot hide a
-                // failed write. `missing` means the timer has not run yet.
-                (Some(true), Some(t), Some(e)) => format!("ok (no_turbo={t} epp={e})"),
-                (Some(false), Some(t), Some(e)) => format!("MISMATCH (no_turbo={t} epp={e})"),
-                (Some(false), _, _) => "MISMATCH".to_owned(),
-                (Some(true), _, _) => "ok".to_owned(),
+                // Round 26 S7 / round 27 S2: desired vs the applier's read-back.
+                // `delegated` is `system` mode (EPP handed back; PPD may change it).
+                (Some(sv_core::policy::EppApplied::Ok), Some(t), Some(e)) => {
+                    format!("ok (no_turbo={t} epp={e})")
+                }
+                (Some(sv_core::policy::EppApplied::Delegated), Some(t), Some(e)) => {
+                    format!("delegated (no_turbo={t} epp={e})")
+                }
+                (Some(sv_core::policy::EppApplied::Ok), _, _) => "ok".to_owned(),
+                (Some(sv_core::policy::EppApplied::Delegated), _, _) => "delegated".to_owned(),
+                (Some(sv_core::policy::EppApplied::Error), Some(t), Some(e)) => {
+                    format!("MISMATCH (no_turbo={t} epp={e})")
+                }
+                (Some(sv_core::policy::EppApplied::Error), _, _) => "MISMATCH".to_owned(),
                 (None, _, _) => "missing (sv-epp has not recorded a run)".to_owned(),
             }
         ),

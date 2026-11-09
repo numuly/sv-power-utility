@@ -49,6 +49,9 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
   标记有效期间**推迟**（`Fsl(0)` 是 `release_to_firmware_actions` 的第一步）；`sv pl --clear`
   / `--reset` 本身会释放风扇，所以 CLI 在 `Ack` 后同步清掉手动标记，治理器下一拍重取。
   `manual` 标记永远不应与 `_FSL=0` 并存。
+- **风扇写被拒时**（round 27 S7）：重试按 `RETRY_BACKOFF_S` 有界；连续 3 次失败后回落到 EC
+  曲线（把 `0x79` 钉回 cool、释放 `_FSL`），等一个 cool 心跳再试。只记一次 warn，
+  `sv status` 的 `fan src` 与实际 claim 一致；自家被拒的 claim 变化不得记成 external release。
 
 ### 2.3 释放态 durable 曲线 = 钉 `CEFM=0`（cool）
 

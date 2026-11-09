@@ -75,10 +75,25 @@ if [ "$1" = "show" ]; then
   exit 0
 fi
 if [ "$1" = "is-active" ]; then
-  case "$2" in
-    "${DRILL_EXEC_UNIT:-sv-hw.service}") echo "${DRILL_EXEC_STATE:-active}"; exit 0;;
-    *) echo "${DRILL_UNIT_STATE:-active}"; exit 0;;
+  shift
+  quiet=0
+  if [ "${1:-}" = "--quiet" ]; then quiet=1; shift; fi
+  # `is-active` is judged by its EXIT CODE, not its output: inactive exits 3.
+  case "$1" in
+    "${DRILL_EXEC_UNIT:-sv-hw.service}")
+      if [ -n "${DRILL_EXEC_STOPPED:-}" ] && [ -e "$DRILL_EXEC_STOPPED" ]; then
+        [ "$quiet" -eq 0 ] && echo inactive
+        exit 3
+      fi
+      [ "$quiet" -eq 0 ] && echo "${DRILL_EXEC_STATE:-active}"
+      exit 0;;
+    *) [ "$quiet" -eq 0 ] && echo "${DRILL_UNIT_STATE:-active}"; exit 0;;
   esac
+fi
+# A successful `stop <executor>` is recorded, so the fallback's direct write is reachable in
+# the drill without touching /proc/acpi/call (round 27 S11).
+if [ "$1" = "stop" ] && [ "$2" = "${DRILL_EXEC_UNIT:-sv-hw.service}" ] && [ -n "${DRILL_EXEC_STOPPED:-}" ]; then
+  : > "$DRILL_EXEC_STOPPED"
 fi
 echo "systemctl $*" >> "$DRILL_LOG"
 EOF
@@ -292,14 +307,14 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
 fi
 # TASKS S8 (round 26): an ACTIVE executor that will not answer gets ONE bounded restart and a
 # retry; the direct _FSL write stays forbidden while the unit runs.
-expect_actions 5 "stop + refused cool + reset-failed + bounded restart + retry"
+expect_actions 6 "stop + refused cool + reset-failed + restart + retry + bounded stop"
 expect_log "one bounded restart" "the hung executor is restarted"
 if grep -q "systemctl restart drill-executor.service" "$DRILL_LOG"; then
   ok "the restart went to the executor unit"
 else
   fail "no bounded restart recorded"
 fi
-expect_log "still NOT writing _FSL directly" "the second writer is still refused"
+expect_log "still active after the bounded stop; NOT writing _FSL directly" "the second writer is still refused"
 
 echo "== case: torn streak file (a corrupt counter must not abort the watchdog)"
 reset_case
@@ -341,7 +356,7 @@ run_case "policy CLI broken, mode=sv (must still arm)" \
   SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active DRILL_SV_FAIL=1
 # Round 26 S8: the cool attempt fails while the executor is ACTIVE, so the bounded restart
 # path runs too (stop + refused cool + reset-failed + restart + retry).
-expect_actions 5 "forced cool + stop + bounded restart (the watchdog outlives its own CLI)"
+expect_actions 6 "forced cool + stop + restart + retry + bounded stop (the watchdog outlives its own CLI)"
 expect_log "minimal mode fallback -> armed" "the fallback is named"
 
 printf 'system\n' > "$SB/mode"
@@ -381,9 +396,35 @@ else
   ok "no second-writer path was taken"
 fi
 
+# --- TASKS S11 (round 27): restart + retry fail, stop succeeds -> direct _FSL release ---
+reset_case
+printf '0' > "$SB/state/heartbeat"
+rm -f "$SB/state/exec-stopped" "$SB/acpi-call"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=1 \
+    SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_SV_FAIL=1 \
+    DRILL_EXEC_STOPPED="$SB/state/exec-stopped" \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (fallback path)"
+fi
+expect_log "stopping drill-executor.service for a direct release" "the fallback stops the executor"
+expect_log "released the fan directly" "the direct _FSL release happened"
+if grep -q "_FSL 0" "$SB/acpi-call" 2>/dev/null; then
+  ok "the direct write reached the mailbox"
+else
+  fail "the direct _FSL write did not happen"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (17 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (18 cases); sandbox: $SB"

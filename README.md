@@ -87,8 +87,9 @@ sv status                  # 人话摘要：control/executor/fan claim/fan src/P
                            # mode=system 时是 balanced，因为 EPP 已交还 PPD）时括号注明
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用
-                           # epp/no_turbo 是期望值；epp_applied/epp_actual_* 是 sv-epp 回读的实际值
-                           # （missing = 定时器还没跑过；error = 写了但节点没吃下去）
+                           # epp/no_turbo 是期望值；epp_applied/epp_actual_* 是 sv-epp 回读的实际值：
+                           # ok = sv 模式且值一致；delegated = mode=system 已交还 PPD（PPD 改档
+                           # 是预期，不算失败）；error = 写了但节点没吃下去；missing = 还没跑过
 sv pl                      # 只读：当前生效的 PL（"10/10 W" 或 "firmware default"）
 sv pl 6                    # 自定义功耗上限（3-20W，PL1=PL2=6）
 sv pl 15 20                # 非对称：PL1=15W（连续）、PL2=20W（短时），即 AC 性能档包络
@@ -205,7 +206,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 ### soak 证据的字段语义（round 26）
 
 - `sv-soak.timer` 每 5 min 写一行 `ec/evidence/soak.jsonl`；一行用**一个 `snapshot` 请求**
-  取状态 + EC 读数（旧执行器没有 `snapshot` 时回退两个请求，行里 `read=two-requests`）。
+  取状态 + EC 读数；旧执行器会拒绝 `snapshot`，此时回退 `status`+`state` 两个请求，行里
+  `read=two-requests`（回退也用同一个 reducer，温度不会丢）。
 - `reachable`：这一行有没有拿到执行器的回答（`false` 是采集失败，不是机器故障）。
 - `journal_errors`：窗内 `sv`/`sv-hw` 的 **warning 及以上**日志行数（按 syslog priority，
   不再用 `error|failed` 英文关键词）。

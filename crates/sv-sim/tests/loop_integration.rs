@@ -422,8 +422,11 @@ impl HwClient for FakeHw {
             };
         }
         // TASKS S3: pinning writes SEFM(0), so the EC curve really becomes cool. The fake
-        // must model that or it would hide claim!=truth.
-        state.fan = "auto:cool".to_owned();
+        // must model that or it would hide claim!=truth. TASKS S8 (round 27): the pin does
+        // NOT touch `_FSL`, so an existing override keeps its claim.
+        if state.fan_duty.is_none() {
+            state.fan = "auto:cool".to_owned();
+        }
         state.ec = Some(Curve::Cool);
         ApplyOutcome {
             ok: true,
@@ -1519,9 +1522,11 @@ fn a_refused_fan_write_is_not_recorded_and_is_retried() {
     let (state, log) = drive(s);
 
     let calls = fan_calls(&state);
-    assert!(
-        calls.len() >= 2,
-        "a refused write must be retried every tick: {calls:?}\n{log}"
+    // Round 27 S7: the retry is BOUNDED (RETRY_BACKOFF_S), not one write per 5 s tick.
+    assert_eq!(
+        calls.len(),
+        1,
+        "5 ticks (25 s) must make exactly one attempt, not one per tick: {calls:?}\n{log}"
     );
     assert!(calls.iter().all(|(_, pct)| *pct > 0), "{calls:?}");
     assert_eq!(
@@ -1530,6 +1535,50 @@ fn a_refused_fan_write_is_not_recorded_and_is_retried() {
         "a refusal must not be recorded as the confirmed duty"
     );
     assert!(log.contains("REFUSED"), "{log}");
+    // Our own refused write must not be journalled as an external release.
+    assert!(!log.contains("external release"), "{log}");
+    assert!(!log.contains("claim no longer matches"), "{log}");
+}
+
+/// TASKS S7 (round 27): three refusals in a row fall back to the EC curve (pinned cool),
+/// stop fighting the executor, and retry only after a cool heartbeat. Fails if the loop
+/// keeps writing every 5 s or leaves the fan on the stale `quiet` curve.
+#[test]
+fn repeated_fan_refusals_fall_back_to_the_cool_curve() {
+    let mut s = setup(vec![50], BTreeMap::new(), 40, None, None);
+    enable_fan(&mut s);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.skin_c = Some(40);
+        state.fan_ok = false;
+    }
+    let (state, log) = drive(s);
+
+    let calls = fan_calls(&state);
+    assert_eq!(
+        calls.len(),
+        3,
+        "one attempt per RETRY_BACKOFF_S, then the fallback: {calls:?}\n{log}"
+    );
+    assert!(
+        log.contains("falling back to the EC curve"),
+        "the fallback must be named: {log}"
+    );
+    assert!(
+        applies(&state).contains(&Curve::Cool),
+        "the fallback must pin the SAFE curve: {:?}\n{log}",
+        applies(&state)
+    );
+    assert_eq!(
+        log.matches("REFUSED").count(),
+        1,
+        "only the first refusal is named, not every attempt: {log}"
+    );
+    assert_eq!(
+        fan_duty(&state),
+        None,
+        "the fallback leaves the EC to own it"
+    );
 }
 
 /// 2026-11-05 (`31421f9`): the EC keeps `_FSL` across an executor restart while the fresh
@@ -1759,8 +1808,8 @@ fn an_external_release_is_detected_and_reacquired() {
     let (state, log) = drive(s);
 
     assert!(
-        log.contains("external release detected"),
-        "the release must be named: {log}"
+        log.contains("claim no longer matches our duty"),
+        "the release must be named (neutral wording): {log}"
     );
     let calls = fan_calls(&state);
     assert!(

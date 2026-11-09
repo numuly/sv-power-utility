@@ -17,6 +17,7 @@ Usage: soak-sample.py [--jsonl PATH]   (idempotent; one row per invocation)
 """
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -27,7 +28,8 @@ from pathlib import Path
 EVID = Path("/root/sv1/ec/evidence")
 # TASKS C2: everything about the policy files comes from `sv policy --json`, the ONE reader.
 # This used to parse /etc/sv.conf for the socket and /run/sv-sentinel/fan-source by hand.
-SV_BIN = "/usr/local/bin/sv"
+# Overridable so a self-test can drive a fake `policy`/socket pair (round 27 S3).
+SV_BIN = os.environ.get("SV_SOAK_SV_BIN", "/usr/local/bin/sv")
 # `panafanpwrd-ppd.service` is checked ON PURPOSE: the Python executor is retired, so the
 # verdict's "no second EC writer" evidence is the assertion that it is inactive/absent. It is
 # not a supported unit (TASKS D2).
@@ -139,10 +141,19 @@ def main() -> int:
         # `snapshot`) usable; the row says which path was taken.
         try:
             snap = ask(sock, '{"command":"snapshot"}')
-            status = snap.get("status") or {}
+            # An old executor answers the unknown command with a legal `{"reply":"refused"}`,
+            # NOT an exception. Treating that as a snapshot wrote `reachable=true` with empty
+            # temperatures (round 27 S3), so validate the reply shape and fall back.
+            if (
+                snap.get("reply") != "snapshot"
+                or not isinstance(snap.get("status"), dict)
+                or not isinstance(snap.get("state"), dict)
+            ):
+                raise ValueError(f"snapshot unavailable: {snap.get('reply')!r}")
+            status = snap["status"]
             # `Reply::Snapshot` carries the EC state DIRECTLY under "state"; `Reply::State`
             # (the fallback) nests it one level deeper.
-            state = snap.get("state") or {}
+            state = snap["state"]
             row["read"] = "snapshot"
         except Exception:  # noqa: BLE001 -- fallback for an executor without Snapshot
             status = ask(sock, '{"command":"status"}')

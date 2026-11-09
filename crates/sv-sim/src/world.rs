@@ -673,7 +673,11 @@ impl HwClient for SimHw {
             return Self::outcome(false, "pin-durable-curve");
         }
         world.ec_curve = Curve::Cool;
-        world.claim = "auto:cool".to_owned();
+        // TASKS S8 (round 27): the pin writes SEFM only and leaves `_FSL` alone, so an active
+        // override keeps its claim.
+        if world.duty == 0 {
+            world.claim = "auto:cool".to_owned();
+        }
         world.aml.insert("CEFM".to_owned(), "0x0".to_owned());
         Self::outcome(true, "pin-durable-curve")
     }

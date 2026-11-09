@@ -131,9 +131,18 @@ pub struct Snapshot {
     pub sv_ctl_gid: Option<u32>,
     /// A `panafanpwr` process alive anywhere on the machine (the retired writer).
     pub legacy_writer: bool,
-    /// The OS-lever applier's own read-back (round 26 S7): `(applied_ok, no_turbo, epp)`.
-    /// `None` = no record yet (the timer has not run).
-    pub epp_applied: Option<(bool, Option<String>, Option<String>)>,
+    /// `sv-hw`'s `(uid, CapEff)` from `/proc/<MainPID>/status` (round 27 S12).
+    pub executor_privileges: Option<(u32, String)>,
+    /// `sv-hw`'s `NRestarts` (round 27 S12).
+    pub executor_restarts: Option<u32>,
+    /// How many live `sv-hw` processes exist (single-writer evidence, round 27 S12).
+    pub executor_processes: usize,
+    /// `(binary, installed sha256, built sha256)`: `built` is `None` when there is no
+    /// `target/release` checkout to compare against (a packaged install is not a failure).
+    pub binary_hashes: Vec<(&'static str, Option<String>, Option<String>)>,
+    /// The OS-lever applier's own read-back (round 26 S7 / round 27 S2):
+    /// `(status, no_turbo, epp)`. `None` = no record yet (the timer has not run).
+    pub epp_applied: Option<(sv_core::policy::EppApplied, Option<String>, Option<String>)>,
 }
 
 /// Gather the snapshot. Read-only: one status request, one `systemctl show`, file reads,
@@ -169,16 +178,20 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         config_path: config_path.to_path_buf(),
         sv_ctl_gid: group_gid("sv-ctl"),
         legacy_writer: legacy_writer_running(),
+        executor_privileges: probe_privileges(),
+        executor_restarts: probe_restarts(),
+        executor_processes: count_executor_processes(),
+        binary_hashes: probe_hashes(),
         epp_applied: std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .ok()
             .and_then(|text| {
-                let (ok, no_turbo, epp) = sv_core::policy::parse_epp_applied(&text);
-                ok.map(|ok| (ok, no_turbo, epp))
+                let (status, no_turbo, epp) = sv_core::policy::parse_epp_applied(&text);
+                status.map(|status| (status, no_turbo, epp))
             }),
     }
 }
 
-/// The nine checks, in their fixed order.
+/// The eleven checks, in their fixed order.
 #[must_use]
 pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
     vec![
@@ -189,6 +202,8 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_heartbeat(snap),
         check_policy(snap),
         check_epp(snap),
+        check_privileges(snap),
+        check_deploy(snap),
         check_versions(snap),
         check_config(snap),
     ]
@@ -207,26 +222,43 @@ fn check_epp(snap: &Snapshot) -> Check {
             "sv-epp.service is failed; the OS lever may be stale (see journalctl -u sv-epp)",
         );
     }
+    use sv_core::policy::EppApplied;
+    let actual = |no_turbo: &Option<String>, epp: &Option<String>| {
+        format!(
+            "no_turbo={} epp={}",
+            no_turbo.as_deref().unwrap_or("?"),
+            epp.as_deref().unwrap_or("?")
+        )
+    };
     match &snap.epp_applied {
         None => warn(
             "epp",
             "no epp-applied record; sv-epp.timer has not run (EPP state unknown)",
         ),
-        Some((true, no_turbo, epp)) => ok(
+        Some((EppApplied::Ok, no_turbo, epp)) => {
+            ok("epp", format!("applied {}", actual(no_turbo, epp)))
+        }
+        // Round 27 S2: `system` hands EPP back to PPD, so a later PPD change is expected.
+        // In `sv` mode a `delegated` record is stale (the mode moved on) and worth a warning.
+        Some((EppApplied::Delegated, no_turbo, epp)) => {
+            if snap.control.effective() == sv_core::ControlMode::System {
+                ok(
+                    "epp",
+                    format!("delegated to PPD ({})", actual(no_turbo, epp)),
+                )
+            } else {
+                warn(
+                    "epp",
+                    format!(
+                        "applied says delegated but mode=sv; the lever may be stale ({})",
+                        actual(no_turbo, epp)
+                    ),
+                )
+            }
+        }
+        Some((EppApplied::Error, no_turbo, epp)) => warn(
             "epp",
-            format!(
-                "applied no_turbo={} epp={}",
-                no_turbo.as_deref().unwrap_or("?"),
-                epp.as_deref().unwrap_or("?")
-            ),
-        ),
-        Some((false, no_turbo, epp)) => warn(
-            "epp",
-            format!(
-                "the lever did not take: no_turbo={} epp={}",
-                no_turbo.as_deref().unwrap_or("?"),
-                epp.as_deref().unwrap_or("?")
-            ),
+            format!("the lever did not take: {}", actual(no_turbo, epp)),
         ),
     }
 }
@@ -599,6 +631,71 @@ fn check_policy(snap: &Snapshot) -> Check {
     )
 }
 
+/// Round 27 S12: the executor must be unprivileged (`Uid != 0`, `CapEff=0`) and must not be
+/// crash-looping. `/proc` is read-only inspection, never a control path.
+fn check_privileges(snap: &Snapshot) -> Check {
+    let Some((uid, cap_eff)) = &snap.executor_privileges else {
+        return warn(
+            "privileges",
+            "cannot read sv-hw /proc status (is it running?)",
+        );
+    };
+    let mut problems = Vec::new();
+    if *uid == 0 {
+        problems.push("Uid 0".to_owned());
+    }
+    if cap_eff != "0000000000000000" {
+        problems.push(format!("CapEff={cap_eff}"));
+    }
+    if !problems.is_empty() {
+        return fail(
+            "privileges",
+            format!("executor is privileged: {}", problems.join(", ")),
+        );
+    }
+    match snap.executor_restarts {
+        Some(0) => ok("privileges", format!("Uid {uid}, CapEff=0, NRestarts=0")),
+        Some(restarts) => warn(
+            "privileges",
+            format!("Uid {uid}, CapEff=0, but NRestarts={restarts}"),
+        ),
+        None => warn(
+            "privileges",
+            "cannot read NRestarts (systemctl show failed)",
+        ),
+    }
+}
+
+/// Round 27 S12: deployed == built (when a checkout exists) and exactly one executor process.
+fn check_deploy(snap: &Snapshot) -> Check {
+    let mut problems = Vec::new();
+    let mut notes = Vec::new();
+    for (name, installed, built) in &snap.binary_hashes {
+        match (installed, built) {
+            (Some(installed), Some(built)) if installed != built => {
+                problems.push(format!("{name} deployed != built"));
+            }
+            (Some(_), Some(_)) => {}
+            (None, _) => problems.push(format!("{name} not installed")),
+            (Some(_), None) => notes.push(format!("{name}: no target/release to compare")),
+        }
+    }
+    if snap.executor_processes > 1 {
+        problems.push(format!(
+            "{} sv-hw processes (single writer broken)",
+            snap.executor_processes
+        ));
+    }
+    if !problems.is_empty() {
+        return fail("deploy", problems.join("; "));
+    }
+    let mut detail = "deployed == built; one executor process".to_owned();
+    if !notes.is_empty() {
+        detail.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    ok("deploy", detail)
+}
+
 fn check_versions(snap: &Snapshot) -> Check {
     let own = env!("CARGO_PKG_VERSION");
     let missing: Vec<&str> = snap.missing_binaries.clone();
@@ -650,6 +747,80 @@ fn check_config(snap: &Snapshot) -> Check {
         "config",
         format!("{} parses, no warnings", snap.config_path.display()),
     )
+}
+
+/// `/proc/<sv-hw MainPID>/status`'s `(Uid, CapEff)` (round 27 S12).
+fn probe_privileges() -> Option<(u32, String)> {
+    let pid = Command::new("systemctl")
+        .args(["show", "sv-hw.service", "-p", "MainPID", "--value"])
+        .output()
+        .ok()?;
+    let pid = String::from_utf8_lossy(&pid.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let (mut uid, mut cap) = (None, None);
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            cap = Some(rest.trim().to_owned());
+        }
+    }
+    Some((uid?, cap?))
+}
+
+/// `NRestarts` of `sv-hw.service` (round 27 S12).
+fn probe_restarts() -> Option<u32> {
+    let out = Command::new("systemctl")
+        .args(["show", "sv-hw.service", "-p", "NRestarts", "--value"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Live `sv-hw` processes (single-writer evidence, round 27 S12).
+fn count_executor_processes() -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|comm| comm.trim() == "sv-hw")
+        })
+        .count()
+}
+
+/// Installed vs `target/release` sha256 for the three binaries (round 27 S12).
+fn probe_hashes() -> Vec<(&'static str, Option<String>, Option<String>)> {
+    fn sha(path: &str) -> Option<String> {
+        let out = Command::new("sha256sum").arg(path).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+    }
+    [
+        ("sv", "/usr/local/bin/sv"),
+        ("sv-hw", "/usr/local/bin/sv-hw"),
+        ("sv-tray", "/usr/local/bin/sv-tray"),
+    ]
+    .into_iter()
+    .map(|(name, installed)| {
+        let built = format!("/root/sv1/sv/target/release/{name}");
+        (name, sha(installed), sha(&built))
+    })
+    .collect()
 }
 
 fn probe_units() -> BTreeMap<String, UnitState> {
@@ -922,7 +1093,19 @@ mod tests {
             config_path: PathBuf::from("/etc/sv.conf"),
             sv_ctl_gid: Some(1001),
             legacy_writer: false,
-            epp_applied: Some((true, Some("1".to_owned()), Some("power-saver".to_owned()))),
+            executor_privileges: Some((969, "0000000000000000".to_owned())),
+            executor_restarts: Some(0),
+            executor_processes: 1,
+            binary_hashes: vec![
+                ("sv", Some("a".to_owned()), Some("a".to_owned())),
+                ("sv-hw", Some("b".to_owned()), Some("b".to_owned())),
+                ("sv-tray", Some("c".to_owned()), Some("c".to_owned())),
+            ],
+            epp_applied: Some((
+                sv_core::policy::EppApplied::Ok,
+                Some("1".to_owned()),
+                Some("power-saver".to_owned()),
+            )),
         }
     }
 
@@ -937,10 +1120,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 9);
+        assert_eq!(checks.len(), 11);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (9, 0, 0));
-        assert!(render(&checks, true).ends_with("9 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (11, 0, 0));
+        assert!(render(&checks, true).ends_with("11 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -948,7 +1131,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 9);
+        assert_eq!(checks.len(), 11);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1094,7 +1277,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 9);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 11);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -1226,21 +1409,21 @@ mod tests {
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "9 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "11 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
-        assert_eq!(render(&checks, true).lines().count(), 10);
+        assert_eq!(render(&checks, true).lines().count(), 12);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (7, 1, 1));
+        assert_eq!(counts(&checks), (9, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("7 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("9 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
@@ -1267,5 +1450,36 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(rejoined, detail);
+    }
+
+    /// Round 27 S12: a privileged or crash-looping executor fails the `privileges` check.
+    #[test]
+    fn privileged_or_restarting_executors_fail() {
+        let mut snap = healthy();
+        snap.executor_privileges = Some((0, "000001ffffffffff".to_owned()));
+        assert_eq!(level(&snap, "privileges"), Level::Fail);
+        snap.executor_privileges = Some((969, "0000000000000000".to_owned()));
+        assert_eq!(level(&snap, "privileges"), Level::Ok);
+        snap.executor_restarts = Some(2);
+        assert_eq!(level(&snap, "privileges"), Level::Warn);
+    }
+
+    /// Round 27 S12: hash drift and a second executor process fail `deploy`; no checkout is
+    /// a note, not a failure.
+    #[test]
+    fn deploy_mismatch_and_second_writer_fail() {
+        let mut snap = healthy();
+        snap.binary_hashes[1] = (
+            "sv-hw",
+            Some("installed".to_owned()),
+            Some("built".to_owned()),
+        );
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+        snap.binary_hashes[1] = ("sv-hw", Some("b".to_owned()), Some("b".to_owned()));
+        snap.executor_processes = 2;
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+        snap.executor_processes = 1;
+        snap.binary_hashes[1] = ("sv-hw", Some("b".to_owned()), None);
+        assert_eq!(level(&snap, "deploy"), Level::Ok);
     }
 }
