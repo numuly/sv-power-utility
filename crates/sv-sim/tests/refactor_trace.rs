@@ -6,8 +6,9 @@
 )]
 //! Round 30 S1: the characterization trace.
 //!
-//! Six scenarios that together cover the defect classes the refactor touches (load step,
-//! external release, sensor loss, claim mismatch, corrupt policy, battery clamp). The trace is
+//! Seven scenarios that together cover the defect classes the refactor touches (load step,
+//! external release, sensor loss, claim mismatch, corrupt policy, battery clamp, and the
+//! `mode=system` hand-back/resume). The trace is
 //! generated from the REAL `sv_core::engine::run` through the sim ports, so a refactor that
 //! changes a decision, a journal line, a write or a sample fails here even when every named
 //! assertion still passes.

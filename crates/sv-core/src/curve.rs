@@ -189,11 +189,6 @@ impl CurveController {
         self.gov.ledger.bootstrap.reset(now);
     }
 
-    #[must_use]
-    pub fn reassert_period(&self, t: Option<i32>) -> u64 {
-        self.gov.reassert_period(t)
-    }
-
     /// Whether the tick should re-run the protocol self-check (a new fingerprint, or a caller
     /// asked for it after a reconnect/resume).
     pub fn require_self_check(&mut self) {

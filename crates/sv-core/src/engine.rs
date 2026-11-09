@@ -24,8 +24,8 @@ pub use crate::RETRY_BACKOFF_S;
 
 /// Everything one tick's later steps need, filled in step by step (round 30 S7).
 ///
-/// It carries the aligned telemetry, the claim and the derived skin values, so the curve, PL
-/// and fan steps do not re-read or re-derive them (the order stays visible in `step_and_act`).
+/// It carries the aligned telemetry and the derived skin values, so the curve, PL and fan
+/// steps do not re-read or re-derive them (the order stays visible in `step_and_act`).
 struct TickContext {
     t: i32,
     now: crate::BootTime,

@@ -84,19 +84,32 @@ fn governor_uid() -> Option<u32> {
 /// The socket is `0660 root:sv-ctl`, so every member of `sv-ctl` can connect; only root and the
 /// governor's service account may actually write. This is a request gate, not a second writer:
 /// the EC sequence, the planner and the single-writer lock are untouched.
+///
+/// **Exhaustive on purpose (round 31.1).** There is no `_` arm: adding a `Request` variant in
+/// `sv-ipc` makes this crate fail to compile until the new request is explicitly classified as
+/// read or write. A default ("anything not listed is a read") is fail-OPEN and would let a new
+/// write slip through the gate.
 fn requires_admin(req: &Request) -> bool {
-    matches!(
-        req,
+    match req {
+        // Reads: open to every connected client.
+        Request::Status
+        | Request::PowerModes
+        | Request::FanProfiles
+        | Request::State
+        | Request::Snapshot
+        | Request::StateTelemetry
+        | Request::SnapshotLean => false,
+        // Writes: root or the governor's service account only.
         Request::SetFanProfile { .. }
-            | Request::ReleaseFanSpeed
-            | Request::SetFanSpeed { .. }
-            | Request::ApplySystemPowerProfile { .. }
-            | Request::Reset
-            | Request::Resume
-            | Request::SetPowerLimits { .. }
-            | Request::ClearPowerLimits { .. }
-            | Request::PinDurableCurve
-    )
+        | Request::ReleaseFanSpeed
+        | Request::SetFanSpeed { .. }
+        | Request::ApplySystemPowerProfile { .. }
+        | Request::Reset
+        | Request::Resume
+        | Request::SetPowerLimits { .. }
+        | Request::ClearPowerLimits { .. }
+        | Request::PinDurableCurve => true,
+    }
 }
 
 /// The peer's uid, via `SO_PEERCRED` (the kernel's word, not the client's).
@@ -110,10 +123,11 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 ///
 /// An unknown peer uid (credentials unavailable) is refused for writes and allowed to read;
 /// when the `sv` user does not exist, only root may write.
-fn may_write(peer_uid: Option<u32>) -> bool {
+fn may_write(peer_uid: Option<u32>, governor_uid: Option<u32>) -> bool {
     match peer_uid {
         Some(0) => true,
-        Some(uid) => governor_uid() == Some(uid),
+        // `(970, None)` is denied: without a resolved service account only root may write.
+        Some(uid) => governor_uid == Some(uid),
         None => false,
     }
 }
@@ -402,18 +416,28 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     ///
     /// Never panics and never disconnects on bad input: a malformed request is a
     /// refusal, which is a reply like any other.
+    #[cfg(test)]
     pub fn handle_line(&mut self, line: &str) -> String {
-        // Tests and in-process callers are root; the production path uses the peer variant.
-        self.handle_line_with_peer(line, Some(0))
+        // TEST ONLY: a root caller. Production has no root-default entry -- it always goes
+        // through the peer gate (`serve -> handle_connection -> handle_line_with_close_peer`).
+        self.handle_line_with_peer(line, Some(0), None)
     }
 
-    /// Handle one request line from a peer with `peer_uid` (round 31 S8).
+    /// TEST ONLY: handle one request line from a peer with `peer_uid`/`governor_uid`
+    /// (round 31 S8; the entry is `#[cfg(test)]` since 31.1).
     ///
     /// Reads are allowed for every connected client; writes only for root and the governor's
     /// service account. A refusal happens before `plan()`/`run()`, so it cannot touch the EC,
     /// the claim or the applied limits.
-    pub fn handle_line_with_peer(&mut self, line: &str, peer_uid: Option<u32>) -> String {
-        self.handle_line_with_close_peer(line, peer_uid).0
+    #[cfg(test)]
+    pub fn handle_line_with_peer(
+        &mut self,
+        line: &str,
+        peer_uid: Option<u32>,
+        governor_uid: Option<u32>,
+    ) -> String {
+        self.handle_line_with_close_peer(line, peer_uid, governor_uid)
+            .0
     }
 
     /// Handle one request line, returning `(reply, close)`.
@@ -422,11 +446,17 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// caller must stop reading from it. It is **per-connection** state, not server state:
     /// with one thread per connection a shared flag would let two clients close each other's
     /// sockets (TASKS S8).
+    #[cfg(test)]
     pub fn handle_line_with_close(&mut self, line: &str) -> (String, bool) {
-        self.handle_line_with_close_peer(line, Some(0))
+        self.handle_line_with_close_peer(line, Some(0), None)
     }
 
-    fn handle_line_with_close_peer(&mut self, line: &str, peer_uid: Option<u32>) -> (String, bool) {
+    fn handle_line_with_close_peer(
+        &mut self,
+        line: &str,
+        peer_uid: Option<u32>,
+        governor_uid: Option<u32>,
+    ) -> (String, bool) {
         if line.len() > MAX_LINE {
             let note = format!("request line too long ({} > {MAX_LINE} bytes)", line.len());
             self.journal.event(&note);
@@ -445,7 +475,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // Round 31 S8: the gate is BEFORE the plan/run, so a refused write produces no ACPI
         // action and changes no state. `event` (not `warn`): a user's permission refusal is
         // not a governor fault and must not inflate the soak's `journal_errors`.
-        if requires_admin(&request) && !may_write(peer_uid) {
+        if requires_admin(&request) && !may_write(peer_uid, governor_uid) {
             let note = format!(
                 "write request refused: requires root or the sv service account (peer uid {peer_uid:?})"
             );
@@ -858,7 +888,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                     // `stop` between reads and exits on its own.
                     std::thread::spawn(move || {
                         let _guard = guard;
-                        handle_connection(server, stream, &stop, peer);
+                        handle_connection(server, stream, &stop, peer, governor);
                     });
                 }
                 // A spurious wake (the flag was for a connection another path consumed):
@@ -925,6 +955,7 @@ fn handle_connection<A: Acpi, J: Journal>(
     mut stream: UnixStream,
     stop: &AtomicBool,
     peer_uid: Option<u32>,
+    governor_uid: Option<u32>,
 ) {
     let mut reader = match stream.try_clone() {
         Ok(clone) => BufReader::new(clone),
@@ -956,8 +987,11 @@ fn handle_connection<A: Acpi, J: Journal>(
         if line.trim().is_empty() {
             continue;
         }
-        let (reply, close) =
-            lock_server(&server).handle_line_with_close_peer(line.trim_end(), peer_uid);
+        let (reply, close) = lock_server(&server).handle_line_with_close_peer(
+            line.trim_end(),
+            peer_uid,
+            governor_uid,
+        );
         let written = stream
             .write_all(reply.as_bytes())
             .and_then(|()| stream.write_all(b"\n"))
@@ -1777,7 +1811,7 @@ mod tests {
         let s = server(RunMode::Shadow, &[]);
         let server = Arc::new(Mutex::new(s));
         let stop = AtomicBool::new(false);
-        handle_connection(Arc::clone(&server), server_stream, &stop, Some(0));
+        handle_connection(Arc::clone(&server), server_stream, &stop, Some(0), None);
 
         let lines = lock_server(&server).journal.lines();
         assert!(
@@ -1952,7 +1986,8 @@ mod tests {
     /// (zero ACPI actions, claim/limits untouched).
     #[test]
     fn only_root_and_the_governor_may_write() {
-        let governor = governor_uid().expect("the sv service account exists");
+        // Round 31.1: inject a fixed governor uid so the test does not need an `sv` user.
+        let governor = Some(970);
         let writes = [
             r#"{"command":"set-fan-profile","name":"cool"}"#,
             r#"{"command":"release-fan-speed"}"#,
@@ -1973,11 +2008,11 @@ mod tests {
             r#"{"command":"state-telemetry"}"#,
             r#"{"command":"snapshot-lean"}"#,
         ];
-        for uid in [Some(0), Some(governor), Some(1000), None] {
-            let allowed = uid == Some(0) || uid == Some(governor);
+        for uid in [Some(0), Some(970), Some(1000), None] {
+            let allowed = uid == Some(0) || uid == Some(970);
             for line in writes {
                 let mut s = server(RunMode::Live, &[]);
-                let reply = s.handle_line_with_peer(line, uid);
+                let reply = s.handle_line_with_peer(line, uid, governor);
                 if allowed {
                     assert!(
                         !reply.contains("requires root or the sv service account"),
@@ -1993,17 +2028,36 @@ mod tests {
                         0,
                         "a refused write must not touch the EC ({line}, uid {uid:?})"
                     );
-                    let status = s.handle_line_with_peer(r#"{"command":"status"}"#, uid);
+                    let status = s.handle_line_with_peer(r#"{"command":"status"}"#, uid, governor);
                     let value: serde_json::Value = serde_json::from_str(&status).unwrap();
                     assert_eq!(value["fan"], "auto", "claim untouched: {line}");
                     assert!(value["limits"].is_null(), "limits untouched: {line}");
                 }
             }
         }
+        // `(970, None)` is denied: no resolved service account means root only.
+        let mut no_user = server(RunMode::Live, &[]);
+        let reply = no_user.handle_line_with_peer(
+            r#"{"command":"set-fan-profile","name":"cool"}"#,
+            Some(970),
+            None,
+        );
+        assert!(
+            reply.contains("requires root or the sv service account"),
+            "an unresolved governor uid must fail closed: {reply}"
+        );
+        assert_eq!(no_user.acpi.calls.len(), 0);
+        // The five documented combinations, directly.
+        assert!(may_write(Some(0), None));
+        assert!(may_write(Some(970), Some(970)));
+        assert!(!may_write(Some(1000), Some(970)));
+        assert!(!may_write(None, Some(970)));
+        assert!(!may_write(Some(970), None));
+
         for uid in [Some(1000), None] {
             for line in reads {
                 let mut s = server(RunMode::Live, &[]);
-                let reply = s.handle_line_with_peer(line, uid);
+                let reply = s.handle_line_with_peer(line, uid, governor);
                 assert!(
                     !reply.contains("requires root or the sv service account"),
                     "{line} must be readable by uid {uid:?}: {reply}"
