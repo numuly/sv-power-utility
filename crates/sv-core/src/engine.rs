@@ -51,43 +51,26 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     journal: J,
     host: Hs,
     config: GovernorConfig,
-    last_tick: Option<crate::BootTime>,
     /// The custom power-limit state (round 30 S3): current cap, envelope value, send/step times.
     pl: crate::pl::PlController,
     /// The continuous fan's ownership state (round 30 S2): confirmed duty, PI integral,
     /// pending release, refusal backoff and the fallback window in one place.
     fan: crate::fan::FanController,
-    /// Whether the EC skin readings may be trusted this tick, and why they may not
-    /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
-    skin_trust: crate::SkinTrust,
-    pending_resume: bool,
-    daemon_down: bool,
-    sensor_down: bool,
+    /// Plain loop bookkeeping (round 30 S6): last tick, executor reachability, AC state and
+    /// the pending-resume flag.
+    loop_state: crate::sensor_runtime::LoopState,
+    /// The skin-trust vote and the sensor-loss fail-safe state.
+    sensor: crate::sensor_runtime::SensorRuntime,
     /// The policy-file state (round 30 S4): intent, mode, manual marker and their dedup
     /// signatures. The loop reads `policy.intent`/`policy.mode`/`policy.manual_active`.
     policy: crate::policy_state::PolicyState,
-    /// Round 26 S13: the AC state read ONCE per tick, shared by the PL envelope, the battery
-    /// cap and the effective-tier journal (it used to be re-read 2-3 times per tick).
-    battery_now: Option<bool>,
     /// The desired-curve ledger, reconcile/bootstrap bookkeeping and the durable-curve pin
     /// state (round 30 S5).
     curve: crate::curve::CurveController,
-    /// True while `system` mode has released everything and is dormant (no writes).
-    dormant: bool,
+    /// The `mode=system` hand-back state (round 30 S6).
+    handback: crate::sensor_runtime::HandbackState,
     /// The outward-facing state (round 30 S4): published fan source + heartbeat error dedup.
     publish: crate::publish_state::PublishState,
-    /// `mode=system` hand-back: whether the fan release / PL clear actually landed, so a
-    /// refusal is retried on the cool heartbeat until both succeed (TASKS S1).
-    system_fan_released: bool,
-    system_pl_released: bool,
-    /// When the hand-back was last attempted; this is what bounds the retry rate so a
-    /// permanently refusing executor cannot become a per-tick write storm (TASKS S1).
-    last_system_release: Option<crate::BootTime>,
-    /// TASKS S4: whether the sensor-loss fail-safe (cool curve + PL release) landed, and when
-    /// it was last attempted, so a refusal is retried on the cool heartbeat rather than per
-    /// tick.
-    sensor_cool_ok: bool,
-    last_sensor_cool: Option<crate::BootTime>,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -97,7 +80,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
         f.debug_struct("Daemon")
             .field("config", &self.config)
             .field("ledger", &self.curve.gov.ledger)
-            .field("pending_resume", &self.pending_resume)
+            .field("pending_resume", &self.loop_state.pending_resume)
             .finish_non_exhaustive()
     }
 }
@@ -127,22 +110,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 start,
             ),
             config,
-            last_tick: None,
+            loop_state: crate::sensor_runtime::LoopState::default(),
+            sensor: crate::sensor_runtime::SensorRuntime::default(),
             pl: crate::pl::PlController::new(pl_current),
             fan: crate::fan::FanController::default(),
-            skin_trust: crate::SkinTrust::new(),
-            pending_resume: false,
-            daemon_down: false,
-            sensor_down: false,
             policy: crate::policy_state::PolicyState::default(),
-            battery_now: None,
-            dormant: false,
+            handback: crate::sensor_runtime::HandbackState::default(),
             publish: crate::publish_state::PublishState::default(),
-            system_fan_released: false,
-            system_pl_released: false,
-            last_system_release: None,
-            sensor_cool_ok: false,
-            last_sensor_cool: None,
         }
     }
 
@@ -174,7 +148,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
 
             let now = self.clock.boot_time();
-            if let Some(last) = self.last_tick {
+            if let Some(last) = self.loop_state.last_tick {
                 let gap = now.saturating_since(last);
                 if gap > self.curve.params().gap_reset {
                     self.journal.event(&format!(
@@ -184,15 +158,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.curve.note_gap();
                     // A resume moves every sensor at once: restart the skin settle window so the
                     // transient is not judged as a sensor fault (SKIN-THERMAL §9.4-3).
-                    self.skin_trust.note_gap(now);
+                    self.sensor.note_gap(now);
                     // WAK->REFM may have overwritten 0x79 while we slept.
-                    self.pending_resume = true;
+                    self.loop_state.pending_resume = true;
                 }
             }
-            self.last_tick = Some(now);
+            self.loop_state.last_tick = Some(now);
             // Round 26 S13: one AC read per tick, shared by the battery cap, the PL envelope
             // and the effective-tier journal (it used to be re-read 2-3 times).
-            self.battery_now = self.host.on_battery();
+            self.loop_state.battery_now = self.host.on_battery();
 
             // The user's tier is an INPUT to the single decision maker, not a second writer
             // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
@@ -209,11 +183,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
             match self.temps.read() {
                 None => {
-                    let first = !self.sensor_down;
+                    let first = !self.sensor.down;
                     if first {
                         self.journal
                             .event("no temperature sensor; fail-safe cool + release");
-                        self.sensor_down = true;
+                        self.sensor.down = true;
                     }
                     // TASKS S4: skipping the whole decision used to freeze the machine in
                     // whatever state it was in -- including quiet + 0 % duty, which is not a
@@ -221,15 +195,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.handle_sensor_loss(now, first);
                 }
                 Some(t) => {
-                    if self.sensor_down {
+                    if self.sensor.down {
                         self.journal.event("temperature sensor back");
-                        self.sensor_down = false;
                         // A resume is the same shape: the world moved while we could not see
                         // it, so re-run the self-check and force one release/reconcile.
+                        self.sensor.on_recovered();
                         self.curve.require_self_check();
-                        self.pending_resume = true;
+                        self.loop_state.pending_resume = true;
                         self.fan.on_resume();
-                        self.sensor_cool_ok = false;
                     }
                     if let Err(err) = self.step_and_act(t, now) {
                         self.journal.fatal(&format!(
@@ -253,46 +226,31 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // and PL once on entry and now writes nothing, so the machine runs on the firmware /
         // PPD as if sv were not installed. EPP is likewise handed back by `sv-epp`.
         if self.policy.mode == ControlMode::System {
-            if !self.dormant {
-                self.dormant = true;
+            if !self.handback.dormant {
+                self.handback.enter(now);
                 // The manual marker is the CLI's claim, not the EC's: entering `system` means the
                 // governor stops driving, so leaving it behind would make `fan src manual` look
                 // alive after the return to `sv` even though the fan was released (TASKS S1).
                 self.clear_manual_marker();
                 self.release_to_system(now, true, true, false);
-            } else if self.system_release_pending() {
+            } else if self.handback.pending() {
                 // A refused release is retried on the cool heartbeat, NEVER per tick: `0x77` is
                 // an EC write and a refusing executor must not see a 5 s storm (TASKS S1).
-                let due = self.last_system_release.is_none_or(|last| {
-                    now.saturating_since(last) >= self.curve.params().reassert_cool
-                });
-                if due {
+                let reassert_cool = self.curve.params().reassert_cool;
+                if self.handback.retry_due(now, reassert_cool) {
                     self.journal
                         .event("mode=system: retrying the hand-back (fan/PL not confirmed)");
                     // TASKS S1b: a human who sets a speed while our release is still pending OWNS
-                    // the fan. Releasing it here would silently override them AND leave the marker
-                    // claiming a manual fan that no longer exists (`manual` + `_FSL=0` is a lie),
-                    // so leave their half alone and keep retrying only the PL. The marker stays;
-                    // switching back to `sv` finds `manual` and `_FSL` in agreement.
+                    // the fan; the hand-back helper defers both halves and says so.
                     let manual = self.policy.manual_active;
-                    let fan = !self.system_fan_released && !manual;
-                    // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
-                    // (`platform::release_to_firmware_actions`), so retrying it while a human
-                    // owns the fan would release their `_FSL` and leave the marker claiming a
-                    // fan that no longer exists. Defer the PL half instead, and say so.
-                    let pl = !self.system_pl_released && !manual;
-                    if manual && !self.system_pl_released {
-                        self.journal.event(
-                            "mode=system: PL retry deferred while the manual fan owns the fan",
-                        );
-                    }
+                    let (fan, pl) = self.handback.retry_halves(manual, &mut self.journal);
                     self.release_to_system(now, fan, pl, manual);
                 }
             }
             return Ok(());
         }
-        if self.dormant {
-            self.dormant = false;
+        if self.handback.dormant {
+            self.handback.resume();
             // A resume is a re-entry to the loop: re-run the protocol self-check and rebind
             // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
             // `_FSL` is likewise unknowable after the release/absence window, so force one.
@@ -301,21 +259,21 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.curve.reset_bootstrap(now);
             // The skin/die moved while dormant; judging the first tick against the old
             // last_skin/last_die could fake a freeze (2026-11-07 R3).
-            self.skin_trust.note_gap(now);
+            self.sensor.note_gap(now);
             self.journal.event("mode=sv: resuming the closed loop");
         }
         // §10③: ONE aligned snapshot per tick (a status + a state), so the trust vote, the
         // curve decision, the reconcile and the PL/fan loops all read the same instant.
         let Some(telemetry) = self.hw.telemetry() else {
-            if !self.daemon_down {
+            if !self.loop_state.daemon_down {
                 self.journal.event("daemon unreachable; will keep retrying");
-                self.daemon_down = true;
+                self.loop_state.daemon_down = true;
             }
             return Ok(());
         };
-        if self.daemon_down {
+        if self.loop_state.daemon_down {
             self.journal.event("daemon reachable again");
-            self.daemon_down = false;
+            self.loop_state.daemon_down = false;
             // The executor restarted: its claim is back to bare `auto`, but the EC registers
             // (including `_FSL`) survived. Our recorded duty is no longer evidence of anything,
             // so force one release on the next duty-0 tick.
@@ -326,7 +284,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.curve.reset_bootstrap(now);
             // The vote reads a single snapshot; a reconnect is a fresh start, not a sensor
             // fault, so restart the settle window (§9.1/§9.4).
-            self.skin_trust.note_gap(now);
+            self.sensor.note_gap(now);
         }
         let (skin1, skin2) = (telemetry.skin1, telemetry.skin2);
         let power_w = telemetry.power_watts;
@@ -398,9 +356,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 .then_some(f64::from(self.fan.duty())),
             fan_source: Some(fan_source),
         };
-        let was_trusted = self.skin_trust.trusted();
-        let trusted = self.skin_trust.step(&skin_sample, now);
-        if trusted != was_trusted {
+        let outcome = self.sensor.observe(&skin_sample, now);
+        let trusted = outcome.trusted;
+        if outcome.changed {
             if trusted {
                 self.journal
                     .event("skin trust restored: back on the measured skin path");
@@ -408,7 +366,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 // The die-envelope fallback only exists when `skin_trust` is enabled; saying
                 // "driving the fan from the die envelope" with the vote off was a lie
                 // (2026-11-07 R5).
-                let reason = self.skin_trust.reason();
+                let reason = &outcome.reason;
                 if self.config.skin_trust {
                     self.journal.event(&format!(
                         "skin trust lost ({reason}): driving the fan from the die envelope"
@@ -476,7 +434,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 desired: self.curve.desired(),
                 own_duty,
                 fan_duty: self.fan.duty(),
-                resume: self.pending_resume,
+                resume: self.loop_state.pending_resume,
                 external: firmware_drift,
                 now,
                 dry_run: self.config.dry_run,
@@ -485,7 +443,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
         )?;
         if applied {
-            self.pending_resume = false;
+            self.loop_state.pending_resume = false;
         }
 
         let mut pl_moved = false;
@@ -538,7 +496,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             manual: self.policy.manual_active,
             claim: &claim,
             now,
-            untrusted_for: self.skin_trust.untrusted_for(now),
+            untrusted_for: self.sensor.untrusted_for(now),
             reassert_cool: self.curve.params().reassert_cool,
             dry_run: self.config.dry_run,
             cfg: &cfg,
@@ -611,7 +569,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Best-effort: unreadable sysfs is treated as AC so the cap is not applied on unknown
     /// state (the safe default is the firmware's own limit, which is what we started from).
     fn on_battery(&self) -> bool {
-        self.battery_now.unwrap_or(false)
+        self.loop_state.battery_now.unwrap_or(false)
     }
 
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
@@ -711,12 +669,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         release_pl: bool,
         manual_fan: bool,
     ) {
-        self.last_system_release = Some(now);
+        self.handback.note_attempt(now);
         if self.config.dry_run {
             // Nothing is written, so no EC state can be confirmed and no source may be
             // published (TASKS S5: a shadow run must not rewrite the soak evidence).
-            self.system_fan_released = true;
-            self.system_pl_released = true;
+            self.handback.on_fan(true);
+            self.handback.on_pl(true);
             self.journal.event(
                 "[dry-run] would release the fan and the PL; EPP handback requested (sv-epp applies)",
             );
@@ -729,7 +687,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
             if fan.ok {
                 self.fan.on_system_release(true);
-                self.system_fan_released = true;
+                self.handback.on_fan(true);
             } else {
                 // The release did NOT land: keep what we believe the EC holds (so re-entering
                 // `sv` mode releases it) instead of recording a free fan that is still
@@ -738,7 +696,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     "fan release was REFUSED; the EC may still hold _FSL -- will retry on the cool heartbeat",
                 );
                 self.fan.on_system_release(false);
-                self.system_fan_released = false;
+                self.handback.on_fan(false);
             }
         }
         if release_pl {
@@ -749,18 +707,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             for warning in &pl.warnings {
                 self.journal.warn(warning);
             }
-            self.system_pl_released = pl.ok;
+            self.handback.on_pl(pl.ok);
         }
         let fan_note = if manual_fan {
             "manual (left alone)"
-        } else if self.system_fan_released {
+        } else if self.handback.fan_released {
             "released"
         } else {
             "pending"
         };
         let pl_note = if manual_fan && !release_pl {
             "deferred (manual fan owns the fan)"
-        } else if self.system_pl_released {
+        } else if self.handback.pl_released {
             "ok"
         } else {
             "pending"
@@ -773,19 +731,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // source; the verdict treats `released` + positive override as unknown. A live manual
         // marker outranks both: the human owns the fan, and saying `ec`/`released` would be the
         // `manual` + `_FSL=0` lie (TASKS S1b).
-        let source = if manual_fan {
-            crate::FanSource::Manual
-        } else if self.system_fan_released {
-            crate::FanSource::Ec
-        } else {
-            crate::FanSource::Released
-        };
+        let source = self.handback.source(manual_fan);
         self.publish_fan_source(source, now);
-    }
-
-    /// Whether the `system` hand-back still has an unconfirmed half (TASKS S1).
-    fn system_release_pending(&self) -> bool {
-        !self.system_fan_released || !self.system_pl_released
     }
 
     /// Act on a temperature sensor that has stopped answering (TASKS S4).
@@ -802,43 +749,25 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// `first` is the loss edge: the heartbeat retry is the only other time we write.
     fn handle_sensor_loss(&mut self, now: crate::BootTime, first: bool) {
         if self.policy.mode == ControlMode::System {
-            if !self.dormant {
-                self.dormant = true;
+            if !self.handback.dormant {
+                self.handback.enter(now);
                 self.clear_manual_marker();
                 self.release_to_system(now, true, true, false);
-            } else if self.system_release_pending() {
-                let due = self.last_system_release.is_none_or(|last| {
-                    now.saturating_since(last) >= self.curve.params().reassert_cool
-                });
-                if due {
+            } else if self.handback.pending() {
+                let reassert_cool = self.curve.params().reassert_cool;
+                if self.handback.retry_due(now, reassert_cool) {
                     let manual = self.policy.manual_active;
-                    let fan = !self.system_fan_released && !manual;
-                    // TASKS S1 (round 26): the hand-back's PL half starts with `Fsl(0)`
-                    // (`platform::release_to_firmware_actions`), so retrying it while a human
-                    // owns the fan would release their `_FSL` and leave the marker claiming a
-                    // fan that no longer exists. Defer the PL half instead, and say so.
-                    let pl = !self.system_pl_released && !manual;
-                    if manual && !self.system_pl_released {
-                        self.journal.event(
-                            "mode=system: PL retry deferred while the manual fan owns the fan",
-                        );
-                    }
+                    let (fan, pl) = self.handback.retry_halves(manual, &mut self.journal);
                     self.release_to_system(now, fan, pl, manual);
                 }
             }
             return;
         }
-        if self.sensor_cool_ok {
+        let reassert_cool = self.curve.params().reassert_cool;
+        if !self.sensor.loss_due(first, now, reassert_cool) {
             return;
         }
-        let due = first
-            || self
-                .last_sensor_cool
-                .is_none_or(|last| now.saturating_since(last) >= self.curve.params().reassert_cool);
-        if !due {
-            return;
-        }
-        self.last_sensor_cool = Some(now);
+        self.sensor.note_loss_attempt(now);
         if self.config.dry_run {
             self.journal
                 .event("[dry-run] sensor lost: fail-safe cool + release (nothing written)");
@@ -854,13 +783,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         if curve.ok && pl.ok {
             self.fan.on_released();
-            self.sensor_cool_ok = true;
+            self.sensor.on_loss_ok();
             self.journal.event("sensor lost: fail-safe cool + release");
             self.publish_fan_source(crate::FanSource::Ec, now);
         } else {
             // Truthful pending state: the release may not have landed, so the fan source
             // cannot claim the EC owns it. Retried on the cool heartbeat.
             self.fan.mark_release_pending();
+            self.sensor.on_loss_failed();
             self.journal.warn(
                 "sensor lost: fail-safe cool + release was REFUSED; retrying on the cool heartbeat",
             );
@@ -894,7 +824,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// tick. Display/journal only -- the policy itself still reads `self.policy.intent`.
     fn note_effective_tier(&mut self) {
         self.policy
-            .note_effective_tier(self.battery_now, &mut self.journal);
+            .note_effective_tier(self.loop_state.battery_now, &mut self.journal);
     }
 }
 

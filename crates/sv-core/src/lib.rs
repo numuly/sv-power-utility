@@ -37,6 +37,7 @@ pub mod policy;
 pub mod policy_state;
 pub mod port;
 pub mod publish_state;
+pub mod sensor_runtime;
 pub mod skin_trust;
 
 pub use config::{parse_shipped, shipped};
