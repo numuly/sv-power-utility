@@ -38,6 +38,10 @@ echo "== Rust tests (--all-features)"
 echo "== offline locked build"
 (cd "$ROOT" && cargo build --offline --locked --all-features -p sv)
 
+# Round 31 S5: the controller modules must not depend on the orchestrator (no module cycle).
+echo "== sv-core layering (controllers must not use crate::engine)"
+"$ROOT/scripts/check-core-layering.sh"
+
 # Lint/format are hard gates when the tools are present. When absent they are
 # skipped, but the final message says so explicitly (we do not claim a gate ran
 # if it did not).

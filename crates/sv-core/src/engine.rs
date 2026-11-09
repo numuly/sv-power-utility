@@ -17,32 +17,10 @@ use crate::port::{Clock, Host, HwClient, Journal, TempSource};
 use crate::Telemetry;
 use crate::{Curve, Governor, Observed, PowerLimits, WriteCause};
 
-/// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
-///
-/// A permanently failing action used to be retried every tick (the 5 s loop), because the
-/// heartbeat was only advanced on success; that is a real EC write each time. One minute is
-/// short enough not to mask a recovery, long enough to keep a broken BIOS from churning.
-pub const RETRY_BACKOFF_S: u64 = 60;
-
-/// A FATAL governor error: `run()` returns it and the loop STOPS (systemd restarts the unit;
-/// see `sv.service`'s restart policy). Only a protocol mismatch is fatal by design -- if the
-/// executor's status no longer has the shape the governor depends on, it must STOP driving the
-/// fan rather than act on a guess. Every other failure keeps retrying in-loop, fail-safe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DaemonError {
-    /// The daemon's status protocol no longer matches what we depend on.
-    Protocol(String),
-}
-
-impl std::fmt::Display for DaemonError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Protocol(why) => write!(f, "protocol check failed: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for DaemonError {}
+// Round 31 S5: both moved to the crate root so the controllers do not depend on `engine`.
+// The re-exports keep the public paths (`sv_core::engine::DaemonError`, `…::RETRY_BACKOFF_S`).
+pub use crate::error::DaemonError;
+pub use crate::RETRY_BACKOFF_S;
 
 /// Everything one tick's later steps need, filled in step by step (round 30 S7).
 ///
@@ -695,6 +673,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
     /// Hand the fan and PL back to the firmware (TASKS A: entering `system` mode).
     ///
+    /// Round 31 S6: `handback.fan_released`/`pl_released` are the confirmation of THIS sequence
+    /// (what bounds the retry), while `fan.duty`/`fan.release_pending` and the PL controller's
+    /// cap are the loop's own beliefs. They are not the same fact; a manual marker, a refused
+    /// half and a dry run each separate them, so they are not merged.
+    ///
     /// ONCE, on the transition -- the neutral state must not churn (a per-tick release is
     /// exactly the defect the continuous-fan work fixed). The fan is released with a
     /// `set-fan-speed 0` (`_FSL` -> 0, back to the EC curve) and the custom PL is cleared with
@@ -1078,6 +1061,16 @@ mod tests {
         assert_eq!(hand_back(false, true, true, true), (0, 1));
         // Nothing owed (manual / already released).
         assert_eq!(hand_back(false, false, true, true), (0, 0));
+    }
+
+    /// Round 31 S5: the public paths moved to the crate root but stay reachable through
+    /// `engine` (external callers and the controllers' old imports keep compiling).
+    #[test]
+    fn the_engine_still_exports_the_fatal_error_and_the_backoff() {
+        let err: crate::engine::DaemonError =
+            crate::engine::DaemonError::Protocol("shape".to_owned());
+        assert_eq!(err.to_string(), "protocol check failed: shape");
+        assert_eq!(crate::engine::RETRY_BACKOFF_S, 60);
     }
 
     #[test]

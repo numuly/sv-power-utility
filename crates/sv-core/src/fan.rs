@@ -229,9 +229,9 @@ impl FanController {
             self.duty != 0 || force_release
         };
         let backing_off = self.refused > 0
-            && self.last_attempt.is_some_and(|last| {
-                input.now.saturating_since(last) < crate::engine::RETRY_BACKOFF_S
-            });
+            && self
+                .last_attempt
+                .is_some_and(|last| input.now.saturating_since(last) < crate::RETRY_BACKOFF_S);
         if !needs_write || backing_off {
             return FanStep::Done;
         }

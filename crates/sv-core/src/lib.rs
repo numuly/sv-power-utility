@@ -27,6 +27,7 @@
 pub mod config;
 pub mod curve;
 pub mod engine;
+pub mod error;
 pub mod fan;
 pub mod governor;
 pub mod ini;
@@ -42,8 +43,14 @@ pub mod skin_trust;
 
 pub use config::{parse_shipped, shipped};
 pub use config::{ControlMode, GovernorConfig};
+pub use error::DaemonError;
+
+/// The retry bound for a failed reconcile/apply (TASKS S3), in seconds. Shared by the curve
+/// and fan controllers; one minute is short enough not to mask a recovery and long enough to
+/// keep a permanently failing action from becoming a per-tick EC write.
+pub const RETRY_BACKOFF_S: u64 = 60;
 pub use core::num::NonZeroU16;
-pub use engine::{run, Daemon, DaemonError};
+pub use engine::{run, Daemon};
 pub use governor::{
     applied_pl_limits, battery_envelope, due_bootstrap, effective_tier, fan_duty, pl_envelope_step,
     pl_loop_ceiling, pl_skin_backstop, plan_action, reassert_period, skin_desired, Bootstrap,

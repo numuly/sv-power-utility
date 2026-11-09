@@ -159,9 +159,7 @@ impl CurveController {
             gov,
             last_reassert: start,
             // Start one backoff in the past, so the first Apply is attempted immediately.
-            last_reconcile_attempt: crate::BootTime(
-                start.0.saturating_sub(crate::engine::RETRY_BACKOFF_S),
-            ),
+            last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(crate::RETRY_BACKOFF_S)),
             last_deferred_boot: None,
             checked: false,
             last_fp: None,
@@ -207,7 +205,7 @@ impl CurveController {
         &mut self,
         value: &StatusView,
         journal: &mut J,
-    ) -> Result<(), crate::engine::DaemonError> {
+    ) -> Result<(), crate::error::DaemonError> {
         let fp = status_fingerprint(value);
         if self.checked && self.last_fp.as_deref() == Some(fp.as_str()) {
             return Ok(());
@@ -216,7 +214,7 @@ impl CurveController {
             journal.fatal(&format!(
                 "protocol check failed: {why} — refusing to drive the fan"
             ));
-            return Err(crate::engine::DaemonError::Protocol(why));
+            return Err(crate::error::DaemonError::Protocol(why));
         }
         let (covered, missing) = crate::check_fan_profile_covers_profiles(value);
         if !covered {
@@ -247,7 +245,7 @@ impl CurveController {
         input: CurveInput<'_>,
         hw: &mut H,
         journal: &mut J,
-    ) -> Result<bool, crate::engine::DaemonError> {
+    ) -> Result<bool, crate::error::DaemonError> {
         self.preflight(input.value, journal)?;
         let cur = parse_observed(input.value);
         // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty. It is not a
@@ -324,9 +322,7 @@ impl CurveController {
             Verdict::Noop => false,
             Verdict::Apply(desired) => {
                 // TASKS S3: a failed reconcile is retried on a BACKOFF, not on the loop.
-                if now.saturating_since(self.last_reconcile_attempt)
-                    < crate::engine::RETRY_BACKOFF_S
-                {
+                if now.saturating_since(self.last_reconcile_attempt) < crate::RETRY_BACKOFF_S {
                     return false;
                 }
                 self.last_reconcile_attempt = now;
@@ -361,9 +357,7 @@ impl CurveController {
                 }
             }
             Verdict::Reassert(desired) => {
-                if now.saturating_since(self.last_reconcile_attempt)
-                    < crate::engine::RETRY_BACKOFF_S
-                {
+                if now.saturating_since(self.last_reconcile_attempt) < crate::RETRY_BACKOFF_S {
                     return false;
                 }
                 self.last_reconcile_attempt = now;

@@ -113,6 +113,15 @@ impl SensorRuntime {
 }
 
 /// The `mode=system` hand-back state (TASKS A/S1).
+///
+/// **Two different facts, deliberately not merged (round 31 S6):**
+/// * `fan_released`/`pl_released` say "this explicit hand-back sequence was CONFIRMED";
+/// * `FanController.duty`/`release_pending` say "the last duty we confirmed, and whether a
+///   release is still owed"; `PlController` says "the cap we currently want".
+///
+/// They move together on a successful hand-back but answer different questions (a manual
+/// marker, a refused half, a reconnect and a dry run all separate them). Merging them into one
+/// boolean would make the retry logic read a state it did not write.
 #[derive(Clone, Debug, Default)]
 pub struct HandbackState {
     /// `system` mode has released everything and is dormant (no writes).
