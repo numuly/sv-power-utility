@@ -142,6 +142,21 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 
+    // 6. A stop can catch a timer-triggered oneshot inside its start job; systemd then parks
+    //    it in `failed` (result=signal) instead of `inactive`, and the strict check below
+    //    would call the stack half-stopped although nothing is running (2026-11-10 r33 S6,
+    //    seen live). Clear the failed state of exactly the units we just stopped, so the
+    //    post-state is deterministic and the next `sv on` does not start from a stale failure.
+    let mut reset = vec!["reset-failed"];
+    reset.extend_from_slice(STOP_UNITS);
+    match systemctl(&reset, dry_run, &mut report) {
+        Ok(()) => {}
+        Err(err) if dry_run => return Err(err),
+        Err(err) => report
+            .warnings
+            .push(format!("reset-failed did not run ({err}); continuing")),
+    }
+
     if !dry_run {
         verify("inactive", STOP_UNITS.iter().copied())?;
     }
@@ -716,6 +731,39 @@ mod tests {
                 position(STOP_UNITS, unit) < position(STOP_UNITS, "sv-hw.service"),
                 "{unit} must stop before sv-hw"
             );
+        }
+    }
+
+    /// A stop can catch a timer-triggered oneshot inside its start job; systemd then parks
+    /// it in `failed` (result=signal), and the strict `inactive` check would call the stack
+    /// half-stopped although nothing is running (seen live 2026-11-10 r33 S6). `sv off` must
+    /// therefore clear the failed state of exactly the units it stopped, after the last stop.
+    #[test]
+    fn the_stop_plan_clears_failed_state_after_the_last_stop() {
+        let report = stop(
+            &GovernorConfig::default(),
+            Path::new("/run/sv/control.sock"),
+            true,
+        )
+        .expect("dry-run plan");
+        let last_stop = report
+            .lines
+            .iter()
+            .rposition(|line| line == "would run: systemctl stop sv-hw.service")
+            .expect("the executor stop is in the plan");
+        let reset = report
+            .lines
+            .iter()
+            .position(|line| line.starts_with("would run: systemctl reset-failed"))
+            .expect("the plan clears the failed state");
+        assert!(
+            reset > last_stop,
+            "reset-failed must come after every stop: {:?}",
+            report.lines
+        );
+        let line = &report.lines[reset];
+        for unit in STOP_UNITS {
+            assert!(line.contains(unit), "{unit} missing from {line}");
         }
     }
 
