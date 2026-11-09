@@ -1082,4 +1082,20 @@ mod tests {
         );
         assert_eq!(fresh.source, PolicySource::File);
     }
+
+    /// Round 27 S2: the pre-round-27 file (`applied=ok|error` only) must still parse, and the
+    /// new `delegated` word must be distinct from `ok`.
+    #[test]
+    fn the_epp_applied_file_accepts_old_and_new_words() {
+        let (status, turbo, epp) = parse_epp_applied("applied=ok\nno_turbo=1\nepp=power\n");
+        assert_eq!(status, Some(EppApplied::Ok));
+        assert_eq!(turbo.as_deref(), Some("1"));
+        assert_eq!(epp.as_deref(), Some("power"));
+        let (status, _, _) = parse_epp_applied("applied=error\n");
+        assert_eq!(status, Some(EppApplied::Error));
+        let (status, _, _) = parse_epp_applied("applied=delegated\nno_turbo=0\nepp=performance\n");
+        assert_eq!(status, Some(EppApplied::Delegated));
+        let (status, _, _) = parse_epp_applied("applied=nonsense\n");
+        assert_eq!(status, None);
+    }
 }
