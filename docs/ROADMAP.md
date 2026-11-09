@@ -30,6 +30,17 @@
 > 写失败时保留 `release_pending`，不再把自家旧 override 误判成 `manual`（S4）；`mode=system` 的
 > `delegated` 只在 EPP 节点齐全且一致时成立（S6）；governor 保留槽上限 2（S7）。最终 20 min
 > 冒烟见 `ec/evidence/r28-smoke-20261109.md`；**仍未开 24 h 窗口**。
+>
+> **2026-11-09 第二十九轮（哨兵预算 + 效率收口）**：unit 显式超时
+> （`sv-hw TimeoutStopSec=10`、`sv TimeoutStopSec=15`、`sv-sentinel TimeoutStartSec=180`），
+> 哨兵 `STOP_WAIT_SECS=30`、整条 trip 最坏 ~100 s 有计算/演练，直写失败会跨 tick 重试（S1）；
+> `doctor` 的 `deploy` 按实际 live 数写 detail、只认显式 `--live` 为写者（S2/S3）；
+> `mode=system` 的 `delegated` 也要求 `no_turbo` 可读（S4）；built/manifest 分歧不再静默
+> （S5）；`SV_BUILD_DIR`/manifest 写进 help 与文档（S6）。效率：RAPL 拆 telemetry/display 双基线
+> （E1）、governor 的 lean status 不再算显示字段（E2）、新增 additive `snapshot-lean` 让
+> tray/soak 走 7 读（E3）、`boot_id` 每 boot 缓存；sentinel/epp/soak 的 spawn 成本实测
+> ≈13 CPU-min/天，作为独立哨兵的**接受代价**记录（E4）。最终 20 min 冒烟见
+> `ec/evidence/r29-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 

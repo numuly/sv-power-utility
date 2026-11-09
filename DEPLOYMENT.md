@@ -109,12 +109,12 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 > 只对写心跳的 Rust 治理器有意义，否则回滚后约 `STALE_SECS` 会误杀恢复的 Python
 > 治理器。
 > 三条触发路径均实测：
-> - 隔离演练（`sentinel/drill.sh`，stub `sv`/`systemctl`）**21 例且逐条断言、失败退出非零**：
+> - 隔离演练（`sentinel/drill.sh`，stub `sv`/`systemctl`）**22 例且逐条断言、失败退出非零**：
 >   过热 / failed / hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** /
 >   **执行器死了去拉起** / **拉起冷却** / **crash loop 算死** / **缺 acpi_call 点名** /
 >   **执行器活着时拒绝直写 `_FSL`** / **streak 文件损坏不崩** / **symlink 不跟随** /
->   **直写兜底先释放再钉 cool** / **慢 stop（3 s）仍落地** / **停不掉就放弃、不直写** ——
->   全过，**不碰生产服务**；
+>   **直写兜底先释放再钉 cool** / **慢 stop（6 s）仍落地** / **停不掉就放弃、不直写** /
+>   **直写失败跨 tick 重试** —— 全过，**不碰生产服务**；
 > - 真实 hung-alive：`SIGSTOP` + 做旧心跳 → `TRIP: ... stopping sv.service`；
 > - **真实长挂起（203s > STALE_SECS=150）**：`rtcwake -m mem -s 200` → 哨兵日志
 >   `note: 224s since last run (> 90s): suspend/starve, skipping heartbeat check this round`
