@@ -5,6 +5,7 @@
     "quiet",
     "cool"
   ],
+  "clear_curves": [],
   "fan_calls": [],
   "fan_source": "ec",
   "heartbeat_writes": 180,

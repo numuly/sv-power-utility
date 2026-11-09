@@ -1,5 +1,8 @@
 {
   "applies": [],
+  "clear_curves": [
+    "cool"
+  ],
   "fan_calls": [
     0
   ],

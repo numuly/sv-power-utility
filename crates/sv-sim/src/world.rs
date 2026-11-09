@@ -58,6 +58,8 @@ pub struct Outcome {
     pub applies: Vec<Curve>,
     /// Power limits the engine wrote, in order.
     pub pl_writes: Vec<u8>,
+    /// `clear-power-limits` calls, with the curve they were asked to re-assert (round 31 S1).
+    pub clear_curves: Vec<Option<Curve>>,
     /// Fan duties the engine set, in order.
     pub fan_calls: Vec<u8>,
     /// The last published fan source (`continuous`/`manual`/`released`/`ec`).
@@ -98,6 +100,7 @@ struct World {
     profile_config: BTreeMap<String, ProfileFanConfig>,
     applies: Vec<Curve>,
     pl_writes: Vec<u8>,
+    clear_curves: Vec<Option<Curve>>,
     fan_calls: Vec<u8>,
     journal: Vec<String>,
     journal_events: Vec<JournalEvent>,
@@ -142,6 +145,7 @@ impl World {
             profile_config,
             applies: Vec::new(),
             pl_writes: Vec::new(),
+            clear_curves: Vec::new(),
             fan_calls: Vec::new(),
             journal: Vec::new(),
             journal_events: Vec::new(),
@@ -212,6 +216,10 @@ impl World {
                 self.aml.insert("CEFM".to_owned(), "0x1".to_owned());
                 self.aml.insert("EPLE".to_owned(), "0x0".to_owned());
             }
+            // Sim-only (round 31 S1): flip the control mode so the hand-back and the resume
+            // out of it are covered by the characterization trace. Production reads the file.
+            "mode_system" => self.mode = "system".to_owned(),
+            "mode_sv" => self.mode = "sv".to_owned(),
             // A human ran `sv fan-speed 50`.
             "manual_fan" => {
                 self.manual_marker = Some(format!(
@@ -259,6 +267,8 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "manual_clear"
                 | "manual_corrupt"
                 | "external_release"
+                | "mode_system"
+                | "mode_sv"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -302,6 +312,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
         samples: world.samples.clone(),
         applies: world.applies.clone(),
         pl_writes: world.pl_writes.clone(),
+        clear_curves: world.clear_curves.clone(),
         fan_calls: world.fan_calls.clone(),
         fan_source: world.fan_source.clone(),
         heartbeat_writes: world.heartbeat_writes,
@@ -640,6 +651,7 @@ impl HwClient for SimHw {
         if world.refused() {
             return Self::outcome(false, "clear-power-limits");
         }
+        world.clear_curves.push(curve);
         world.pl_w = FIRMWARE_PL_W;
         world.plant.pl_w = FIRMWARE_PL_W;
         // TASKS S5: `release_to_firmware_actions` starts with `Fsl(0)` and ends by re-asserting

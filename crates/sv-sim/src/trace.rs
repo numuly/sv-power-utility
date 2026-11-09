@@ -17,6 +17,14 @@ use crate::world::run_scenario;
 /// The scenario itself is invalid (unknown event kind, poisoned world).
 pub fn render(name: &str, scenario: &Scenario) -> Result<String, String> {
     let outcome = run_scenario(scenario)?;
+    // The trace is only meaningful for a scenario whose own assertions hold; otherwise a
+    // refactor could keep the bytes while breaking the intent.
+    if !outcome.passed() {
+        return Err(format!(
+            "scenario assertions failed: {:?}",
+            outcome.failures
+        ));
+    }
     let samples: Vec<Value> = outcome
         .samples
         .iter()
@@ -46,6 +54,11 @@ pub fn render(name: &str, scenario: &Scenario) -> Result<String, String> {
         "samples": samples,
         "fan_calls": outcome.fan_calls,
         "pl_writes": outcome.pl_writes,
+        "clear_curves": outcome
+            .clear_curves
+            .iter()
+            .map(|curve| curve.map(|curve| curve.name()))
+            .collect::<Vec<_>>(),
         "applies": applies,
         "fan_source": outcome.fan_source,
         "heartbeat_writes": outcome.heartbeat_writes,
