@@ -1966,6 +1966,51 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
 }
 
 #[test]
+fn auto_tier_switch_never_releases_or_reacquires_the_fan() {
+    // S4-1: a tier switch is PL/EPP only. A warm skin keeps the continuous loop owning the
+    // fan from the first tick, so a release/re-acquire cannot hide behind a cold release.
+    let mut s = setup(vec![38], BTreeMap::new(), 12, None, None);
+    s.config.pl_per_tier = true;
+    s.config.fan_continuous = true;
+    {
+        let mut state = s.state.lock().unwrap();
+        state.intent = "auto".to_owned();
+        state.power_w = Some(15.0);
+        state.on_battery = Some(false);
+    }
+    let (state, log) = drive(s);
+    let st = state.lock().unwrap();
+    let first_positive = st
+        .fan_calls
+        .iter()
+        .position(|(_, pct)| *pct > 0)
+        .unwrap_or_else(|| panic!("the loop never took the fan: {:?}", st.fan_calls));
+    assert!(
+        st.fan_calls[first_positive..]
+            .iter()
+            .all(|(_, pct)| *pct > 0),
+        "the tier switch must not release the fan: {:?}",
+        st.fan_calls
+    );
+    assert!(
+        st.fan_duty.is_some_and(|duty| duty > 0),
+        "the loop still owns the fan after the switch: {:?}",
+        st.fan_duty
+    );
+    assert!(
+        st.clear_at.is_empty(),
+        "a tier switch must not ClearPowerLimits: {:?}",
+        st.clear_at
+    );
+    assert!(
+        st.pl_writes.contains(&(15, 20)),
+        "the switch did happen (15 -> 20 W): {:?}",
+        st.pl_writes
+    );
+    assert!(log.contains("auto: performance"), "{log}");
+}
+
+#[test]
 fn auto_manual_intent_is_never_overridden() {
     // A fixed `balanced` at 20 W must stay balanced: the auto layer only runs for `auto`.
     let s = auto_setup(12, Some(20.0), "balanced", false);
