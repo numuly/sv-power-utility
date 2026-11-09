@@ -81,7 +81,10 @@
 > （7 旧 + 4 auto；`battery-clamp` 的 “user performance”→“base performance”，
 > `load-step-heavy` 末段由 `released_after` 改为 `duty ≤ 5`）。部署后 20 min AC 8 线程冒烟、
 > `sv off/on`、`sv restore → sv on`、权限 drill 全过，见
-> `ec/evidence/r33-smoke-20261109.md`。**24 h 预 soak 尚未开始，正式窗口未开**。
+> `ec/evidence/r33-smoke-20261109.md`。drill 中发现 `sv off` 在哨兵 oneshot 正启动时会因
+> `failed` 态误报半停，已修（停后对刚停的单元 `reset-failed`，只动服务生命周期），并用最终
+> 二进制重跑 20 min 冒烟。**预 soak（诊断，不是认证）已从 `2026-11-09T21:32:31Z` 起算**，
+> 见 `ec/evidence/r33-presoak-20261110.md`；**正式 24 h 窗口未开，须预 soak 干净 + owner 批准**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
