@@ -106,17 +106,10 @@ impl Host for FileHost {
     }
 
     fn on_battery(&self) -> Option<bool> {
-        // TASKS S8: the classifier is in `sv-core` so `sv`, `sv-hw` and `sv-epp.sh` cannot
-        // disagree, and it keys on `type=Mains` rather than the directory name.
-        let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
-        let supplies = entries.flatten().map(|entry| {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
-            let online = std::fs::read_to_string(path.join("online")).ok();
-            (name, kind, online)
-        });
-        sv_core::on_battery_from(supplies)
+        // Round 30 S8: one read-directory implementation, shared with the CLI (`sv policy`)
+        // through `sv-client`. `sv-hw` keeps its own copy on purpose (it must not depend on
+        // the client crate); `sv-epp.sh` asks `sv policy`, so all three agree.
+        sv_client::state::on_battery()
     }
 }
 

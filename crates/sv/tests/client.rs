@@ -76,20 +76,17 @@ fn state_fixture() -> EcState {
 }
 
 #[test]
-fn apply_sets_curve_then_checks_status() {
-    // Round 26 S13: `SetFanProfile` already starts with `Fsl(0)`; the extra
-    // `ReleaseFanSpeed` round trip was removed.
-    let (transport, sent) = Scripted::new(vec![ack(), status_with_fan("auto:quiet")]);
+fn apply_sends_exactly_one_set_fan_profile() {
+    // Round 26 S13 removed the extra `ReleaseFanSpeed`; round 30 S8 removed the post-apply
+    // `Status` read. A curve write is one request, and `ok` is the executor's Ack.
+    let (transport, sent) = Scripted::new(vec![ack()]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
     assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     assert_eq!(
         *sent.lock().unwrap(),
-        vec![
-            Request::SetFanProfile { name: Curve::Quiet },
-            Request::Status
-        ]
+        vec![Request::SetFanProfile { name: Curve::Quiet }]
     );
 }
 
@@ -105,29 +102,21 @@ fn apply_failure_is_reported() {
 }
 
 #[test]
-fn transient_status_failure_does_not_warn() {
-    // profile ok, status unreadable -> no post-apply warning (A5).
-    let (transport, _) = Scripted::new(vec![ack(), None]);
+fn a_third_party_claim_change_is_left_to_the_next_tick() {
+    // Round 30 S8: `apply_profile` no longer reads the status back. A third party moving the
+    // claim between ticks is caught by the governor's next telemetry read (the sim
+    // `external-release` scenario proves the re-acquire); the client must not turn it into a
+    // post-apply warning, and must not issue a second request.
+    let (transport, sent) = Scripted::new(vec![ack(), status_with_fan("auto:cool")]);
     let client = Client::new(transport);
     let outcome = client.apply_profile(Curve::Quiet);
     assert!(outcome.ok);
-    assert!(
-        !outcome.warnings.iter().any(|w| w.contains("post-apply")),
-        "{:?}",
-        outcome.warnings
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![Request::SetFanProfile { name: Curve::Quiet }],
+        "no read-back request"
     );
-}
-
-#[test]
-fn concurrent_state_change_warns() {
-    let (transport, _) = Scripted::new(vec![ack(), status_with_fan("auto:cool")]);
-    let client = Client::new(transport);
-    let outcome = client.apply_profile(Curve::Quiet);
-    assert!(outcome.ok);
-    assert!(outcome
-        .warnings
-        .iter()
-        .any(|w| w.contains("another client")));
 }
 
 #[test]

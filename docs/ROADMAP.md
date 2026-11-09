@@ -41,6 +41,16 @@
 > tray/soak 走 7 读（E3）、`boot_id` 每 boot 缓存；sentinel/epp/soak 的 spawn 成本实测
 > ≈13 CPU-min/天，作为独立哨兵的**接受代价**记录（E4）。最终 20 min 冒烟见
 > `ec/evidence/r29-smoke-20261109.md`；**仍未开 24 h 窗口**。
+>
+> **2026-11-09 第三十轮（行为保持型重构）**：先建 `sv-sim` 的 characterization trace
+> （6 场景逐拍 journal/samples/writes，`UPDATE_TRACE=1` 才可改写），再把 `sv-core` 的运行时
+> 状态拆成 `fan`/`pl`/`curve`/`policy_state`/`publish_state`/`sensor_runtime` 六个控制器，
+> `Daemon` 只剩 14 步编排（`step_and_act` 26 行、14 个字段）。S8 的冗余收口：传感器失联只发
+> 一次 `clear_power_limits(Some(Cool))`、`sv off`/`restore` 共用 `hand_back`（成功路径不再
+> 无条件 `set_fan_speed(0)`）、`apply_profile` 删除 post-status 回读、删除无人读的
+> `Ledger.cold_since`/`note_gap`、`FileHost` 复用 `sv_client` 的 AC 读。trace 的有意变化只有
+> `sensor-loss` 少一次 `apply_profile`（已 review）。最终 20 min 冒烟见
+> `ec/evidence/r30-smoke-20261109.md`；**仍未开 24 h 窗口**。
 
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 

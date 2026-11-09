@@ -197,10 +197,6 @@ impl CurveController {
         self.gov.ledger.bootstrap.reset(now);
     }
 
-    pub fn note_gap(&mut self) {
-        self.gov.note_gap();
-    }
-
     #[must_use]
     pub fn reassert_period(&self, t: Option<i32>) -> u64 {
         self.gov.reassert_period(t)

@@ -48,13 +48,19 @@ cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
 
 | crate | 职责 | 能碰硬件吗 |
 |---|---|---|
-| `sv-core` | 纯领域模型 + 控制律 + 端口 + 引擎（`engine`）+ 配置 schema；无 I/O、无时钟、无socket | 否，纯函数、可离线重放 |
+| `sv-core` | 纯领域模型 + 控制律 + 端口 + 编排器（`engine`）+ 控制器（`fan`/`pl`/`curve`/`policy_state`/`publish_state`/`sensor_runtime`）+ 配置 schema；无 I/O、无时钟、无socket | 否，纯函数、可离线重放 |
 | `sv-ipc` | 协议类型：强类型控制协议 + 观测词表（re-export core 形状） | 否 |
 | `sv-client` | 客户端层：paths / rpc / policy / snapshot / render，CLI/托盘共用 | 否，只读写策略文件与 socket |
 | `sv-sim` | 植物模型 + 场景 + 证据回放（只依赖 `sv-core`），`sv-sim replay` | 否，纯离线 |
 | `sv` | 非特权治理器 + CLI（组装 `sv-core` 端口与 `sv-client`） | 只读 sysfs |
 | `sv-hw` | 特权执行层，唯一 EC 写者 | **是，只有它** |
 | `sv-tray` | 托盘（ksni）：只读状态 + 写意图文件 | 否，且**不得**给执行层发命令 |
+
+`sv-core` 的运行时状态按所有权拆成 6 个控制器（round 30 S2–S7）：`fan`（`_FSL`/PI/拒绝/fallback）、
+`pl`（cap/包络/重断言）、`curve`（ledger/bootstrap/preflight/钉曲线）、`policy_state`
+（intent/mode/manual）、`publish_state`（fan source/心跳）、`sensor_runtime`（皮肤信任/失联/
+hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「顺序约束」。行为基线是
+`crates/sv-sim/traces/`（`UPDATE_TRACE=1` 才能改写，平时只比较）。
 
 ## 硬约束（EC 契约，动手前读 DESIGN.md §1.2）
 

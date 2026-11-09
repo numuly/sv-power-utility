@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::config::{ControlMode, GovernorConfig};
 use crate::observe::parse_observed;
 use crate::port::{Clock, Host, HwClient, Journal, TempSource};
+use crate::Telemetry;
 use crate::{Curve, Governor, Observed, PowerLimits, WriteCause};
 
 /// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
@@ -42,6 +43,28 @@ impl std::fmt::Display for DaemonError {
 }
 
 impl std::error::Error for DaemonError {}
+
+/// Everything one tick's later steps need, filled in step by step (round 30 S7).
+///
+/// It carries the aligned telemetry, the claim and the derived skin values, so the curve, PL
+/// and fan steps do not re-read or re-derive them (the order stays visible in `step_and_act`).
+struct TickContext {
+    t: i32,
+    now: crate::BootTime,
+    telemetry: Telemetry,
+    /// The executor's fan claim, cloned before the telemetry is consumed.
+    claim: String,
+    trusted: bool,
+    envelope: bool,
+    /// The trust-validated skin for the curve (`None` = no reading).
+    skin_control: Option<i32>,
+    /// The raw skin for the continuous fan.
+    skin_for_fan: Option<f32>,
+    firmware_drift: bool,
+    own_duty: bool,
+    applied: bool,
+    pl_moved: bool,
+}
 
 /// The governor.
 pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
@@ -152,10 +175,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 let gap = now.saturating_since(last);
                 if gap > self.curve.params().gap_reset {
                     self.journal.event(&format!(
-                        "gap {gap}s > {}s (suspend/resume?), resetting cold timer",
+                        "gap {gap}s > {}s (suspend/resume?), resetting the skin settle window",
                         self.curve.params().gap_reset
                     ));
-                    self.curve.note_gap();
                     // A resume moves every sensor at once: restart the skin settle window so the
                     // transient is not judged as a sensor fault (SKIN-THERMAL §9.4-3).
                     self.sensor.note_gap(now);
@@ -221,10 +243,35 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         Ok(())
     }
 
+    /// One decision tick: a thin orchestrator over the 14 ordered steps (round 30 S7). Each
+    /// step lives in its controller; the order below is load-bearing (task book "顺序约束").
     fn step_and_act(&mut self, t: i32, now: crate::BootTime) -> Result<(), DaemonError> {
-        // Control mode (TASKS A): in `system` the governor is DORMANT -- it released the fan
-        // and PL once on entry and now writes nothing, so the machine runs on the firmware /
-        // PPD as if sv were not installed. EPP is likewise handed back by `sv-epp`.
+        // Steps 1-2: `mode=system` (dormant/hand-back/retry), or the resume out of it.
+        if self.system_step(now) {
+            return Ok(());
+        }
+        // Steps 3-4: one aligned telemetry snapshot, and the reconnect re-arm.
+        let Some(telemetry) = self.telemetry_step(now) else {
+            return Ok(());
+        };
+        // Step 5: firmware drift + the durable-curve pin.
+        let firmware_drift = self.firmware_step(&telemetry, now);
+        // Steps 6-8: claim reconciliation, classification + publish, skin-trust vote.
+        let mut ctx = self.observe_step(t, now, telemetry);
+        ctx.firmware_drift = firmware_drift;
+        // Steps 9-11: curve want, preflight, N1 deferral, bootstrap/periodic/external, apply.
+        self.curve_step(&mut ctx)?;
+        // Step 12: the VR/die PL envelope.
+        self.pl_step(&mut ctx);
+        // Step 13: the continuous fan (PI/latch/acquire-release/backoff/fallback).
+        self.fan_step(&mut ctx);
+        // Step 14: PL re-assert.
+        self.reassert_step(&ctx);
+        Ok(())
+    }
+
+    /// Steps 1-2. Returns true when the tick is fully handled by `system` mode.
+    fn system_step(&mut self, now: crate::BootTime) -> bool {
         if self.policy.mode == ControlMode::System {
             if !self.handback.dormant {
                 self.handback.enter(now);
@@ -247,12 +294,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.release_to_system(now, fan, pl, manual);
                 }
             }
-            return Ok(());
+            return true;
         }
         if self.handback.dormant {
             self.handback.resume();
-            // A resume is a re-entry to the loop: re-run the protocol self-check and rebind
-            // the cold-boot schedule (the EC lifecycle may have moved while we were dormant).
+            // A resume is a re-entry to the loop: re-run the protocol self-check and rebind the
+            // cold-boot schedule (the EC lifecycle may have moved while we were dormant).
             // `_FSL` is likewise unknowable after the release/absence window, so force one.
             self.fan.on_resume();
             self.curve.require_self_check();
@@ -262,14 +309,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.sensor.note_gap(now);
             self.journal.event("mode=sv: resuming the closed loop");
         }
-        // §10③: ONE aligned snapshot per tick (a status + a state), so the trust vote, the
-        // curve decision, the reconcile and the PL/fan loops all read the same instant.
+        false
+    }
+
+    /// Steps 3-4: one aligned snapshot per tick; a missing executor is not an error.
+    fn telemetry_step(&mut self, now: crate::BootTime) -> Option<Telemetry> {
         let Some(telemetry) = self.hw.telemetry() else {
             if !self.loop_state.daemon_down {
                 self.journal.event("daemon unreachable; will keep retrying");
                 self.loop_state.daemon_down = true;
             }
-            return Ok(());
+            return None;
         };
         if self.loop_state.daemon_down {
             self.journal.event("daemon reachable again");
@@ -286,19 +336,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // fault, so restart the settle window (§9.1/§9.4).
             self.sensor.note_gap(now);
         }
-        let (skin1, skin2) = (telemetry.skin1, telemetry.skin2);
-        let power_w = telemetry.power_watts;
-        let vr = telemetry.vr_c;
+        Some(telemetry)
+    }
+
+    /// Step 5: observe `CEFM`/`EPLE`; pin on the first known tick, a drift, or a retry.
+    fn firmware_step(&mut self, telemetry: &Telemetry, now: crate::BootTime) -> bool {
         // OWNERSHIP.md §2.4: the firmware re-derives CEFM/EPLE on every WAK/SEFM/SEPL, so a
-        // change from the last tick means an external writer (platform_profile/PPD) or a wake
-        // moved the policy layer. Pin CEFM=0 and force a reconcile the SAME tick, bounding that
-        // writer's masking window to <= 1 interval (not <= pl_reassert's 60 s).
+        // change from the last tick means an external writer or a wake moved the policy layer.
         // A failed `state` read leaves the AML map unknown (§7.1 #1): treat it as UNKNOWN,
-        // never as "moved", so a transient read error cannot force a spurious re-pin.
-        //
-        // TASKS S4: the same holds for a SINGLE failed register. `state_from_readings` omits
-        // only the key that failed, so requiring BOTH CEFM and EPLE here is what keeps a
-        // one-register hiccup from looking like an external writer moved the policy.
+        // never as "moved". TASKS S4: the same holds for a single failed register, which is
+        // why BOTH keys must be present.
         let reassert_cool = self.curve.params().reassert_cool;
         let firmware = self.curve.firmware.observe(
             telemetry.aml.as_ref(),
@@ -306,7 +353,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             reassert_cool,
             &mut self.journal,
         );
-        let firmware_drift = firmware.drift;
         if firmware.pin_now {
             self.curve.firmware.pin_if_needed(
                 now,
@@ -316,21 +362,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 reassert_cool,
             );
         }
-        // The source is an OBSERVATION, not a control input (2026-11-07 R2): the executor's
-        // claim cannot tell a continuous-fan duty from a manual `set-fan-speed`, so the
-        // governor publishes what it knows for `sv status` and the soak evidence.
-        // Round 30 S2: the controller reads the claim; a clone keeps the later `status` move
-        // valid (the string is a few bytes).
+        firmware.drift
+    }
+
+    /// Steps 6-8: claim reconciliation (before the classifier), publication (before the fan
+    /// write), then the skin-trust vote and the two derived skin values.
+    fn observe_step(&mut self, t: i32, now: crate::BootTime, telemetry: Telemetry) -> TickContext {
+        // The source is an OBSERVATION, not a control input (2026-11-07 R2).
         let claim = telemetry.status.fan.clone();
-        // H3: a manual `fan-speed` with the same number as our continuous duty is
-        // indistinguishable from our own claim, so the CLI leaves a marker. The governor only
-        // reads it (the file lives on `/`, which `ProtectSystem=strict` keeps read-only here).
-        // TASKS S4 (round 26): an external writer (`sv fan-profile`, `sv pl --clear/--reset`,
-        // a raw client) releases `_FSL` without telling us; the claim moves to `auto:*` while
-        // our recorded duty still says we own the fan. Treat the claim as fact, drop the stale
-        // duty and let this tick re-acquire -- otherwise the continuous loop idles until the
-        // duty happens to change. Key on the CLAIM, not `fan_source`: the classifier also
-        // requires `!release_pending`, which a refused release leaves false.
+        // TASKS S4 (round 26): an external writer releases `_FSL` without telling us; the claim
+        // moves to `auto:*` while our recorded duty still says we own the fan. Treat the claim
+        // as fact, drop the stale duty and let this tick re-acquire. Key on the CLAIM, not
+        // `fan_source` (the classifier also requires `!release_pending`).
         if self.fan.reconcile_claim(
             self.config.fan_continuous,
             &claim,
@@ -347,11 +390,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         );
         self.publish_fan_source(fan_source, now);
         let skin_sample = crate::SkinSample {
-            skin1,
-            skin2,
+            skin1: telemetry.skin1,
+            skin2: telemetry.skin2,
             die_c: Some(t),
-            vr_c: vr,
-            power_w,
+            vr_c: telemetry.vr_c,
+            power_w: telemetry.power_watts,
             fan_duty_pct: (fan_source == crate::FanSource::Continuous)
                 .then_some(f64::from(self.fan.duty())),
             fan_source: Some(fan_source),
@@ -380,100 +423,114 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         let envelope = self.config.skin_trust && !trusted;
         // When the skin is untrusted, the curve AND the fan both fall back to the SAME
-        // conservative die-based estimate (L1) -- computed once so the two can never drift apart.
-        let envelope_skin = envelope.then(|| crate::skin_hi_c(t, power_w));
-        // §10②: the CURVE must read this VALIDATED value, never the raw reading -- a stuck-low
-        // sensor must not be able to release the fan to the eco curve.
+        // conservative die-based estimate (L1) -- computed once so the two never drift apart.
+        let envelope_skin = envelope.then(|| crate::skin_hi_c(t, telemetry.power_watts));
+        // §10②: the CURVE must read this VALIDATED value, never the raw reading.
         let skin_control = envelope_skin.or_else(|| skin_sample.skin_max());
-        // v2.0.6: the continuous FAN takes the RAW skin (sub-degree resolution); the curve above
-        // still reads the validated value. The rounded integer put the fan's release edge at
-        // `target - 1.5` and self-locked the loop -- see `fan_duty` / `fan_release_bleed_centi_pct`.
+        // v2.0.6: the continuous FAN takes the RAW skin (sub-degree resolution).
         let skin_for_fan = match envelope_skin {
             Some(hi) => Some(hi as f32),
             None => telemetry.skin_raw_c,
         };
+        TickContext {
+            t,
+            now,
+            telemetry,
+            claim,
+            trusted,
+            envelope,
+            skin_control,
+            skin_for_fan,
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+        }
+    }
 
+    /// Steps 9-11: the skin-first curve decision, preflight and the reconcile/apply.
+    fn curve_step(&mut self, ctx: &mut TickContext) -> Result<(), DaemonError> {
         let prev = self.curve.desired();
         // Skin-first: safety branches pin Cool; otherwise the red line + hysteresis decide, and
-        // a released curve is Quiet. §10②: decide on the TRUST-VALIDATED skin, not the raw
-        // sensor reading.
-        let skin = skin_control;
+        // a released curve is Quiet. §10②: decide on the TRUST-VALIDATED skin.
         let inputs = crate::SkinInputs {
-            skin_c: skin,
-            die_c: Some(t),
+            skin_c: ctx.skin_control,
+            die_c: Some(ctx.t),
         };
+        let params = self.curve.params();
         let want_raw = crate::skin_desired(
             inputs,
-            self.curve.params().die_reflex_c,
-            self.curve.params().skin_gate_c,
-            self.curve.params().skin_gate_hyst_c,
+            params.die_reflex_c,
+            params.skin_gate_c,
+            params.skin_gate_hyst_c,
             prev,
         );
         // While the skin is untrusted we cannot confirm the surface is cool, so the curve
         // fails SAFE to cool -- never release to the eco curve on a reading we rejected.
-        let want = if envelope { Curve::Cool } else { want_raw };
+        let want = if ctx.envelope { Curve::Cool } else { want_raw };
         if want != prev {
             self.journal.event(&format!(
-                "skin-first: skin={skin:?}C die={t}C trusted={trusted}: {prev} -> {want}"
+                "skin-first: skin={:?}C die={}C trusted={}: {prev} -> {want}",
+                ctx.skin_control, ctx.t, ctx.trusted
             ));
         }
         self.curve.set_desired(want);
-        let value = telemetry.status;
-
         // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty; the curve
         // controller uses this to defer a bootstrap point instead of treating it as manual.
-        let own_duty = self.fan.own_duty(
+        ctx.own_duty = self.fan.own_duty(
             self.config.fan_continuous,
-            &value.fan,
+            &ctx.telemetry.status.fan,
             self.policy.manual_active,
         );
+        let desired = self.curve.desired();
         let applied = self.curve.plan_and_apply(
             crate::curve::CurveInput {
-                t,
-                value: &value,
-                desired: self.curve.desired(),
-                own_duty,
+                t: ctx.t,
+                value: &ctx.telemetry.status,
+                desired,
+                own_duty: ctx.own_duty,
                 fan_duty: self.fan.duty(),
                 resume: self.loop_state.pending_resume,
-                external: firmware_drift,
-                now,
+                external: ctx.firmware_drift,
+                now: ctx.now,
                 dry_run: self.config.dry_run,
             },
             &mut self.hw,
             &mut self.journal,
         )?;
+        ctx.applied = applied;
         if applied {
             self.loop_state.pending_resume = false;
         }
+        Ok(())
+    }
 
-        let mut pl_moved = false;
-
-        // VR/die envelope loop (SKIN-THERMAL §12.1-4): the tier's envelope is the CEILING and
-        // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
-        // shares `pl_step_interval` -- VR follows power fast, unlike the skin's ~137 s mass.
-        if self.config.pl_per_tier {
-            // §10①: the ceiling is what we may ACTUALLY command, so the loop's state and its
-            // journal equal the applied PL on battery (never a 20 W claim over 10 W).
-            let step = self.pl.step(
-                crate::pl::PlInput {
-                    t,
-                    vr,
-                    skin: skin_control,
-                    envelope,
-                    intent: self.policy.intent,
-                    battery: self.on_battery(),
-                    step_interval: self.curve.params().pl_step_interval,
-                    now,
-                },
-                &mut self.journal,
-            );
-            pl_moved = step.moved;
+    /// Step 12: the VR/die envelope loop (it shares `pl_step_interval`).
+    fn pl_step(&mut self, ctx: &mut TickContext) {
+        if !self.config.pl_per_tier {
+            return;
         }
+        // §10①: the ceiling is what we may ACTUALLY command, so the loop's state and its
+        // journal equal the applied PL on battery (never a 20 W claim over 10 W).
+        let step = self.pl.step(
+            crate::pl::PlInput {
+                t: ctx.t,
+                vr: ctx.telemetry.vr_c,
+                skin: ctx.skin_control,
+                envelope: ctx.envelope,
+                intent: self.policy.intent,
+                battery: self.on_battery(),
+                step_interval: self.curve.params().pl_step_interval,
+                now: ctx.now,
+            },
+            &mut self.journal,
+        );
+        ctx.pl_moved = step.moved;
+    }
 
-        // Stage 2: the continuous fan (`0x77`). The FanController owns the `_FSL` bookkeeping
-        // and performs at most one write; a refused write that trips the fallback comes back
-        // as `FallbackCool`, and the daemon applies the safe curve here (fan -> curve stays a
-        // one-way edge) before reporting the outcome back.
+    /// Step 13: the continuous fan. A refused write that trips the fallback comes back as
+    /// `FallbackCool`; the daemon applies the safe curve and reports the outcome.
+    fn fan_step(&mut self, ctx: &mut TickContext) {
         let cfg = crate::FanDutyCfg {
             duty_min: self.config.fan_duty_min,
             duty_max: self.config.fan_duty_max,
@@ -488,15 +545,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         };
         let input = crate::fan::FanInput {
             fan_continuous: self.config.fan_continuous,
-            skin: skin_for_fan,
-            die: t,
-            envelope,
-            trusted,
-            applied,
+            skin: ctx.skin_for_fan,
+            die: ctx.t,
+            envelope: ctx.envelope,
+            trusted: ctx.trusted,
+            applied: ctx.applied,
             manual: self.policy.manual_active,
-            claim: &claim,
-            now,
-            untrusted_for: self.sensor.untrusted_for(now),
+            claim: &ctx.claim,
+            now: ctx.now,
+            untrusted_for: self.sensor.untrusted_for(ctx.now),
             reassert_cool: self.curve.params().reassert_cool,
             dry_run: self.config.dry_run,
             cfg: &cfg,
@@ -514,23 +571,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             .ok;
             self.fan.note_fallback(ok, &mut self.journal);
         }
+    }
 
-        // Custom PL rides the curve's write events (they share their clobber
-        // sources) *and* keeps a heartbeat of its own, because some clobbers are
-        // invisible to the curve logic: `panafanpwrd-resume.service` re-applies
-        // the profile on every wake regardless of how short the sleep was, and a
-        // short s2idle cycle trips neither the resume-gap detector nor a claim
-        // comparison. See `Params::pl_reassert`.
+    /// Step 14: custom PL rides the curve write events and keeps its own heartbeat.
+    fn reassert_step(&mut self, ctx: &TickContext) {
         if let Some(limits) = self.pl_limits() {
-            let due = applied
-                || pl_moved
+            let due = ctx.applied
+                || ctx.pl_moved
                 || self.pl.last_send().is_none_or(|last| {
-                    now.saturating_since(last) >= self.curve.params().pl_reassert
+                    ctx.now.saturating_since(last) >= self.curve.params().pl_reassert
                 });
             if due {
                 // Journal the decision (with its cause) before performing it: for a
                 // write-only register, "why we wrote" is the only audit trail there is.
-                let why = if applied {
+                let why = if ctx.applied {
                     "with curve write"
                 } else {
                     "heartbeat"
@@ -541,11 +595,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     ""
                 };
                 self.journal
-                    .event(&format!("temp={t}C pl={limits} ({why}){dry}"));
-                self.reassert_pl(limits, now);
+                    .event(&format!("temp={}C pl={limits} ({why}){dry}", ctx.t));
+                self.reassert_pl(limits, ctx.now);
             }
         }
-        Ok(())
     }
 
     /// The PL the governor currently wants, if PL control is enabled at all.
@@ -773,15 +826,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 .event("[dry-run] sensor lost: fail-safe cool + release (nothing written)");
             return;
         }
-        let curve = self.hw.apply_profile(Curve::Cool);
-        for warning in &curve.warnings {
-            self.journal.warn(warning);
-        }
+        // Round 30 S8: `clear_power_limits(Some(Cool))` already starts with `Fsl(0)`,
+        // re-derives `SEFM`/`SEPL` and re-asserts the cool curve -- one sequence, not two.
+        // Only a failed hand-back needs the curve write as the fan-half fallback.
         let pl = self.hw.clear_power_limits(Some(Curve::Cool));
         for warning in &pl.warnings {
             self.journal.warn(warning);
         }
-        if curve.ok && pl.ok {
+        if !pl.ok {
+            let curve = self.hw.apply_profile(Curve::Cool);
+            for warning in &curve.warnings {
+                self.journal.warn(warning);
+            }
+        }
+        if pl.ok {
             self.fan.on_released();
             self.sensor.on_loss_ok();
             self.journal.event("sensor lost: fail-safe cool + release");

@@ -274,8 +274,6 @@ impl Bootstrap {
 pub struct Ledger {
     /// The curve the policy currently wants.
     pub desired: Curve,
-    /// When the continuous "not hot" window began, if it is running.
-    pub cold_since: Option<BootTime>,
     /// Cold-boot compensation bookkeeping (B6).
     pub bootstrap: Bootstrap,
 }
@@ -286,7 +284,6 @@ impl Ledger {
     pub fn new(start: BootTime, desired: Curve) -> Self {
         Self {
             desired,
-            cold_since: None,
             bootstrap: Bootstrap::new(start),
         }
     }
@@ -306,11 +303,6 @@ impl Governor {
             params,
             ledger: Ledger::new(now, desired),
         }
-    }
-
-    /// Resume-gap handling: break the cold timer; the caller forces a reassert.
-    pub fn note_gap(&mut self) {
-        self.ledger.cold_since = None;
     }
 
     /// Pending cold-boot point for this tick, if any.

@@ -202,27 +202,21 @@ impl<T: Transport> Client<T> {
 
     /// Apply a curve. `SetFanProfile` starts with `Fsl(0)`.
     ///
-    /// 0x79 is write-only; the post-apply status read only detects a *third
-    /// party* changing daemon state between calls — it is explicitly not a
-    /// write-back verification (DESIGN.md §4.2/B4).
+    /// Round 30 S8: the post-apply `Status` read is GONE. A curve write is `ok` only when
+    /// `SetFanProfile` is acknowledged; 0x79 is write-only, so the read could never verify the
+    /// write anyway. A third party changing the claim is caught by the governor's NEXT tick
+    /// (it reads a full telemetry snapshot every interval and reconciles), which is where that
+    /// check belongs. A caller that needs a post-write confirmation (e.g. `sv restore`) sends
+    /// its own `Status`.
     #[must_use]
     pub fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
-        let mut warnings = Vec::new();
         // Round 26 S13: `SetFanProfile` already starts with `Fsl(0)`; the extra
         // `ReleaseFanSpeed` was a second release (two round trips, same effect).
         let ok = self.request_acked(Request::SetFanProfile { name: curve });
-        if ok {
-            if let Some(status) = self.status() {
-                let expected = format!("auto:{}", curve.name());
-                if status.fan != expected {
-                    warnings.push(format!(
-                        "post-apply state is {:?}, expected {expected} (another client?)",
-                        status.fan
-                    ));
-                }
-            }
+        ApplyOutcome {
+            ok,
+            warnings: Vec::new(),
         }
-        ApplyOutcome { ok, warnings }
     }
 
     /// Set the fan-speed override (`0x77`); `0` releases it back to the curve.

@@ -174,7 +174,9 @@ pub struct PowerState {
 
 /// Whether the machine is on battery, read from the power-supply nodes in `dir` (TASKS S8).
 ///
-/// One classifier for the whole stack (`sv_core::on_battery_from`, keyed on `type=Mains`).
+/// Round 30 S8: this copy is deliberate -- `sv-hw` must not depend on `sv-client` (the
+/// privileged executor stays a leaf). The classifier itself is still the one
+/// `sv_core::on_battery_from` (keyed on `type=Mains`), so it cannot disagree with the CLI.
 /// `None` (unknown) is treated as AC by the caller: this field is a DISPLAY value, and
 /// claiming "on battery" from an unreadable directory would show a cap that is not applied.
 fn on_battery(dir: &Path) -> Option<bool> {

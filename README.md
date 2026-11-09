@@ -23,7 +23,7 @@
 ```
 sv-v2/
 ├── crates/
-│   ├── sv-core/   # 纯领域模型 + 状态机，无 I/O，#![forbid(unsafe_code)]
+│   ├── sv-core/   # 纯领域模型 + 状态机 + 控制器（fan/pl/curve/policy/publish/sensor），无 I/O
 │   ├── sv-client/ # 客户端层：策略文件读取/写入、socket、快照、渲染，CLI/托盘共用
 │   ├── sv-sim/    # 离线植物模型 + 场景 + 证据回放
 │   ├── sv-ipc/    # 协议类型：typed(强类型控制协议) + observe(观测词表)
@@ -196,6 +196,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 覆盖（DESIGN.md §7）：
 
 - **状态机**：转移逐行测试 + `plan_action` 决策表 + 心跳周期（`crates/sv-core/src/governor.rs` 内测）。
+- **行为保持**：`cargo test -p sv-sim refactor_trace` 把 6 个场景的逐拍行为与
+  `crates/sv-sim/traces/` 比对；重构不得改变它（`UPDATE_TRACE=1` 是唯一的显式再生成入口）。
 - **协议**：claim 解析、握手、覆盖率前提、指纹、`Request` 线形/未知字段拒绝（`sv-ipc` 内测）。
 - **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。
 - **集成**：`test_loop_integration.py` 的 S1–S5 端口（`crates/sv/tests/loop_integration.rs`）。

@@ -1375,8 +1375,9 @@ fn s6_missing_sensor_fails_safe_then_recovers() {
         vec![Some(Curve::Cool)],
         "exactly one fail-safe release: {log}"
     );
-    // The fail-safe apply, then the recovered reconcile/bootstrap (both cool).
-    assert_eq!(applies(&state), vec![Curve::Cool, Curve::Cool], "{log}");
+    // Round 30 S8: the loss is ONE `clear_power_limits(Some(Cool))` sequence (no separate
+    // `apply_profile`), so the only curve write is the recovered reconcile.
+    assert_eq!(applies(&state), vec![Curve::Cool], "{log}");
     assert!(!log.contains("FATAL"), "{log}");
 }
 

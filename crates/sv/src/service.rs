@@ -122,7 +122,7 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
             .lines
             .push("would release the fan override and clear the custom PL".to_owned());
     } else {
-        release(socket, &mut report);
+        hand_back(socket, &mut report);
         // The override is gone, so a marker left behind would make the governor (on the next
         // `sv on`) report a manual fan that no longer exists (2026-11-07 H3).
         match cli::clear_manual_fan(&config.manual_fan_file) {
@@ -308,25 +308,35 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
 
     let mut failures: Vec<String> = Vec::new();
 
-    // 1. Fan override: anything that is not `auto*` means the executor pinned a duty.
-    let mut fan_released = fan.starts_with("auto");
-    if fan_released {
+    // 1-2. Fan override + custom PL: ONE hand-back sequence when either half is dirty.
+    // `clear_power_limits(Some(Cool))` already releases `_FSL`, re-derives `SEFM`/`SEPL` and
+    // re-asserts the cool curve (round 30 S8); the fan half is only sent if it fails.
+    let fan_auto = fan.starts_with("auto");
+    let already = fan_auto && limits.is_none();
+    let (fan_released, pl_released);
+    if already {
         report.lines.push("already no fan override".to_owned());
+        report
+            .lines
+            .push("already the firmware owns the PL".to_owned());
+        fan_released = true;
+        pl_released = true;
     } else {
-        let outcome = client.set_fan_speed(0);
-        if outcome.ok {
-            fan_released = true;
-            report
-                .lines
-                .push(format!("released the fan override (was {fan})"));
-        } else {
+        if fan_auto {
+            report.lines.push("already no fan override".to_owned());
+        }
+        let handed = hand_back(socket, &mut report);
+        fan_released = handed.fan_released;
+        pl_released = handed.pl_released;
+        if !pl_released {
+            // The fan half may have landed while the cap is still in force: the command's
+            // name promises a full hand-back, so this is a failed step, not a warning
+            // (round 30 S8 keeps the pre-refactor exit code).
             fail_step(
                 &mut report,
                 &mut failures,
-                format!(
-                    "fan release did not land ({}); the governor's next tick retries",
-                    outcome.warnings.join("; ")
-                ),
+                "custom PL not cleared; the cap stays in force until a profile change or reboot"
+                    .to_owned(),
             );
         }
     }
@@ -353,38 +363,15 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         ));
     }
 
-    // 2. Custom PL: `Some` means `0xCA/0xCB` hold our cap instead of the firmware's table.
-    match limits {
-        None => report
-            .lines
-            .push("already the firmware owns the PL".to_owned()),
-        Some(limits) => {
-            let was = format!("{}/{} W", limits.pl1, limits.pl2);
-            // TASKS S1: name the durable curve explicitly. Omitting it would keep whatever
-            // the loop happened to pin (idle: quiet), and `restore`/`off` must leave the
-            // machine on the fail-safe curve, not the quiet one.
-            let outcome = client.clear_power_limits(Some(Curve::Cool));
-            if outcome.ok {
-                report
-                    .lines
-                    .push(format!("cleared the custom PL (was {was})"));
-            } else {
-                fail_step(
-                    &mut report,
-                    &mut failures,
-                    format!(
-                        "custom PL not cleared ({}); the cap stays in force until a profile \
-                         change or reboot",
-                        outcome.warnings.join("; ")
-                    ),
-                );
-            }
-        }
-    }
-
-    // 3. Curve: `auto:cool` is the fail-safe baseline already.
+    // 3. Curve: `auto:cool` is the fail-safe baseline already. A hand-back that ran above
+    // already re-asserted it, so only a still-quiet curve needs an explicit write.
     if matches!(curve_of(&fan), Some("cool")) {
         report.lines.push("already the cool curve".to_owned());
+    } else if pl_released && !already {
+        // The hand-back's `clear_power_limits(Some(Cool))` already re-asserted the curve.
+        report
+            .lines
+            .push(format!("selected the cool curve (was {fan})"));
     } else {
         let outcome = client.apply_profile(Curve::Cool);
         if outcome.ok {
@@ -480,8 +467,7 @@ fn remove_fan_source(path: &Path, report: &mut Report) {
 fn plan_restore(config: &GovernorConfig, report: &mut Report) {
     report
         .lines
-        .push("would release the fan override".to_owned());
-    report.lines.push("would clear the custom PL".to_owned());
+        .push("would hand the fan and the custom PL back (clear-power-limits, cool)".to_owned());
     report.lines.push("would select the cool curve".to_owned());
     for (path, value, label) in [
         (&config.mode_file, "system", "policy mode"),
@@ -514,14 +500,35 @@ fn read_policy_text(path: &Path) -> Option<String> {
     }
 }
 
-/// Release the fan override and the custom PL through the executor.
+/// What a hand-back actually achieved (the two halves are independent).
+#[derive(Clone, Copy, Debug)]
+struct HandBack {
+    fan_released: bool,
+    pl_released: bool,
+}
+
+/// Hand the fan and the custom PL back with ONE EC sequence (round 30 S8).
 ///
-/// Both are best-effort and reported: the fan has a second safety net (`ExecStopPost` asks
-/// for the `cool` curve), and a custom PL that survives is a *cap*, not a hazard -- but the
-/// operator must hear about either, because the machine would not be in the state the
-/// command's name promises.
-fn release(socket: &Path, report: &mut Report) {
+/// `clear_power_limits(Some(Cool))` already starts with `Fsl(0)`, re-derives `SEFM`/`SEPL` and
+/// re-asserts the cool curve, so a successful call covers both halves. Only when it fails is
+/// `set_fan_speed(0)` sent as the fan-half fallback; the PL half then stays pending and is
+/// reported (the caller decides whether that is a warning or a failed step).
+fn hand_back(socket: &Path, report: &mut Report) -> HandBack {
     let client = unix_client(socket);
+    let pl = client.clear_power_limits(Some(Curve::Cool));
+    if pl.ok {
+        report
+            .lines
+            .push("handed the fan and the custom PL back to the firmware (cool)".to_owned());
+        return HandBack {
+            fan_released: true,
+            pl_released: true,
+        };
+    }
+    report.warnings.push(format!(
+        "hand-back did not land ({}); trying the fan half alone",
+        pl.warnings.join("; ")
+    ));
     let fan = client.set_fan_speed(0);
     if fan.ok {
         report.lines.push("released the fan override".to_owned());
@@ -531,17 +538,9 @@ fn release(socket: &Path, report: &mut Report) {
             fan.warnings.join("; ")
         ));
     }
-    let pl = client.clear_power_limits(Some(Curve::Cool));
-    if pl.ok {
-        report
-            .lines
-            .push("cleared the custom power limits".to_owned());
-    } else {
-        report.warnings.push(format!(
-            "custom PL not cleared ({}); the cap stays in force until the next \
-             profile change or reboot",
-            pl.warnings.join("; ")
-        ));
+    HandBack {
+        fan_released: fan.ok,
+        pl_released: false,
     }
 }
 
@@ -623,10 +622,10 @@ fn verify<'a>(expected: &str, units: impl Iterator<Item = &'a str>) -> Result<()
 mod tests {
     use super::*;
 
-    /// The dry-run plan is five lines, and the two policy steps say `already` when the files
-    /// are already at their defaults.
+    /// The dry-run plan is four lines (round 30 S8 merged the fan+PL hand-back into one), and
+    /// the two policy steps say `already` when the files are already at their defaults.
     #[test]
-    fn the_restore_plan_is_five_idempotent_lines() {
+    fn the_restore_plan_is_four_idempotent_lines() {
         let dir = std::env::temp_dir().join(format!("sv-restore-plan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let config = GovernorConfig {
@@ -637,20 +636,23 @@ mod tests {
 
         let mut report = Report::default();
         plan_restore(&config, &mut report);
-        assert_eq!(report.lines.len(), 5);
+        assert_eq!(report.lines.len(), 4);
         assert!(report
             .lines
             .iter()
             .all(|line| line.starts_with("would") || line.starts_with("already")));
-        assert_eq!(report.lines[0], "would release the fan override");
-        assert_eq!(report.lines[3], "would write policy mode=system");
+        assert_eq!(
+            report.lines[0],
+            "would hand the fan and the custom PL back (clear-power-limits, cool)"
+        );
+        assert_eq!(report.lines[2], "would write policy mode=system");
 
         std::fs::write(&config.mode_file, "system\n").expect("mode file");
         std::fs::write(&config.intent_file, "balanced\n").expect("intent file");
         let mut report = Report::default();
         plan_restore(&config, &mut report);
-        assert_eq!(report.lines[3], "already policy mode=system");
-        assert_eq!(report.lines[4], "already tier=balanced");
+        assert_eq!(report.lines[2], "already policy mode=system");
+        assert_eq!(report.lines[3], "already tier=balanced");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

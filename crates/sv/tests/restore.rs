@@ -110,8 +110,8 @@ fn a_refused_release_keeps_the_manual_marker() {
     write_marker(&dir);
     let server = serve(&socket, |request| match request {
         Request::Status => status("override:60"),
-        // The executor is broken/unpatched: the release does not land.
-        Request::SetFanSpeed { .. } => Reply::Refused {
+        // The executor is broken/unpatched: neither the hand-back nor the fan fallback lands.
+        Request::ClearPowerLimits { .. } | Request::SetFanSpeed { .. } => Reply::Refused {
             note: "not supported (test)".to_owned(),
         },
         _ => Reply::Ack,
@@ -128,7 +128,8 @@ fn a_refused_release_keeps_the_manual_marker() {
             report.warnings
         ),
         Err(err) => assert!(
-            err.to_string().contains("fan release did not land"),
+            err.to_string().contains("custom PL not cleared")
+                || err.to_string().contains("hand-back did not land"),
             "{err}"
         ),
     }
@@ -161,10 +162,6 @@ fn a_confirmed_release_clears_the_marker() {
     );
     let sent = requests.lock().unwrap().clone();
     assert!(
-        sent.iter().any(|line| line.contains("SetFanSpeed")),
-        "the fan release was actually sent: {sent:?}"
-    );
-    assert!(
         sent.iter().any(|line| line.contains("ClearPowerLimits")),
         "the PL hand-back was sent: {sent:?}"
     );
@@ -172,9 +169,52 @@ fn a_confirmed_release_clears_the_marker() {
         sent.iter().any(|line| line.contains("curve: Some(Cool)")),
         "the curve named is the durable cool one (TASKS S1): {sent:?}"
     );
+    assert!(
+        !sent.iter().any(|line| line.contains("SetFanSpeed")),
+        "the success path must NOT send a second fan release (round 30 S8): {sent:?}"
+    );
     assert!(reply
         .lines
         .iter()
         .any(|line| line.contains("cleared the manual fan marker")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round 30 S8: the hand-back is one `clear-power-limits` sequence; if that fails, the fan
+/// half is sent alone. The fan may be free while the cap is still in force -- the marker goes
+/// (the fan is free), but the command reports a failed step (exit 1), exactly like before.
+#[test]
+fn a_failed_hand_back_falls_back_to_the_fan_half() {
+    let (dir, socket) = scratch("fan-fallback");
+    write_marker(&dir);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let server = serve(&socket, move |request| {
+        log.lock().unwrap().push(format!("{request:?}"));
+        match request {
+            Request::Status => status("override:60"),
+            Request::ClearPowerLimits { .. } => Reply::Refused {
+                note: "no clear (test)".to_owned(),
+            },
+            _ => Reply::Ack,
+        }
+    });
+    let err = service::restore(&config(&dir), &socket, false)
+        .expect_err("an uncleared cap is a failed step");
+    drop(server);
+    assert!(err.to_string().contains("custom PL not cleared"), "{err}");
+    let sent = requests.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|line| line.contains("SetFanSpeed")),
+        "the fan-half fallback was sent: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|line| line.contains("SetFanProfile")),
+        "the failed hand-back still selects the cool curve: {sent:?}"
+    );
+    assert!(
+        !marker(&dir).exists(),
+        "the fan half landed, so the marker goes"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,6 +15,10 @@
 | `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
 | `archive/upstream-patches/` | 历史 | 上游 `panasonic-laptop` platform_profile 补丁系列（2026-10） |
 
+代码结构（2026-11-09 重构后）：`sv-core` 的运行时状态在
+`fan`/`pl`/`curve`/`policy_state`/`publish_state`/`sensor_runtime` 六个控制器里，`engine` 只是
+14 步编排器；行为基线是 `crates/sv-sim/traces/`（平时只比较，`UPDATE_TRACE=1` 才改写）。
+
 不在本目录的东西：
 
 - **EC 证据**（196 份采样、标定脚本、参考表）：`mint/sv-legacy` 的 `legacy/sv1/ec/`。

@@ -11,6 +11,10 @@
 > 由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 依据 EC 读路径新证据与用户决策修订。
 > 全部改动见文末「修订记录（AI）」。
 >
+> **代码已重构（2026-11-09，round 30）**：`sv-core` 的运行时状态拆成 `fan`/`pl`/`curve`/
+> `policy_state`/`publish_state`/`sensor_runtime` 六个控制器，`engine::Daemon` 只做 14 步编排。
+> 本文仍是**设计史**（含已删除类型的描述），结构以 `AGENTS.md` 与代码为准。
+>
 > **§7.0 落地清理（2026-10-11）**：本文在设计阶段列出的若干**预留/示例类型**已在代码中删除——
 > `Event`、`Push`、`Fact`、`Belief`、`WriteOnly`、`Transition`，以及纯函数 `step()`（连同其
 > Python oracle 对拍）。它们从未被生产消费（或已被 `plan_action` + 非对称心跳取代）。
