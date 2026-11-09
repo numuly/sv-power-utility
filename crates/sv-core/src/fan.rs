@@ -35,7 +35,6 @@ pub struct FanInput<'a> {
     /// True when the curve was applied this tick (re-assert the fan after it).
     pub applied: bool,
     pub manual: bool,
-    pub claim: &'a str,
     pub now: BootTime,
     /// How long the skin has been untrusted, for the bounded latch.
     pub untrusted_for: Option<u64>,
@@ -78,19 +77,8 @@ impl FanController {
         self.duty
     }
 
-    #[must_use]
-    pub fn release_pending(&self) -> bool {
-        self.release_pending
-    }
-
-    #[must_use]
-    pub fn refused(&self) -> u8 {
-        self.refused
-    }
-
     /// Whether the post-refusal fallback window is still open.
-    #[must_use]
-    pub fn fallback_active(&self, now: BootTime) -> bool {
+    fn fallback_active(&self, now: BootTime) -> bool {
         self.fallback_until.is_some_and(|until| now < until)
     }
 

@@ -34,11 +34,6 @@ pub struct FirmwareState {
 }
 
 impl FirmwareState {
-    #[must_use]
-    pub fn last(&self) -> Option<&(String, String)> {
-        self.last.as_ref()
-    }
-
     /// Observe the AML map: a change from the last tick is a drift; the first KNOWN tick and a
     /// drift pin. A failed pin is retried on the cool heartbeat (bounded by `reassert_cool`).
     pub fn observe<J: Journal>(
@@ -188,8 +183,7 @@ impl CurveController {
         &self.gov.params
     }
 
-    #[must_use]
-    pub fn due_bootstrap(&self, now: crate::BootTime) -> Option<u64> {
+    fn due_bootstrap(&self, now: crate::BootTime) -> Option<u64> {
         self.gov.due_bootstrap(now)
     }
 
@@ -209,7 +203,7 @@ impl CurveController {
     }
 
     /// The protocol self-check, run at most once per fingerprint (step 10).
-    pub fn preflight<J: Journal>(
+    fn preflight<J: Journal>(
         &mut self,
         value: &StatusView,
         journal: &mut J,
@@ -260,7 +254,7 @@ impl CurveController {
         // human takeover, so it must not consume a bootstrap point. The point stays pending;
         // once the fan is released the claim becomes `auto`/`override:0` and the catch-up
         // write happens then.
-        let boot = match self.gov.due_bootstrap(input.now) {
+        let boot = match self.due_bootstrap(input.now) {
             Some(at) if input.own_duty => {
                 if self.last_deferred_boot != Some(at) {
                     journal.event(&format!(

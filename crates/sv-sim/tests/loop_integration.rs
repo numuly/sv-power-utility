@@ -914,7 +914,10 @@ fn a_manual_fan_set_while_the_release_is_pending_is_left_alone() {
     {
         let mut state = s.state.lock().unwrap();
         state.fan_ok = false;
-        state.clear_ok = true; // the PL half landed; only the fan release is pending
+        // Round 31 S4: the hand-back is one `clear-power-limits` sequence. Make BOTH halves
+        // fail so the fan stays pending and the human's marker arrives mid-retry (the state
+        // this test is about); a successful clear would release the fan too.
+        state.clear_ok = false;
         state.fan_duty = Some(20);
     }
     let (state, log) = drive(s);
@@ -1393,10 +1396,9 @@ fn a_sensor_loss_in_system_mode_still_hands_back() {
     let (state, log) = drive(s);
     let st = state.lock().unwrap();
     assert_eq!(st.clear_curves, vec![Some(Curve::Cool)], "{log}");
-    assert_eq!(
-        st.fan_calls,
-        vec![(0, 0)],
-        "one explicit release, no sensor needed: {log}"
+    assert!(
+        st.fan_calls.is_empty(),
+        "round 31 S4: the successful clear covers the fan too, no separate release: {log}"
     );
     drop(st);
     assert_eq!(published_fan_source(&source_file), "source=ec", "{log}");

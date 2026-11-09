@@ -36,7 +36,7 @@ pub struct TrustOutcome {
 pub struct SensorRuntime {
     trust: SkinTrust,
     /// The temperature sensor is absent (the loss edge has been handled).
-    pub down: bool,
+    down: bool,
     /// The sensor-loss fail-safe (cool curve + PL release) landed.
     pub cool_ok: bool,
     last_cool: Option<BootTime>,
@@ -54,9 +54,11 @@ impl SensorRuntime {
         }
     }
 
+    /// Whether the temperature sensor is currently absent (round 31 S3: the only reader is
+    /// the loop's recovery edge; the field itself stays private).
     #[must_use]
-    pub fn trusted(&self) -> bool {
-        self.trust.trusted()
+    pub fn is_down(&self) -> bool {
+        self.down
     }
 
     #[must_use]

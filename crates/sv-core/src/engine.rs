@@ -52,8 +52,6 @@ struct TickContext {
     t: i32,
     now: crate::BootTime,
     telemetry: Telemetry,
-    /// The executor's fan claim, cloned before the telemetry is consumed.
-    claim: String,
     trusted: bool,
     envelope: bool,
     /// The trust-validated skin for the curve (`None` = no reading).
@@ -205,11 +203,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
             match self.temps.read() {
                 None => {
-                    let first = !self.sensor.down;
+                    let first = self.sensor.on_loss_edge();
                     if first {
                         self.journal
                             .event("no temperature sensor; fail-safe cool + release");
-                        self.sensor.down = true;
                     }
                     // TASKS S4: skipping the whole decision used to freeze the machine in
                     // whatever state it was in -- including quiet + 0 % duty, which is not a
@@ -217,7 +214,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.handle_sensor_loss(now, first);
                 }
                 Some(t) => {
-                    if self.sensor.down {
+                    if self.sensor.is_down() {
                         self.journal.event("temperature sensor back");
                         // A resume is the same shape: the world moved while we could not see
                         // it, so re-run the self-check and force one release/reconcile.
@@ -436,7 +433,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             t,
             now,
             telemetry,
-            claim,
             trusted,
             envelope,
             skin_control,
@@ -551,7 +547,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             trusted: ctx.trusted,
             applied: ctx.applied,
             manual: self.policy.manual_active,
-            claim: &ctx.claim,
             now: ctx.now,
             untrusted_for: self.sensor.untrusted_for(ctx.now),
             reassert_cool: self.curve.params().reassert_cool,
@@ -733,7 +728,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             );
             return;
         }
-        if release_fan {
+        // Round 31 S4: ONE release sequence when both halves are owed. `clear_power_limits`
+        // already starts with `Fsl(0)`, re-derives `SEFM`/`SEPL` and re-asserts the cool curve,
+        // so a successful call covers the fan too; `set_fan_speed(0)` is only the fan-half
+        // fallback when it fails. (The old code always sent both, a double fan release.)
+        if release_fan && release_pl {
+            let pl = self.hw.clear_power_limits(Some(Curve::Cool));
+            for warning in &pl.warnings {
+                self.journal.warn(warning);
+            }
+            if pl.ok {
+                self.handback.on_pl(true);
+                self.handback.on_fan(true);
+                self.fan.on_system_release(true);
+            } else {
+                self.handback.on_pl(false);
+                let fan = self.hw.set_fan_speed(0);
+                for warning in &fan.warnings {
+                    self.journal.warn(warning);
+                }
+                self.handback.on_fan(fan.ok);
+                self.fan.on_system_release(fan.ok);
+                if !fan.ok {
+                    self.journal.warn(
+                        "fan release was REFUSED; the EC may still hold _FSL -- will retry on the cool heartbeat",
+                    );
+                }
+            }
+        } else if release_fan {
             let fan = self.hw.set_fan_speed(0);
             for warning in &fan.warnings {
                 self.journal.warn(warning);
@@ -751,8 +773,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.fan.on_system_release(false);
                 self.handback.on_fan(false);
             }
-        }
-        if release_pl {
+        } else if release_pl {
             // TASKS S1: hand the registers back with the durable curve, never the idle
             // `quiet` the governor happened to be pinning -- a crash/hand-back must not
             // leave the machine hotter than the fail-safe baseline.
@@ -919,6 +940,145 @@ fn retired_suffix(warnings: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::port::{ApplyOutcome, Clock, Host, HwClient, Journal, TempSource};
+    use crate::{ManualFan, PolicyRead};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct TestClock;
+    impl Clock for TestClock {
+        fn boot_time(&self) -> crate::BootTime {
+            crate::BootTime(100)
+        }
+        fn sleep(&self, _d: Duration) {}
+    }
+
+    struct TestTemps;
+    impl TempSource for TestTemps {
+        fn read(&self) -> Option<i32> {
+            Some(30)
+        }
+    }
+
+    #[derive(Default)]
+    struct TestJournal;
+    impl Journal for TestJournal {
+        fn event(&self, _msg: &str) {}
+        fn warn(&self, _msg: &str) {}
+        fn fatal(&self, _msg: &str) {}
+    }
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn read_mode(&self) -> PolicyRead {
+            PolicyRead::Value("system".to_owned())
+        }
+        fn read_intent(&self) -> PolicyRead {
+            PolicyRead::Value("balanced".to_owned())
+        }
+        fn manual_fan(&self, _now: u64) -> ManualFan {
+            ManualFan::Inactive
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    /// Counts the two release writes and lets a test choose which one lands.
+    #[derive(Clone, Default)]
+    struct TestHw {
+        inner: Arc<TestHwInner>,
+    }
+
+    #[derive(Default)]
+    struct TestHwInner {
+        fan_calls: AtomicUsize,
+        clear_calls: AtomicUsize,
+        fan_ok: AtomicBool,
+        clear_ok: AtomicBool,
+    }
+
+    impl HwClient for TestHw {
+        fn status(&self) -> Option<crate::StatusView> {
+            Some(crate::StatusView::new("override:60", BTreeMap::new()))
+        }
+        fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
+            ApplyOutcome::default()
+        }
+        fn set_power_limits(&self, _limits: PowerLimits) -> ApplyOutcome {
+            ApplyOutcome::default()
+        }
+        fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
+            self.inner.fan_calls.fetch_add(1, Ordering::SeqCst);
+            ApplyOutcome {
+                ok: self.inner.fan_ok.load(Ordering::SeqCst),
+                warnings: Vec::new(),
+            }
+        }
+        fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
+            self.inner.clear_calls.fetch_add(1, Ordering::SeqCst);
+            ApplyOutcome {
+                ok: self.inner.clear_ok.load(Ordering::SeqCst),
+                warnings: Vec::new(),
+            }
+        }
+        fn pin_durable_curve(&self) -> ApplyOutcome {
+            ApplyOutcome::default()
+        }
+    }
+
+    fn hand_back(
+        release_fan: bool,
+        release_pl: bool,
+        fan_ok: bool,
+        clear_ok: bool,
+    ) -> (usize, usize) {
+        let hw = TestHw::default();
+        hw.inner.fan_ok.store(fan_ok, Ordering::SeqCst);
+        hw.inner.clear_ok.store(clear_ok, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig::default(),
+        );
+        daemon.release_to_system(crate::BootTime(100), release_fan, release_pl, false);
+        (
+            hw.inner.fan_calls.load(Ordering::SeqCst),
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Round 31 S4: the `mode=system` hand-back is ONE `clear-power-limits` sequence when both
+    /// halves are owed; `set_fan_speed(0)` is only the fan-half fallback. The direct branches
+    /// (only fan / only PL) are kept for partial retries and covered here.
+    #[test]
+    fn the_hand_back_sends_one_sequence() {
+        // Both owed, clear lands: one clear, no separate fan release.
+        assert_eq!(hand_back(true, true, true, true), (0, 1));
+        // Both owed, clear fails: the fan half is the fallback.
+        assert_eq!(hand_back(true, true, true, false), (1, 1));
+        // Only the fan is owed.
+        assert_eq!(hand_back(true, false, true, true), (1, 0));
+        // Only the PL is owed.
+        assert_eq!(hand_back(false, true, true, true), (0, 1));
+        // Nothing owed (manual / already released).
+        assert_eq!(hand_back(false, false, true, true), (0, 0));
+    }
 
     #[test]
     fn the_banner_only_names_retired_keys_that_were_read() {

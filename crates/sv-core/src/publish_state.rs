@@ -19,11 +19,6 @@ pub struct PublishState {
 }
 
 impl PublishState {
-    #[must_use]
-    pub fn last_fan_source(&self) -> Option<FanSource> {
-        self.last_fan_source
-    }
-
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
     ///
     /// A dry run must not touch this file: it is the soak sampler's evidence, so a shadow run

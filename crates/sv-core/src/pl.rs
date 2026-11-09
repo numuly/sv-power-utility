@@ -53,11 +53,6 @@ impl PlController {
     }
 
     #[must_use]
-    pub fn env_w(&self) -> Option<u8> {
-        self.env_w
-    }
-
-    #[must_use]
     pub fn last_send(&self) -> Option<BootTime> {
         self.last_send
     }
@@ -79,15 +74,13 @@ impl PlController {
 
     /// The `PowerLimits` the executor will ACTUALLY receive for an envelope value `w`
     /// (SKIN-THERMAL §9.3 + §12.1-7), so the journal reports the applied value (§10①/④).
-    #[must_use]
-    pub fn applied_limits(&self, w: u8, battery: bool) -> PowerLimits {
+    fn applied_limits(&self, w: u8, battery: bool) -> PowerLimits {
         crate::applied_pl_limits(w, battery)
     }
 
     /// The PL ceiling the loop may actually command this tick: the tier envelope, capped by the
     /// battery when on battery (§10①).
-    #[must_use]
-    pub fn effective_ceiling(&self, intent: Spp, battery: bool) -> u8 {
+    fn effective_ceiling(&self, intent: Spp, battery: bool) -> u8 {
         crate::pl_loop_ceiling(intent.pl_envelope_w(), battery)
     }
 

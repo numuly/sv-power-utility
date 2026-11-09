@@ -7,9 +7,7 @@
   "clear_curves": [
     "cool"
   ],
-  "fan_calls": [
-    0
-  ],
+  "fan_calls": [],
   "fan_source": "ec",
   "heartbeat_writes": 120,
   "journal": [
