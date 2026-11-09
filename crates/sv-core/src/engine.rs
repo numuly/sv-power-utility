@@ -18,8 +18,8 @@ use crate::observe::{
 };
 use crate::port::{ApplyOutcome, Clock, Host, HwClient, Journal, TempSource};
 use crate::{
-    battery_envelope, plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits,
-    Spp, Verdict, WriteCause,
+    plan_action, BootstrapDisposition, Curve, Governor, Observed, PowerLimits, Spp, Verdict,
+    WriteCause,
 };
 
 /// The retry bound for a `Verdict::Apply` that failed (TASKS S3), in seconds.
@@ -60,20 +60,14 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     gov: Governor,
     last_tick: Option<crate::BootTime>,
     last_reassert: crate::BootTime,
-    /// When custom PL was last **attempted** (Stage A4); `None` = not yet.
-    last_pl_send: Option<crate::BootTime>,
-    /// The PL the governor currently wants; `None` = never touch `0xCA`/`0xCB`.
-    pl_current: Option<PowerLimits>,
-    /// The VR/die envelope loop's current cap in W (`pl_per_tier` mode); `None` = not yet.
-    pl_env_w: Option<u8>,
+    /// The custom power-limit state (round 30 S3): current cap, envelope value, send/step times.
+    pl: crate::pl::PlController,
     /// The continuous fan's ownership state (round 30 S2): confirmed duty, PI integral,
     /// pending release, refusal backoff and the fallback window in one place.
     fan: crate::fan::FanController,
     /// Whether the EC skin readings may be trusted this tick, and why they may not
     /// (SKIN-THERMAL §9.1): one-way voting with a recovery dwell.
     skin_trust: crate::SkinTrust,
-    /// When the loop last evaluated; `None` = not yet.
-    last_pl_step: Option<crate::BootTime>,
     pending_resume: bool,
     daemon_down: bool,
     sensor_down: bool,
@@ -180,12 +174,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             config,
             last_tick: None,
             last_reassert: start,
-            last_pl_send: None,
-            pl_current,
-            pl_env_w: None,
+            pl: crate::pl::PlController::new(pl_current),
             fan: crate::fan::FanController::default(),
             skin_trust: crate::SkinTrust::new(),
-            last_pl_step: None,
             pending_resume: false,
             daemon_down: false,
             sensor_down: false,
@@ -603,33 +594,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // VR/die pull it down. The fan cannot move VR, so PL is its only actuator (§10.5). It
         // shares `pl_step_interval` -- VR follows power fast, unlike the skin's ~137 s mass.
         if self.config.pl_per_tier {
-            let step_due = self
-                .last_pl_step
-                .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_step_interval);
-            if step_due {
-                // §10①: the ceiling is what we may ACTUALLY command, so the loop's state and
-                // its journal equal the applied PL on battery (never a 20 W claim over 10 W).
-                let ceiling = self.effective_pl_ceiling();
-                let current = self.pl_env_w.unwrap_or(ceiling);
-                // 3 W is the executor's safe envelope floor.
-                let after_vr = crate::pl_envelope_step(ceiling, current, vr, Some(t), 3);
-                // §12.1-4: the fan is the skin's actuator, so PL's skin role is a single hard
-                // backstop at the line, not a controller. A rejected (untrusted) skin passes
-                // through -- the VR/die envelope is the fail-safe there.
-                let pl_skin = if envelope { None } else { skin_control };
-                let next = crate::pl_skin_backstop(after_vr, pl_skin, 3);
-                if next != current {
-                    // §10④: report the APPLIED limits, not the internal envelope value.
-                    let applied = self.applied_limits(next);
-                    self.journal.event(&format!(
-                        "temp={t}C vr={vr:?}C skin={pl_skin:?} pl env: {current}W -> {next}W \
-                         (applied {applied})"
-                    ));
-                    pl_moved = true;
-                }
-                self.pl_env_w = Some(next);
-                self.last_pl_step = Some(now);
-            }
+            // §10①: the ceiling is what we may ACTUALLY command, so the loop's state and its
+            // journal equal the applied PL on battery (never a 20 W claim over 10 W).
+            let step = self.pl.step(
+                crate::pl::PlInput {
+                    t,
+                    vr,
+                    skin: skin_control,
+                    envelope,
+                    intent: self.intent,
+                    battery: self.on_battery(),
+                    step_interval: self.gov.params.pl_step_interval,
+                    now,
+                },
+                &mut self.journal,
+            );
+            pl_moved = step.moved;
         }
 
         // Stage 2: the continuous fan (`0x77`). The FanController owns the `_FSL` bookkeeping
@@ -680,7 +660,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             let due = applied
                 || pl_moved
                 || self
-                    .last_pl_send
+                    .pl
+                    .last_send()
                     .is_none_or(|last| now.saturating_since(last) >= self.gov.params.pl_reassert);
             if due {
                 // Journal the decision (with its cause) before performing it: for a
@@ -820,26 +801,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Per-tier envelope mode (opt-in, off by default): the cap IS the tier's envelope, so
         // the tiers differ in watts and the VR/die constraint gets an actuator (the fan barely
         // moves VR). Otherwise the configured cap / closed loop stands.
-        if self.config.pl_per_tier {
-            let w = self.pl_env_w.unwrap_or_else(|| self.intent.pl_envelope_w());
-            Some(self.applied_limits(w))
-        } else {
-            self.pl_current
-                .map(|l| battery_envelope(l, self.on_battery()))
-        }
-    }
-
-    /// The `PowerLimits` the executor will ACTUALLY receive for an envelope value `w`
-    /// (SKIN-THERMAL §9.3 + §12.1-7), so the loop's journal can report the applied value
-    /// rather than the internal one (§10①/④).
-    fn applied_limits(&self, w: u8) -> PowerLimits {
-        crate::applied_pl_limits(w, self.on_battery())
-    }
-
-    /// The PL ceiling the loop may actually command this tick: the tier envelope, capped by the
-    /// battery when on battery, so the loop's state never exceeds the applied PL (§10①).
-    fn effective_pl_ceiling(&self) -> u8 {
-        crate::pl_loop_ceiling(self.intent.pl_envelope_w(), self.on_battery())
+        self.pl
+            .limits(self.config.pl_per_tier, self.intent, self.on_battery())
     }
 
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
@@ -915,14 +878,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// is journalled but never fatal — the worst case is the firmware's own
     /// limit, which is where we started from.
     fn reassert_pl(&mut self, limits: PowerLimits, now: crate::BootTime) {
-        self.last_pl_send = Some(now);
-        if self.config.dry_run {
-            return;
-        }
-        let outcome = self.hw.set_power_limits(limits);
-        for warning in &outcome.warnings {
-            self.journal.warn(warning);
-        }
+        self.pl.reassert(
+            limits,
+            now,
+            &mut self.hw,
+            &mut self.journal,
+            self.config.dry_run,
+        );
     }
 
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path
