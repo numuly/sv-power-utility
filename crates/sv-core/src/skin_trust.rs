@@ -37,16 +37,23 @@ const DELTA_LO: [(f64, f64); 9] = [
 
 /// Upper `Delta` envelope knots `(power_w, delta_c)`, monotone non-decreasing; the validation
 /// lower bound uses this side (`skin_lo = die - Delta`).
+///
+/// Round 33.1 S2: re-derived for the 32 C fan target. The 2026-11-09 CSVs give the LAGGED
+/// die-skin delta at 15 W a p50 of 23.8 and a max of 25.0 (20 W: 24.7 / 25.5); the old 15 W
+/// knot of 23.6 plus the 2 C margin put the vote's threshold at 25.6, so ordinary dips at the
+/// new, cooler skin tripped it (live 2026-11-10: skin ~34, lagged die ~60 -> delta 26). The
+/// 15/17 W knots now carry the measured max plus ~1.5 C of run-to-run headroom; a genuinely
+/// stuck-low sensor is still 10-12 C below the envelope and trips.
 const DELTA_HI: [(f64, f64); 9] = [
     (3.0, 11.6),
     (5.0, 14.1),
     (7.0, 18.5),
     (9.0, 23.4),
     (11.0, 23.6),
-    (15.0, 23.6),
-    (17.0, 26.8),
-    (19.0, 26.8),
-    (21.0, 27.4),
+    (15.0, 26.5),
+    (17.0, 27.5),
+    (19.0, 27.5),
+    (21.0, 28.0),
 ];
 
 /// The margin added to the L1 upper bound, in °C (SKIN-THERMAL §9.1(b), user-confirmed).
@@ -790,6 +797,29 @@ mod tests {
         assert!(
             trusted,
             "a skin held at the measured steady-state delta is not a stuck sensor: {}",
+            tr.reason()
+        );
+    }
+
+    /// Round 33.1 S2 live: a steady 15 W load at the 32 C target sits at skin ~34, lagged die
+    /// ~60 (S1 CSV: lagged delta p50 23.8, max 25.0). The old 23.6 knot + 2 C margin made the
+    /// threshold 25.6, so ordinary dips tripped the envelope vote. The skin alternates 34/35
+    /// (a live skin moves), so only the envelope vote can decide this test.
+    #[test]
+    fn a_steady_15w_skin_inside_the_32c_envelope_keeps_trust() {
+        let mut tr = primed();
+        for i in 0..120 {
+            // Four ticks at 34 C then one at 35 C: long enough for the 3-tick debounce,
+            // short enough that the skin keeps moving (the freeze vote stays out of it).
+            let skin = if i % 5 == 4 { 35 } else { 34 };
+            tr.step(
+                &s(Some(skin), Some(skin), Some(60), Some(48), Some(15.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(
+            tr.trusted(),
+            "a plausible 15 W skin must not look stuck: {}",
             tr.reason()
         );
     }
