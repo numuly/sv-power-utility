@@ -49,6 +49,12 @@ FALLBACK_UNIT="${SV_SENTINEL_FALLBACK:-}"
 # logs "daemon unreachable" and retries forever; this check restarts the writer.
 EXECUTOR_UNIT="${SV_SENTINEL_EXECUTOR_UNIT:-sv-hw.service}"
 EXECUTOR_COOLDOWN_SECS="${SV_SENTINEL_EXECUTOR_COOLDOWN_SECS:-60}"
+# TASKS S7 (F8): a unit can be `active/running` and still not answer -- the executor is wedged
+# (holding the EC mailbox, not serving the socket). `is-active` cannot see that, the governor
+# just logs "daemon unreachable", and the fan sits at the last duty until something else
+# notices. Probe it read-only and restart it ONCE after this many consecutive failures.
+PROBE_FAILS_REQUIRED="${SV_SENTINEL_PROBE_FAILS:-3}"
+PROBE_TIMEOUT_SECS="${SV_SENTINEL_PROBE_TIMEOUT_SECS:-3}"
 # The executor's control socket. The sentinel needs it to force cool, and after a
 # fallback start it must WAIT for it: `systemctl start` returns before the executor
 # has bound its socket, so a cool write issued immediately would silently miss.
@@ -143,6 +149,8 @@ RUN_STAMP="$STATE_DIR/last_run"
 EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
 # Last executor state signature, so a crash loop does not re-log the same line every tick.
 EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
+# Consecutive failed status probes of an active/running executor (TASKS S7/F8).
+EXECUTOR_PROBE_FILE="$STATE_DIR/executor_probe_fails"
 # A direct fail-safe write that did not land (round 29 S1): retried on later ticks while the
 # executor stays inactive, and logged once per executor state otherwise.
 DIRECT_PENDING_FILE="$STATE_DIR/direct_pending"
@@ -497,6 +505,60 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
       fi
     fi
     state_write "$EXECUTOR_SIG_FILE" "$EXEC_SIG"
+  fi
+
+  # TASKS S7 (F8): the unit answers `is-active`, but is it WORKING? A wedged executor keeps
+  # the EC mailbox and serves nothing: `is-active` says fine, and the governor retries
+  # forever while the fan stays at the last duty (only a heat trip would notice, ~60 s too
+  # late). This is a bounded, read-only probe -- NOT a thermal trip; the trip path above is
+  # untouched, and an inactive/failed unit is never probed (that path starts it instead).
+  if [ "$EXEC_DEAD" -eq 0 ] && [ "$EXEC_STATE" = "active" ] && [ "$EXEC_SUB" = "running" ]; then
+    if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" status >/dev/null 2>&1; then
+      if [ -s "$EXECUTOR_PROBE_FILE" ] && [ "$(cat "$EXECUTOR_PROBE_FILE" 2>/dev/null || echo 0)" != 0 ]; then
+        log "executor $EXECUTOR_UNIT answers again; probe failure count cleared"
+      fi
+      state_write "$EXECUTOR_PROBE_FILE" 0
+    else
+      probe_fails=$(cat "$EXECUTOR_PROBE_FILE" 2>/dev/null || echo 0)
+      case "$probe_fails" in ''|*[!0-9]*) probe_fails=0;; esac
+      probe_fails=$((probe_fails + 1))
+      state_write "$EXECUTOR_PROBE_FILE" "$probe_fails"
+      if [ "$probe_fails" -eq 1 ]; then
+        # Once per failure streak: the state file is the dedupe, not a per-tick log.
+        log "WARN: executor $EXECUTOR_UNIT is active but not answering a status probe (1/${PROBE_FAILS_REQUIRED}; will restart it if this persists)"
+      fi
+      if [ "$probe_fails" -ge "$PROBE_FAILS_REQUIRED" ]; then
+        if executor_start_allowed; then
+          log "WARN: executor active but not answering (${probe_fails} consecutive probes); restarting it once"
+          # Same remedy as the dead path: sv-hw limits its own restarts, so a parked unit
+          # needs reset-failed before systemd will accept the request.
+          systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
+          if systemctl restart "$EXECUTOR_UNIT" 2>/dev/null; then
+            state_write "$EXECUTOR_STAMP" "$(date +%s)"
+            state_write "$EXECUTOR_PROBE_FILE" 0
+            # Probe again after the restart, once the unit has had a moment to bind the
+            # socket. A failure here is NOT latched into the count: the cooldown above is
+            # what bounds the restart rate (no per-beat storm).
+            waited=0
+            while [ "$waited" -lt "$SOCKET_WAIT_SECS" ] && [ ! -S "$EXECUTOR_SOCKET" ]; do
+              sleep 1
+              waited=$((waited + 1))
+            done
+            if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" status >/dev/null 2>&1; then
+              log "executor $EXECUTOR_UNIT answers after the bounded restart"
+            else
+              log "ERROR: executor $EXECUTOR_UNIT still does not answer after the bounded restart (will not retry for ${EXECUTOR_COOLDOWN_SECS}s)"
+            fi
+          else
+            log "ERROR: failed to restart $EXECUTOR_UNIT; the governor cannot drive the EC"
+          fi
+        else
+          if [ "$probe_fails" -eq "$PROBE_FAILS_REQUIRED" ]; then
+            log "executor $EXECUTOR_UNIT is active but not answering; restart cooldown active"
+          fi
+        fi
+      fi
+    fi
   fi
 fi
 

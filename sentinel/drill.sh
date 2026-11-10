@@ -24,6 +24,9 @@
 #  15. direct fallback         -> release `_FSL` THEN pin the cool curve (round 28 S2)
 #  16. slow stop (3 s)         -> still lands inside STOP_WAIT_SECS (round 28 S3)
 #  17. stop never succeeds     -> bounded give-up, NO direct write (round 28 S3)
+#  18. executor wedged (active/running, status times out) -> ONE bounded restart after 3 probes
+#  19. a successful probe      -> clears the counter, no restart
+#  20. still failing after the restart -> no storm (cooldown), no trip
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -59,6 +62,16 @@ if [ "\$1" = "policy" ]; then
   [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
   exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
 fi
+# TASKS S7: the sentinel probes an ACTIVE/running executor with \`sv --config ... status\`.
+# The probe is recorded in its OWN log so it cannot disturb an action count, and
+# DRILL_STATUS_FAIL models a wedged executor (the CLI exits non-zero, or times out).
+for arg in "\$@"; do
+  if [ "\$arg" = "status" ]; then
+    echo "status \$*" >> "\${DRILL_PROBE_LOG:-/dev/null}"
+    [ -n "\${DRILL_STATUS_FAIL:-}" ] && exit 4
+    exit 0
+  fi
+done
 echo "sv \$*" >> "\$DRILL_LOG"
 [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
 exit 0
@@ -109,6 +122,7 @@ EOF
 chmod +x "$BIN"/*
 
 export DRILL_LOG="$SB/drill.log"
+export DRILL_PROBE_LOG="$SB/probe.log"
 export DRILL_SENTINEL_LOG="$SB/sentinel.log"
 # Pin the control mode. The sentinel exits immediately unless the mode file says `sv`, so on a
 # host left in `system` mode every case used to "pass" with zero actions.
@@ -122,7 +136,9 @@ reset_case() {
   : > "$DRILL_SENTINEL_LOG"
   rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
         "$SB/state/executor_last_start" "$SB/state/executor_state" \
+        "$SB/state/executor_probe_fails" \
         "$SB/state/direct_pending" "$SB/state/direct_state"
+  : > "$DRILL_PROBE_LOG"
 }
 
 expect_actions() {
@@ -156,6 +172,21 @@ run_case() {
       PATH="$BIN:$PATH" \
       bash "$SENTINEL"; then
     fail "sentinel exited non-zero"
+  fi
+}
+
+# One more tick of the SAME sandbox (no reset): the probe counter is the sentinel's memory,
+# so the S7 cases must invoke it repeatedly without clearing state.
+run_tick() {
+  local name="$1"; shift
+  echo "== tick: $name"
+  if ! env "$@" \
+      SV_SENTINEL_STATE="$SB/state" \
+      SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+      SV_BIN="$BIN/sv" \
+      PATH="$BIN:$PATH" \
+      bash "$SENTINEL"; then
+    fail "sentinel exited non-zero ($name)"
   fi
 }
 
@@ -570,9 +601,72 @@ else
   fail "the retry did not write both commands"
 fi
 
+# --- TASKS S7 (F8): "active/running" is not the same as "working" -----------------------
+# A wedged executor keeps the unit up and the socket silent: `is-active` says fine, the
+# governor retries forever, and the fan sits at the last duty. The probe is read-only and
+# needs THREE consecutive failures (~60 s) before ONE bounded restart -- and it is never a
+# thermal trip.
+reset_case
+printf '%s' "$now_boot" > "$SB/state/heartbeat"
+probe_env=(SV_SENTINEL_CEIL_C=999 SV_SENTINEL_STALE_SECS=60
+           SV_SENTINEL_HEARTBEAT="$SB/state/heartbeat"
+           DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active DRILL_EXEC_SUB=running)
+
+run_tick "executor-wedged-1" "${probe_env[@]}" DRILL_STATUS_FAIL=1
+expect_actions 0 "one failed probe restarts nothing"
+expect_log "active but not answering" "the first failed probe is named once"
+probes=$(cat "$SB/state/executor_probe_fails" 2>/dev/null || echo missing)
+if [ "$probes" = 1 ]; then ok "the failure counter is 1"; else fail "counter is $probes, expected 1"; fi
+# The same log line must not repeat every tick.
+run_tick "executor-wedged-2" "${probe_env[@]}" DRILL_STATUS_FAIL=1
+if [ "$(grep -c 'active but not answering' "$DRILL_SENTINEL_LOG")" -eq 1 ]; then
+  ok "the failure log stays deduplicated"
+else
+  fail "the failure log repeated"
+fi
+run_tick "executor-wedged-3" "${probe_env[@]}" DRILL_STATUS_FAIL=1
+expect_actions 2 "reset-failed + exactly one restart"
+expect_log "restarting it once" "the restart is named"
+expect_log "still does not answer after the bounded restart" "the post-restart probe is reported"
+if [ "$(grep -c 'systemctl restart sv-hw.service' "$DRILL_LOG")" -eq 1 ]; then
+  ok "exactly one restart"
+else
+  fail "expected exactly one restart"
+fi
+if [ "$(cat "$SB/state/executor_probe_fails" 2>/dev/null || echo x)" = 0 ]; then
+  ok "the counter reset after the restart"
+else
+  fail "the counter did not reset after the restart"
+fi
+
+# 19. Still failing after the restart: the cooldown bounds the rate, no storm, no trip.
+: > "$DRILL_LOG"
+: > "$DRILL_SENTINEL_LOG"
+for n in 1 2 3; do run_tick "still-wedged-$n" "${probe_env[@]}" DRILL_STATUS_FAIL=1; done
+expect_actions 0 "no second restart inside the cooldown"
+expect_log "restart cooldown active" "the cooldown block is named once"
+if grep -q "systemctl stop" "$DRILL_LOG"; then
+  fail "a probe failure must never trip the governor"
+else
+  ok "a probe failure is not a thermal trip"
+fi
+
+# 20. A successful probe clears the count and restarts nothing.
+: > "$DRILL_LOG"
+: > "$DRILL_SENTINEL_LOG"
+printf '2' > "$SB/state/executor_probe_fails"
+run_tick "wedged-recovered" "${probe_env[@]}"
+expect_actions 0 "a successful probe restarts nothing"
+expect_log "answers again" "recovery is logged"
+if [ "$(cat "$SB/state/executor_probe_fails" 2>/dev/null || echo x)" = 0 ]; then
+  ok "the counter cleared on recovery"
+else
+  fail "the counter did not clear on recovery"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (22 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK (25 cases); sandbox: $SB"
