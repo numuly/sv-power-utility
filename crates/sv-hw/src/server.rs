@@ -330,6 +330,10 @@ pub struct Server<A: Acpi, J: Journal> {
     /// them (it hands PL back to the firmware) while `ApplySystemPowerProfile`/`Resume`
     /// must keep re-asserting them (a mode change and a wake both re-derive 0xCA/0xCB).
     applied_limits: Option<sv_core::PowerLimits>,
+    /// Whether `applied_limits` is a CONFIRMED answer rather than "not written yet"
+    /// (TASKS S2, F3). `false` at start and after a partial write, so a client can say
+    /// `unknown (not confirmed)` instead of claiming the firmware default governs.
+    limits_known: bool,
     /// The power mode this executor last applied. Distinct from what PPD reports: a client
     /// can apply a mode directly, and then the two disagree.
     applied_mode: Option<sv_core::Spp>,
@@ -397,6 +401,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             ppd: None,
             claim: "auto".to_owned(),
             applied_limits: None,
+            limits_known: false,
             applied_mode: None,
             rapl: None,
             rapl_telemetry: None,
@@ -518,6 +523,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // the previous one (claim != truth; HISTORY §31).
                 if let Ok(limits) = sv_core::PowerLimits::new(pl1, pl2) {
                     self.applied_limits = Some(limits);
+                    self.limits_known = true;
                 }
             }
             // The curve the executor keeps pinned must follow the one it last wrote. A
@@ -538,6 +544,9 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // never had (see the contract's ClearPowerLimits).
             if let Request::ClearPowerLimits { curve } = request {
                 self.applied_limits = None;
+                // A successful clear is a CONFIRMED answer too: the firmware's own table
+                // governs 0xCA/0xCB (TASKS S2).
+                self.limits_known = true;
                 // TASKS S1: the curve this sequence re-asserted LAST is the one a later
                 // mode change / resume must keep re-asserting. Leaving `ctx.desired_curve`
                 // alone here would put the idle `quiet` back on the next mode change.
@@ -589,6 +598,8 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 Request::SetPowerLimits { .. } | Request::ClearPowerLimits { .. }
             ) {
                 self.applied_limits = None;
+                // The EC is in a state we cannot name: do not report "firmware default".
+                self.limits_known = false;
             }
             self.journal.event(&format!(
                 "partial write: {} action(s) not applied; claim={}{}",
@@ -756,6 +767,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                         pl2: limits.pl2(),
                     })
             },
+            // TASKS S2 (F3): `limits: None` means two different things. This flag says
+            // whether THIS process ever confirmed a write, so a client can tell
+            // "the firmware's table governs" from "I was just restarted and do not know".
+            limits_known: self.limits_known,
             // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
             // what the daemon reports and may disagree once a client applies a mode
             // directly, so a UI needs this one to say what is in force.
@@ -1299,7 +1314,7 @@ mod tests {
         let mut s = server(RunMode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null,"limits_known":false}"#
         );
         let mut live = server(RunMode::Live, &[]);
         assert!(live
@@ -1947,6 +1962,45 @@ mod tests {
         let mut t = server(RunMode::Live, &[]);
         t.handle_line(r#"{"command":"pin-durable-curve"}"#);
         assert_eq!(fan_of(&mut t), "auto:cool");
+    }
+
+    /// TASKS S2 (F3): `limits: null` used to mean both "no custom cap" and "I was restarted
+    /// and have not written one yet". `limits_known` separates them; only a CONFIRMED write
+    /// (or clear) may say `true`, and a partial write must go back to "unknown".
+    #[test]
+    fn limits_known_tracks_confirmed_writes_not_absence_of_a_cap() {
+        let known = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            (
+                v["limits"].is_null(),
+                v["limits_known"].as_bool().unwrap_or(false),
+            )
+        };
+        // A fresh process knows nothing, even though the EC may still hold a cap.
+        let mut s = server(RunMode::Live, &[]);
+        assert_eq!(known(&mut s), (true, false));
+        // A successful write is a confirmed answer.
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":10,"pl2":10}"#);
+        assert!(reply.contains("\"reply\":\"ack\""), "{reply}");
+        assert_eq!(known(&mut s), (false, true));
+        // A successful clear is a confirmed answer too: the firmware's table governs.
+        let reply = s.handle_line(r#"{"command":"clear-power-limits"}"#);
+        assert!(reply.contains("\"reply\":\"ack\""), "{reply}");
+        assert_eq!(known(&mut s), (true, true));
+        // Partial: the EC is in a state we cannot name, so `None` must not read as "no cap".
+        // Calls so far: 2 (write) + 2 (clear); fail the first action of the next write.
+        s.acpi.fail_at = Some(s.acpi.calls.len());
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":12,"pl2":12}"#);
+        assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
+        assert_eq!(known(&mut s), (true, false));
+        // Shadow never wrote, so it never knows.
+        let mut t = server(RunMode::Shadow, &[]);
+        t.acpi.fail_at = None;
+        assert_eq!(known(&mut t), (true, false));
+        // A restarted process starts over: unknown, not "firmware default".
+        let mut u = server(RunMode::Live, &[]);
+        assert_eq!(known(&mut u), (true, false));
     }
 
     /// TASKS S10 (round 26) + S8 (round 27): a partial PL write must not report the old cap,

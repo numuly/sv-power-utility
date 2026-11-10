@@ -1719,6 +1719,29 @@ fn a_reconnect_forces_a_release_even_when_the_duty_is_zero() {
     );
 }
 
+/// TASKS S2 (F3): a restarted executor does not know what cap the EC still holds, and its
+/// `limits_known` says so. The governor must re-send its own PL on the reconnect tick, not up
+/// to `pl_reassert` later (that would leave `sv status` saying "unknown" for a minute).
+#[test]
+fn a_reconnect_resends_the_power_limit_on_the_same_tick() {
+    let mut s = setup(vec![35], BTreeMap::new(), 10, None, None);
+    s.config.pl_watts = Some(6);
+    s.config.params.pl_reassert = 60;
+    {
+        let mut state = s.state.lock().unwrap();
+        state.telemetry_down = Some((3, 4)); // the executor is away for two ticks
+        state.skin_c = Some(30);
+    }
+    let (state, log) = drive(s);
+
+    let rows = pl_at(&state);
+    let reconnect_s = 1000 + 5 * 5;
+    assert!(
+        rows.contains(&reconnect_s),
+        "the reconnect tick must carry a PL write: {rows:?}\n{log}"
+    );
+}
+
 /// §10⑤: a protocol mismatch is fatal BY DESIGN -- the loop stops (systemd restarts the unit)
 /// rather than driving the fan on a status shape it no longer understands. The stop is logged.
 #[test]

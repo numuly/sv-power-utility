@@ -56,6 +56,7 @@ fn status_with_fan(fan: &str) -> Option<Reply> {
         power_mode: None,
         power_watts: None,
         effective_tier: None,
+        limits_known: false,
     })
 }
 
@@ -254,6 +255,7 @@ fn status_carries_the_profile_map_the_governor_checks() {
         power_mode: None,
         power_watts: None,
         effective_tier: None,
+        limits_known: false,
     })]);
     let status = Client::new(transport).status().expect("status");
     assert_eq!(status.fan, "auto:cool");

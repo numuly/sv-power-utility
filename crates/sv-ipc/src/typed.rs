@@ -338,6 +338,16 @@ pub enum Reply {
         /// UI should show so it does not display `performance` while EPP is forced to `power`.
         /// `None` when the tier cannot be read (truth-or-unknown, never a guess).
         effective_tier: Option<String>,
+        /// Whether **this executor process** has confirmed a power limit at least once
+        /// (TASKS S2, F3): a successful `SetPowerLimits` or `ClearPowerLimits` makes it true,
+        /// a restart or a partial write makes it false.
+        ///
+        /// `limits: None` alone is ambiguous -- "no custom cap" and "I was just restarted and
+        /// have not written one yet" looked the same, so a client printed `firmware default`
+        /// while the EC still held the previous cap. `#[serde(default)]` keeps an old reply
+        /// readable (an executor that predates the field is `unknown`).
+        #[serde(default)]
+        limits_known: bool,
     },
     /// A name -> description table (power modes, fan profiles).
     Table {
@@ -426,6 +436,30 @@ mod tests {
     }
 
     #[test]
+    fn an_old_status_reply_without_limits_known_reads_as_unknown() {
+        // TASKS S2: the field is additive. An executor that predates it must still parse, and
+        // the honest answer for it is "not confirmed" -- never "the firmware default governs".
+        let raw = r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,
+            "ppd_error":null,"fan":"auto:cool","profile_config":{},"limits":null,
+            "power_mode":null,"power_watts":null,"effective_tier":null}"#;
+        let reply: Reply = serde_json::from_str(raw).expect("an old status must parse");
+        let Reply::Status { limits_known, .. } = reply else {
+            panic!("expected a status reply");
+        };
+        assert!(!limits_known);
+        // And a new reply carries it explicitly.
+        let raw = raw.replace(
+            r#""effective_tier":null"#,
+            r#""effective_tier":null,"limits_known":true"#,
+        );
+        let reply: Reply = serde_json::from_str(&raw).expect("a new status must parse");
+        let Reply::Status { limits_known, .. } = reply else {
+            panic!("expected a status reply");
+        };
+        assert!(limits_known);
+    }
+
+    #[test]
     fn a_snapshot_reply_nests_the_old_shapes_unchanged() {
         let reply = Reply::Snapshot {
             status: Box::new(Reply::Status {
@@ -439,6 +473,7 @@ mod tests {
                 power_mode: None,
                 power_watts: Some(3.5),
                 effective_tier: None,
+                limits_known: false,
             }),
             state: crate::EcState::default(),
         };

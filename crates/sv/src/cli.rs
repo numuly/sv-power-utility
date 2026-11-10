@@ -777,11 +777,15 @@ fn command_help(command: &Command) -> String {
 }
 
 /// What `sv pl` prints with no argument: the limits the executor reports in force.
+///
+/// `known` is the executor's own "have I confirmed a write since I started" flag (TASKS S2):
+/// `None` + not known is `unknown`, never `firmware default`.
 #[must_use]
-pub fn format_pl(limits: Option<(u8, u8)>) -> String {
-    match limits {
-        Some((pl1, pl2)) => format!("{pl1}/{pl2} W"),
-        None => "firmware default".to_owned(),
+pub fn format_pl(limits: Option<(u8, u8)>, known: bool) -> String {
+    match (limits, known) {
+        (Some((pl1, pl2)), _) => format!("{pl1}/{pl2} W"),
+        (None, false) => "unknown (not confirmed)".to_owned(),
+        (None, true) => "firmware default".to_owned(),
     }
 }
 
@@ -819,6 +823,7 @@ pub fn format_status(
         ppd_error,
         fan,
         limits,
+        limits_known,
         power_watts,
         effective_tier,
         ..
@@ -859,9 +864,12 @@ pub fn format_status(
             fan_source.value.as_deref().unwrap_or("unknown")
         )),
     }
-    lines.push(match limits {
-        Some(limits) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
-        None => format!("{:<8}firmware default", "PL"),
+    lines.push(match (limits, limits_known) {
+        (Some(limits), _) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
+        // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap;
+        // saying `firmware default` here was a lie after an executor restart.
+        (None, false) => format!("{:<8}unknown (not confirmed)", "PL"),
+        (None, true) => format!("{:<8}firmware default", "PL"),
     });
     lines.push(match power_watts {
         Some(watts) => format!("{:<8}{watts:.1} W", "power"),
@@ -1142,12 +1150,14 @@ pub fn format_dry_run_json(name: &str, args: &[String]) -> String {
 
 /// `sv --json pl`: a flat object, like `intent`/`mode`, not a reply envelope.
 #[must_use]
-pub fn format_pl_json(limits: Option<(u8, u8)>) -> String {
+pub fn format_pl_json(limits: Option<(u8, u8)>, known: bool) -> String {
     match limits {
-        Some((pl1, pl2)) => serde_json::json!({ "pl1": pl1, "pl2": pl2 }),
-        None => {
-            serde_json::json!({ "pl1": serde_json::Value::Null, "pl2": serde_json::Value::Null })
-        }
+        Some((pl1, pl2)) => serde_json::json!({ "pl1": pl1, "pl2": pl2, "known": known }),
+        None => serde_json::json!({
+            "pl1": serde_json::Value::Null,
+            "pl2": serde_json::Value::Null,
+            "known": known
+        }),
     }
     .to_string()
 }
@@ -1766,8 +1776,10 @@ mod tests {
 
     #[test]
     fn the_read_only_forms_say_what_they_read() {
-        assert_eq!(format_pl(Some((10, 10))), "10/10 W");
-        assert_eq!(format_pl(None), "firmware default");
+        assert_eq!(format_pl(Some((10, 10)), true), "10/10 W");
+        assert_eq!(format_pl(None, true), "firmware default");
+        // TASKS S2: a restarted executor has not confirmed anything; that is not "no cap".
+        assert_eq!(format_pl(None, false), "unknown (not confirmed)");
         let claim = format_fan_claim("auto:quiet");
         assert!(claim.starts_with("auto:quiet"));
         assert!(claim.contains("claim"));
@@ -1866,8 +1878,18 @@ mod tests {
 
     #[test]
     fn the_read_only_json_forms_are_flat_objects() {
-        assert_eq!(format_pl_json(Some((10, 10))), r#"{"pl1":10,"pl2":10}"#);
-        assert_eq!(format_pl_json(None), r#"{"pl1":null,"pl2":null}"#);
+        assert_eq!(
+            format_pl_json(Some((10, 10)), true),
+            r#"{"known":true,"pl1":10,"pl2":10}"#
+        );
+        assert_eq!(
+            format_pl_json(None, true),
+            r#"{"known":true,"pl1":null,"pl2":null}"#
+        );
+        assert_eq!(
+            format_pl_json(None, false),
+            r#"{"known":false,"pl1":null,"pl2":null}"#
+        );
         assert_eq!(format_fan_json("auto:quiet"), r#"{"fan":"auto:quiet"}"#);
     }
 
@@ -2181,7 +2203,8 @@ mod tests {
         let status: Reply = serde_json::from_str(
             r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,
                 "ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,
-                "power_mode":null,"power_watts":4.26,"effective_tier":"power-saver"}"#,
+                "limits_known":true,"power_mode":null,"power_watts":4.26,
+                "effective_tier":"power-saver"}"#,
         )
         .expect("a status reply");
         let mut state = sv_ipc::EcState::default();
@@ -2239,6 +2262,31 @@ mod tests {
         .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
         assert!(text.contains("firmware default"));
+
+        // TASKS S2 (F3): a restarted executor has not confirmed a cap. The EC may still hold
+        // the previous one, so the line must not claim the firmware default governs.
+        let unknown: Reply = serde_json::from_str(
+            r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,
+                "ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,
+                "limits_known":false,"power_mode":null,"power_watts":null,
+                "effective_tier":"balanced"}"#,
+        )
+        .expect("a status reply");
+        let text = format_status(
+            &unknown,
+            None,
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+            None,
+            None,
+        )
+        .expect("status renders");
+        assert!(
+            text.contains("PL      unknown (not confirmed)"),
+            "an unconfirmed cap must not read as `firmware default`:\n{text}"
+        );
+        assert!(!text.contains("firmware default"));
     }
 
     /// On battery the executor folds the tier to `power-saver`; the status line names the

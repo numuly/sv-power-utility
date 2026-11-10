@@ -61,6 +61,16 @@ impl PlController {
         self.last_send
     }
 
+    /// The executor reconnected (TASKS S2, F3): its `limits_known` is now false and the EC
+    /// registers may still hold the cap we wrote before the restart. Forgetting the heartbeat
+    /// makes the re-assert step fire on THIS tick instead of up to `pl_reassert` later.
+    ///
+    /// `env_w` is kept on purpose: the envelope was measured on this machine, not inside the
+    /// executor, and re-deriving it would step a working cap. `current` (`pl_watts`) is config.
+    pub fn on_reconnect(&mut self) {
+        self.last_send = None;
+    }
+
     /// React to a tier ceiling change (round 33 S3).
     ///
     /// Downgrade: clamp the envelope in the same tick (no high-power tail). Upgrade: jump to

@@ -369,14 +369,19 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         Action::Pl => {
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             if extra.is_empty() {
-                let Reply::Status { limits, .. } = read_status(&socket)? else {
+                let Reply::Status {
+                    limits,
+                    limits_known,
+                    ..
+                } = read_status(&socket)?
+                else {
                     return Err(CliError::error("executor answered with a non-status reply"));
                 };
                 let limits = limits.map(|l| (l.pl1, l.pl2));
                 if json {
-                    println!("{}", cli::format_pl_json(limits));
+                    println!("{}", cli::format_pl_json(limits, limits_known));
                 } else {
-                    println!("{}", cli::format_pl(limits));
+                    println!("{}", cli::format_pl(limits, limits_known));
                 }
                 Ok(ExitCode::from(EXIT_OK))
             } else {

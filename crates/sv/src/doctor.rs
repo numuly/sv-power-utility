@@ -227,6 +227,7 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_writer(snap),
         check_units(snap),
         check_socket(snap),
+        check_limits(snap),
         check_heartbeat(snap),
         check_policy(snap),
         check_epp(snap),
@@ -235,6 +236,39 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_versions(snap),
         check_config(snap),
     ]
+}
+
+/// TASKS S2 (F3): "the firmware's table governs" and "I was just restarted and do not know"
+/// used to be the same `limits: null`. Only the second one is worth a warning: the governor
+/// re-sends the cap on the reconnect tick, so a LIVE executor that still does not know is a
+/// state to look at, not a failure (the EC keeps whatever it had until then).
+fn check_limits(snap: &Snapshot) -> Check {
+    let Some(Reply::Status {
+        mode,
+        authoritative,
+        limits_known,
+        ..
+    }) = &snap.status
+    else {
+        return ok("limits", "not reported (no status reply)");
+    };
+    // Shadow cannot write, so "not confirmed" is the honest and expected answer there.
+    if *limits_known || !(*authoritative && mode == "live") {
+        return ok(
+            "limits",
+            if *limits_known {
+                "the executor has confirmed a power limit"
+            } else {
+                "not applicable (the executor is not the live writer)"
+            },
+        );
+    }
+    warn(
+        "limits",
+        "the executor has not confirmed a power limit since it started; `sv status` says \
+         unknown, the EC may still hold the previous cap until the governor re-sends it \
+         (one tick after the reconnect)",
+    )
 }
 
 /// Round 26 S7: the OS lever's applier reports what it ACTUALLY read back. A failed write is
@@ -1204,6 +1238,7 @@ mod tests {
             "fan": "auto:quiet",
             "profile_config": {},
             "limits": null,
+            "limits_known": true,
             "power_mode": null,
             "power_watts": null,
             "effective_tier": effective,
@@ -1296,10 +1331,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 11);
+        assert_eq!(checks.len(), 12);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (11, 0, 0));
-        assert!(render(&checks, true).ends_with("11 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (12, 0, 0));
+        assert!(render(&checks, true).ends_with("12 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -1307,7 +1342,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 11);
+        assert_eq!(checks.len(), 12);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1453,7 +1488,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 11);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 12);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -1585,23 +1620,23 @@ mod tests {
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "11 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "12 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
         // Round 33.2: the units detail now also names the EPP path trigger, so the --all
         // view wraps it to one more line.
-        assert_eq!(render(&checks, true).lines().count(), 13);
+        assert_eq!(render(&checks, true).lines().count(), 14);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (9, 1, 1));
+        assert_eq!(counts(&checks), (10, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("9 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("10 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
@@ -1713,6 +1748,50 @@ mod tests {
         assert!(is_live_executor(b"/usr/local/bin/sv-hw\0--live\0--ppd\0"));
         // Cannot tell (empty) -> live, the safe over-count.
         assert!(is_live_executor(b""));
+    }
+
+    /// `sv status` and `sv doctor` must say "unknown", not "the firmware default governs",
+    /// when the executor has not confirmed a cap since it started (TASKS S2/F3). Shadow is
+    /// the expected place for `false`, so it must not warn.
+    #[test]
+    fn an_unconfirmed_power_limit_is_a_warning_only_for_the_live_executor() {
+        let with = |mode: &str, authoritative: bool, known: bool| -> Option<Reply> {
+            let raw = serde_json::json!({
+                "reply": "status",
+                "mode": mode,
+                "authoritative": authoritative,
+                "ppd": null,
+                "ppd_error": null,
+                "fan": "auto:quiet",
+                "profile_config": {},
+                "limits": null,
+                "limits_known": known,
+                "power_mode": null,
+                "power_watts": null,
+                "effective_tier": null,
+            })
+            .to_string();
+            Some(serde_json::from_str(&raw).expect("a status reply"))
+        };
+
+        let mut snap = healthy();
+        assert_eq!(level(&snap, "limits"), Level::Ok);
+
+        snap.status = with("live", true, false);
+        assert_eq!(level(&snap, "limits"), Level::Warn);
+        assert!(diagnose(&snap)
+            .iter()
+            .find(|check| check.name == "limits")
+            .expect("limits")
+            .detail
+            .contains("has not confirmed a power limit"));
+
+        // Shadow cannot write, so it never confirms: honest, not a warning.
+        snap.status = with("shadow", false, false);
+        assert_eq!(level(&snap, "limits"), Level::Ok);
+        // Dormant (`system`): the executor is not the writer either.
+        snap.status = with("live", false, false);
+        assert_eq!(level(&snap, "limits"), Level::Ok);
     }
 
     /// Round 29 S5: a checkout and a manifest that disagree are never silent. If the

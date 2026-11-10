@@ -327,6 +327,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // (including `_FSL`) survived. Our recorded duty is no longer evidence of anything,
             // so force one release on the next duty-0 tick.
             self.fan.on_reconnect();
+            // TASKS S2 (F3): the restarted executor does not know what cap the EC still
+            // holds, so re-send ours on this very tick rather than at the next heartbeat.
+            self.pl.on_reconnect();
             self.curve.require_self_check(); // re-run self-check after reconnect
                                              // Erratum B6: a reconnect means the executor (and thus the EC
                                              // lifecycle) restarted, so rebind the cold-boot schedule.
