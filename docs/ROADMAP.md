@@ -127,6 +127,22 @@
 > `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
 > `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-10 第三十四轮（审查收口 + 官方基线门控）**：S1–S8 全部落地并**只部署一次**
+> （12:25:06Z，`sv ae1250d3…` / `sv-hw 885ae999…` == 构建 == manifest）：F1 固件漂移当拍重
+> 断言 PL（`(firmware drift)`，旧代码要等 60 s 心跳）；F3 `limits_known`（重启后不再把
+> “不知道”说成 `firmware default`，重连当拍重发 PL）；F6 `low` 校验 + 删死分支；F7 功率带
+> 窗口（>300 s 拒绝并重基，`power 3.4 W (avg 240s)`）；F10 心跳原子写 + 四个二进制
+> `forbid(unsafe_code)`；F2 PPD 移出特权执行器（`sv-hw` 线程 12→1，无 zbus/tokio，显示走
+> 非特权 `busctl`）；F8 哨兵“活着但卡死”探针（3 次失败 → 一次有界 restart，drill 25 例）；
+> F4 soak/verdict 按生效档位选 target（battery 34 / balanced·performance 32）。
+> **S0 门控（官方 vs sv，2 reps 交错，6 min/臂）**：官方臂 16.9 W / VR 45.4 / 2.6 GHz /
+> 皮肤 29.9；sv 臂 11.4 W / VR 47.7 / 1.89 GHz / 皮肤 35.0。**VR 不是限制**（官方 VR≤50
+> 且功率已平）；sv 花 −27.4% 频率换 −32% 功率。官方既不越线也不慢（D1 的 VR/skin 条件成立、
+> Δmhz 不成立）→ **D3（两可）**。owner 决定：**不做 24 h 窗口、不跑 verdict 当认证、不 tag**
+> （`v2.0.7` 未打）；按 D3 默认**保留 `mode=sv` 部署**，随时可 `sv mode system` 退出。
+> 证据：`ec/evidence/r34-official-baseline-20261110.md` + `r34-s0-20261110.jsonl`；
+> 决策：`ec/evidence/r34-decision.md`。**未认证。**
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
