@@ -98,6 +98,36 @@ def die_c() -> int | None:
     return max(values) if values else None
 
 
+def ppd_local() -> str | None:
+    """PPD's active profile, read LOCALLY (TASKS S6/F2): the executor no longer observes it.
+
+    `None` on any failure -- never a remembered value. The profile must be one the governor's
+    own classifier accepts, so a new/unknown PPD profile does not enter the evidence as fact.
+    """
+    try:
+        out = subprocess.run(
+            [
+                "busctl",
+                "--system",
+                "--timeout=2",
+                "get-property",
+                "net.hadess.PowerProfiles",
+                "/net/hadess/PowerProfiles",
+                "net.hadess.PowerProfiles",
+                "ActiveProfile",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out.startswith("s "):
+        return None
+    name = out[2:].strip().strip('"')
+    return name if name in ("power-saver", "balanced", "performance") else None
+
+
 def fan_source(snapshot: dict) -> str | None:
     """The governor's published fan source, from the shared snapshot (TASKS C2).
 
@@ -134,6 +164,7 @@ def main() -> int:
     row["boot_id"] = sh("cat /proc/sys/kernel/random/boot_id")
     row["sv_start"] = sh("systemctl show sv.service -p ExecMainStartTimestamp --value")
     row["die_c"] = die_c()
+    row["on_ac"] = snapshot.get("on_ac")
     row["fan_source"] = fan_source(snapshot)
     try:
         # TASKS S15 (round 26): ONE `snapshot` request, so the status and the EC state in a
@@ -172,7 +203,11 @@ def main() -> int:
         row["mode"] = status.get("mode")
         row["authoritative"] = status.get("authoritative")
         row["claim"] = status.get("fan")
-        row["ppd"] = status.get("ppd")
+        # TASKS S8 (F4): the tier and the AC state decide WHICH fan target was in force, so a
+        # verdict can judge `stuck` against the right line (34 or 32). `ppd` is the local read
+        # (TASKS S6): the executor's own field is a constant `null` now.
+        row["tier"] = snapshot.get("effective_tier") or status.get("effective_tier")
+        row["ppd"] = ppd_local()
         temps = state.get("temperatures_c", {})
         row["temps_c"] = temps
         row["t_max_c"] = max((v for v in temps.values() if v is not None), default=None)

@@ -125,20 +125,42 @@ def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool
     return (since is None or at >= since) and (until is None or at <= until)
 
 
-def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int, int]:
-    """Read `(fan_target_c, fan_deadband_c, fan_die_target_c, fan_die_scale)`.
+def fan_limits(conf: Path = Path("/etc/sv.conf")) -> dict:
+    """Read the fan action lines in force: `{target, balanced, performance, deadband, ...}`.
 
     The verdict must use the machine's real action line, not a hard-coded 34: the target has
     moved during tuning, and a stale constant would judge the wrong window (TASKS S2/S4). The
     die arm is `(die - die_target) * 100 / die_scale > deadband * 100`, i.e. the same line the
     governor's dead band uses; `die_target + deadband * die_scale` is the first value that is
     NOT a HOLD. Missing or unreadable values fall back to the shipped defaults.
+
+    TASKS S8 (F4): there are now THREE targets -- the battery/power-saver one (`fan_target_c`,
+    34) and the AC per-tier ones (`fan_target_c_balanced` / `_performance`, both 32 in the
+    shipped config). Judging a 32-degree window against 34 made the "was the fan called upon"
+    test silently blunter by a whole degree.
     """
-    target, deadband, die_target, die_scale = 41, 1, 88, 5
+    limits = {
+        # TASKS S8: missing keys fall back to 34 (the shipped battery target), not the
+        # program default 41 -- a stricter line, so a missing key cannot blunt the judgement.
+        "target": 34,
+        "balanced": 34,
+        "performance": 34,
+        "deadband": 1,
+        "die_target": 88,
+        "die_scale": 5,
+    }
+    keys = {
+        "fan_target_c": "target",
+        "fan_target_c_balanced": "balanced",
+        "fan_target_c_performance": "performance",
+        "fan_deadband_c": "deadband",
+        "fan_die_target_c": "die_target",
+        "fan_die_scale": "die_scale",
+    }
     try:
         text = conf.read_text()
     except OSError:
-        return target, deadband, die_target, die_scale
+        return limits
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].split(";", 1)[0].strip()
         if "=" not in line:
@@ -148,15 +170,30 @@ def fan_limits(conf: Path = Path("/etc/sv.conf")) -> tuple[int, int, int, int]:
             number = int(value)
         except ValueError:
             continue
-        if key.lower() == "fan_target_c":
-            target = number
-        elif key.lower() == "fan_deadband_c":
-            deadband = number
-        elif key.lower() == "fan_die_target_c":
-            die_target = number
-        elif key.lower() == "fan_die_scale":
-            die_scale = number
-    return target, deadband, die_target, die_scale
+        field = keys.get(key.lower())
+        if field:
+            limits[field] = number
+    return limits
+
+
+def action_line(limits: dict, row: dict) -> int:
+    """The fan ACTION line for THIS row, in °C: the target in force plus the dead band.
+
+    The target follows the same rule the governor applies (TASKS S8/F4): on battery or in
+    `power-saver` the global `fan_target_c` governs; `balanced`/`performance` on AC use their
+    own target. A row from before round 33 has no `tier`/`on_ac`, and there the global target
+    was the only one, so it falls back to it instead of guessing. The dead band is added here
+    so the comparison is the governor's own "outside the band" test, unchanged.
+    """
+    if row.get("on_ac") is False:
+        target = limits["target"]
+    elif row.get("tier") == "balanced":
+        target = limits["balanced"]
+    elif row.get("tier") == "performance":
+        target = limits["performance"]
+    else:
+        target = limits["target"]
+    return target + limits["deadband"]
 
 
 def _row_kind(row: dict) -> tuple[str, bool]:
@@ -172,8 +209,12 @@ def _row_kind(row: dict) -> tuple[str, bool]:
     return "unknown", True
 
 
-def _segments(rows: list[dict]) -> list[dict]:
-    """Split the window into consecutive source/claim-prefix runs (2026-11-07 R1)."""
+def _segments(rows: list[dict], limits: dict) -> list[dict]:
+    """Split the window into consecutive source/claim-prefix runs (2026-11-07 R1).
+
+    Each segment carries the per-row action lines (`lines`): the tier can change without the
+    claim prefix changing, and the target in force is per row (TASKS S8/F4).
+    """
     segments: list[dict] = []
     current: dict | None = None
     for row in rows:
@@ -194,9 +235,11 @@ def _segments(rows: list[dict]) -> list[dict]:
                 "claims": [],
                 "skins": [],
                 "dies": [],
+                "lines": [],
             }
             segments.append(current)
         current["claims"].append(claim)
+        current["lines"].append(action_line(limits, row))
         temps = row.get("temps_c") or {}
         for name in ("skin1", "skin2"):
             value = temps.get(name)
@@ -208,24 +251,30 @@ def _segments(rows: list[dict]) -> list[dict]:
 
 
 def _reached(
-    skins: list[float], dies: list[int], action_skin: float, die_near: int
-) -> tuple[bool, float | None, int | None]:
+    skins: list[float], dies: list[int], lines: list[int], die_near: int
+) -> tuple[bool, float | None, int | None, int | None]:
+    """Did the window reach its action line, with each skin judged against ITS OWN line?
+
+    `lines` is one action line per row (the tier can change inside a segment), so this is a
+    per-row comparison, not "the lowest target in the window" (TASKS S8/F4).
+    """
     skin_peak = max(skins) if skins else None
     die_peak = max(dies) if dies else None
-    reached = (skin_peak is not None and skin_peak > action_skin) or (
-        die_peak is not None and die_peak > die_near
-    )
-    return reached, skin_peak, die_peak
+    breached = [line for skin, line in zip(skins, lines) if skin > line]
+    reached = bool(breached) or (die_peak is not None and die_peak > die_near)
+    # The line to quote: the tightest one actually breached, else the tightest in the segment.
+    line = min(breached) if breached else (min(lines) if lines else None)
+    return reached, skin_peak, die_peak, line
 
 
 def _segment_status(
-    segment: dict, action_skin: float, die_near: int
+    segment: dict, die_near: int
 ) -> tuple[bool | None, str]:
     kind = segment["kind"]
     claims = segment["claims"]
     values = sorted(set(claims))
-    reached, skin_peak, die_peak = _reached(
-        segment["skins"], segment["dies"], action_skin, die_near
+    reached, skin_peak, die_peak, action_skin = _reached(
+        segment["skins"], segment["dies"], segment["lines"], die_near
     )
     if kind == "manual":
         return None, f"manual segment ({len(claims)} rows): user override, excluded"
@@ -273,7 +322,7 @@ def _segment_status(
 
 
 def window_verdict(
-    rows: list[dict], action_skin: float, die_near: int
+    rows: list[dict], limits: dict, die_near: int
 ) -> tuple[bool | None, str]:
     """Judge every segment, not the whole window as one claim set (2026-11-07 R1/R2).
 
@@ -282,14 +331,14 @@ def window_verdict(
     are excluded. A `released`/`ec` segment still judges its `auto:*` curve claims (H2), while
     a positive override under those sources is reported as an inconsistent/unknown segment.
     """
-    segments = _segments(rows)
+    segments = _segments(rows, limits)
     if not segments:
         return None, "no claim samples"
     statuses: list[bool | None] = []
     details: list[str] = []
     manual_rows = 0
     for segment in segments:
-        status, detail = _segment_status(segment, action_skin, die_near)
+        status, detail = _segment_status(segment, die_near)
         statuses.append(status)
         details.append(detail)
         if segment["kind"] == "manual":
@@ -367,6 +416,17 @@ def _self_test() -> int:
     # one claim/duty while the window reached the action line is a real FAIL, and a moved
     # claim/duty is PASS. The action line is strict: 35.00 / die 93 are HOLD; 35.01 / die 94
     # are action.
+    # TASKS S8 (F4): the shipped targets (battery/power-saver 34, AC balanced/perf 32) with
+    # deadband 1, so the AC line is 33 and the battery line 35.
+    limits = {
+        "target": 34,
+        "balanced": 32,
+        "performance": 32,
+        "deadband": 1,
+        "die_target": 88,
+        "die_scale": 5,
+    }
+
     def row(claim, skin, die, source=None):
         return {
             "at": "2026-01-01T00:00:00+00:00",
@@ -376,39 +436,39 @@ def _self_test() -> int:
             "fan_source": source,
         }
 
-    idle = window_verdict([row("auto:quiet", 31.0, 37)], 35.0, 93)
-    skin_edge = window_verdict([row("auto:quiet", 35.0, 37)], 35.0, 93)
-    die_edge = window_verdict([row("auto:quiet", 31, 93)], 35.0, 93)
-    skin_hot = window_verdict([row("auto:quiet", 35.01, 37)], 35.0, 93)
-    die_hot = window_verdict([row("auto:quiet", 31, 94)], 35.0, 93)
+    idle = window_verdict([row("auto:quiet", 31.0, 37)], limits, 93)
+    skin_edge = window_verdict([row("auto:quiet", 35.0, 37)], limits, 93)
+    die_edge = window_verdict([row("auto:quiet", 31, 93)], limits, 93)
+    skin_hot = window_verdict([row("auto:quiet", 35.01, 37)], limits, 93)
+    die_hot = window_verdict([row("auto:quiet", 31, 94)], limits, 93)
     moved = window_verdict(
-        [row("auto:quiet", 31, 37), row("auto:cool", 31, 37)], 35.0, 93
+        [row("auto:quiet", 31, 37), row("auto:cool", 31, 37)], limits, 93
     )
     # H2: continuous fan rules. 100% is saturation, 50% on a hot window is a real FAIL,
     # 50% on a cool window is steady, and a manual segment is excluded.
-    sat = window_verdict([row("override:100", 36, 60, "continuous")], 35.0, 93)
-    over_hot = window_verdict([row("override:50", 36, 60, "continuous")], 35.0, 93)
-    over_cool = window_verdict([row("override:50", 31, 37, "continuous")], 35.0, 93)
-    manual = window_verdict([row("override:50", 36, 60, "manual")], 35.0, 93)
+    sat = window_verdict([row("override:100", 36, 60, "continuous")], limits, 93)
+    over_hot = window_verdict([row("override:50", 36, 60, "continuous")], limits, 93)
+    over_cool = window_verdict([row("override:50", 31, 37, "continuous")], limits, 93)
+    manual = window_verdict([row("override:50", 36, 60, "manual")], limits, 93)
     # H2: a released/ec segment still carries the governor's curve choice. Hot + one
     # `auto:quiet` is stuck even though the EC owns the fan; cold is honestly idle.
-    released = window_verdict([row("auto:quiet", 36, 60, "released")], 35.0, 93)
-    released_idle = window_verdict([row("auto:quiet", 31, 37, "released")], 35.0, 93)
+    released = window_verdict([row("auto:quiet", 36, 60, "released")], limits, 93)
+    released_idle = window_verdict([row("auto:quiet", 31, 37, "released")], limits, 93)
     released_moved = window_verdict(
         [row("auto:quiet", 31, 37, "released"), row("auto:cool", 31, 37, "released")],
-        35.0,
+        limits,
         93,
     )
-    ec_hot = window_verdict([row("auto:quiet", 36, 60, "ec")], 35.0, 93)
+    ec_hot = window_verdict([row("auto:quiet", 36, 60, "ec")], limits, 93)
     # A positive override under `released`/`ec` is not idle and not silently ignored.
-    released_override = window_verdict([row("override:50", 36, 60, "released")], 35.0, 93)
+    released_override = window_verdict([row("override:50", 36, 60, "released")], limits, 93)
     # Same source, mixed prefixes: split by prefix, the auto run still fails.
     released_mixed = window_verdict(
         [
             row("auto:quiet", 36, 60, "released"),
             row("override:50", 36, 60, "released"),
         ],
-        35.0,
+        limits,
         93,
     )
     # R1: a single auto tick must not blanket-PASS a long stuck override run.
@@ -418,11 +478,44 @@ def _self_test() -> int:
             row("override:50", 36, 60),
             row("override:50", 36, 60),
         ],
-        35.0,
+        limits,
         93,
     )
     mixed_sat = window_verdict(
-        [row("auto:quiet", 31, 37), row("override:100", 36, 60)], 35.0, 93
+        [row("auto:quiet", 31, 37), row("override:100", 36, 60)], limits, 93
+    )
+
+    # TASKS S8 (F4): the target follows the row's own tier/AC state -- 33 is the AC line,
+    # 35 the battery/power-saver one. Old rows (no tier) and a missing config fall back to
+    # the global 34 target rather than crashing.
+    def tiered(tier, on_ac, skin):
+        tiered_row = row("auto:quiet", skin, 37)
+        tiered_row["tier"] = tier
+        tiered_row["on_ac"] = on_ac
+        return tiered_row
+
+    balanced_hot = window_verdict([tiered("balanced", True, 33.01)], limits, 93)
+    balanced_edge = window_verdict([tiered("balanced", True, 33.0)], limits, 93)
+    perf_hot = window_verdict([tiered("performance", True, 33.01)], limits, 93)
+    battery_hot = window_verdict([tiered("performance", False, 35.01)], limits, 93)
+    battery_edge = window_verdict([tiered("performance", False, 34.5)], limits, 93)
+    saver_edge = window_verdict([tiered("power-saver", True, 34.5)], limits, 93)
+    old_row_hot = window_verdict([row("auto:quiet", 35.01, 37)], limits, 93)
+    missing_keys = fan_limits(Path("/nonexistent/sv.conf"))
+    s8_ok = (
+        balanced_hot[0] is False
+        and balanced_edge[0] is None
+        and perf_hot[0] is False
+        and battery_hot[0] is False
+        and battery_edge[0] is None
+        and saver_edge[0] is None
+        and old_row_hot[0] is False
+        and missing_keys["target"] == 34
+        and missing_keys["balanced"] == 34
+        and missing_keys["performance"] == 34
+        and action_line(limits, {"tier": "balanced", "on_ac": True}) == 33
+        and action_line(limits, {"tier": "balanced", "on_ac": False}) == 35
+        and action_line(limits, {}) == 35
     )
     tri_ok = (
         idle[0] is None
@@ -479,7 +572,7 @@ def _self_test() -> int:
         and manual_log_false_positive(3, 2) is None
     )
 
-    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok
+    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok and s8_ok
     label_ok = (
         verdict_label(["PASS", "PASS"]) == "PASS"
         and verdict_label(["PASS", "NOT EXERCISED"]) == "INCONCLUSIVE"
@@ -496,7 +589,9 @@ def _self_test() -> int:
         f"manual={manual[0]} released={released[0]} released_idle={released_idle[0]} "
         f"released_moved={released_moved[0]} ec_hot={ec_hot[0]} "
         f"released_override={released_override[0]} released_mixed={released_mixed[0]} "
-        f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]})"
+        f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} s8={s8_ok} "
+        f"balanced_hot={balanced_hot[0]} battery_hot={battery_hot[0]} "
+        f"perf_hot={perf_hot[0]})"
     )
     return 0 if all_ok else 1
 
@@ -603,12 +698,11 @@ def main() -> int:
     # TASKS S2/R1/R2: judge every source/claim segment, not the whole window as one claim
     # set. A manual override is excluded; released/ec is idle; continuous uses fan rules;
     # legacy auto/override runs use the curve/fan rules by prefix.
-    target_c, deadband_c, die_target_c, die_scale = fan_limits()
-    action_skin = target_c + deadband_c
+    limits = fan_limits()
     # The governor HOLDS while the die error is inside the dead band: the first value that is
     # not a HOLD is die_target + deadband * die_scale (94 with the shipped 88/1/5), not 86.
-    die_near = die_target_c + deadband_c * die_scale
-    claim_ok, claim_detail = window_verdict(rows, action_skin, die_near)
+    die_near = limits["die_target"] + limits["deadband"] * limits["die_scale"]
+    claim_ok, claim_detail = window_verdict(rows, limits, die_near)
     check(
         "the governor moved the curve/fan when called upon",
         claim_ok,
@@ -687,6 +781,26 @@ def main() -> int:
           f"(gaps = suspends; largest {largest_gap:.0f} min)")
     print(f"claims: {sorted(claims)}   t_max: "
           + (f"mean {t_mean:.1f} / max {t_peak:.1f}" if temps else "no samples"))
+    # TASKS S8 (F4): say the LIMIT out loud instead of hiding it behind the thresholds. A duty
+    # held for less than a sampling interval is invisible here, so "stuck" means "not seen to
+    # move at 5-min resolution", not "never moved".
+    tiers = sorted({str(r.get("tier")) for r in rows if r.get("tier")})
+    print(
+        "action lines: "
+        + ", ".join(
+            f"{name}={action_line(limits, sample)}C"
+            for name, sample in (
+                ("battery/power-saver", {"on_ac": False}),
+                ("balanced", {"tier": "balanced", "on_ac": True}),
+                ("performance", {"tier": "performance", "on_ac": True}),
+            )
+        )
+        + f"  (tiers seen: {', '.join(tiers) if tiers else 'none recorded'})"
+    )
+    print(
+        "note: the fan-duty 'stuck' judgement is limited by the 5-min sampling resolution"
+        " (a shorter hold is invisible here); the thresholds are unchanged."
+    )
     print()
     for label, status, detail in checks:
         print(f"  {status}  {label}{'  -- ' + detail if detail else ''}")
