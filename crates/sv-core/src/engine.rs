@@ -530,15 +530,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Step 13: the continuous fan. A refused write that trips the fallback comes back as
     /// `FallbackCool`; the daemon applies the safe curve and reports the outcome.
     fn fan_step(&mut self, ctx: &mut TickContext) {
-        // Round 33 S2: the performance tier uses its own fan target (the S1 measurement's 32 °C
-        // kept the VR/skin cooler without the 34 °C trust false trips); other tiers keep the
-        // global target so idle/battery noise is unchanged.
+        // Round 33 S2 / 33.1 S2: the fan target follows the EFFECTIVE tier -- performance and
+        // AC balanced use 32 °C (measured: cooler VR, no trust false trips); battery folds to
+        // power-saver, which keeps the global target so idle/battery noise is unchanged.
         let tier = self.policy.effective_tier(self.loop_state.battery_now);
-        let target_c = if tier == crate::Spp::Performance {
-            self.config.fan_target_c_performance
-        } else {
-            self.config.fan_target_c
-        };
+        let target_c = self.config.fan_target_for(tier);
         let cfg = crate::FanDutyCfg {
             duty_min: self.config.fan_duty_min,
             duty_max: self.config.fan_duty_max,

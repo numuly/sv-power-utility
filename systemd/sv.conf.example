@@ -76,8 +76,13 @@ fan_continuous = true
 fan_target_c = 34
 # Round 33 S2: the performance tier's own target. The S1 measurement (2026-11-09) showed 32 °C
 # keeps the 15 W/20 W envelope cooler (VR peak 51.8 vs 52.8 °C) and avoids the skin-trust false
-# trips the 34 °C runs produced. Other tiers keep fan_target_c (idle/battery noise unchanged).
+# trips the 34 °C runs produced.
 fan_target_c_performance = 32
+# Round 33.1 S2: the AC balanced target. 34 °C produced one skin-trust false trip per 15/18/20 W
+# run; 32 °C produced none and held 15 W with a cooler VR (48-49 vs 48-52 °C). The A/B (idle
+# 10 min + 15 W 10 min) showed both targets release the fan to 0 % at idle, so the idle noise is
+# unchanged; battery/power-saver keep fan_target_c (34).
+fan_target_c_balanced = 32
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # Kp = 6 duty-%/C is the production value (1/|b|); Kp 4 is the older, softer loop.

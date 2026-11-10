@@ -94,6 +94,7 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "fan_release_bleed_centi_pct",
     "fan_rate_pct",
     "fan_target_c",
+    "fan_target_c_balanced",
     "fan_target_c_performance",
     "fan_deadband_c",
     "fan_die_target_c",
@@ -210,6 +211,12 @@ pub struct GovernorConfig {
     /// without the skin-trust false trips the 34 °C runs produced. Other tiers keep
     /// `fan_target_c` (the idle/battery noise is not re-tuned here).
     pub fan_target_c_performance: i32,
+    /// The continuous fan's target when the EFFECTIVE tier is `balanced` on AC (round 33.1 S2).
+    /// The S1 measurement showed the 34 °C balanced target also produced one skin-trust false
+    /// trip per 15/18/20 W run; 32 °C produced none and held 15 W with a cooler VR (48-49 vs
+    /// 48-52). Battery/power-saver keep `fan_target_c` (idle/battery noise unchanged; the A/B
+    /// showed both targets release to 0 % at idle).
+    pub fan_target_c_balanced: i32,
     /// Hold the fan duty while the error is within this many °C (stops target chatter).
     pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
@@ -248,6 +255,7 @@ impl Default for GovernorConfig {
             fan_rate_pct: 5,
             fan_target_c: 41,
             fan_target_c_performance: 34,
+            fan_target_c_balanced: 34,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
@@ -405,6 +413,12 @@ impl GovernorConfig {
             cfg.fan_target_c_performance,
             &mut warnings,
         );
+        cfg.fan_target_c_balanced = get_i32(
+            ini,
+            "fan_target_c_balanced",
+            cfg.fan_target_c_balanced,
+            &mut warnings,
+        );
         cfg.fan_deadband_c = get_i32(ini, "fan_deadband_c", cfg.fan_deadband_c, &mut warnings);
         cfg.fan_die_target_c =
             get_i32(ini, "fan_die_target_c", cfg.fan_die_target_c, &mut warnings);
@@ -450,6 +464,20 @@ impl GovernorConfig {
         set_bool(ini, "dry_run", &mut cfg.dry_run, &mut warnings);
         cfg.warnings = warnings;
         cfg
+    }
+
+    /// The continuous-fan target for an EFFECTIVE tier (round 33.1 S2).
+    ///
+    /// `performance` and AC `balanced` have their own targets (32 °C, measured: cooler VR, no
+    /// trust false trips); `power-saver` keeps the global target, which is also what battery
+    /// folds to (`effective_tier`), so idle/battery noise is unchanged.
+    #[must_use]
+    pub fn fan_target_for(&self, tier: crate::Spp) -> i32 {
+        match tier {
+            crate::Spp::Performance => self.fan_target_c_performance,
+            crate::Spp::Balanced => self.fan_target_c_balanced,
+            crate::Spp::PowerSaver => self.fan_target_c,
+        }
     }
 
     /// Validate the loaded configuration. Returns every problem found.
@@ -555,6 +583,12 @@ impl GovernorConfig {
             errors.push(format!(
                 "[governor] fan_target_c_performance={} must be in 5..=60 C",
                 self.fan_target_c_performance
+            ));
+        }
+        if !(5..=60).contains(&self.fan_target_c_balanced) {
+            errors.push(format!(
+                "[governor] fan_target_c_balanced={} must be in 5..=60 C",
+                self.fan_target_c_balanced
             ));
         }
         if !(60..=110).contains(&self.fan_die_target_c) {
@@ -721,10 +755,31 @@ mod tests {
         assert_eq!(cfg.fan_kp_pct_c, 6);
         assert_eq!(cfg.fan_ki_centi_pct_c, 20);
         assert_eq!(cfg.fan_target_c, 34);
+        assert_eq!(cfg.fan_target_c_performance, 32);
+        assert_eq!(cfg.fan_target_c_balanced, 32);
         assert_eq!(cfg.fan_release_bleed_centi_pct, 500);
         assert!(cfg.skin_trust);
         assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
         assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    }
+
+    /// Round 33.1 S2: the target follows the EFFECTIVE tier; battery folds to power-saver, so
+    /// it keeps the global target (the idle/battery noise is not re-tuned).
+    #[test]
+    fn the_fan_target_follows_the_effective_tier() {
+        let cfg = parse_shipped(include_str!("../../../systemd/sv.conf.example"));
+        assert_eq!(cfg.fan_target_for(crate::Spp::Performance), 32);
+        assert_eq!(cfg.fan_target_for(crate::Spp::Balanced), 32);
+        assert_eq!(cfg.fan_target_for(crate::Spp::PowerSaver), 34);
+        // A battery run folds to power-saver before this call, so 34 is the battery target.
+        assert_eq!(
+            cfg.fan_target_for(crate::effective_tier(
+                crate::Spp::Performance,
+                true,
+                crate::ControlMode::Sv
+            )),
+            34
+        );
     }
 
     /// Every key in the shipped example must be one the parser knows: a documented knob that
