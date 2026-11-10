@@ -55,6 +55,20 @@ pub const STOP_UNITS: &[&str] = &[
     "sv-hw.service",
 ];
 
+/// Step 1: disarmed before anything else (the sentinel restarts a dead executor).
+const STOP_SENTINEL: &[&str] = &["sv-sentinel.timer", "sv-sentinel.service"];
+/// Step 3: the EPP path trigger, then both timers and their oneshot services. They are stopped
+/// together because a timer stop does not interrupt an in-flight run, and the path must be
+/// disarmed before its service. Named groups instead of slice indices, so adding a unit cannot
+/// silently shift what `stop()` stops (`the_stop_groups_are_exactly_stop_units` pins it).
+const STOP_TRIGGERS: &[&str] = &[
+    "sv-epp.path",
+    "sv-epp.timer",
+    "sv-epp.service",
+    "sv-soak.timer",
+    "sv-soak.service",
+];
+
 /// Units started by `sv on`, in order: executor first, then its consumer, then the timers
 /// and the EPP path trigger.
 pub const START_UNITS: &[&str] = &[
@@ -96,8 +110,7 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
 
     // 1. Disarm the sentinel before anything else: while it is armed it restarts a dead
     //    executor, and a stop/start race here is exactly the bug the ordering avoids.
-    //    TASKS C5: the list is STOP_UNITS, not a second copy that could drift from it.
-    for unit in STOP_UNITS.iter().take(2) {
+    for unit in STOP_SENTINEL {
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 
@@ -115,7 +128,7 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
     // 3. Stop the EPP path trigger, the timers AND their oneshot services. A timer stop does
     //    not interrupt a run that is already in flight; leaving it running would have it reach
     //    for the socket after step 5 removes it. The path is disarmed before its service.
-    for unit in STOP_UNITS.iter().skip(3).take(5) {
+    for unit in STOP_TRIGGERS {
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 
@@ -703,6 +716,21 @@ mod tests {
             .iter()
             .position(|candidate| *candidate == unit)
             .unwrap_or_else(|| panic!("{unit} is missing"))
+    }
+
+    /// The named stop groups, `sv.service` and `sv-hw.service` must assemble exactly
+    /// `STOP_UNITS`, in the documented order. Without this, adding a unit to one list and not
+    /// the other would silently change what `sv off` stops (the old code used slice indices).
+    #[test]
+    fn the_stop_groups_are_exactly_stop_units() {
+        let assembled: Vec<&str> = STOP_SENTINEL
+            .iter()
+            .copied()
+            .chain(["sv.service"])
+            .chain(STOP_TRIGGERS.iter().copied())
+            .chain(["sv-hw.service"])
+            .collect();
+        assert_eq!(assembled, STOP_UNITS);
     }
 
     /// The sentinel restarts a dead executor; stopping the executor first would race it.
