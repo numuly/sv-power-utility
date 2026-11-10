@@ -614,6 +614,27 @@ mod tests {
     }
 
     #[test]
+    fn auto_survives_zero_negative_and_absurd_power_readings() {
+        // The RAPL read can glitch to 0, a negative value or an absurd spike. None of them may
+        // panic, and only a sustained HIGH reading may upgrade: 0/negative look idle, a spike
+        // must be sustained for the entry window like any other load.
+        let mut auto = AutoTier::default();
+        assert_eq!(step(&mut auto, 0, Some(0.0)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 10, Some(-5.0)).tier, Spp::Balanced);
+        // A one-tick 1e9 spike must not upgrade on its own.
+        assert_eq!(step(&mut auto, 20, Some(1e9)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 30, Some(3.0)).tier, Spp::Balanced);
+        // A sustained 1e9 is a load like any other: entry 30 s then performance.
+        assert_eq!(step(&mut auto, 40, Some(1e9)).tier, Spp::Balanced);
+        let out = step(&mut auto, 70, Some(1e9));
+        assert_eq!(out.tier, Spp::Performance);
+        assert!(out.changed);
+        // A jump back to idle must not downgrade before the 60 s exit window.
+        assert_eq!(step(&mut auto, 80, Some(3.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 140, Some(3.0)).tier, Spp::Balanced);
+    }
+
+    #[test]
     fn auto_holds_under_mode_system_even_with_load() {
         let mut auto = AutoTier::default();
         let out = auto.step(at(0), Some(20.0), None, false, ControlMode::System, false);
