@@ -327,8 +327,17 @@ pub struct SkinTrust {
     bad_streak: u32,
     settle_since: Option<BootTime>,
     last_skin: Option<i32>,
+    /// The die at the last skin change: the reference the freeze vote compares against, so
+    /// "the die moved while the skin did not" is measured from a moment the skin was ALIVE.
     last_die: Option<i32>,
     move_since: Option<BootTime>,
+    /// When the die last moved at least [`SKIN_FREEZE_DIE_DELTA_C`] away from [`Self::last_die`].
+    /// The freeze vote needs this to PERSIST for [`SKIN_FREEZE_S`]: a load onset moves the die
+    /// first and the skin follows within [`SKIN_LAG_TAU_S`], so firing after three ticks
+    /// misreads the transient as a blind sensor (2026-11-10 r33.1: one 15 W onset tripped it).
+    /// It resets whenever the skin changes (the sensor is alive) and whenever the die is back
+    /// within the delta.
+    die_moved_since: Option<BootTime>,
     /// Recent `(timestamp, duty)` samples, kept for at most [`SKIN_FREEZE_S`] seconds.
     ///
     /// The freeze vote may only excuse a still skin when the actuator moved **inside the
@@ -366,6 +375,7 @@ impl SkinTrust {
             last_skin: None,
             last_die: None,
             move_since: None,
+            die_moved_since: None,
             duty_hist: VecDeque::new(),
             last_source: None,
             duty_none_streak: 0,
@@ -433,8 +443,8 @@ impl SkinTrust {
         self.settle_since = Some(now);
         self.bad_streak = 0;
         self.last_skin = None;
-        self.last_die = None;
         self.move_since = None;
+        self.die_moved_since = None;
         self.duty_hist.clear();
         self.last_source = None;
         self.duty_none_streak = 0;
@@ -520,12 +530,10 @@ impl SkinTrust {
             }
         }
 
-        if s.die_c.is_some()
-            && self.last_skin == Some(v)
-            && self.last_die.is_some_and(|d0| {
-                s.die_c
-                    .is_some_and(|d| (d - d0).abs() >= SKIN_FREEZE_DIE_DELTA_C)
-            })
+        if self.last_skin == Some(v)
+            && self
+                .die_moved_since
+                .is_some_and(|g| now.saturating_since(g) >= SKIN_FREEZE_S)
             && self
                 .move_since
                 .is_some_and(|s0| now.saturating_since(s0) >= SKIN_FREEZE_S)
@@ -536,10 +544,26 @@ impl SkinTrust {
         None
     }
 
+    /// Track how long the die has been at least [`SKIN_FREEZE_DIE_DELTA_C`] away from the die
+    /// at the last skin change, for the freeze vote.
+    ///
+    /// A live skin follows a die step within [`SKIN_LAG_TAU_S`], so a move that persists for
+    /// [`SKIN_FREEZE_S`] is a sensor that is not following the machine. Firing three ticks
+    /// after the move is exactly the shape of a fast load onset (2026-11-10 r33.1).
+    fn track_die_move(&mut self, s: &SkinSample, now: BootTime) {
+        match (self.last_die, s.die_c) {
+            (Some(then), Some(die)) if (die - then).abs() >= SKIN_FREEZE_DIE_DELTA_C => {
+                self.die_moved_since.get_or_insert(now);
+            }
+            _ => self.die_moved_since = None,
+        }
+    }
+
     /// Vote on one sample and return the new trust state.
     pub fn step(&mut self, s: &SkinSample, now: BootTime) -> bool {
         self.observe(s, now);
         self.track_duty(s, now);
+        self.track_die_move(s, now);
 
         let settle_since = *self.settle_since.get_or_insert(now);
         if now.saturating_since(settle_since) < SKIN_SETTLE_S {
@@ -553,8 +577,9 @@ impl SkinTrust {
         if let Some(v) = s.skin_max() {
             if self.last_skin != Some(v) {
                 self.last_skin = Some(v);
-                self.move_since = Some(now);
                 self.last_die = s.die_c;
+                self.die_moved_since = None;
+                self.move_since = Some(now);
                 // A new skin value starts a new freeze window; the actuator history must not
                 // carry over, or an old fan move would excuse a later real freeze.
                 self.duty_hist.clear();
@@ -655,6 +680,15 @@ mod tests {
         let mut tr = SkinTrust::new();
         tr.step(&good(), t(0));
         tr
+    }
+
+    /// Step `sample` every 5 s from `from` up to (not including) `to`.
+    fn hold(tr: &mut SkinTrust, sample: &SkinSample, from: u64, to: u64) {
+        let mut now = from;
+        while now < to {
+            tr.step(sample, t(now));
+            now += 5;
+        }
     }
 
     fn drive(tr: &mut SkinTrust, sample: &SkinSample, start: u64, n: u32) {
@@ -875,15 +909,15 @@ mod tests {
     fn a_skin_held_by_a_moving_fan_is_not_frozen() {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
-        // Keep the 29% sample inside the 300 s window while the fan climbs to 38%.
-        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE + 20));
-        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 290));
-        let climbed = sd(35, 57, 45, 11.0, 38.0);
-        drive(
+        // The die climbs at +5 and stays high; the fan moves inside the freeze window.
+        tr.step(&sd(35, 57, 45, 11.0, 29.0), t(JUDGE + 5));
+        tr.step(&sd(35, 57, 45, 11.0, 29.0), t(JUDGE + 100));
+        tr.step(&sd(35, 57, 45, 11.0, 38.0), t(JUDGE + 150));
+        hold(
             &mut tr,
-            &climbed,
-            JUDGE + SKIN_FREEZE_S + 10,
-            SKIN_DEBOUNCE_TICKS,
+            &sd(35, 57, 45, 11.0, 38.0),
+            JUDGE + 155,
+            JUDGE + 5 + SKIN_FREEZE_S + 30,
         );
         assert!(
             tr.trusted(),
@@ -899,9 +933,21 @@ mod tests {
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
         tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
         // Hold the skin and the fan still until the early move is older than SKIN_FREEZE_S.
-        drive(&mut tr, &sd(35, 44, 45, 11.0, 38.0), JUDGE + 200, 80);
+        hold(
+            &mut tr,
+            &sd(35, 44, 45, 11.0, 38.0),
+            JUDGE + 105,
+            JUDGE + 600,
+        );
+        // The die climbs and STAYS high for the freeze window.
         let climbed = sd(35, 57, 45, 11.0, 38.0);
-        drive(&mut tr, &climbed, JUDGE + 700, SKIN_DEBOUNCE_TICKS);
+        tr.step(&climbed, t(JUDGE + 600));
+        hold(
+            &mut tr,
+            &climbed,
+            JUDGE + 605,
+            JUDGE + 600 + SKIN_FREEZE_S + 30,
+        );
         assert!(
             !tr.trusted(),
             "a fan move older than 300 s must not excuse a freeze"
@@ -916,19 +962,19 @@ mod tests {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
         tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
-        // Three consecutive ticks with no duty: the 29..38 range must be dropped.
+        // The die climbs at +110 and stays high; three ticks with no duty drop the range.
+        tr.step(&sn(35, 57, 45, 11.0), t(JUDGE + 110));
         drive(
             &mut tr,
-            &sn(35, 44, 45, 11.0),
-            JUDGE + 110,
+            &sn(35, 57, 45, 11.0),
+            JUDGE + 115,
             SKIN_DUTY_NONE_TICKS,
         );
-        let climbed = sn(35, 57, 45, 11.0);
-        drive(
+        hold(
             &mut tr,
-            &climbed,
-            JUDGE + SKIN_FREEZE_S + 10,
-            SKIN_DEBOUNCE_TICKS,
+            &sn(35, 57, 45, 11.0),
+            JUDGE + 130,
+            JUDGE + 110 + SKIN_FREEZE_S + 30,
         );
         assert!(!tr.trusted(), "a stale duty range must not excuse a freeze");
     }
@@ -938,15 +984,17 @@ mod tests {
     fn a_single_missing_duty_sample_keeps_the_range() {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
-        tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE + 20));
-        tr.step(&sn(35, 44, 45, 11.0), t(JUDGE + 100));
-        tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 290));
-        let climbed = sd(35, 57, 45, 11.0, 38.0);
-        drive(
+        // The die climbs at +100 and stays high; the skin stays still for the freeze window.
+        tr.step(&sd(35, 57, 45, 11.0, 29.0), t(JUDGE + 100));
+        tr.step(&sd(35, 57, 45, 11.0, 29.0), t(JUDGE + 290));
+        // ONE missing duty sample inside the window, then the fan move.
+        tr.step(&sn(35, 57, 45, 11.0), t(JUDGE + 350));
+        tr.step(&sd(35, 57, 45, 11.0, 38.0), t(JUDGE + 355));
+        hold(
             &mut tr,
-            &climbed,
-            JUDGE + SKIN_FREEZE_S + 10,
-            SKIN_DEBOUNCE_TICKS,
+            &sd(35, 57, 45, 11.0, 38.0),
+            JUDGE + 360,
+            JUDGE + 100 + SKIN_FREEZE_S + 30,
         );
         assert!(
             tr.trusted(),
@@ -961,12 +1009,14 @@ mod tests {
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
         tr.step(&sd(35, 44, 45, 11.0, 38.0), t(JUDGE + 100));
         tr.step(&sm(35, 44, 45, 11.0), t(JUDGE + 110));
+        // The die climbs at +120 and stays high; the manual source carries no duty.
         let climbed = sm(35, 57, 45, 11.0);
-        drive(
+        tr.step(&climbed, t(JUDGE + 120));
+        hold(
             &mut tr,
             &climbed,
-            JUDGE + SKIN_FREEZE_S + 10,
-            SKIN_DEBOUNCE_TICKS,
+            JUDGE + 125,
+            JUDGE + 120 + SKIN_FREEZE_S + 30,
         );
         assert!(
             !tr.trusted(),
@@ -974,21 +1024,42 @@ mod tests {
         );
     }
 
-    /// The true-freeze path stays: a still skin, a still fan, and a moving die must lose trust.
+    /// 2026-11-10 (r33.1 S2 live): a 15 W load onset after a long idle drove the die 40 -> 60
+    /// in 15 s while the skin had been still for minutes. The old per-tick comparison called
+    /// that a frozen sensor; it is the legal transient the skin's ~2.3 min lag predicts.
+    #[test]
+    fn a_fast_die_rise_at_load_onset_keeps_trust() {
+        let mut tr = primed();
+        // A long idle: the skin is static well past the freeze window and the fan is released.
+        hold(&mut tr, &sd(37, 40, 45, 4.0, 0.0), JUDGE, JUDGE + 400);
+        // Load onset: the die jumps 40 -> 60 over three ticks, the skin has not moved yet.
+        tr.step(&sd(37, 50, 45, 15.0, 0.0), t(JUDGE + 405));
+        tr.step(&sd(37, 60, 45, 15.0, 0.0), t(JUDGE + 410));
+        drive(
+            &mut tr,
+            &sd(37, 60, 45, 15.0, 0.0),
+            JUDGE + 415,
+            SKIN_DEBOUNCE_TICKS,
+        );
+        assert!(
+            tr.trusted(),
+            "a load onset is a transient, not a frozen sensor: {}",
+            tr.reason()
+        );
+    }
+
+    /// The true-freeze path stays: a still skin, a still fan, and a die that has been far for
+    /// the whole freeze window must lose trust.
     #[test]
     fn a_frozen_skin_with_a_still_fan_still_drops_trust() {
         let mut tr = primed();
         tr.step(&sd(35, 44, 45, 11.0, 29.0), t(JUDGE));
         let climbed = sd(35, 57, 45, 11.0, 29.0);
-        drive(
-            &mut tr,
-            &climbed,
-            JUDGE + SKIN_FREEZE_S + 10,
-            SKIN_DEBOUNCE_TICKS,
-        );
+        tr.step(&climbed, t(JUDGE + 5));
+        hold(&mut tr, &climbed, JUDGE + 10, JUDGE + SKIN_FREEZE_S + 30);
         assert!(
             !tr.trusted(),
-            "a still fan plus a still skin plus a moving die is a blind sensor"
+            "a still fan plus a still skin plus a persistently far die is a blind sensor"
         );
         assert_eq!(tr.reason(), "skin frozen while die moved");
     }
@@ -1001,6 +1072,7 @@ mod tests {
             t(JUDGE),
         );
         let climbed = s(Some(42), Some(42), Some(58), Some(49), Some(8.0));
+        tr.step(&climbed, t(JUDGE + 5));
         drive(
             &mut tr,
             &climbed,
