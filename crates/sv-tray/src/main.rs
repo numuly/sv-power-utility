@@ -338,7 +338,11 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     };
     view.claim = snapshot.claim().to_owned();
     view.mode = snapshot.mode().to_owned();
-    view.spp = snapshot.ppd().unwrap_or("-").to_owned();
+    // TASKS S6 (F2): the executor no longer observes PPD; read it locally. A failed read is
+    // "-" (never a cached profile).
+    view.spp = sv_client::read_active_profile()
+        .profile
+        .unwrap_or_else(|| "-".to_owned());
     view.limits = snapshot.limits();
     view.effective_tier = snapshot.effective_tier().unwrap_or("").to_owned();
     view.t_max = snapshot.max_temp();

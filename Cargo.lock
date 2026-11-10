@@ -522,8 +522,6 @@ dependencies = [
  "sv-core",
  "sv-ipc",
  "thiserror",
- "tokio",
- "zbus",
 ]
 
 [[package]]

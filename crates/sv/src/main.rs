@@ -319,6 +319,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     object.insert("intent_error".to_owned(), text(intent.error.as_deref()));
                     object.insert("fan_source".to_owned(), text(source.value.as_deref()));
                     object.insert("fan_source_error".to_owned(), text(source.error.as_deref()));
+                    // TASKS S6 (F2): the reply's `ppd` is constant `null` now (the executor
+                    // does not observe PPD); these additive fields are the local read.
+                    let ppd = sv_client::read_active_profile();
+                    object.insert("ppd_local".to_owned(), text(ppd.profile.as_deref()));
+                    object.insert("ppd_local_error".to_owned(), text(ppd.error.as_deref()));
                 }
                 println!("{value}");
                 reply_outcome(&reply)?;
@@ -349,6 +354,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             let intent = policy.tier_read();
             let fan_source = policy.fan_source_read();
             let control = policy.control_read();
+            // TASKS S6 (F2): PPD is read here, on the unprivileged side (the executor no
+            // longer observes it). One `busctl` call, 2 s timeout, failure = unknown.
+            let ppd_local = sv_client::read_active_profile();
             if let Some(text) = cli::format_status(
                 &reply,
                 state.as_ref(),
@@ -357,6 +365,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 &control,
                 policy.auto_load,
                 policy.auto_reason.as_deref(),
+                &ppd_local,
             ) {
                 println!("{text}");
             }

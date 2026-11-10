@@ -43,8 +43,8 @@ OPTIONS:
     --live          perform the planned writes
     --other-socket PATH  refuse to start in live mode while this socket still answers
                          (default: /run/panafanpwr.sock; empty disables the guard)
-    --ppd           follow power-profiles-daemon (needs the `ppd` build feature)
-    --no-ppd        do not follow power-profiles-daemon
+    (PPD is not observed here: TASKS S6 moved it to the unprivileged side, because this
+    binary is the EC writer and PPD never feeds a control decision.)
     --log-raw-writes  log the EC's raw reply to every write (diagnostic; TASKS S12)
     -h, --help      this text
     -V, --version   print the version
@@ -94,8 +94,6 @@ fn main() -> ExitCode {
                 Some(v) => overrides.other_socket = Some(PathBuf::from(v)),
                 None => return usage_error("--other-socket needs a path"),
             },
-            "--ppd" => overrides.ppd = Some(true),
-            "--no-ppd" => overrides.ppd = Some(false),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -131,12 +129,11 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let (socket, acpi_path, log, mode, ppd, other_socket) = (
+    let (socket, acpi_path, log, mode, other_socket) = (
         cfg.socket,
         cfg.acpi,
         cfg.log,
         cfg.mode,
-        cfg.ppd,
         cfg.other_executor_socket,
     );
 
@@ -264,24 +261,6 @@ fn main() -> ExitCode {
     // No signal handler in this slice: SIGTERM ends the process and leaves the
     // socket file behind, which the next start reclaims via the stale check below.
     let stop = Arc::new(AtomicBool::new(false));
-    if ppd {
-        match start_ppd_observer(&stop) {
-            Ok(view) => {
-                let profile = view
-                    .intent()
-                    .map_or("<pending>".to_owned(), |i| i.profile.name().to_owned());
-                server = server.with_ppd(view);
-                eprintln!("sv-hw: PPD observer enabled (poll 30 s), active profile={profile}");
-            }
-            Err(err) => {
-                // Refused rather than silently degraded: --ppd means "follow PPD", and
-                // starting without it would change the machine's behaviour quietly.
-                eprintln!("sv-hw: --ppd requested but unusable: {err}");
-                let _ = std::fs::remove_file(&socket);
-                return ExitCode::from(1);
-            }
-        }
-    }
     if let Err(err) = server.serve(&listener, &stop) {
         eprintln!("sv-hw: serve failed: {err}");
         let _ = std::fs::remove_file(&socket);
@@ -294,33 +273,6 @@ fn main() -> ExitCode {
 fn usage_error(msg: &str) -> ExitCode {
     eprintln!("sv-hw: {msg}\n\n{USAGE}");
     ExitCode::from(2)
-}
-
-/// Start the PPD observer thread and return the view the server reports in `status`.
-///
-/// # Errors
-/// Fails when the system bus is unreachable, or when this build has no `ppd` feature.
-fn start_ppd_observer(stop: &Arc<AtomicBool>) -> Result<sv_hw::ppd::PpdView, String> {
-    #[cfg(feature = "ppd")]
-    {
-        use std::time::Duration;
-        let view = sv_hw::ppd::PpdView::default();
-        // The thread is detached on purpose: its lifetime is controlled by `stop`, which
-        // the server loop also watches, so there is nothing to join at this level.
-        let _ = sv_hw::ppd::observe(
-            view.clone(),
-            Box::new(sv_hw::ppd::ZbusProfileSource::connect()?),
-            Box::new(sv_hw::ppd::ZbusProfileWatcher::connect()?),
-            Duration::from_secs(30),
-            Arc::clone(stop),
-        );
-        Ok(view)
-    }
-    #[cfg(not(feature = "ppd"))]
-    {
-        let _ = stop;
-        Err("this build has no `ppd` feature; rebuild with --features ppd".to_owned())
-    }
 }
 
 fn journal_event_startup(

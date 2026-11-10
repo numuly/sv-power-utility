@@ -49,12 +49,14 @@ TimeoutStopSec=10
 # and it is the only unit allowed to call modprobe. If the guard cannot repair the module,
 # the binary's own `/proc/acpi/call not found` message is the clear failure.
 # --live          : it writes (this is the point of the unit)
-# --ppd           : follow power-profiles-daemon
 # --config        : the file carrying `run_as`; WITHOUT it sv-hw stays root (Uid 0),
 #                   which throws away the fd-first de-privileging (DESIGN §13.4)
 # --profile-config: the three-profile safety map; explicit so swapping in an older
 #                   binary cannot silently fall back to the retired panafanpwrd path.
-ExecStart=/usr/local/bin/sv-hw --live --ppd --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
+# No `--ppd`: TASKS S6 moved the power-profiles-daemon observation OUT of the privileged
+# EC writer (PPD is display-only), so this unit passes no such flag and the binary no
+# longer links zbus/tokio. The unprivileged side reads PPD with `busctl`.
+ExecStart=/usr/local/bin/sv-hw --live --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
 # Hand the curve back on stop, through whatever executor is up. Best effort: during a
 # rollback the Python unit is not up yet, hence the '-' prefix.
 ExecStopPost=-/usr/local/bin/sv fan-profile cool

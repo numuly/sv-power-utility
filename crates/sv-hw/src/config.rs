@@ -21,16 +21,22 @@ pub const DEFAULT_PATH: &str = "/etc/sv-hw.conf";
 /// The section the executor reads (same name the upstream daemon uses).
 const SECTION: &str = "daemon";
 /// Keys this slice implements. Anything else in `[daemon]` becomes a warning.
-const KNOWN: [&str; 8] = [
+const KNOWN: [&str; 7] = [
     "socket",
     "acpi",
     "log",
     "mode",
-    "ppd",
     "other_executor_socket",
     "socket_group",
     "run_as",
 ];
+
+/// Keys that used to be understood and are now deliberately retired (TASKS S6/F2).
+///
+/// `ppd` is kept so an existing `/etc/sv-hw.conf` says what happened instead of looking like
+/// a typo: the executor no longer observes power-profiles-daemon (the unprivileged side reads
+/// it with `busctl`, and PPD never fed a control decision).
+const RETIRED: [&str; 1] = ["ppd"];
 
 /// Everything `sv-hw` can be told.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +46,6 @@ pub struct Config {
     /// `None` means stderr.
     pub log: Option<PathBuf>,
     pub mode: RunMode,
-    pub ppd: bool,
     /// The OTHER executor's socket. In live mode this is checked at startup: if it
     /// answers, another writer is live and this process must not start (the
     /// single-accessor invariant, enforced rather than documented).
@@ -63,7 +68,6 @@ impl Default for Config {
             acpi: PathBuf::from("/proc/acpi/call"),
             log: None,
             mode: RunMode::Shadow,
-            ppd: false,
             // The single-writer guard (§7.1 #2) defaults to the LEGACY executor socket, so
             // live mode always checks it at startup. A leftover/foreign writer there touches
             // the same mailbox, so the default must not be "off". Override with
@@ -84,7 +88,6 @@ pub struct Overrides {
     pub acpi: Option<PathBuf>,
     pub log: Option<PathBuf>,
     pub mode: Option<RunMode>,
-    pub ppd: Option<bool>,
     pub other_socket: Option<PathBuf>,
 }
 
@@ -105,9 +108,6 @@ impl Config {
         }
         if let Some(mode) = overrides.mode {
             cfg.mode = mode;
-        }
-        if let Some(ppd) = overrides.ppd {
-            cfg.ppd = ppd;
         }
         if let Some(other) = &overrides.other_socket {
             cfg.other_executor_socket = other.clone();
@@ -142,14 +142,13 @@ impl Config {
                 Err(err) => cfg.warnings.push(format!("[daemon] {err}")),
             }
         }
-        if let Some(v) = ini.get(SECTION, "ppd") {
-            // TASKS S10: the same boolean dialect as the governor, so `ppd =` (empty) is a
-            // warning that keeps the current value instead of silently meaning "false".
-            match sv_core::config::parse_bool(v) {
-                Ok(ppd) => cfg.ppd = ppd,
-                Err(reason) => cfg
-                    .warnings
-                    .push(format!("[daemon] ppd={v:?} {reason}; keeping {}", cfg.ppd)),
+        for key in RETIRED {
+            if ini.get(SECTION, key).is_some() {
+                cfg.warnings.push(format!(
+                    "[daemon] {key} is retired and has no effect: sv-hw no longer observes \
+                     power-profiles-daemon (the unprivileged side reads it with busctl; PPD \
+                     never fed a control decision). Remove the key."
+                ));
             }
         }
         if let Some(v) = ini.get(SECTION, "other_executor_socket") {
@@ -168,7 +167,7 @@ impl Config {
             }
         }
         for key in ini.keys(SECTION) {
-            if !KNOWN.contains(&key) {
+            if !KNOWN.contains(&key) && !RETIRED.contains(&key) {
                 cfg.warnings.push(format!(
                     "[daemon] {key} is not implemented by sv-hw (ignored); this slice reads {}",
                     KNOWN.join(", ")
@@ -329,7 +328,6 @@ mod tests {
         let c = cfg("");
         assert_eq!(c, Config::default());
         assert_eq!(c.mode, RunMode::Shadow, "shadow is the safe default");
-        assert!(!c.ppd, "PPD is opt-in");
         assert_eq!(c.socket, PathBuf::from("/run/sv/control.sock"));
         assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
         assert!(c.validate().is_ok());
@@ -348,12 +346,13 @@ mod tests {
 
     #[test]
     fn reads_every_implemented_key() {
-        let c = cfg("[daemon]\nsocket = /run/x.sock\nacpi = /tmp/acpi\nlog = /tmp/x.log\nmode = live\nppd = true\n");
+        let c = cfg(
+            "[daemon]\nsocket = /run/x.sock\nacpi = /tmp/acpi\nlog = /tmp/x.log\nmode = live\n",
+        );
         assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
         assert_eq!(c.acpi, PathBuf::from("/tmp/acpi"));
         assert_eq!(c.log, Some(PathBuf::from("/tmp/x.log")));
         assert_eq!(c.mode, RunMode::Live);
-        assert!(c.ppd);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
@@ -377,16 +376,26 @@ mod tests {
 
     #[test]
     fn a_bad_value_is_reported_and_the_default_is_kept() {
-        let c = cfg("[daemon]\nmode = turbo\nppd = maybe\n");
+        let c = cfg("[daemon]\nmode = turbo\n");
         assert_eq!(
             c.mode,
             RunMode::Shadow,
             "an unparsable mode must not become live"
         );
-        assert!(!c.ppd);
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
         assert!(c.warnings.iter().any(|w| w.contains("turbo")));
-        assert!(c.warnings.iter().any(|w| w.contains("maybe")));
+
+        // TASKS S6: `ppd` is retired, not a typo -- it must say what happened.
+        let retired = cfg("[daemon]\nppd = true\n");
+        assert!(
+            retired.warnings.iter().any(|w| w.contains("retired")),
+            "{:?}",
+            retired.warnings
+        );
+        assert!(
+            retired.validate().is_ok(),
+            "a retired key must not block startup"
+        );
     }
 
     #[test]
@@ -407,19 +416,17 @@ mod tests {
         let path = dir.join("sv-hw.conf");
         std::fs::write(
             &path,
-            "[daemon]\nsocket = /run/from-file.sock\nmode = shadow\nppd = false\n",
+            "[daemon]\nsocket = /run/from-file.sock\nmode = shadow\n",
         )
         .unwrap();
 
         let overrides = Overrides {
             socket: Some(PathBuf::from("/run/from-cli.sock")),
             mode: Some(RunMode::Shadow),
-            ppd: Some(true),
             ..Overrides::default()
         };
         let c = Config::resolve(&path, &overrides);
         assert_eq!(c.socket, PathBuf::from("/run/from-cli.sock"));
-        assert!(c.ppd, "the CLI can enable PPD over a file that disables it");
         // ... and a file value survives when the CLI says nothing.
         assert_eq!(c.acpi, PathBuf::from("/proc/acpi/call"));
         let _ = std::fs::remove_dir_all(&dir);

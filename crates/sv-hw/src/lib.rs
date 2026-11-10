@@ -27,5 +27,4 @@ pub mod config;
 pub mod executor;
 pub mod planner;
 pub mod platform;
-pub mod ppd;
 pub mod server;

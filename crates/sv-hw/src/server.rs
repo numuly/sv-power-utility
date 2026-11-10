@@ -319,7 +319,6 @@ pub struct Server<A: Acpi, J: Journal> {
     ctx: Context,
     mode: RunMode,
     journal: J,
-    ppd: Option<crate::ppd::PpdView>,
     /// The executor's claim about the EC fan state, in the governor's vocabulary
     /// (`auto:<curve>` / `override:<n>` / bare `auto`). Starts at bare `auto`: before
     /// anything is written this process does not know what the EC holds, and `Unknown` is
@@ -398,7 +397,6 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             ctx,
             mode,
             journal,
-            ppd: None,
             claim: "auto".to_owned(),
             applied_limits: None,
             limits_known: false,
@@ -410,13 +408,6 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             power_state: None,
             log_raw_writes: false,
         }
-    }
-
-    /// Attach the PPD observer's view, so `status` can report what PPD implies.
-    #[must_use]
-    pub fn with_ppd(mut self, view: crate::ppd::PpdView) -> Self {
-        self.ppd = Some(view);
-        self
     }
 
     /// Handle one request line and return the reply line (without the newline).
@@ -734,7 +725,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// The executor's status reply, shared by `Status` and the `Snapshot` half.
     ///
     /// Round 29 E2: `telemetry` is the governor's lean read. It skips the DISPLAY-only fields
-    /// (`ppd`, `limits`, `power_mode`, `effective_tier`) -- the engine uses only `fan`,
+    /// (`limits`, `power_mode`, `effective_tier`) -- the engine uses only `fan`,
     /// `profile_config` and `power_watts` -- so a governor tick no longer reads
     /// `/var/lib/sv/mode` or `/sys/class/power_supply` (the governor reads AC itself once).
     fn status_reply(&mut self, telemetry: bool) -> Reply {
@@ -749,20 +740,12 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 RunMode::Live => "live".to_owned(),
             },
             authoritative: self.mode == RunMode::Live,
-            // `None` here means "PPD not enabled", a different statement from "PPD
-            // has no profile" -- hence the separate error field.
-            ppd: if telemetry {
-                None
-            } else {
-                self.ppd
-                    .as_ref()
-                    .and_then(|view| view.intent().map(|i| i.profile.name().to_owned()))
-            },
-            ppd_error: if telemetry {
-                None
-            } else {
-                self.ppd.as_ref().and_then(|view| view.error())
-            },
+            // TASKS S6 (F2): the executor does NOT observe power-profiles-daemon any more.
+            // The wire shape is unchanged on purpose (an old client still parses it); the
+            // values are constant `null` and the sentence is "not observed here". The
+            // unprivileged display path reads PPD itself (`sv_client::ppd`).
+            ppd: None,
+            ppd_error: None,
             fan: self.claim.clone(),
             profile_config: self.profile_config.clone(),
             // Reported from the executor's own context: it is the only place that knows
@@ -1733,53 +1716,16 @@ mod tests {
         );
     }
 
+    /// TASKS S6 (F2): the executor no longer observes PPD, so the field is a constant
+    /// `null` in BOTH the full and the lean status. The shape is kept for old clients.
     #[test]
-    fn status_reports_the_ppd_view_when_attached() {
-        use crate::ppd::{intent_for, PpdView};
-
-        // Attached but nothing read yet: enabled, pending.
-        let mut s = server(RunMode::Shadow, &[]).with_ppd(PpdView::default());
-        let pending = s.handle_line(r#"{"command":"status"}"#);
-        assert!(pending.contains(r#""ppd":null"#), "{pending}");
-
-        let view = PpdView::default();
-        view.set_intent(intent_for(sv_core::Spp::PowerSaver));
-        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
-        let reply = s.handle_line(r#"{"command":"status"}"#);
-        assert!(reply.contains(r#""ppd":"power-saver""#), "{reply}");
-
-        // A broken bus must be visible, not silently absent.
-        let view = PpdView::default();
-        view.set_error("system bus: not available");
-        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
-        let reply = s.handle_line(r#"{"command":"status"}"#);
-        assert!(reply.contains("not available"), "{reply}");
-    }
-
-    /// T2 / HISTORY §31.1: once the PPD observation fails, the status must say `unknown`
-    /// (`ppd: null`) alongside the error -- never keep printing the last profile it saw,
-    /// which is how `ppd` came to report `power-saver` while the system was `balanced`.
-    #[test]
-    fn status_reports_ppd_unknown_after_a_failed_observation() {
-        use crate::ppd::{intent_for, PpdView};
-
-        let view = PpdView::default();
-        view.set_intent(intent_for(sv_core::Spp::PowerSaver));
-        let mut s = server(RunMode::Shadow, &[]).with_ppd(view);
-        assert!(s
-            .handle_line(r#"{"command":"status"}"#)
-            .contains(r#""ppd":"power-saver""#));
-
-        // Now the bus drops: the same view errors, and the status must stop vouching for it.
-        if let Some(view) = s.ppd.as_ref() {
-            view.set_error("system bus: not available");
-        }
-        let reply = s.handle_line(r#"{"command":"status"}"#);
-        assert!(
-            reply.contains(r#""ppd":null"#),
-            "stale ppd survived: {reply}"
-        );
-        assert!(reply.contains("not available"), "{reply}");
+    fn the_executor_reports_no_ppd_at_all() {
+        let mut s = server(RunMode::Live, &[]);
+        let full = s.handle_line(r#"{"command":"status"}"#);
+        assert!(full.contains(r#""ppd":null"#), "{full}");
+        assert!(full.contains(r#""ppd_error":null"#), "{full}");
+        let lean = s.handle_line(r#"{"command":"state-telemetry"}"#);
+        assert!(lean.contains(r#""ppd":null"#), "{lean}");
     }
 
     #[test]

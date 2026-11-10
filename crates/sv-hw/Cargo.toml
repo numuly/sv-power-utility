@@ -13,10 +13,6 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Enable the D-Bus power-profiles-daemon backend. OFF by default because it pulls in
-# zbus and an async runtime -- a cost the governor does not need when PPD is read
-# through the co-installed helper. The unit enables it explicitly: `--features sv-hw/ppd`.
-ppd = ["dep:zbus", "dep:tokio"]
 
 [dependencies]
 # This crate is where the SV1 privileged executor lives: it owns `0x79`/`0x77`/`0xCA`/`0xCB`,
@@ -29,8 +25,6 @@ thiserror = { workspace = true }
 # `nix` for the privilege drop (setgid/setuid). A SAFE wrapper on purpose: this crate is
 # `#![forbid(unsafe_code)]`, and the drop is the one place that needs a syscall.
 nix = { version = "0.31", default-features = false, features = ["user", "fs", "poll", "socket"] }
-zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"], optional = true }
-tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros"], optional = true }
 
 [lints]
 workspace = true

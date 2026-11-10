@@ -41,7 +41,7 @@ sudo scripts/run-all-tests.sh
 
 ```sh
 cargo test  --offline --locked --all-features -p sv-core
-cargo check --offline --locked --all-features -p sv --features sv-hw/ppd
+cargo check --offline --locked --all-features -p sv
 ```
 
 ## 仓库地图
@@ -88,7 +88,11 @@ hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「
 
 - **不引入 `unsafe`**。lib crate 已有 `#![forbid(unsafe_code)]`，二进制入口没有，更靠自觉。
 - **新依赖等于事故**：离线 registry 没有就编不过，有也得回答「为什么非它不可」。要加先问。
-- **不开 async runtime**：执行层是「少量线程 + channel」；`zbus` 只在 `ppd` feature 下、用 blocking API。
+- **不开 async runtime**：执行层是「少量线程 + channel」。**特权执行器 `sv-hw` 不含任何
+  zbus/tokio**（TASKS S6/F2）：PPD 只用于显示、不参与控制，已移到非特权侧用 `busctl` 读
+  （`sv_client::ppd`）；执行器 status 的 `ppd`/`ppd_error` 恒为 `null`（wire 形状不变）。
+  残余：`sv-tray → ksni → zbus` 仍在（托盘是普通用户进程），`scripts/audit.sh` 会据此报 3 条
+  **unmaintained**（不是 CVE、不在特权进程）；不要为了让审计变绿去改托盘。
 - **clippy 四条在门禁里等价于 deny**（`-D warnings`）：`unwrap_used`、`expect_used`、
   `redundant_clone`、`manual_let_else`。测试模块已 `allow`，别把业务逻辑写进测试绕过。
 - **测试放对地方**：纯逻辑 → `sv-core` 内测；协议线形/未知字段拒绝 → `sv-ipc` 内测；

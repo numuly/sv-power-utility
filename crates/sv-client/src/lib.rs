@@ -15,6 +15,7 @@
 //! * [`rpc`] — the typed socket transport and `Client`, shared by the CLI and the tray.
 //! * [`snapshot`] — the one `Snapshot` decoder, with the old-executor fallback.
 //! * [`render`] — the formatting rules both surfaces must agree on.
+//! * [`ppd`] — the read-only power-profiles-daemon observation (TASKS S6: out of `sv-hw`).
 //!
 //! The tray is still a **policy client**: it reads snapshots and writes the intent/mode files.
 //! Nothing here sends an EC write on its own.
@@ -23,6 +24,7 @@
 
 pub mod paths;
 pub mod policy;
+pub mod ppd;
 pub mod render;
 pub mod rpc;
 pub mod snapshot;
@@ -30,6 +32,7 @@ pub mod state;
 
 pub use paths::{mode_index, tier_index, TIERS};
 pub use policy::{unique_suffix, write_policy_file};
+pub use ppd::{read_active_profile, PpdRead};
 pub use rpc::{unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport};
 pub use snapshot::Snapshot;
 pub use state::read_policy_snapshot;

@@ -161,6 +161,9 @@ pub struct Snapshot {
     pub executor_restarts: Option<u32>,
     /// How many live (`--live`) `sv-hw` processes exist (single-writer evidence).
     pub executor_processes: usize,
+    /// Whether a live `sv-hw` was started with `--ppd` (TASKS S6: it must not be; the
+    /// executor no longer observes PPD and the unit no longer passes the flag).
+    pub executor_ppd_flag: bool,
     /// How many `sv-hw --shadow` processes exist: a read-only replay, not a second writer
     /// (round 28 S5).
     pub executor_shadows: usize,
@@ -176,10 +179,10 @@ pub struct Snapshot {
 #[must_use]
 pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Snapshot {
     let status = unix_client(socket).send(Request::Status);
-    let (ppd, ppd_error) = match &status {
-        Some(Reply::Status { ppd, ppd_error, .. }) => (ppd.clone(), ppd_error.clone()),
-        _ => (None, None),
-    };
+    // TASKS S6 (F2): the executor no longer observes PPD; the unprivileged side reads it with
+    // `busctl` (one call, 2 s timeout). A failure is `unknown` plus the reason, never a
+    // remembered profile.
+    let ppd_read = sv_client::read_active_profile();
     let mut missing_binaries = Vec::new();
     let heartbeat_path = config.heartbeat.clone().or_else(|| {
         Path::new(DEFAULT_HEARTBEAT)
@@ -187,6 +190,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
             .then(|| PathBuf::from(DEFAULT_HEARTBEAT))
     });
     let (executor_processes, executor_shadows) = count_executor_processes();
+    let executor_ppd_flag = live_executor_asks_for_ppd();
     Snapshot {
         status,
         units: probe_units(),
@@ -196,8 +200,8 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         heartbeat_path,
         control: classify_control(sv_client::paths::read_policy_state(&config.mode_file)),
         tier: classify_tier(sv_client::paths::read_policy_state(&config.intent_file)),
-        ppd,
-        ppd_error,
+        ppd: ppd_read.profile,
+        ppd_error: ppd_read.error,
         versions: probe_versions(&mut missing_binaries),
         missing_binaries,
         config_warnings: config.warnings.clone(),
@@ -209,6 +213,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         executor_restarts: probe_restarts(),
         executor_processes,
         executor_shadows,
+        executor_ppd_flag,
         binary_hashes: probe_hashes(),
         epp_applied: std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .ok()
@@ -689,7 +694,7 @@ fn check_policy(snap: &Snapshot) -> Check {
     ok(
         "policy",
         format!(
-            "intent={} effective={}; ppd={}",
+            "intent={} effective={}; ppd={} (busctl)",
             intent.unwrap_or("unknown"),
             effective.unwrap_or("unknown"),
             snap.ppd.as_deref().unwrap_or("unknown")
@@ -792,6 +797,15 @@ fn check_deploy(snap: &Snapshot) -> Check {
             snap.executor_processes
         ));
     }
+    // TASKS S6 (F2): the deployed shape is "the EC writer has no D-Bus/async runtime and does
+    // not observe PPD". A leftover `--ppd` means an old unit or an old binary is running.
+    let mut shape_notes = Vec::new();
+    if snap.executor_ppd_flag {
+        shape_notes.push(
+            "a live sv-hw was started with --ppd (the executor must not observe PPD; re-run              deploy.sh and restart sv-hw)"
+                .to_owned(),
+        );
+    }
     if !problems.is_empty() {
         return fail("deploy", problems.join("; "));
     }
@@ -806,7 +820,8 @@ fn check_deploy(snap: &Snapshot) -> Check {
             ),
         );
     }
-    if !manifest_notes.is_empty() {
+    if !manifest_notes.is_empty() || !shape_notes.is_empty() {
+        manifest_notes.extend(shape_notes);
         return warn("deploy", manifest_notes.join("; "));
     }
     // Round 29 S2: describe the ACTUAL number of live writers; "one executor process" was a
@@ -916,6 +931,25 @@ fn probe_restarts() -> Option<u32> {
 /// shadow when neither flag is given, so a bare `sv-hw` (or `--shadow`) is counted as shadow,
 /// never as a second writer. An unreadable/empty cmdline falls back to "live": over-counting
 /// a writer is a warning, under-counting one is the lie that matters.
+/// Whether a LIVE `sv-hw` process still carries `--ppd` (TASKS S6/F2).
+fn live_executor_asks_for_ppd() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|c| c.trim() == "sv-hw") {
+            return false;
+        }
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        is_live_executor(&cmdline) && asks_for_ppd(&cmdline)
+    })
+}
+
+/// Whether a `sv-hw` cmdline carries the retired `--ppd` flag.
+fn asks_for_ppd(cmdline: &[u8]) -> bool {
+    cmdline.split(|byte| *byte == 0).any(|arg| arg == b"--ppd")
+}
+
 fn count_executor_processes() -> (usize, usize) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return (0, 0);
@@ -1307,6 +1341,7 @@ mod tests {
             executor_restarts: Some(0),
             executor_processes: 1,
             executor_shadows: 0,
+            executor_ppd_flag: false,
             binary_hashes: vec![
                 hash("sv", "a", Some("a"), Some("a")),
                 hash("sv-hw", "b", Some("b"), Some("b")),
@@ -1745,7 +1780,13 @@ mod tests {
         assert!(!is_live_executor(
             b"/usr/local/bin/sv-hw\0--config\0/etc/sv-hw.conf\0"
         ));
-        assert!(is_live_executor(b"/usr/local/bin/sv-hw\0--live\0--ppd\0"));
+        // TASKS S6: the deployed shape has no `--ppd` (the executor does not observe PPD).
+        assert!(is_live_executor(
+            b"/usr/local/bin/sv-hw\0--live\0--config\0/etc/sv-hw.conf\0"
+        ));
+        assert!(!is_live_executor(
+            b"/usr/local/bin/sv-hw\0--shadow\0--ppd\0"
+        ));
         // Cannot tell (empty) -> live, the safe over-count.
         assert!(is_live_executor(b""));
     }
@@ -1792,6 +1833,29 @@ mod tests {
         // Dormant (`system`): the executor is not the writer either.
         snap.status = with("live", false, false);
         assert_eq!(level(&snap, "limits"), Level::Ok);
+    }
+
+    /// TASKS S6 (F2): the deployed shape is "the EC writer does not observe PPD". A live
+    /// executor still carrying `--ppd` means a stale unit/binary, and must be named.
+    #[test]
+    fn a_leftover_ppd_flag_on_the_live_executor_is_named() {
+        let mut snap = healthy();
+        assert_eq!(level(&snap, "deploy"), Level::Ok);
+        snap.executor_ppd_flag = true;
+        assert_eq!(level(&snap, "deploy"), Level::Warn);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert!(check.detail.contains("--ppd"), "{}", check.detail);
+        assert!(
+            check.detail.contains("must not observe PPD"),
+            "{}",
+            check.detail
+        );
+        // The cmdline scanner itself: only the flag counts, not a path that contains it.
+        assert!(asks_for_ppd(b"sv-hw\0--live\0--ppd\0"));
+        assert!(!asks_for_ppd(b"sv-hw\0--live\0--config\0/etc/sv-hw.conf\0"));
     }
 
     /// Round 29 S5: a checkout and a manifest that disagree are never silent. If the

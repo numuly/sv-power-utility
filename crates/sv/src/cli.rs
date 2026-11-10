@@ -809,6 +809,9 @@ pub fn format_fan_claim(claim: &str) -> String {
 /// tier, which folds to `power-saver` on battery; when the two differ, the line says so
 /// instead of letting `sv intent` and `sv status` look like they contradict each other.
 #[must_use]
+// The formatter takes one argument per rendered line's input (eight of them). A struct would
+// only move the same list to the call site; keeping it flat makes the rendering readable.
+#[allow(clippy::too_many_arguments)]
 pub fn format_status(
     status: &Reply,
     state: Option<&EcState>,
@@ -817,6 +820,7 @@ pub fn format_status(
     control: &ControlRead,
     auto_load: Option<f64>,
     auto_reason: Option<&str>,
+    ppd_local: &sv_client::ppd::PpdRead,
 ) -> Option<String> {
     let Reply::Status {
         mode,
@@ -883,14 +887,11 @@ pub fn format_status(
         (Some(watts), _) => format!("{:<8}{watts:.1} W", "power"),
         (None, _) => format!("{:<8}unavailable", "power"),
     });
-    // The short wire names, the same vocabulary `--json` carries: a PPD profile is already
-    // one of power-saver|balanced|performance, and a failed read is not "no profile".
-    let ppd_text = match (ppd.as_deref(), ppd_error.is_some()) {
-        (Some(profile), _) => profile.to_owned(),
-        (None, true) => "read failed".to_owned(),
-        (None, false) => "not observed".to_owned(),
-    };
-    lines.push(format!("{:<8}{ppd_text}", "ppd"));
+    // TASKS S6 (F2): PPD is read LOCALLY (the executor no longer observes it), so the line
+    // names its source. A failed read is `unknown` with no profile -- never a cached value.
+    // The executor's own `ppd`/`ppd_error` stay in the wire shape but are constant `null`.
+    let _ = (ppd, ppd_error);
+    lines.push(format!("{:<8}{} (busctl)", "ppd", ppd_local.display()));
     let effective = effective_tier.as_deref();
     let tier_text = match intent.source {
         // An invalid file is unknown, not the default: say so without inventing a tier.
@@ -1566,6 +1567,7 @@ mod tests {
                 &control("sv"),
                 None,
                 None,
+                &sv_client::ppd::PpdRead::default(),
             )
             .expect("status renders");
             text.lines()
@@ -1935,6 +1937,7 @@ mod tests {
             &ControlRead::default(),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .is_some());
     }
@@ -2287,6 +2290,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
@@ -2308,9 +2312,28 @@ mod tests {
             "4.3 W",
             "skin1 33.0C",
             "chg --",
+            // TASKS S6: PPD is a LOCAL read now, and the line names its source.
+            "ppd     unknown (busctl)",
         ] {
             assert!(text.contains(needle), "status lost {needle:?}:\n{text}");
         }
+        // A successful local read shows the real profile, still marked as a local read.
+        let ppd = sv_client::ppd::PpdRead {
+            profile: Some("performance".to_owned()),
+            error: None,
+        };
+        let text = format_status(
+            &status,
+            Some(&state),
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+            None,
+            None,
+            &ppd,
+        )
+        .expect("status renders");
+        assert!(text.contains("ppd     performance (busctl)"), "{text}");
 
         // An executor that does not answer `state` costs exactly one line, not the command.
         let text = format_status(
@@ -2321,6 +2344,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
@@ -2343,6 +2367,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status renders");
         assert!(
@@ -2372,6 +2397,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status");
         assert!(
@@ -2389,6 +2415,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status");
         assert!(!same.contains("user intent"), "{same}");
@@ -2402,6 +2429,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status");
         assert!(missing.contains("tier    auto: power-saver"), "{missing}");
@@ -2418,6 +2446,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status");
         assert!(
@@ -2483,6 +2512,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status renders");
         assert!(text.contains("fan src continuous"), "{text}");
@@ -2500,6 +2530,7 @@ mod tests {
             &control("sv"),
             None,
             None,
+            &sv_client::ppd::PpdRead::default(),
         )
         .expect("status renders");
         assert!(

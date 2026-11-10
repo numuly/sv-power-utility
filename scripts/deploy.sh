@@ -100,9 +100,9 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 if [ "$BUILD" -eq 1 ]; then
-  # sv-hw's `ppd` feature is off by default (zbus + a runtime are a PPD-only cost), so
-  # the executor is built with it explicitly — the unit starts it with --ppd.
-  ( cd "$ROOT" && cargo build --release --offline --locked --features sv-hw/ppd )
+  # TASKS S6: the executor no longer carries a PPD observer (no zbus/tokio in the
+  # privileged process), so the build is plain --all-features.
+  ( cd "$ROOT" && cargo build --release --offline --locked --all-features )
 fi
 
 [ -x "$ROOT/target/release/sv" ] || { echo "no binary; pass --build" >&2; exit 1; }
