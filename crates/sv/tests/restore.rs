@@ -75,6 +75,7 @@ fn status(fan: &str) -> Reply {
         power_mode: None,
         power_watts: None,
         effective_tier: None,
+        power_window_s: None,
         limits_known: false,
     }
 }

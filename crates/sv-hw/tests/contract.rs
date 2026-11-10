@@ -58,7 +58,7 @@ fn fan_profile_releases_fsl_before_writing_the_curve() {
             },
         ]
     );
-    assert!(matches!(p.reply, ReplyPlan::Fixed(Reply::Ack)));
+    assert!(matches!(&p.reply, ReplyPlan::Fixed(reply) if matches!(**reply, Reply::Ack)));
     // And the release really comes first in the rendered stream.
     assert_eq!(
         execute(&p.actions, &mut MockAcpi::new()),
@@ -86,7 +86,7 @@ fn clearing_the_power_limits_keeps_the_durable_curve_cool() {
         },
         &ctx,
     );
-    assert!(matches!(p.reply, ReplyPlan::Fixed(Reply::Ack)));
+    assert!(matches!(&p.reply, ReplyPlan::Fixed(reply) if matches!(**reply, Reply::Ack)));
     let sefms: Vec<u8> = p
         .actions
         .iter()
@@ -287,15 +287,16 @@ fn out_of_range_limits_are_refused_with_no_actions_and_the_deployed_wording() {
             p.actions.is_empty(),
             "a refusal must write nothing: {pl1}/{pl2}"
         );
-        match p.reply {
-            ReplyPlan::Fixed(Reply::Refused { note }) => {
-                // The same sentence the deployed Python executor answers with, so an
-                // operator reading either log sees one story.
-                let expected = format!("{}; refused", PowerLimits::new(pl1, pl2).unwrap_err());
-                assert_eq!(note, expected);
-            }
-            other => panic!("expected a refusal for {pl1}/{pl2}, got {other:?}"),
-        }
+        let ReplyPlan::Fixed(reply) = p.reply else {
+            panic!("expected a fixed reply for {pl1}/{pl2}");
+        };
+        let Reply::Refused { note } = *reply else {
+            panic!("expected a refusal for {pl1}/{pl2}, got {reply:?}");
+        };
+        // The same sentence the deployed Python executor answers with, so an operator
+        // reading either log sees one story.
+        let expected = format!("{}; refused", PowerLimits::new(pl1, pl2).unwrap_err());
+        assert_eq!(note, expected);
     }
 }
 
@@ -360,12 +361,13 @@ fn tables_come_from_the_platform() {
     ] {
         let p = plan(&request, &Context::default());
         assert!(p.actions.is_empty(), "{request:?} is read-only");
-        match p.reply {
-            ReplyPlan::Fixed(Reply::Table { entries }) => {
-                assert!(entries.contains_key(key), "{request:?}: {entries:?}")
-            }
-            other => panic!("expected a table for {request:?}, got {other:?}"),
-        }
+        let ReplyPlan::Fixed(reply) = p.reply else {
+            panic!("expected a fixed reply for {request:?}");
+        };
+        let Reply::Table { entries } = *reply else {
+            panic!("expected a table for {request:?}, got {reply:?}");
+        };
+        assert!(entries.contains_key(key), "{request:?}: {entries:?}");
     }
 }
 

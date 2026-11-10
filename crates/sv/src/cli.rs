@@ -800,8 +800,9 @@ pub fn format_fan_claim(claim: &str) -> String {
 /// The human rendering of `sv status`: at most nine lines (the `control` and `fan src` lines
 /// are present whenever the CLI/governor can supply them), 80 columns at most.
 ///
-/// The temperature line needs a second round trip (`state`); `state: None` means the
-/// executor did not answer it, and only that line says so. Every value is the executor's own
+/// The status and the EC telemetry arrive in ONE LEAN snapshot (TASKS S4/F9: 7 EC reads), so
+/// the temperatures and the power describe the same instant; `state: None` means that half did
+/// not come, and only that line says so. Every value is the executor's own
 /// claim -- `fan` in particular is not an EC read-back.
 ///
 /// `intent` is the tier recorded in the policy file. The executor reports the *effective*
@@ -826,6 +827,7 @@ pub fn format_status(
         limits,
         limits_known,
         power_watts,
+        power_window_s,
         effective_tier,
         ..
     } = status
@@ -872,9 +874,14 @@ pub fn format_status(
         (None, false) => format!("{:<8}unknown (not confirmed)", "PL"),
         (None, true) => format!("{:<8}firmware default", "PL"),
     });
-    lines.push(match power_watts {
-        Some(watts) => format!("{:<8}{watts:.1} W", "power"),
-        None => format!("{:<8}unavailable", "power"),
+    lines.push(match (power_watts, power_window_s) {
+        // TASKS S4 (F7): the rate is an average since the previous sample, so say the window
+        // when it is more than a governor tick's worth. `power 3.4 W (avg 240s)`.
+        (Some(watts), Some(window)) if *window > 10.0 => {
+            format!("{:<8}{watts:.1} W (avg {window:.0}s)", "power")
+        }
+        (Some(watts), _) => format!("{:<8}{watts:.1} W", "power"),
+        (None, _) => format!("{:<8}unavailable", "power"),
     });
     // The short wire names, the same vocabulary `--json` carries: a PPD profile is already
     // one of power-saver|balanced|performance, and a failed read is not "no profile".
@@ -1526,6 +1533,52 @@ mod tests {
                 "{} is split across lines",
                 command.name
             );
+        }
+    }
+
+    /// TASKS S4 (F7): `power` is a RAPL rate averaged over the gap since the previous sample.
+    /// A short gap is "now"; a long one (after a suspend, or nobody polling) must say so.
+    #[test]
+    fn the_power_line_says_how_long_it_averaged() {
+        let render = |window: Option<f64>| {
+            let raw = serde_json::json!({
+                "reply": "status",
+                "mode": "live",
+                "authoritative": true,
+                "ppd": null,
+                "ppd_error": null,
+                "fan": "auto:quiet",
+                "profile_config": {},
+                "limits": null,
+                "limits_known": true,
+                "power_mode": null,
+                "power_watts": 3.4,
+                "power_window_s": window,
+                "effective_tier": "balanced",
+            })
+            .to_string();
+            let status: Reply = serde_json::from_str(&raw).expect("a status reply");
+            let text = format_status(
+                &status,
+                None,
+                &TierRead::default(),
+                &FanSourceRead::default(),
+                &control("sv"),
+                None,
+                None,
+            )
+            .expect("status renders");
+            text.lines()
+                .find(|line| line.starts_with("power"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(render(Some(5.0)), "power   3.4 W");
+        assert_eq!(render(None), "power   3.4 W");
+        // Eight minutes is an average, not an instant.
+        assert_eq!(render(Some(480.0)), "power   3.4 W (avg 480s)");
+        for window in [Some(5.0), Some(480.0)] {
+            assert!(render(window).len() <= 80, "{}", render(window));
         }
     }
 

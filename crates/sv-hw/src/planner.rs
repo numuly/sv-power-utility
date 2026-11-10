@@ -10,7 +10,10 @@ use sv_ipc::{Reply, Request};
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReplyPlan {
     /// The planner already knows the answer (acks, refusals, tables).
-    Fixed(Reply),
+    ///
+    /// Boxed: a `Reply::Status` carries the whole profile map and the power report, so an
+    /// inline variant made the enum an order of magnitude bigger than `Read` (TASKS S4).
+    Fixed(Box<Reply>),
     /// The answer is assembled from the read actions' results.
     Read(ReadKind),
 }
@@ -63,7 +66,7 @@ impl Default for Context {
 fn ack(actions: Vec<AcpiAction>) -> Plan {
     Plan {
         actions,
-        reply: ReplyPlan::Fixed(Reply::Ack),
+        reply: ReplyPlan::Fixed(Box::new(Reply::Ack)),
     }
 }
 
@@ -113,12 +116,12 @@ pub fn claim_for(request: &Request, ctx: &Context) -> Option<String> {
 fn table(entries: &[(&str, &str)]) -> Plan {
     Plan {
         actions: Vec::new(),
-        reply: ReplyPlan::Fixed(Reply::Table {
+        reply: ReplyPlan::Fixed(Box::new(Reply::Table {
             entries: entries
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-        }),
+        })),
     }
 }
 
@@ -163,9 +166,9 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             // sentence, and `PowerLimits`' Display is deliberately worded to match).
             Err(err) => Plan {
                 actions: Vec::new(),
-                reply: ReplyPlan::Fixed(Reply::Refused {
+                reply: ReplyPlan::Fixed(Box::new(Reply::Refused {
                     note: format!("{err}; refused"),
-                }),
+                })),
             },
         },
         Request::PowerModes => table(&[

@@ -4,7 +4,8 @@
     clippy::redundant_clone,
     clippy::manual_let_else
 )]
-//! §P5 acceptance: one `sv status` sends ONE request, and it is `snapshot`.
+//! §P5 acceptance: one `sv status` sends ONE request, and it is the LEAN snapshot (TASKS S4/F9:
+//! the full status plus 5 temperatures + CEFM/EPLE = 7 EC reads instead of 11).
 //!
 //! A real unix socket stands in for the executor and counts the requests; the real `sv`
 //! binary is spawned against it, so this is the CLI path, not a unit-level approximation.
@@ -17,8 +18,9 @@ use std::time::Duration;
 const SNAPSHOT: &str = concat!(
     r#"{"reply":"snapshot","status":{"reply":"status","mode":"live","authoritative":true,"#,
     r#""ppd":"balanced","ppd_error":null,"fan":"auto:quiet","profile_config":{"balanced":{"#,
-    r#""fan_profile":"cool"}},"limits":{"pl1":10,"pl2":10},"power_mode":null,"#,
-    r#""power_watts":2.5,"effective_tier":"balanced"},"state":{"temperatures_c":{"#,
+    r#""fan_profile":"cool"}},"limits":{"pl1":10,"pl2":10},"limits_known":true,"#,
+    r#""power_mode":null,"power_watts":2.5,"power_window_s":240.0,"#,
+    r#""effective_tier":"balanced"},"state":{"temperatures_c":{"#,
     r#""skin1":30.0,"skin2":29.0,"vr":33.0,"memory":31.0,"charger1":29.0},"aml":{},"#,
     r#""platform":{}}}"#
 );
@@ -67,7 +69,10 @@ fn sv_status_sends_exactly_one_snapshot() {
         "sv status failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(request, r#"{"command":"snapshot"}"#, "one Snapshot request");
+    assert_eq!(
+        request, r#"{"command":"snapshot-lean"}"#,
+        "one snapshot-lean request (7 EC reads, not the full 11)"
+    );
     assert!(
         rx.try_recv().is_err(),
         "sv status opened a second connection"
@@ -75,6 +80,8 @@ fn sv_status_sends_exactly_one_snapshot() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("executor live"), "{stdout}");
     assert!(stdout.contains("temps"), "{stdout}");
+    // TASKS S4/F7: a 240 s window is an average, and the line must say so.
+    assert!(stdout.contains("power   2.5 W (avg 240s)"), "{stdout}");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }

@@ -632,13 +632,15 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// Round 29 E1: `telemetry` selects the governor's baseline. Display queries (`status`,
     /// `snapshot`) share one window and stay allowed to say `None`; the governor's lean read
     /// keeps its own, so a user `sv status` cannot shorten the tick it measures.
-    fn sample_watts(&mut self, telemetry: bool) -> Option<f64> {
+    fn sample_watts(&mut self, telemetry: bool) -> Option<(f64, f64)> {
         let now = boottime_seconds()?;
         self.sample_watts_at(telemetry, now)
     }
 
     /// [`Self::sample_watts`] with an explicit clock, so the two baselines are testable.
-    fn sample_watts_at(&mut self, telemetry: bool, now: f64) -> Option<f64> {
+    ///
+    /// Returns `(watts, window_s)`: the window is what makes the number honest (TASKS S4/F7).
+    fn sample_watts_at(&mut self, telemetry: bool, now: f64) -> Option<(f64, f64)> {
         use std::io::{Read, Seek, SeekFrom};
         let file = self.rapl_file.as_mut()?;
         // One read into a fixed buffer, not read_to_string: sysfs reports a 4096-byte size,
@@ -661,9 +663,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             return None;
         };
-        let watts = rapl_watts(previous, then, energy, now);
+        let watts = rapl_rate(previous, then, energy, now);
         // Rebase only when the sample is usable; a too-short interval keeps the older
-        // baseline so the next call measures over a longer, meaningful window.
+        // baseline so the next call measures over a longer, meaningful window. A too-LONG one
+        // (a suspend, or nobody polling) is rebased too: the next call must measure from now,
+        // not keep averaging since the last poll (TASKS S4/F7).
         if now - then >= RAPL_MIN_INTERVAL_S {
             if telemetry {
                 self.rapl_telemetry = Some((energy, now));
@@ -734,6 +738,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     /// `profile_config` and `power_watts` -- so a governor tick no longer reads
     /// `/var/lib/sv/mode` or `/sys/class/power_supply` (the governor reads AC itself once).
     fn status_reply(&mut self, telemetry: bool) -> Reply {
+        // Sample once, so the watts and the window they were averaged over cannot disagree.
+        let (power_watts, power_window_s) = match self.sample_watts(telemetry) {
+            Some((watts, window)) => (Some(watts), Some(window)),
+            None => (None, None),
+        };
         Reply::Status {
             mode: match self.mode {
                 RunMode::Shadow => "shadow".to_owned(),
@@ -779,7 +788,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             } else {
                 self.applied_mode.map(|spp| spp.name().to_owned())
             },
-            power_watts: self.sample_watts(telemetry),
+            power_watts,
+            // TASKS S4 (F7): the window the number was averaged over. The governor's lean
+            // read skips it (it reads `power_watts` only); the display says `avg Ns`.
+            power_window_s,
             effective_tier: if telemetry {
                 None
             } else {
@@ -790,7 +802,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
 
     fn reply_for(&mut self, planned: &ReplyPlan, execution: &Execution) -> Reply {
         match planned {
-            ReplyPlan::Fixed(Reply::Ack) => {
+            ReplyPlan::Fixed(reply) if matches!(**reply, Reply::Ack) => {
                 // A write that failed must never come back as an ack: this answer is what
                 // the governor acts on (DESIGN §4.3/B1).
                 if let Some((expr, err)) = execution.failed.first() {
@@ -823,7 +835,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             ReplyPlan::Fixed(other) => {
                 self.journal.event(&format!("reply: {other:?}"));
-                other.clone()
+                (**other).clone()
             }
             ReplyPlan::Read(ReadKind::Status) => self.status_reply(false),
             ReplyPlan::Read(kind @ (ReadKind::Telemetry | ReadKind::Snapshot)) => {
@@ -1142,6 +1154,14 @@ pub fn parse_gid(etc_group: &str, group: &str) -> Option<u32> {
 /// The shortest interval a RAPL rate is computed over, in seconds (TASKS S15).
 const RAPL_MIN_INTERVAL_S: f64 = 0.5;
 
+/// The longest interval a RAPL rate is still called "current power", in seconds (TASKS S4/F7).
+///
+/// `energy_uj` is a counter, so the rate is the average over the whole gap since the last
+/// sample. After a suspend (or with nobody polling) that gap is minutes to hours, and a
+/// multi-hour average is not the machine's power NOW -- neither for a human reading `sv status`
+/// nor for the auto-tier decision. Beyond this the sample is refused (and rebased).
+const RAPL_MAX_INTERVAL_S: f64 = 300.0;
+
 /// `CLOCK_BOOTTIME` with sub-second resolution (`/proc/uptime`), so the rate survives a
 /// suspend that `Instant` (CLOCK_MONOTONIC) would silently skip.
 fn boottime_seconds() -> Option<f64> {
@@ -1153,18 +1173,27 @@ fn boottime_seconds() -> Option<f64> {
         .ok()
 }
 
-/// Package power in watts for one RAPL sample pair, or `None` when the sample says nothing.
+/// Package power for one RAPL sample pair, with the window it was averaged over.
 ///
-/// `None` for an interval shorter than [`RAPL_MIN_INTERVAL_S`] (the quantisation dominates)
-/// and for a counter that went BACKWARDS. The old code treated that as "the delta is the whole
+/// `None` for an interval shorter than [`RAPL_MIN_INTERVAL_S`] (the quantisation dominates),
+/// longer than [`RAPL_MAX_INTERVAL_S`] (an hours-long average is not "current power"), and for
+/// a counter that went BACKWARDS. The old code treated that as "the delta is the whole
 /// counter", which reported a huge spike on every suspend/resume.
+///
+/// The window is returned so the caller can SAY it (`power 3.4 W (avg 240s)`) instead of
+/// presenting an average as an instant (TASKS S4/F7).
 #[must_use]
-pub fn rapl_watts(previous_uj: u64, previous_at_s: f64, energy_uj: u64, now_s: f64) -> Option<f64> {
+pub fn rapl_rate(
+    previous_uj: u64,
+    previous_at_s: f64,
+    energy_uj: u64,
+    now_s: f64,
+) -> Option<(f64, f64)> {
     let seconds = now_s - previous_at_s;
-    if seconds < RAPL_MIN_INTERVAL_S || energy_uj < previous_uj {
+    if !(RAPL_MIN_INTERVAL_S..=RAPL_MAX_INTERVAL_S).contains(&seconds) || energy_uj < previous_uj {
         return None;
     }
-    Some((energy_uj - previous_uj) as f64 / 1e6 / seconds)
+    Some(((energy_uj - previous_uj) as f64 / 1e6 / seconds, seconds))
 }
 
 #[must_use]
@@ -1191,15 +1220,20 @@ mod tests {
     }
 
     #[test]
-    fn the_rapl_rate_is_unknown_on_a_wrap_or_a_too_short_window() {
-        // 12 W over 2 s: 24 J.
-        let watts = rapl_watts(1_000_000, 100.0, 25_000_000, 102.0).expect("a usable pair");
+    fn the_rapl_rate_is_unknown_on_a_wrap_or_an_implausible_window() {
+        // 12 W over 2 s: 24 J. The window is returned with the rate (TASKS S4/F7).
+        let (watts, window) =
+            rapl_rate(1_000_000, 100.0, 25_000_000, 102.0).expect("a usable pair");
         assert!((watts - 12.0).abs() < 1e-9, "{watts}");
+        assert!((window - 2.0).abs() < 1e-9, "{window}");
         // Counter went backwards (wrap, or a suspend that reset the read): unknown, never a
         // spike made of the whole counter.
-        assert_eq!(rapl_watts(50_000_000, 100.0, 1_000, 102.0), None);
+        assert_eq!(rapl_rate(50_000_000, 100.0, 1_000, 102.0), None);
         // Sub-half-second windows are dominated by the counter's quantisation.
-        assert_eq!(rapl_watts(1_000_000, 100.0, 1_100_000, 100.1), None);
+        assert_eq!(rapl_rate(1_000_000, 100.0, 1_100_000, 100.1), None);
+        // A window longer than the 300 s cap is an average, not "current power".
+        assert_eq!(rapl_rate(1_000_000, 100.0, 2_000_000, 100.0 + 301.0), None);
+        assert!(rapl_rate(1_000_000, 100.0, 2_000_000, 100.0 + 300.0).is_some());
     }
 
     /// Round 29 E1: a display query must not rebase the governor's RAPL window. Under the old
@@ -1226,13 +1260,14 @@ mod tests {
         // The governor's next tick (5 s after its own sample) still gets a full-tick rate:
         // 5 000 000 uJ over 5 s = 1 W.
         std::fs::write(&path, "6000000\n").unwrap();
-        let watts = s
+        let (watts, window) = s
             .sample_watts_at(true, 105.0)
             .expect("the display query must not make the governor's power None");
         assert!((watts - 1.0).abs() < 0.01, "{watts}");
+        assert!((window - 5.0).abs() < 0.01, "{window}");
         // And the display path still works on its own window.
         std::fs::write(&path, "7000000\n").unwrap();
-        let display = s
+        let (display, _window) = s
             .sample_watts_at(false, 105.9)
             .expect("the display window keeps its own baseline");
         // 6 000 000 uJ over 1.0 s = 6 W.
@@ -1314,7 +1349,7 @@ mod tests {
         let mut s = server(RunMode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null,"limits_known":false}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":null,"limits_known":false}"#
         );
         let mut live = server(RunMode::Live, &[]);
         assert!(live

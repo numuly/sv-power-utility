@@ -321,22 +321,27 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 reply_outcome(&reply)?;
                 return Ok(ExitCode::from(EXIT_OK));
             }
-            // ONE round trip (round-20 P5): `snapshot` returns the status and the EC telemetry
-            // from the same executor lock. The fallback keeps the old two-request path for an
-            // executor built before `Snapshot`; a healthy current pair never takes it.
-            let (reply, state) = match unix_client(&socket).snapshot() {
-                Some((reply, state)) if matches!(reply, Reply::Status { .. }) => {
-                    (reply, Some(state))
-                }
-                _ => {
-                    let reply = read_status(&socket)?;
-                    if !matches!(reply, Reply::Status { .. }) {
-                        return Err(CliError::error("executor answered with a non-status reply"));
+            // ONE round trip, and the LEAN one (TASKS S4/F9): `snapshot-lean` returns the full
+            // status plus the 5 temperatures + CEFM/EPLE (7 EC reads, not 11), from the same
+            // executor lock, so the temperature and the power come from ONE instant. `read_lean`
+            // falls back to `snapshot`, then to the two old requests, for an older executor; a
+            // healthy current pair never takes either.
+            let (reply, state) =
+                match sv_client::snapshot::read_lean(&socket, std::time::Duration::from_secs(5)) {
+                    Ok(snapshot) if matches!(snapshot.status, Reply::Status { .. }) => {
+                        (snapshot.status, Some(snapshot.state))
                     }
-                    // A missing `state` answer costs exactly one line, never the whole command.
-                    (reply, unix_client(&socket).state())
-                }
-            };
+                    _ => {
+                        let reply = read_status(&socket)?;
+                        if !matches!(reply, Reply::Status { .. }) {
+                            return Err(CliError::error(
+                                "executor answered with a non-status reply",
+                            ));
+                        }
+                        // A missing `state` answer costs exactly one line, never the whole command.
+                        (reply, unix_client(&socket).state())
+                    }
+                };
             let policy = sv_client::read_policy_snapshot(&config);
             let intent = policy.tier_read();
             let fan_source = policy.fan_source_read();

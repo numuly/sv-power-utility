@@ -330,6 +330,15 @@ pub enum Reply {
         /// an unprivileged UI cannot read it at all. A rate needs two samples and a time
         /// delta, which a long-lived process has and a one-shot client does not.
         power_watts: Option<f64>,
+        /// The window `power_watts` was averaged over, in seconds (TASKS S4, F7).
+        ///
+        /// `energy_uj` is a cumulative counter, so every rate is an average since the previous
+        /// sample. After a suspend that window is minutes; the number is still real, but it is
+        /// not "current power", and a UI must be able to say so (`power 3.4 W (avg 240s)`).
+        /// `None` when there is no rate (never sampled, a counter reset, or a window longer
+        /// than the 300 s cap, which is refused and rebased).
+        #[serde(default)]
+        power_window_s: Option<f64>,
         /// The tier whose OS lever (EPP/turbo) is actually in force after the power-state rule
         /// (SV-TASKS §7.2): the user's tier on AC, but `power-saver` on battery, where the OS
         /// lever is forced to `no_turbo=1` + `epp=power` whatever the tier file says.
@@ -472,6 +481,7 @@ mod tests {
                 limits: None,
                 power_mode: None,
                 power_watts: Some(3.5),
+                power_window_s: None,
                 effective_tier: None,
                 limits_known: false,
             }),

@@ -152,6 +152,7 @@ mod tests {
             limits: None,
             power_mode: None,
             power_watts: None,
+            power_window_s: None,
             effective_tier: None,
             limits_known: false,
         }
