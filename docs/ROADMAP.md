@@ -92,6 +92,23 @@
 > 二进制重跑 20 min 冒烟。**预 soak（诊断，不是认证）已从 `2026-11-09T21:32:31Z` 起算**，
 > 见 `ec/evidence/r33-presoak-20261110.md`；**正式 24 h 窗口未开，须预 soak 干净 + owner 批准**。
 
+> **2026-11-10 第三十三轮补丁（33.1）**：r33 的预 soak **VOID**（只跑了约 35 min、基本
+> idle，且之后代码又变了）。S1 修 `PlController::apply_tier`：降档现在 `env_w = min(env_w,
+> new)`，不再把 performance 下被 VR 压到 12 W 的包络在切 balanced 时抬回 15 W（12→15、20→15、
+> 15→20、10→15 都有测试）。S2：AC balanced 也用 32 ℃（新增 `fan_target_c_balanced`，默认 34，
+> 示例 32；battery/power-saver 仍 34）；A/B 显示 idle 两者都释放到 0 %，15 W 下 32 ℃ 守住 15 W、
+> VR 回落到 48–49（34 ℃ 稳态 12–13 W）。S2 还修了两个 trust 误报：freeze 投票要求“die 偏离
+> `last_die` ≥10 ℃ 持续 300 s”（负载拉起不再误判 frozen）；die 包络表按 32 ℃ 的 S1 CSV 重标
+> 15/17/19/21 W 的 `delta_hi`（15 W 实测 lagged 差值 max 25.0，旧表 23.6+margin 2 太紧）。
+> S3：本机没有重游戏，用 `vkmark desktop` 作重 3D：峰值 15–16 W、稳态 12–13 W；owner 拍板
+> **保留 entry 13 W/exit 7 W**，12 W 级轻 3D/老游戏保持 balanced（已知边界，可手动选
+> performance；不降阈值以免视频 12.5 W 误升档，v1 不做 wrapper）。S5：最终二进制
+> `sv 0dcaaae3…` == manifest；20 min 冒烟 0 warn/0 trust；`sv off/on` 3 轮、`sv restore→
+> sv on`、权限 drill 全过。S6：带 3 段负载（8 线程 20 min / 4 线程 10 min / vkmark 15 min）
+> 的预 soak 从 `2026-11-10T04:14:50Z` 起算（诊断，不是认证）。证据：
+> `ec/evidence/r33.1-s2-s3-20261110.md`、`r33.1-s5-20261110.md`、`r33.1-presoak-20261110.md`。
+> **正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
