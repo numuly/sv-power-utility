@@ -88,10 +88,12 @@ sv status                  # 人话摘要：control/executor/fan claim/fan src/P
                            # （电池折叠成 power-saver；mode=system 时是 balanced，因为 EPP
                            # 已交还 PPD）时括号注明
 sv intent                  # 读用户意图：auto | power-saver | balanced | performance
-sv intent auto             # 默认：AC 上按负载自动在 balanced/performance 间切换（entry 13W/30s，
-                           # exit 7W/60s，最小驻留 60s；电池强制 power-saver；mode=system、
-                           # 传感器失联或读不到功率时保持当前档，不升档）。12W 级的轻 3D/老游戏
-                           # 不会自动升档（已知边界）；玩游戏可手动 `sv intent performance`。
+sv intent auto             # 默认：AC 上按负载自动在 balanced/performance 间切换（entry 13W/5s，
+                           # exit 7W/60s；升档最小驻留 5s、降档 60s，所以暂停后恢复不用再等一分钟；
+                           # 电池强制 power-saver；mode=system、传感器失联或读不到功率时保持当前
+                           # 档，不升档）。12W 级的轻 3D/老游戏不会自动升档（已知边界）；玩游戏可
+                           # 手动 `sv intent performance`。EPP 由 `sv-epp.path` 事件触发（≤1s），
+                           # `sv-epp.timer` 30s 兜底。
 sv intent performance      # 手动钉死一档（手动档优先，auto 不再接管）
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用

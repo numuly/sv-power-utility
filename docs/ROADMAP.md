@@ -109,6 +109,24 @@
 > `ec/evidence/r33.1-s2-s3-20261110.md`、`r33.1-s5-20261110.md`、`r33.1-presoak-20261110.md`。
 > **正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-10 第三十三轮补丁（33.2）**：r33.1 的预 soak **VOID**（只跑了约 1.5 h，且 entry/
+> EPP 时序都变了）。S1：`AUTO_ENTRY_S` 30 → **5**，并把全局 60 s 驻留拆成
+> `AUTO_MIN_UP_S=5` / `AUTO_MIN_DOWN_S=60`——升档/暂停后重进 5 s + 一拍，降档仍 60 s 防抖；
+> 13 W/7 W 门槛与 exit 60 s 不变。S2：新增 `sv-epp.path`（`PathChanged=/run/sv-sentinel/
+> auto-tier` → `sv-epp.service`），EPP 从 30 s 定时器变成事件触发（timer 保留兜底）；它是
+> 触发器不是 daemon，`sv-epp.service` 仍是唯一 EPP 写者，权限/沙箱不变；`sv off/on`、
+> autostart（六单元）和 doctor 都纳入。S3：5 次 8 线程起停实测 auto 10.6–13.4 s（中位
+> 11.9）、PL +0.02–0.04 s、EPP +0.01–0.02 s；auto 的 5 s 差距来自 RAPL 5 s 平均窗 + 5 s
+> entry + 5 s tick 粒度，要稳定 ≤10 s 需更快的功率采样（不在本轮）。混合日常（Firefox 6
+> 动画标签 + 1080p 视频 + PDF，X11 可见）22 min 11.1–11.7 W 保持 balanced；同一负载另一
+> 次 19 min 13.9–14.1 W 进 performance（误触发按 owner 决策接受，记录温度/占空比）。重 3D
+> 用 `glmark2`/`vkmark`：power 11–15 W、VR 46.5–51.8、0 trust；烧机工具结论见
+> `ec/evidence/r33.2-s3-20261110.md`（FurMark 甜甜圈是 Windows；Linux 用 GpuTest/Unigine
+> 或 glmark2/vkmark；本机 PL 封顶 15/20 W，换工具主要加 VR/die 压力）。S5：最终二进制
+> `sv c76c7852…` == manifest；20 min 冒烟 auto 5 s 进 performance、0 warn/0 trust；
+> `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
+> `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
+
 **状态**：本条起，本项目进入 **v2.0.0 冻结** —— CF-SV1 的「可观测 + 闭环 + 真 PL + 连续风扇」热/功耗治理器（非特权 `sv` → 特权 `sv-hw`（`CapEff=0`，唯一 EC 写者）→ EC(`acpi_call`)；`sv-tray` 可选 UI）。技术终点已达成，进入**只修回归**阶段。
 
 **诚实终点**：本机 **RPM 与噪声不可观测**（40 快照负结果 + MATBIOS 缺失），「超越上游 `panafanpwr`」只能以代理指标表达。按证据结案 = **持平 + 一条 `quiet` 意图下的硬线守线优势**（同温下更低占空比 + 更低稳态功率 + 更短收敛）；**不表述"实测更安静"**。
