@@ -918,9 +918,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
     /// Read the user's tier from the intent file (TASKS T3), three-state (round 22).
     ///
-    /// Missing now means "go back to the default `balanced`" (it used to keep the previous
-    /// tier), journalled once as `intent: balanced (default)`. Invalid does the same and warns
-    /// once. A valid file keeps the old transition-only logging.
+    /// Missing now means `auto` (round 33 S3), journalled once as `intent: auto (default)`;
+    /// it used to mean "go back to `balanced`", and before round 22 it kept the previous tier.
+    /// Invalid falls back to `balanced` and warns once. A valid file keeps the old
+    /// transition-only logging.
     fn refresh_intent(&mut self) {
         self.policy.refresh_intent(&self.host, &mut self.journal);
     }

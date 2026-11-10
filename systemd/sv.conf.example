@@ -13,6 +13,8 @@
 # re-assert period while the curve is cool. `high`, `reset_band` and `quiet_hold` were retired
 # with the cold timer (2026-10-12): they are still parsed for compatibility but have NO effect,
 # and the governor logs a warning at startup when it sees one.
+# It must be in 1..=60 C (TASKS S3): a typo here silently swaps the 300 s and 1800 s
+# heartbeats, so it is a startup error rather than a surprise.
 low = 40
 
 # Sampling period.
@@ -31,12 +33,22 @@ reassert_quiet = 1800
 # B6 binds them to the executor's lifecycle, not this process's).
 bootstrap_at = 45, 180
 
+# How often a custom power limit is re-sent, in seconds (its own heartbeat: a power-mode
+# switch and a wake both clobber 0xCA/0xCB, and a short s2idle cycle trips neither detector).
+# pl_reassert = 60
+
+# Die reflex line in °C: at/above it the curve is pinned to `cool` whatever the skin says.
+# die_reflex_c = 92
+
 # Control socket (the sv-hw executor).
 socket = /run/sv/control.sock
 
 # User-tier intent file (TASKS T3): the tray writes it, the governor reads it each tick and
 # turns the tier into its own curve/limit decision. The tray never writes the executor.
 # intent_file = /var/lib/sv/tier
+
+# Policy mode file (`sv|system`). Missing is the normal default (`system`).
+# mode_file = /var/lib/sv/mode
 
 # Skin red line in °C (TASKS T8 / SKIN-THERMAL §12.1-2, revived 2026-11-05): at or above this
 # VALIDATED skin temperature the curve is pinned to `cool`. This is the hot branch the
@@ -85,6 +97,7 @@ fan_target_c_performance = 32
 fan_target_c_balanced = 32
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
+# skin_trust = true       # the vote that decides whether the skin reading may drive the loop
 # Kp = 6 duty-%/C is the production value (1/|b|); Kp 4 is the older, softer loop.
 fan_kp_pct_c = 6        # duty-% per degree C of skin error (~1/|b|, b = -0.190 C per duty-%)
 fan_ki_centi_pct_c = 20 # integral gain (hotfix v2.0.1), hundredths of a duty-% per C per 5 s tick.

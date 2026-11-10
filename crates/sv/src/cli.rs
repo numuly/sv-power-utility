@@ -221,8 +221,9 @@ pub const COMMANDS: &[Command] = &[
                 envelope plus additive read-only fields: `control`, `control_source`, \
                 `control_error`, `intent`, `intent_source`, `intent_error`, `fan_source`, \
                 `fan_source_error` (wire protocol unchanged). A missing policy file is the \
-                normal default (`control system` / `tier balanced`); an empty/unreadable/bad \
-                file is `unknown` (`control`/`intent` are `null` in JSON, source `invalid`). \
+                normal default (`control system` / `tier auto`; an unreadable intent file \
+                falls back to `balanced`); an empty/unreadable/bad file is `unknown` \
+                (`control`/`intent` are `null` in JSON, source `invalid`). \
                 `tier` is the effective tier; `(user intent: <tier>)` is added only when the \
                 policy file differs (on battery it folds to power-saver). The temperature line \
                 needs the executor's `state` answer; when it does not come, that one line says \
@@ -1526,6 +1527,15 @@ mod tests {
                 command.name
             );
         }
+    }
+
+    /// The status help must name the REAL default intent (`auto` since round 33 S3), not the
+    /// old `balanced` (TASKS S3/F5).
+    #[test]
+    fn the_status_help_names_the_real_default_intent() {
+        let help = help_for(Some("status"), false).expect("status help");
+        assert!(help.contains("tier auto"), "{help}");
+        assert!(!help.contains("tier balanced"), "{help}");
     }
 
     /// The short page must fit an 80x40 terminal; the old one was 87 lines and 97 columns.

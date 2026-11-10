@@ -278,10 +278,11 @@ impl Default for PolicyState {
 }
 
 impl PolicyState {
-    /// Read the user's tier, three-state (round 22).
+    /// Read the user's tier, three-state (round 22; default `auto` since round 33 S3).
     ///
-    /// Missing means "go back to the default `balanced`" (journalled once); invalid does the
-    /// same and warns once. A valid file keeps the transition-only logging.
+    /// Missing means "`auto`" (the governor then picks a tier from the AC load), journalled
+    /// once; invalid falls back to the conservative fixed `balanced` and warns once. A valid
+    /// file keeps the transition-only logging.
     pub fn refresh_intent<H: Host, J: Journal>(&mut self, host: &H, journal: &mut J) {
         let read = crate::classify_tier(host.read_intent());
         let signature = (read.source, read.value, read.error.clone());
@@ -301,7 +302,10 @@ impl PolicyState {
                 self.intent = Intent::Manual(Spp::Balanced);
                 self.auto.reset_manual(Spp::Balanced);
                 if let Some(error) = &read.error {
-                    journal.warn(&format!("{error}; using balanced (default)"));
+                    journal.warn(&format!(
+                        "{error}; using balanced (the conservative fallback, not the intent \
+                         default)"
+                    ));
                 }
             }
             PolicySource::File => {

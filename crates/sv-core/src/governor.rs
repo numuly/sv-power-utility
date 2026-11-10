@@ -97,6 +97,17 @@ impl Params {
     /// * `bootstrap_at` not strictly ascending: a later point can fire first.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        // TASKS S3 (F6): `low` is the ONLY boundary of the cool-direction heartbeat (see
+        // `reassert_period`: 300 s at/above it, 1800 s below), so a typo such as `low = 999`
+        // used to be accepted and silently turned the tight heartbeat into the loose one.
+        // The range is the same magnitude as the skin gate.
+        if !(1..=60).contains(&self.low) {
+            errors.push(format!(
+                "low ({}) must be in 1..=60 C (it selects the cool-direction heartbeat: \
+                 300 s at/above it, 1800 s below)",
+                self.low
+            ));
+        }
         // TASKS S10: an UPPER bound is as load-bearing as the lower one. `interval=600`
         // used to be accepted, which makes the loop sleep past the sentinel's 150 s stale
         // window: the sentinel restarts the governor, which sleeps again, forever.
@@ -493,9 +504,12 @@ pub struct FanDutyCfg {
     pub die_scale: i32,
     /// Integral gain, in hundredths of a duty-percent per °C per tick (0.01 %-per-°C-per-step).
     /// The P law alone holds a steady-state error (measured: the skin settled ~41.5-41.9 at target
-    /// 41, ~3 °C high), so a slow integral drives it to zero. Kept small (a closed-loop pole ~an
-    /// order slower than the skin's `tau`) so it never fights the dead band or the slew limit. `0`
-    /// disables it = pure P = the pre-hotfix behaviour (the instant rollback).
+    /// 41, ~3 °C high), so a slow integral walks the error INTO the dead band (it cannot drive it
+    /// to zero: inside `±deadband_c` the hot side HOLDS and the cold side bleeds, by design --
+    /// measured: target 34, skin pinned at 32.55 = target - 1.45, i.e. exactly the band edge).
+    /// Kept small (a closed-loop pole ~an order slower than the skin's `tau`) so it never fights
+    /// the dead band or the slew limit. `0` disables it = pure P = the pre-hotfix behaviour (the
+    /// instant rollback).
     pub ki_centi_pct_c: i32,
     /// Cold-side release bleed (v2.0.6), in hundredths of a duty-percent per tick.
     ///
@@ -612,9 +626,11 @@ pub fn fan_duty(
         };
     }
     // Outside the band the integral accumulates (bounded per tick, clamped to the cap =
-    // anti-wind-up). It is the slow term that walks the duty up until the skin reaches the band, so
-    // the loop settles ON the target rather than the ~3 C high a pure P parks (`Kp*|b| <= 1`). With
-    // `ki = 0` the increment is zero -> exactly the pre-hotfix P law.
+    // anti-wind-up). It is the slow term that walks the duty up until the error reaches the dead
+    // band -- i.e. WITHIN `±deadband_c` of the target, not to zero (the band holds the skin at its
+    // nearest edge, measured 32.55 C at target 34) -- and that is what a pure P cannot do: it
+    // parks `Kp*|b| <= 1` high of the target. With `ki = 0` the increment is zero -> exactly the
+    // pre-hotfix P law.
     let step = cfg.ki_centi_pct_c
         * err.clamp(-INTEGRAL_ERR_CLAMP_C * 100, INTEGRAL_ERR_CLAMP_C * 100)
         / 100;
@@ -834,6 +850,30 @@ mod validate_tests {
             p.validate().is_ok(),
             "empty = bootstrap disabled, which is legal"
         );
+    }
+
+    /// TASKS S3 (F6): `low` is the only boundary of the cool-direction heartbeat, so a typo
+    /// must be a startup error, not a silent 300 s -> 1800 s swap.
+    #[test]
+    fn the_heartbeat_boundary_is_validated() {
+        for low in [0, -1, 61, 999] {
+            let p = Params {
+                low,
+                ..Params::default()
+            };
+            let errs = p.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("low")),
+                "low={low} must be refused: {errs:?}"
+            );
+        }
+        for low in [1, 40, 60] {
+            let p = Params {
+                low,
+                ..Params::default()
+            };
+            assert!(p.validate().is_ok(), "low={low} is a sane value");
+        }
     }
 }
 

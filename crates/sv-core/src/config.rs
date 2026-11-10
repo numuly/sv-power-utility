@@ -532,11 +532,6 @@ impl GovernorConfig {
                 self.fan_rate_pct
             ));
         }
-        if self.fan_rate_pct == 0 {
-            errors.push(
-                "[governor] fan_rate_pct must be > 0 (a zero slew rate freezes the fan)".to_owned(),
-            );
-        }
         if !(0..=10).contains(&self.fan_deadband_c) {
             errors.push(format!(
                 "[governor] fan_deadband_c={} must be in 0..=10 C",
@@ -560,12 +555,6 @@ impl GovernorConfig {
                 "[governor] fan_duty_min={} must be <= fan_duty_max={} (otherwise the duty is \
                  pinned)",
                 self.fan_duty_min, self.fan_duty_max
-            ));
-        }
-        if self.fan_deadband_c < 0 {
-            errors.push(format!(
-                "[governor] fan_deadband_c={} must be >= 0",
-                self.fan_deadband_c
             ));
         }
         if self.fan_die_scale == 0 {
