@@ -119,7 +119,12 @@ impl Host for FileHost {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("{}: {err}", parent.display()))?;
         }
-        std::fs::write(path, boot_time.to_string())
+        // TASKS S5 (F10): temp + rename, like every other file we publish. `fs::write`
+        // truncates first, so the sentinel could read an EMPTY heartbeat, and its
+        // `tr -dc '0-9'` then silently falls back to the file's mtime. Content stays plain
+        // digits (the helper's trailing newline is filtered by that same `tr`), and the
+        // helper refuses to replace a symlink.
+        sv_client::policy::write_policy_file(path, &boot_time.to_string())
             .map_err(|err| format!("{}: {err}", path.display()))
     }
 
@@ -134,6 +139,59 @@ impl Host for FileHost {
 #[cfg(test)]
 mod tests {
     use super::BootIdCache;
+
+    /// TASKS S5 (F10): the sentinel reads this file at an arbitrary moment, so a truncated
+    /// (empty) heartbeat must be impossible -- `fs::write` truncates before it writes, and
+    /// the sentinel's `tr -dc '0-9'` would then fall back to the mtime. The write is
+    /// temp + rename, the content is digits only, and no `.tmp` is left behind.
+    #[test]
+    fn the_heartbeat_is_written_atomically_and_leaves_no_temp_file() {
+        use crate::config::GovernorConfig;
+        use sv_core::Host;
+        let dir = std::env::temp_dir().join(format!(
+            "sv-heartbeat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("heartbeat");
+        let config = GovernorConfig {
+            heartbeat: Some(path.clone()),
+            ..GovernorConfig::default()
+        };
+        let host = crate::host::FileHost::new(&config);
+        host.heartbeat(12_345).expect("write the heartbeat");
+
+        let text = std::fs::read_to_string(&path).expect("read the heartbeat");
+        // Plain digits (the helper's newline is harmless: the sentinel filters non-digits).
+        assert_eq!(text.trim(), "12345");
+        assert!(
+            text.chars().all(|c| c.is_ascii_digit() || c == '\n'),
+            "{text:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list the directory")
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != "heartbeat")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        // A second write replaces it in place (rename over the old file).
+        host.heartbeat(12_350).expect("rewrite the heartbeat");
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("read the heartbeat")
+                .trim(),
+            "12350"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Round 29 E4: the boot id is read once per boot; a failed read is not cached, so a
     /// later tick can still succeed.

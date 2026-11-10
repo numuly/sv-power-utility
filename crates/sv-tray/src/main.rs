@@ -1,3 +1,6 @@
+// TASKS S5 (F10): the binaries are where an unsafe block could hide; the lib crates
+// already forbid it, so the entry points must not be the exception.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(
