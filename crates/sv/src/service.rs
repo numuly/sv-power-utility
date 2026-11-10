@@ -38,14 +38,16 @@ use crate::config::GovernorConfig;
 /// Units stopped by `sv off`, in order.
 ///
 /// The order is load-bearing. The sentinel is disarmed first (it restarts a dead executor),
-/// the governor second (its `ExecStopPost` hands the curve back), then BOTH the timers and
-/// their oneshot services, then the executor. Stopping only the timers leaves a sampling
-/// run that is already in flight, and that run reaches for a socket that the next step is
-/// about to remove.
+/// the governor second (its `ExecStopPost` hands the curve back), then the EPP path trigger,
+/// BOTH the timers and their oneshot services, then the executor. Stopping only the timers
+/// leaves a sampling run that is already in flight, and that run reaches for a socket that
+/// the next step is about to remove; leaving the path armed could trigger the applier after
+/// the stack is down.
 pub const STOP_UNITS: &[&str] = &[
     "sv-sentinel.timer",
     "sv-sentinel.service",
     "sv.service",
+    "sv-epp.path",
     "sv-epp.timer",
     "sv-epp.service",
     "sv-soak.timer",
@@ -53,16 +55,18 @@ pub const STOP_UNITS: &[&str] = &[
     "sv-hw.service",
 ];
 
-/// Units started by `sv on`, in order: executor first, then its consumer, then the timers.
+/// Units started by `sv on`, in order: executor first, then its consumer, then the timers
+/// and the EPP path trigger.
 pub const START_UNITS: &[&str] = &[
     "sv-hw.service",
     "sv.service",
     "sv-sentinel.timer",
     "sv-epp.timer",
+    "sv-epp.path",
     "sv-soak.timer",
 ];
 
-/// The autostart set. It is exactly the start set: enabling five units and starting five
+/// The autostart set. It is exactly the start set: enabling six units and starting six
 /// units cannot disagree, or a reboot would come back with a different stack than `sv on`.
 pub const AUTOSTART_UNITS: &[&str] = START_UNITS;
 
@@ -108,10 +112,10 @@ pub fn stop(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<Rep
         remove_fan_source(&config.fan_source_file, &mut report);
     }
 
-    // 3. Stop the timers AND their oneshot services. A timer stop does not interrupt a run
-    //    that is already in flight; leaving it running would have it reach for the socket
-    //    after step 5 removes it.
-    for unit in STOP_UNITS.iter().skip(3).take(4) {
+    // 3. Stop the EPP path trigger, the timers AND their oneshot services. A timer stop does
+    //    not interrupt a run that is already in flight; leaving it running would have it reach
+    //    for the socket after step 5 removes it. The path is disarmed before its service.
+    for unit in STOP_UNITS.iter().skip(3).take(5) {
         systemctl(&["stop", unit], dry_run, &mut report)?;
     }
 

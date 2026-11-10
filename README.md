@@ -126,7 +126,7 @@ sv --json off --dry-run     # {"ok":true,"dry_run":true,"steps":[...],"warnings"
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
                            # 与其正在跑的 oneshot → 释放风扇/PL → 最后停执行器
 sv on                      # 反向拉起（执行器先于治理器）
-sv autostart status        # 五个单元 enablement + 托盘登录项（present/absent/unknown）；on|off 整组切换
+sv autostart status        # 六个单元 enablement + 托盘登录项（present/absent/unknown）；on|off 整组切换
 
 # 单条命令的帮助（与命令表同源，不会漏命令）
 sv help pl

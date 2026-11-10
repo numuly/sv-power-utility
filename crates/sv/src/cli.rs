@@ -407,7 +407,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "autostart",
         args: "[on|off|status]",
-        summary: "manage the boot-time autostart set (all five units)",
+        summary: "manage the boot-time autostart set (all six units)",
         notes: "`status` (the default) prints enabled/disabled for every unit, plus whether \
                 the tray's desktop login entry is present. `on`/`off` enable or disable only \
                 the five system units, and always together: half a set is worse than none. \

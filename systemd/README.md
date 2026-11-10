@@ -74,6 +74,7 @@ active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 �
 | `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在） |
 | `sv-profiles.conf.example` | `/etc/sv-profiles.conf`（若不存在；三档 `fan_profile=cool` 基线） |
 | `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}`（每次运行把**实际**回读写到 `/run/sv-sentinel/epp-applied`；写失败会非零退出） |
+| `sv-epp.path` | `/etc/systemd/system/sv-epp.path`（round 33.2：`PathChanged=/run/sv-sentinel/auto-tier` → `Unit=sv-epp.service`，事件触发；timer 保留 30 s 兜底） |
 | `../scripts/sv-epp.sh` | `/usr/local/lib/sv/sv-epp.sh` (755) |
 | `64-sv-epp-power.rules` | `/etc/udev/rules.d/64-sv-epp-power.rules` |
 | `sv-soak.service` / `sv-soak.timer` | `/etc/systemd/system/sv-soak.{service,timer}` |
@@ -81,7 +82,7 @@ active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 �
 | `../scripts/soak-verdict.py` | `/usr/local/bin/sv-soak-verdict` (755) |
 | `../scripts/soak-drive.py` | `/usr/local/bin/sv-soak-drive` (755) |
 
-`deploy.sh` 会 `enable --now` `sv-epp.timer` 与 `sv-soak.timer`。
+`deploy.sh` 会 `enable --now` `sv-epp.timer`、`sv-epp.path` 与 `sv-soak.timer`。
 `sv-soak-window-verdict.{service,timer}` 与 `sv-soak-window.conf.example` **已移除**（2026-11-07 C3）：
 `systemd/` 下没有这些文件，`deploy.sh` 也不再复制它们；verdict 只走手动
 `sv-soak-verdict --since <UTC>`，24 h 须 owner 明确批准，没有任何 timer 会触发。

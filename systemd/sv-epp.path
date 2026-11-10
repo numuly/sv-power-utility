@@ -1,0 +1,16 @@
+# SV EPP/turbo applier path trigger (round 33.2 S2).
+#
+# The governor publishes the tier it selected to /run/sv-sentinel/auto-tier (atomic rename).
+# This path unit starts the existing oneshot applier the moment that file changes, so a tier
+# switch reaches the OS lever in well under a second instead of waiting for the 30 s timer.
+# It is a trigger, NOT a daemon: sv-epp.service stays the only writer and keeps its sandbox,
+# and sv-epp.timer remains the 30 s backstop (a missed trigger, a cold boot, a manual write).
+[Unit]
+Description=SV EPP/turbo applier path (event trigger on the auto tier)
+
+[Path]
+PathChanged=/run/sv-sentinel/auto-tier
+Unit=sv-epp.service
+
+[Install]
+WantedBy=paths.target

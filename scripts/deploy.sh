@@ -78,7 +78,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
   # The Rust executor, EPP applier and soak trio are part of the v2 stack too (audit #4):
   # leaving any enabled keeps a second EC writer / EPP writer on the box after uninstall.
-  systemctl disable --now sv-hw.service sv-epp.timer sv-soak.timer 2>/dev/null || true
+  systemctl disable --now sv-hw.service sv-epp.timer sv-epp.path sv-soak.timer 2>/dev/null || true
   rm -f /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray \
         /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
   rm -f /usr/local/lib/sv/sv-epp.sh
@@ -86,7 +86,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f /usr/local/lib/sv/manifest.sha256
   rm -f /etc/systemd/system/sv-acpi-guard.service
   rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
-        /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-soak.service \
+        /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-epp.path \
+        /etc/systemd/system/sv-soak.service \
         /etc/systemd/system/sv-soak.timer \
         /etc/systemd/system/sv-soak-window-verdict.service \
         /etc/systemd/system/sv-soak-window-verdict.timer
@@ -190,6 +191,9 @@ fi
 install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
 install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
 install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
+# Round 33.2 S2: the event trigger on the governor's auto-tier file. Additive: the timer
+# above stays the 30 s backstop, and the path is only a trigger for the same oneshot.
+install -m 0644 "$ROOT/systemd/sv-epp.path" /etc/systemd/system/sv-epp.path
 
 # 4b-2) Power-state trigger (SV-TASKS section 7.2, "method B"): a udev rule re-runs the EPP
 #       applier the instant the AC adapter changes state, so a plug/unplug switches the OS
@@ -251,6 +255,7 @@ fi
 systemctl enable sv-hw.service sv.service
 systemctl enable --now sv-sentinel.timer || restart_ok=0
 systemctl enable --now sv-epp.timer || restart_ok=0
+systemctl enable --now sv-epp.path || restart_ok=0
 systemctl enable --now sv-soak.timer || restart_ok=0
 sleep 1
 systemctl --no-pager --lines=8 status sv.service || true

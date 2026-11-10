@@ -50,11 +50,12 @@ pub const DEPLOY_MANIFEST: &str = "/usr/local/lib/sv/manifest.sha256";
 const BUILD_DIR_ENV: &str = "SV_BUILD_DIR";
 
 /// The units `doctor` reports on, in output order.
-const UNITS: [&str; 6] = [
+const UNITS: [&str; 7] = [
     "sv.service",
     "sv-hw.service",
     "sv-sentinel.timer",
     "sv-epp.timer",
+    "sv-epp.path",
     "sv-epp.service",
     "sv-soak.timer",
 ];
@@ -488,6 +489,7 @@ fn check_units(snap: &Snapshot) -> Check {
         ("sv-hw.service", "sv-hw"),
         ("sv-sentinel.timer", "sentinel"),
         ("sv-epp.timer", "epp"),
+        ("sv-epp.path", "epp-path"),
         ("sv-soak.timer", "soak"),
     ];
     // A unit whose file vanished cannot be started again: that is a failure, not a warning.
@@ -1585,7 +1587,9 @@ mod tests {
         let quiet = render(&checks, false);
         assert_eq!(quiet, "11 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
-        assert_eq!(render(&checks, true).lines().count(), 12);
+        // Round 33.2: the units detail now also names the EPP path trigger, so the --all
+        // view wraps it to one more line.
+        assert_eq!(render(&checks, true).lines().count(), 13);
 
         let mut snap = healthy();
         snap.socket = None;
