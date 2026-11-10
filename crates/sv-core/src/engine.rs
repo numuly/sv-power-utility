@@ -579,17 +579,29 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Step 14: custom PL rides the curve write events and keeps its own heartbeat.
     fn reassert_step(&mut self, ctx: &TickContext) {
         if let Some(limits) = self.pl_limits() {
+            // TASKS S1 (F1): a firmware drift is a PL clobber we can SEE, so it must not
+            // wait for the 60 s heartbeat. While the continuous fan holds the claim
+            // (`override:<n>`) the curve write yields, so `applied` stays false and the
+            // heartbeat was the only trigger left (measured: up to 60 s of the OLD cap).
             let due = ctx.applied
                 || ctx.pl_moved
                 || ctx.tier_changed
+                || ctx.firmware_drift
                 || self.pl.last_send().is_none_or(|last| {
                     ctx.now.saturating_since(last) >= self.curve.params().pl_reassert
                 });
             if due {
                 // Journal the decision (with its cause) before performing it: for a
                 // write-only register, "why we wrote" is the only audit trail there is.
+                // The order is the most specific cause first (TASKS S1).
                 let why = if ctx.applied {
                     "with curve write"
+                } else if ctx.pl_moved {
+                    "power limit moved"
+                } else if ctx.tier_changed {
+                    "tier changed"
+                } else if ctx.firmware_drift {
+                    "firmware drift"
                 } else {
                     "heartbeat"
                 };

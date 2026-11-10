@@ -1085,6 +1085,39 @@ fn pl_heartbeat_bounds_staleness_without_any_curve_write() {
     assert!(log.contains("(heartbeat)"), "{log}");
 }
 
+/// TASKS S1 (F1): with the continuous fan holding the claim (`override:<n>`) the curve
+/// write YIELDS, so `applied` is false. A firmware move was therefore only noticed by the
+/// 60 s PL heartbeat; it must be paid on the SAME tick instead (≤10 s, and a 5 s tick).
+#[test]
+fn a_firmware_move_re_asserts_the_power_limit_without_waiting_for_the_heartbeat() {
+    let mut events = BTreeMap::new();
+    let moved_at_s = 1000 + 40 * 5;
+    events.insert(40, EventKind::FirmwareMove);
+    // Warm: the fan stays on, so the claim is `override:<n>` and the curve write yields.
+    let mut setup = setup(vec![52], events, 60, None, None);
+    setup.config.fan_continuous = true;
+    setup.config.pl_watts = Some(6);
+    setup.config.params.pl_reassert = 60;
+    // The executor's view of the policy layer, as it is before the move.
+    {
+        let mut state = setup.state.lock().unwrap();
+        state.aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        state.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+    }
+    let (state, log) = drive(setup);
+
+    assert!(log.contains("firmware policy moved"), "{log}");
+    assert!(log.contains("(firmware drift)"), "{log}");
+    // The fan was never released: the drift must not look like a manual hand-back.
+    assert!(fan_duty(&state).is_some(), "the fan was released: {log}");
+    let times = pl_at(&state);
+    let after: Vec<u64> = times.iter().copied().filter(|t| *t >= moved_at_s).collect();
+    assert!(
+        after.first().is_some_and(|t| *t - moved_at_s <= 10),
+        "the PL must be re-asserted within 10 s of the move: {times:?} moved_at={moved_at_s}"
+    );
+}
+
 /// A refused PL write must be reported without failing the round: the curve is
 /// the safety-relevant write, and PL's worst case is the firmware's own limit.
 #[test]

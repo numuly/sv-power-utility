@@ -34,7 +34,7 @@
     },
     {
       "at": 0,
-      "text": "temp=36C pl=15/15W (heartbeat)"
+      "text": "temp=36C pl=15/15W (tier changed)"
     },
     {
       "at": 60,
@@ -50,7 +50,7 @@
     },
     {
       "at": 65,
-      "text": "temp=58C pl=15/20W (heartbeat)"
+      "text": "temp=58C pl=15/20W (tier changed)"
     },
     {
       "at": 70,
@@ -66,7 +66,7 @@
     },
     {
       "at": 90,
-      "text": "temp=62C pl=15/15W (heartbeat)"
+      "text": "temp=62C pl=15/15W (tier changed)"
     },
     {
       "at": 150,

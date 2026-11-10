@@ -70,6 +70,28 @@ fn a_firmware_move_is_re_asserted_without_a_flip_flop() {
     );
 }
 
+/// TASKS S1 (F1): the continuous fan hides the curve write, so a firmware drift used to
+/// wait for the 60 s PL heartbeat. The drift itself must be the trigger.
+#[test]
+fn a_firmware_move_is_re_asserted_while_the_continuous_fan_holds_the_fan() {
+    let outcome = check(
+        "firmware-move-fan",
+        include_str!("../scenarios/firmware-move-fan.toml"),
+    );
+    let drift: Vec<_> = outcome
+        .journal_events
+        .iter()
+        .filter(|event| event.text.contains("(firmware drift)"))
+        .collect();
+    // 1-2: the re-pin of CEFM moves the observed AML once more, which is a second drift.
+    assert!(
+        (1..=2).contains(&drift.len()),
+        "one write per move, not a loop: {:#?}",
+        outcome.journal
+    );
+    assert!(drift[0].at <= 410, "re-asserted late: {:?}", drift[0]);
+}
+
 #[test]
 fn a_lying_claim_is_never_treated_as_truth() {
     check(

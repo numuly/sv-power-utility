@@ -1,0 +1,48 @@
+# TASKS S1 (F1) — the same external move as `firmware-move`, but with the continuous fan
+# holding the claim (`override:<n>`). The curve write then YIELDS (a manual claim is not ours
+# to overwrite), so `applied` stays false and the PL re-assert must ride the drift itself
+# instead of waiting up to 60 s for the heartbeat. Production-shaped: per-tier envelope,
+# performance tier, real load first so the fan really owns the fan.
+duration = 900
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = true
+pl_per_tier = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+
+# 403, not 400: the envelope loop is due every 20 s, and a PL move on the same tick would
+# (correctly) take precedence in the journal cause.
+[[events]]
+at = 403
+kind = "firmware_move"
+
+[[assert]]
+kind = "no_fatal"
+
+# Exactly the drift is paid for: one write, not a loop.
+[[assert]]
+kind = "journal_count"
+text = "(firmware drift)"
+min = 1
+max = 2
+
+# The fan is NOT released to the firmware curve: the continuous fan still owns it.
+[[assert]]
+at = 420
+kind = "duty_between"
+min = 1
+max = 100
+
+# The PL is still a real limit, not the firmware's default.
+[[assert]]
+at = 420
+kind = "pl_between"
+min = 3
+max = 20
