@@ -1,4 +1,7 @@
 # Round 33 S3/S5: on battery `auto` never upgrades; the effective tier is power-saver.
+# Round 33.2 S1: the 5 s entry means the AC->battery edge must come BEFORE the load, or the
+# AC tier would legitimately upgrade first and the "no upgrade" assertion would be about the
+# wrong window.
 duration = 300
 ambient_c = 25
 
@@ -10,12 +13,12 @@ fan_continuous = false
 pl_per_tier = true
 
 [[events]]
+at = 30
+kind = "ac_off"
+[[events]]
 at = 60
 kind = "load"
 watts = 25
-[[events]]
-at = 90
-kind = "ac_off"
 
 [[assert]]
 kind = "no_fatal"

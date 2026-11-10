@@ -1945,7 +1945,8 @@ fn auto_idle_stays_balanced_and_publishes_the_choice() {
 
 #[test]
 fn auto_load_upgrades_to_performance_after_the_entry_window() {
-    // 14 W: above the 13 W entry. 6 ticks = 30 s, then the dwell is already satisfied.
+    // 14 W: above the 13 W entry. Round 33.2 S1: the entry window is 5 s, so the upgrade must
+    // land within two 5 s ticks (tick 0 sets the timer, tick 1 is 5 s later).
     let s = auto_setup(9, Some(14.0), "auto", false);
     let (state, log) = drive(s);
     assert!(
@@ -1960,6 +1961,17 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
             .contains("tier=performance"),
         "{:?}",
         st.auto_tier
+    );
+    let first_perf = st
+        .pl_writes
+        .iter()
+        .zip(st.pl_at.iter())
+        .find(|((pl1, pl2), _)| (*pl1, *pl2) == (15, 20))
+        .map(|(_, at)| *at)
+        .expect("a performance PL write");
+    assert!(
+        first_perf <= 1005,
+        "the 5 s entry must upgrade within two ticks, got {first_perf}"
     );
     assert_eq!(
         st.pl_writes.last().copied(),

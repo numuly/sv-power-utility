@@ -15,12 +15,17 @@ use crate::{BootTime, ControlMode, Intent, ManualFan, PolicySource, Spp};
 /// with a 6 W gap so a VR-limited power drop does not look like "load gone".
 pub const AUTO_ENTRY_W: f64 = 13.0;
 pub const AUTO_EXIT_W: f64 = 7.0;
-/// How long the load must stay above entry before the upgrade.
-pub const AUTO_ENTRY_S: u64 = 30;
+/// How long the load must stay above entry before the upgrade (round 33.2 S1: 30 s -> 5 s;
+/// a false upgrade is accepted, waiting 30 s for a real load is not).
+pub const AUTO_ENTRY_S: u64 = 5;
 /// How long the load must stay below exit before the downgrade.
 pub const AUTO_EXIT_S: u64 = 60;
-/// Minimum time on a tier before the auto controller may switch again.
-pub const AUTO_MIN_DWELL_S: u64 = 60;
+/// Minimum time on a tier before an UPGRADE. Split from the downgrade dwell (round 33.2 S1):
+/// after performance -> balanced a resumed game must re-enter within 5 s + one tick, not wait
+/// the 60 s downgrade dwell again (the old global dwell made a pause cost 65 s).
+pub const AUTO_MIN_UP_S: u64 = 5;
+/// Minimum time on a tier before a DOWNGRADE (anti-flap; the exit window is 60 s anyway).
+pub const AUTO_MIN_DOWN_S: u64 = 60;
 
 /// What the auto controller decided this tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,16 +159,21 @@ impl AutoTier {
             };
         }
         let load = power.unwrap_or(0.0);
-        let dwell_ok = self
+        // Split dwells: an upgrade may follow a recent downgrade quickly (a game resumed after
+        // a pause must not wait a minute), a downgrade keeps the anti-flap 60 s.
+        let up_dwell_ok = self
             .since
-            .is_none_or(|since| now.saturating_since(since) >= AUTO_MIN_DWELL_S);
+            .is_none_or(|since| now.saturating_since(since) >= AUTO_MIN_UP_S);
+        let down_dwell_ok = self
+            .since
+            .is_none_or(|since| now.saturating_since(since) >= AUTO_MIN_DOWN_S);
         let mut changed = false;
         match self.tier {
             Spp::Balanced => {
                 if load >= AUTO_ENTRY_W {
                     let since = *self.entry_since.get_or_insert(now);
                     self.exit_since = None;
-                    if dwell_ok && now.saturating_since(since) >= AUTO_ENTRY_S {
+                    if up_dwell_ok && now.saturating_since(since) >= AUTO_ENTRY_S {
                         self.tier = Spp::Performance;
                         self.since = Some(now);
                         self.entry_since = None;
@@ -185,7 +195,7 @@ impl AutoTier {
                 if load < AUTO_EXIT_W {
                     let since = *self.exit_since.get_or_insert(now);
                     self.entry_since = None;
-                    if dwell_ok && now.saturating_since(since) >= AUTO_EXIT_S {
+                    if down_dwell_ok && now.saturating_since(since) >= AUTO_EXIT_S {
                         self.tier = Spp::Balanced;
                         self.since = Some(now);
                         self.exit_since = None;
@@ -479,18 +489,50 @@ mod tests {
     }
 
     #[test]
-    fn auto_upgrades_only_after_entry_sustained_and_dwell() {
+    fn auto_upgrades_after_the_five_second_entry_window() {
         let mut auto = AutoTier::default();
         // Idle: stays balanced.
         assert_eq!(step(&mut auto, 0, Some(3.0)).tier, Spp::Balanced);
-        // Above entry for 29 s: still balanced.
+        // Above entry for 4 s: still balanced (round 33.2 S1: entry is 5 s).
         assert_eq!(step(&mut auto, 10, Some(14.0)).tier, Spp::Balanced);
-        assert_eq!(step(&mut auto, 39, Some(14.0)).tier, Spp::Balanced);
-        // 30 s above entry: performance.
-        let out = step(&mut auto, 40, Some(14.0));
+        assert_eq!(step(&mut auto, 14, Some(14.0)).tier, Spp::Balanced);
+        // 5 s above entry: performance (within two 5 s ticks of the load arriving).
+        let out = step(&mut auto, 15, Some(14.0));
         assert_eq!(out.tier, Spp::Performance);
         assert!(out.changed);
         assert_eq!(out.reason, "load");
+    }
+
+    #[test]
+    fn auto_reenters_within_ten_seconds_after_a_sixty_second_pause() {
+        let mut auto = AutoTier::default();
+        // Enter performance after 5 s of load.
+        assert_eq!(step(&mut auto, 0, Some(20.0)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 5, Some(20.0)).tier, Spp::Performance);
+        // Pause: below exit for 60 s -> balanced (the downgrade dwell is 60 s).
+        assert_eq!(step(&mut auto, 10, Some(3.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 70, Some(3.0)).tier, Spp::Balanced);
+        // The game resumes: the 60 s pause must NOT cost another downgrade dwell. The load is
+        // back at t=75; entry 5 s + one tick -> performance at t=80 (not t=135).
+        assert_eq!(step(&mut auto, 75, Some(20.0)).tier, Spp::Balanced);
+        let out = step(&mut auto, 80, Some(20.0));
+        assert_eq!(
+            out.tier,
+            Spp::Performance,
+            "a resumed load must re-enter fast"
+        );
+        assert!(out.changed);
+    }
+
+    #[test]
+    fn auto_downgrade_keeps_the_sixty_second_anti_flap() {
+        let mut auto = AutoTier::default();
+        assert_eq!(step(&mut auto, 0, Some(20.0)).tier, Spp::Balanced);
+        assert_eq!(step(&mut auto, 5, Some(20.0)).tier, Spp::Performance);
+        // A one-tick dip must not downgrade; 59 s below exit still holds, 60 s drops.
+        assert_eq!(step(&mut auto, 10, Some(3.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 69, Some(3.0)).tier, Spp::Performance);
+        assert_eq!(step(&mut auto, 70, Some(3.0)).tier, Spp::Balanced);
     }
 
     #[test]
@@ -563,14 +605,14 @@ mod tests {
     #[test]
     fn auto_does_not_flap_on_ac_battery_bounces() {
         let mut auto = AutoTier::default();
-        // Load is high enough to upgrade, but three AC->battery->AC bounces inside the entry
-        // window must each clear the timer, so the tier never leaves balanced.
+        // Load is high enough to upgrade, but AC->battery->AC bounces every 2 s (inside the
+        // 5 s entry window) must each clear the timer, so the tier never leaves balanced.
         for (i, battery) in [false, true, false, true, false, true, false]
             .into_iter()
             .enumerate()
         {
             let out = auto.step(
-                at(u64::try_from(i).unwrap() * 10),
+                at(u64::try_from(i).unwrap() * 2),
                 Some(20.0),
                 None,
                 battery,
@@ -580,9 +622,8 @@ mod tests {
             assert_eq!(out.tier, Spp::Balanced, "bounce {i} must not upgrade");
             assert!(!out.changed);
         }
-        // After the last AC edge the timer starts fresh: 30 s above entry upgrades.
-        assert_eq!(step(&mut auto, 70, Some(20.0)).tier, Spp::Balanced);
-        let out = step(&mut auto, 100, Some(20.0));
+        // A sustained AC load after the last edge upgrades within the 5 s window.
+        let out = step(&mut auto, 20, Some(20.0));
         assert_eq!(out.tier, Spp::Performance);
         assert!(out.changed);
     }

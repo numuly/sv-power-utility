@@ -45,19 +45,19 @@
       "text": "temp=50C pl=15/15W (with curve write)"
     },
     {
-      "at": 90,
+      "at": 65,
       "text": "auto: performance (load 15.0W; load)"
     },
     {
-      "at": 90,
-      "text": "temp=62C pl=15/20W (heartbeat)"
+      "at": 65,
+      "text": "temp=58C pl=15/20W (heartbeat)"
     },
     {
-      "at": 95,
+      "at": 70,
       "text": "effective tier: performance"
     },
     {
-      "at": 150,
+      "at": 125,
       "text": "temp=62C pl=15/20W (heartbeat)"
     },
     {
