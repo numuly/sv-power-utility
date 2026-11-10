@@ -47,6 +47,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sv-sentinel.timer
 `SV_SENTINEL_COOLDOWN_SECS`（默认 300）、`SV_SENTINEL_GRACE_SECS`（默认 90）、
 `SV_SENTINEL_EXECUTOR_UNIT`（默认 `sv-hw.service`；留空关闭执行器检查）、
 `SV_SENTINEL_EXECUTOR_COOLDOWN_SECS`（默认 60）、
+`SV_SENTINEL_PROBE_FAILS`（默认 3：连续几次 `sv status` 探针失败才重启执行器）、
+`SV_SENTINEL_PROBE_TIMEOUT_SECS`（默认 3：单次探针的硬上限）、
 canary 回滚
 `SV_SENTINEL_ROLLBACK_MARGIN_C` / `SV_SENTINEL_BASELINE_C` /
 `SV_SENTINEL_FALLBACK`。
@@ -55,6 +57,13 @@ canary 回滚
 active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 秒冷却）。这补的是
 “开机排序环把执行器启动任务删掉、治理器却还在跑”的静默故障；维护停执行器前，请先停
 `sv-sentinel.timer` 或把 mode 切到 `system`，否则哨兵会在 2 分钟内把它拉起来。
+
+**执行器“活着但卡死”（TASKS S7，2026-11-10）**：`is-active` 只说明进程在。单元
+`active/running` 时哨兵还会跑一次只读探针 `timeout 3 sv --config /etc/sv.conf status`：
+连续 3 次失败（约 60 s）→ 一条 `WARN: executor active but not answering`、`reset-failed`
++ **一次**有界 restart（复用 `SV_SENTINEL_EXECUTOR_COOLDOWN_SECS`，重启后再探一次）。
+成功即清零。它**不是热 trip**：热保护路径不受影响；单元 inactive/failed 时不探（那条
+路径负责启动）。计数落在 `$STATE_DIR/executor_probe_fails`（原子写）。
 
 ## EC 执行层（`sv-hw.service`）
 
