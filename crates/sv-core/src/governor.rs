@@ -449,6 +449,11 @@ pub const DIE_ROOM_C: i32 = 85;
 /// PL is the VR/die constraint's only actuator -- §10.5). Step GRADED, never a cliff: room ->
 /// +1 W, pressure -> -1 W, hard -> -3 W (a jump to the floor starves the package and bangs
 /// back). A missing reading never RAISES the cap (fail-safe).
+///
+/// TASKS r35 S1: the UP step is now gated from outside (`up_allowed`: the 60 s rate and the
+/// "the fan has stopped moving" condition) and the ROOM line tightens after a down step
+/// (`hysteresis`), so the loop cannot climb back onto the VR line it was just pushed off.
+/// The DOWN steps are unchanged: pressure -1, hard -3.
 #[must_use]
 pub fn pl_envelope_step(
     ceiling_w: u8,
@@ -456,6 +461,8 @@ pub fn pl_envelope_step(
     vr_c: Option<i32>,
     die_c: Option<i32>,
     floor_w: u8,
+    up_allowed: bool,
+    hysteresis: bool,
 ) -> u8 {
     let floor = floor_w.min(ceiling_w);
     let clamp = |w: u8| w.max(floor).min(ceiling_w);
@@ -470,22 +477,45 @@ pub fn pl_envelope_step(
     }
     // Room: step UP by one, do NOT jump to the ceiling -- a full-width jump overshoots the VR
     // line and the hard reflex then slams it back down (the oscillator this loop had).
-    let room = vr_c.is_some_and(|v| v <= VR_ROOM_C) && die_c.is_some_and(|d| d <= DIE_ROOM_C);
-    if room {
+    // TASKS r35 S1: after a down step the room line drops by the hysteresis band, and the
+    // caller must also say the 60 s rate and the fan's stability allow an up step.
+    let room_line = if hysteresis {
+        VR_ROOM_C - PL_ROOM_HYST_C
+    } else {
+        VR_ROOM_C
+    };
+    let room = vr_c.is_some_and(|v| v <= room_line) && die_c.is_some_and(|d| d <= DIE_ROOM_C);
+    if room && up_allowed {
         return clamp(current_w.saturating_add(1));
     }
     clamp(current_w)
 }
 
+/// The up-step rate of the PL envelope loop, in seconds (TASKS r35 S1).
+///
+/// The old loop climbed +1 W every `pl_step_interval` (20 s). At 17 W that outran the fan
+/// (measured: 7-14 W sawtooth, VR peak 53.8), so the climb is now one watt per minute.
+pub const PL_UP_INTERVAL_S: u64 = 60;
+
+/// How far below the room line VR must come back before the loop steps up again after a down
+/// step (TASKS r35 S1). Without it the loop re-climbs onto the line it was just pushed off.
+pub const PL_ROOM_HYST_C: i32 = 2;
+
+/// The fan-duty change (percentage points, per PL step) below which the fan counts as steady,
+/// so the loop may raise the cap (TASKS r35 S1). A fan that is still ramping has not shown
+/// whether the current cap is coolable.
+pub const PL_DUTY_STABLE_PCT: u8 = 2;
+
 /// The prudential CONTINUOUS power cap in watts (SKIN-THERMAL §9.3): the tier envelope above it
 /// is granted as short-term headroom only, because the VRM's long-term stress cannot be measured.
 ///
-/// TASKS r35 S2 (owner 2026-11-11): raised 15 -> 20 after the S0' six-arm split. At 15 W even
-/// the EC's own `cool` curve stopped at 2392 MHz (92% of the official 2600) and the balanced
-/// envelope walked down to 14 W, so the cap -- not the fan -- was the ceiling. The per-tier
-/// shape is now power-saver 10/10, balanced 17/17, performance 20/20; the VR/die envelope and
-/// the battery clamp (10 W) are unchanged and still bound the loop.
-pub const PL_CONTINUOUS_CEILING_W: u8 = 20;
+/// TASKS r35 S2 (owner 2026-11-11): 15 -> 17, i.e. the OFFICIAL package power the S0' baseline
+/// measured (16.88 W). At 15 W even the EC's own `cool` curve stopped at 2392 MHz (92% of the
+/// official 2600), so 15 was a ceiling below what the firmware itself grants. The per-tier shape
+/// is power-saver 10/10, balanced 17/17, performance 17/20 (the 20 W short-term headroom is
+/// unchanged; the continuous cap is the same 17). A more aggressive continuous 20 W is a
+/// separate round. The VR/die envelope and the battery clamp (10 W) still bound the loop.
+pub const PL_CONTINUOUS_CEILING_W: u8 = 17;
 
 /// Continuous-fan control parameters (SKIN-THERMAL §12 Stage 2; 0x77 / `_FSL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -995,13 +1025,46 @@ mod tier_tests {
     // §12.1-4: the VR/die envelope loop -- ceiling with a VR/die pull-down and a hard floor.
     #[test]
     fn the_pl_envelope_loop_watches_vr_and_die() {
-        assert_eq!(pl_envelope_step(20, 10, Some(45), Some(70), 3), 11); // room -> +1W
-        assert_eq!(pl_envelope_step(20, 18, Some(48), Some(70), 3), 18); // dead-band -> hold
-        assert_eq!(pl_envelope_step(20, 20, Some(50), Some(70), 3), 19); // VR pressure -> -1W
-        assert_eq!(pl_envelope_step(20, 20, Some(52), Some(70), 3), 17); // VR hard -> -3W
-        assert_eq!(pl_envelope_step(20, 20, Some(45), Some(92), 3), 17); // die hard -> -3W
-        assert_eq!(pl_envelope_step(20, 12, None, None, 3), 12); // unknown -> hold, never raise
-        assert_eq!(pl_envelope_step(3, 10, Some(52), Some(70), 10), 3); // clamped into [floor, ceiling]
+        // TASKS r35 S1: the up step also needs (rate && fan-stable) and no post-down hysteresis.
+        assert_eq!(
+            pl_envelope_step(20, 10, Some(45), Some(70), 3, true, false),
+            11
+        ); // room -> +1W
+        assert_eq!(
+            pl_envelope_step(20, 17, Some(48), Some(70), 3, true, false),
+            17
+        ); // dead-band -> hold
+        assert_eq!(
+            pl_envelope_step(20, 20, Some(50), Some(70), 3, true, false),
+            19
+        ); // VR pressure -> -1W
+        assert_eq!(
+            pl_envelope_step(20, 20, Some(52), Some(70), 3, true, false),
+            17
+        ); // VR hard -> -3W
+        assert_eq!(
+            pl_envelope_step(20, 20, Some(45), Some(92), 3, true, false),
+            17
+        ); // die hard -> -3W
+        assert_eq!(pl_envelope_step(20, 12, None, None, 3, true, false), 12); // unknown -> hold
+        assert_eq!(
+            pl_envelope_step(3, 10, Some(52), Some(70), 10, true, false),
+            3
+        ); // clamped
+           // The two new gates: a rate/fan block holds even in the room, and after a down step the
+           // room line is 45 (room-2), so VR 46 no longer counts as room.
+        assert_eq!(
+            pl_envelope_step(20, 10, Some(45), Some(70), 3, false, false),
+            10
+        );
+        assert_eq!(
+            pl_envelope_step(20, 10, Some(46), Some(70), 3, true, true),
+            10
+        );
+        assert_eq!(
+            pl_envelope_step(20, 10, Some(44), Some(70), 3, true, true),
+            11
+        );
     }
 
     // §12.1-4 (hotfix v2.0.1): the PL skin role is a BOUNDED backstop, not a controller (the fan
@@ -1052,9 +1115,9 @@ mod tier_tests {
         assert_eq!(pl_loop_ceiling(15, true), 10);
         assert_eq!(pl_loop_ceiling(10, true), 10);
 
-        // TASKS r35 S2: AC caps are now the tier's own watts (balanced 17, performance 20);
-        // the short-term PL2 keeps the envelope, so performance is 20/20.
-        assert_eq!(applied_pl_limits(20, false).pl1(), 20);
+        // TASKS r35 S2: the continuous cap is 17 W (the official package power), so
+        // performance keeps its 20 W short-term headroom as 17/20.
+        assert_eq!(applied_pl_limits(20, false).pl1(), 17);
         assert_eq!(applied_pl_limits(20, false).pl2(), 20);
         assert_eq!(applied_pl_limits(17, false).pl1(), 17);
         assert_eq!(applied_pl_limits(12, false).pl1(), 12);

@@ -2022,7 +2022,7 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
         .pl_writes
         .iter()
         .zip(st.pl_at.iter())
-        .find(|((pl1, pl2), _)| (*pl1, *pl2) == (20, 20))
+        .find(|((pl1, pl2), _)| (*pl1, *pl2) == (17, 20))
         .map(|(_, at)| *at)
         .expect("a performance PL write");
     assert!(
@@ -2031,14 +2031,14 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
     );
     assert_eq!(
         st.pl_writes.last().copied(),
-        Some((20, 20)),
-        "performance's own cap (TASKS r35 S2): {log}"
+        Some((17, 20)),
+        "performance's continuous 17 W + 20 W short cap (TASKS r35 S2): {log}"
     );
 }
 
 #[test]
 fn auto_downgrade_has_no_high_power_tail() {
-    // 15 W load: auto upgrades to performance (20/20 after TASKS r35 S2) at tick 6. At tick 10
+    // 15 W load: auto upgrades to performance (17/20 after TASKS r35 S2) at tick 6. At tick 10
     // the user switches to the fixed `balanced`; the very next PL write must already be 17/17,
     // not a 20 W tail for one more interval (round 33.1 S1).
     let mut events = BTreeMap::new();
@@ -2054,7 +2054,7 @@ fn auto_downgrade_has_no_high_power_tail() {
     let (state, log) = drive(s);
     let st = state.lock().unwrap();
     assert!(
-        st.pl_writes.contains(&(20, 20)),
+        st.pl_writes.contains(&(17, 20)),
         "the upgrade happened: {:?}",
         st.pl_writes
     );
@@ -2117,8 +2117,8 @@ fn auto_tier_switch_never_releases_or_reacquires_the_fan() {
         st.clear_at
     );
     assert!(
-        st.pl_writes.contains(&(20, 20)),
-        "the switch did happen (17 -> 20 W): {:?}",
+        st.pl_writes.contains(&(17, 20)),
+        "the switch did happen (17/17 -> 17/20): {:?}",
         st.pl_writes
     );
     assert!(log.contains("auto: performance"), "{log}");

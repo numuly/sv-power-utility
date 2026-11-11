@@ -47,7 +47,12 @@ kind = "skin_between"
 min = 0
 max = 43
 
-# After the load stops, the fan is handed back to the EC curve.
+# TASKS r35 S2 (owner 2026-11-11): the balanced target moved 32 -> 28, so the fan NO LONGER
+# hands back at idle -- the skin's idle equilibrium (~28-31 C here, ~30-31 C on the machine)
+# never gets under the target, and the loop holds a low duty instead. This is the owner-chosen
+# price for the clock; the assertion now pins "a low hold, not a release".
 [[assert]]
 at = 1450
-kind = "released_after"
+kind = "duty_between"
+min = 0
+max = 25

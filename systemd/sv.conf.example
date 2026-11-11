@@ -91,13 +91,13 @@ fan_target_c = 34
 # 28 °C held VR ~45 °C with the cap steady at 15 (PL moves 16 -> 2). Noise is unobservable on
 # this machine -- this is the price the owner chose for the clock.
 fan_target_c_performance = 32
-# TASKS r35 S2 (owner 2026-11-11): 30 °C. At 32 °C the balanced envelope sat on the VR hard line
-# and sawtoothed (7-15 W, 16 moves in 4 min); the stronger fan is what lets the 17 W cap hold.
-# NOT 28: the sim's load-step baseline shows the idle release (duty 0) is lost at 28 -- the skin's
-# idle equilibrium (ambient 25 in the sim, ~31.6 C on this machine) never gets under the target,
-# so the fan would never hand back at idle. 30 keeps the release; battery/power-saver keep
-# fan_target_c (34).
-fan_target_c_balanced = 30
+# TASKS r35 S2 (owner 2026-11-11): 28 °C, aligned with the performance target. At 32 °C the
+# balanced envelope sat on the VR hard line and sawtoothed (7-15 W, 16 moves in 4 min); the
+# stronger fan is what lets the 17 W cap hold. NOTE the price, measured on this machine: at 28 °C
+# the fan no longer releases at idle (the idle skin sits ~30-31 C, above the target), so it keeps
+# a low duty; the sim's load-step baseline says the same (duty 17 at 1450 s). Accepted by owner.
+# battery/power-saver keep fan_target_c (34).
+fan_target_c_balanced = 28
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # skin_trust = true       # the vote that decides whether the skin reading may drive the loop

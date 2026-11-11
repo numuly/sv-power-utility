@@ -21,6 +21,8 @@ pub struct PlInput {
     pub t: i32,
     pub vr: Option<i32>,
     pub skin: Option<i32>,
+    /// The continuous fan's duty this tick (TASKS r35 S1: the up step waits for it to settle).
+    pub duty: Option<u8>,
     pub envelope: bool,
     pub intent: Spp,
     pub battery: bool,
@@ -42,6 +44,20 @@ pub struct PlController {
     /// The last tier ceiling seen (round 33 S3): a change clamps a downgrade and jumps an
     /// upgrade, and forces one PL re-assert.
     tier_ceiling: Option<u8>,
+    /// The direction of the last envelope move (TASKS r35 S1): after a down step the room
+    /// line tightens, so the loop cannot re-climb onto the VR line it was just pushed off.
+    last_dir: Option<StepDir>,
+    /// When the loop last stepped UP (TASKS r35 S1: +1 W per `PL_UP_INTERVAL_S`).
+    last_up_at: Option<BootTime>,
+    /// The fan duty seen at the previous PL step (TASKS r35 S1: no up step while it moves).
+    last_duty: Option<u8>,
+}
+
+/// The direction of the last envelope move (TASKS r35 S1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepDir {
+    Up,
+    Down,
 }
 
 impl PlController {
@@ -53,6 +69,9 @@ impl PlController {
             last_send: None,
             last_step: None,
             tier_ceiling: None,
+            last_dir: None,
+            last_up_at: None,
+            last_duty: None,
         }
     }
 
@@ -132,12 +151,38 @@ impl PlController {
         }
         let ceiling = self.effective_ceiling(input.intent, input.battery);
         let current = self.env_w.unwrap_or(ceiling);
+        // TASKS r35 S1: an up step needs the 60 s rate AND a fan that has stopped moving; a
+        // step right after a down step also needs the tighter room line.
+        let rate_ok = self
+            .last_up_at
+            .is_none_or(|at| input.now.saturating_since(at) >= crate::PL_UP_INTERVAL_S);
+        let duty_stable = match (self.last_duty, input.duty) {
+            (Some(prev), Some(now)) => now.abs_diff(prev) < crate::PL_DUTY_STABLE_PCT,
+            // No duty yet (a released fan or the first step): nothing is ramping.
+            (None, _) | (_, None) => true,
+        };
+        let hysteresis = self.last_dir == Some(StepDir::Down);
         // 3 W is the executor's safe envelope floor.
-        let after_vr = crate::pl_envelope_step(ceiling, current, input.vr, Some(input.t), 3);
+        let after_vr = crate::pl_envelope_step(
+            ceiling,
+            current,
+            input.vr,
+            Some(input.t),
+            3,
+            rate_ok && duty_stable,
+            hysteresis,
+        );
         // §12.1-4: the fan is the skin's actuator, so PL's skin role is a single hard backstop
         // at the line, not a controller. A rejected (untrusted) skin passes through.
         let pl_skin = if input.envelope { None } else { input.skin };
         let next = crate::pl_skin_backstop(after_vr, pl_skin, 3);
+        self.last_duty = input.duty;
+        if next > current {
+            self.last_dir = Some(StepDir::Up);
+            self.last_up_at = Some(input.now);
+        } else if next < current {
+            self.last_dir = Some(StepDir::Down);
+        }
         let mut moved = false;
         if next != current {
             let applied = self.applied_limits(next, input.battery);
@@ -196,15 +241,16 @@ mod tests {
             t: 40,
             vr: Some(45),
             skin: Some(30),
+            duty: Some(20),
             envelope: false,
             intent: Spp::Performance,
             battery: false,
             step_interval: 0,
             now,
         };
-        // The first step seeds `env_w` from the ceiling (TASKS r35 S2: performance is 20/20).
+        // The first step seeds `env_w` from the ceiling (TASKS r35 S2: performance is 17/20).
         pl.step(input(), &mut TestJournal);
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 20);
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 17);
         assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
         // Downgrade: the same-tick clamp leaves no 20 W tail (balanced is 17/17 now).
         assert!(pl.apply_tier(17, now));
@@ -231,6 +277,7 @@ mod tests {
                 t: 50,
                 vr: Some(51),
                 skin: Some(30),
+                duty: Some(20),
                 envelope: false,
                 intent: Spp::Performance,
                 battery: false,

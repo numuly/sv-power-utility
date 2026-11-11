@@ -519,6 +519,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 t: ctx.t,
                 vr: ctx.telemetry.vr_c,
                 skin: ctx.skin_control,
+                // TASKS r35 S1: the up step waits while the continuous fan is still ramping.
+                duty: self.config.fan_continuous.then(|| self.fan.duty()),
                 envelope: ctx.envelope,
                 intent: self.policy.ac_tier(),
                 battery: self.on_battery(),
