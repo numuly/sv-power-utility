@@ -877,7 +877,7 @@ mod tests {
     fn the_idle_gate_is_shipped_sane() {
         let cfg = shipped();
         assert_eq!(cfg.fan_target_idle_c, 34);
-        assert_eq!(cfg.fan_idle_power_w, 5.0);
+        assert_eq!(cfg.fan_idle_power_w, 7.0);
         assert_eq!(cfg.fan_load_power_w, 10.0);
         assert_eq!(cfg.fan_idle_dwell_s, 30);
         assert_eq!(cfg.fan_load_dwell_s, 5);
