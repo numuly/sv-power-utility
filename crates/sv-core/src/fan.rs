@@ -41,10 +41,43 @@ pub struct FanInput<'a> {
     /// `reassert_cool`, the fallback window length.
     pub reassert_cool: u64,
     pub dry_run: bool,
+    /// TASKS r36 S1: the load-edge kick (one write, straight to this duty).
+    pub kick: Option<u8>,
     pub cfg: &'a FanDutyCfg,
 }
 
 /// The continuous fan's ownership state.
+/// The idle/load gate's configuration (TASKS r36 S1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdleGateCfg {
+    /// Target while Idle: at/above the idle skin, so the cold-side bleed can reach duty 0.
+    pub idle_target_c: i32,
+    /// The tier's load target (28 in production).
+    pub load_target_c: i32,
+    pub idle_power_w: f64,
+    pub load_power_w: f64,
+    pub idle_dwell_s: u64,
+    pub load_dwell_s: u64,
+    /// Duty written once when the gate leaves Idle.
+    pub kick_pct: u8,
+    pub deadband_c: i32,
+}
+
+/// Which target the continuous fan is following (TASKS r36 S1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Idle,
+    Load,
+}
+
+/// What the gate decided for this tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateStep {
+    pub target_c: i32,
+    /// Set on the tick the gate leaves Idle: the fan is kicked to this duty once.
+    pub kick: Option<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FanController {
     duty: u8,
@@ -53,6 +86,11 @@ pub struct FanController {
     refused: u8,
     last_attempt: Option<BootTime>,
     fallback_until: Option<BootTime>,
+    /// TASKS r36 S1: Idle (target >= the idle skin, bleed to 0) vs Load (the tier's target).
+    /// Starts in Load: a fresh process must not assume the machine is idle.
+    gate: Gate,
+    /// The candidate state and when it was first seen (the dwell timer).
+    gate_candidate: Option<(Gate, BootTime)>,
 }
 
 impl Default for FanController {
@@ -67,6 +105,8 @@ impl Default for FanController {
             refused: 0,
             last_attempt: None,
             fallback_until: None,
+            gate: Gate::Load,
+            gate_candidate: None,
         }
     }
 }
@@ -75,6 +115,70 @@ impl FanController {
     #[must_use]
     pub fn duty(&self) -> u8 {
         self.duty
+    }
+
+    /// The current idle/load gate (TASKS r36 S1).
+    #[must_use]
+    pub fn gate(&self) -> Gate {
+        self.gate
+    }
+
+    /// Decide this tick's fan target (TASKS r36 S1).
+    ///
+    /// Idle needs LOW power for a dwell AND a skin at/below `idle_target - deadband` (the
+    /// condition the cold-side bleed acts on). Load needs high power for a shorter dwell, or a
+    /// skin that has climbed past `idle_target + 2`. A missing power reading holds the current
+    /// state -- it must never be the reason the fan is released. Leaving Idle kicks the duty
+    /// once, so the fan is already moving while the skin heats up.
+    pub fn gate_step(
+        &mut self,
+        power_w: Option<f64>,
+        skin_c: Option<i32>,
+        now: BootTime,
+        cfg: &IdleGateCfg,
+    ) -> GateStep {
+        let desired = match power_w {
+            None => self.gate,
+            Some(power) => {
+                let hot = skin_c.is_some_and(|skin| skin > cfg.idle_target_c + 2);
+                let cold = skin_c.is_some_and(|skin| skin <= cfg.idle_target_c - cfg.deadband_c);
+                if power >= cfg.load_power_w || hot {
+                    Gate::Load
+                } else if power < cfg.idle_power_w && cold {
+                    Gate::Idle
+                } else {
+                    self.gate
+                }
+            }
+        };
+        let mut kick = None;
+        if desired != self.gate {
+            let dwell = if desired == Gate::Load {
+                cfg.load_dwell_s
+            } else {
+                cfg.idle_dwell_s
+            };
+            match self.gate_candidate {
+                Some((candidate, since)) if candidate == desired => {
+                    if now.saturating_since(since) >= dwell {
+                        let was_idle = self.gate == Gate::Idle;
+                        self.gate = desired;
+                        self.gate_candidate = None;
+                        if desired == Gate::Load && was_idle {
+                            kick = Some(cfg.kick_pct);
+                        }
+                    }
+                }
+                _ => self.gate_candidate = Some((desired, now)),
+            }
+        } else {
+            self.gate_candidate = None;
+        }
+        let target_c = match self.gate {
+            Gate::Idle => cfg.idle_target_c,
+            Gate::Load => cfg.load_target_c,
+        };
+        GateStep { target_c, kick }
     }
 
     /// Whether the post-refusal fallback window is still open.
@@ -201,6 +305,18 @@ impl FanController {
         );
         self.integral = out.integral_centi;
         let mut duty = out.duty;
+        // TASKS r36 S1: the tick the gate leaves Idle is kicked to a working duty instead of
+        // waiting for the PI to walk up from 0 while the skin heats.
+        if let Some(kick) = input.kick {
+            duty = kick.clamp(input.cfg.duty_min, input.cfg.duty_max);
+            if self.duty < duty {
+                journal.event(&format!(
+                    "idle->load kick: duty {}% -> {duty}% (skin={:?})",
+                    self.duty, input.skin
+                ));
+            }
+            self.integral = 0;
+        }
         // One-way only BRIEFLY: while the skin is untrusted the fan is driven by the die-based
         // estimate, so it must not be pinned at the peak for the whole recovery window.
         let latched = input.envelope
@@ -295,6 +411,99 @@ mod tests {
         fn event(&self, _msg: &str) {}
         fn warn(&self, _msg: &str) {}
         fn fatal(&self, _msg: &str) {}
+    }
+
+    fn gate_cfg() -> IdleGateCfg {
+        IdleGateCfg {
+            idle_target_c: 34,
+            load_target_c: 28,
+            idle_power_w: 5.0,
+            load_power_w: 10.0,
+            idle_dwell_s: 60,
+            load_dwell_s: 10,
+            kick_pct: 30,
+            deadband_c: 1,
+        }
+    }
+
+    /// TASKS r36 S1: both edges need their dwell, and leaving Idle kicks ONCE.
+    #[test]
+    fn the_gate_needs_a_dwell_on_both_edges_and_kicks_once() {
+        let cfg = gate_cfg();
+        let mut fan = FanController::default();
+        assert_eq!(
+            fan.gate(),
+            Gate::Load,
+            "a fresh process must not assume idle"
+        );
+
+        // Low power + cold skin starts the Idle candidate but does not switch yet.
+        assert_eq!(
+            fan.gate_step(Some(3.0), Some(30), BootTime(1000), &cfg)
+                .target_c,
+            28
+        );
+        fan.gate_step(Some(3.0), Some(30), BootTime(1059), &cfg);
+        assert_eq!(fan.gate(), Gate::Load, "59 s < the 60 s idle dwell");
+        let step = fan.gate_step(Some(3.0), Some(30), BootTime(1060), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle);
+        assert_eq!(step.target_c, 34);
+        assert_eq!(step.kick, None, "an idle transition never kicks");
+
+        // A load edge needs 10 s and kicks to 30 %.
+        fan.gate_step(Some(12.0), Some(30), BootTime(1100), &cfg);
+        fan.gate_step(Some(12.0), Some(30), BootTime(1109), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle, "9 s < the 10 s load dwell");
+        let step = fan.gate_step(Some(12.0), Some(30), BootTime(1110), &cfg);
+        assert_eq!(fan.gate(), Gate::Load);
+        assert_eq!(step.kick, Some(30));
+        assert_eq!(step.target_c, 28);
+        // The kick is a single edge, not a per-tick write.
+        assert_eq!(
+            fan.gate_step(Some(12.0), Some(30), BootTime(1115), &cfg)
+                .kick,
+            None
+        );
+    }
+
+    /// A skin above `idle_target + 2` forces Load without waiting for the power dwell.
+    #[test]
+    fn a_hot_skin_forces_load_without_the_power_dwell() {
+        let cfg = gate_cfg();
+        let mut fan = FanController::default();
+        fan.gate_step(Some(3.0), Some(30), BootTime(1000), &cfg);
+        fan.gate_step(Some(3.0), Some(30), BootTime(1060), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle);
+        // 37 > 34 + 2: Load immediately (dwell 10 s), no power condition involved.
+        let step = fan.gate_step(Some(3.0), Some(37), BootTime(2000), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle);
+        assert_eq!(step.target_c, 34, "the dwell still applies");
+        let step = fan.gate_step(Some(3.0), Some(37), BootTime(2010), &cfg);
+        assert_eq!(fan.gate(), Gate::Load);
+        assert_eq!(step.kick, Some(30));
+    }
+
+    /// A missing power reading holds the gate: it must never be the reason the fan is released.
+    #[test]
+    fn an_unknown_power_reading_never_releases_the_fan() {
+        let cfg = gate_cfg();
+        let mut fan = FanController::default();
+        fan.gate_step(Some(3.0), Some(30), BootTime(1000), &cfg);
+        fan.gate_step(Some(3.0), Some(30), BootTime(1060), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle);
+        let step = fan.gate_step(None, Some(30), BootTime(5000), &cfg);
+        assert_eq!(fan.gate(), Gate::Idle, "unknown power keeps the state");
+        assert_eq!(step.target_c, 34, "and keeps the idle target (bleed to 0)");
+        assert_eq!(step.kick, None);
+
+        // From Load, an unknown reading must not fall into Idle either.
+        let mut load = FanController::default();
+        assert_eq!(
+            load.gate_step(None, Some(29), BootTime(1000), &cfg)
+                .target_c,
+            28
+        );
+        assert_eq!(load.gate(), Gate::Load);
     }
 
     fn owned(duty: u8) -> FanController {

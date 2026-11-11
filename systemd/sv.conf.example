@@ -98,6 +98,20 @@ fan_target_c_performance = 28
 # a low duty; the sim's load-step baseline says the same (duty 17 at 1450 s). Accepted by owner.
 # battery/power-saver keep fan_target_c (34).
 fan_target_c_balanced = 28
+# TASKS r36 S1 — idle gate (the AC load targets above are 28 C, which is BELOW this machine's
+# idle skin ~30 C, so the cold-side bleed could never run and the fan never handed back). While
+# the package draws < fan_idle_power_w for fan_idle_dwell_s AND the skin is at/below
+# fan_target_idle_c - fan_deadband_c, the target becomes fan_target_idle_c and the bleed walks
+# the duty to 0 (release `_FSL`, EC quiet). At >= fan_load_power_w for fan_load_dwell_s, or a
+# skin above fan_target_idle_c + 2, the tier's 28 C target comes back, and the tick that leaves
+# Idle kicks the duty to fan_load_kick_pct once.
+fan_target_idle_c = 34
+fan_idle_power_w = 5.0
+fan_load_power_w = 10.0
+fan_idle_dwell_s = 60
+fan_load_dwell_s = 10
+fan_load_kick_pct = 30
+
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)
 # fan_die_scale = 5
 # skin_trust = true       # the vote that decides whether the skin reading may drive the loop

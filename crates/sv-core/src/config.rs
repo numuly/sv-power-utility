@@ -99,6 +99,12 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "fan_deadband_c",
     "fan_die_target_c",
     "fan_die_scale",
+    "fan_target_idle_c",
+    "fan_idle_power_w",
+    "fan_load_power_w",
+    "fan_idle_dwell_s",
+    "fan_load_dwell_s",
+    "fan_load_kick_pct",
 ];
 
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
@@ -142,7 +148,9 @@ impl Default for ControlMode {
 }
 
 /// Everything the governor needs to run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// NOTE: no `Eq` -- the idle gate has f64 power thresholds (TASKS r36 S1). Nothing keys a map
+// by this type, and `assert_eq!` only needs `PartialEq`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct GovernorConfig {
     pub params: Params,
     pub socket: PathBuf,
@@ -217,6 +225,20 @@ pub struct GovernorConfig {
     /// 48-52). Battery/power-saver keep `fan_target_c` (idle/battery noise unchanged; the A/B
     /// showed both targets release to 0 % at idle).
     pub fan_target_c_balanced: i32,
+    /// TASKS r36 S1: the target used while the machine is IDLE (>= the idle skin), so the
+    /// cold-side bleed can walk the duty to 0 and hand the fan back to the EC curve.
+    pub fan_target_idle_c: i32,
+    /// Idle gate: below this package power (and with the skin at/below `idle_target - deadband`)
+    /// for `fan_idle_dwell_s` the loop declares Idle (TASKS r36 S1).
+    pub fan_idle_power_w: f64,
+    /// Idle gate: at/above this package power for `fan_load_dwell_s` the loop declares Load.
+    pub fan_load_power_w: f64,
+    /// Idle gate dwell before Idle -> Load (seconds).
+    pub fan_load_dwell_s: u64,
+    /// Idle gate dwell before Load -> Idle (seconds).
+    pub fan_idle_dwell_s: u64,
+    /// The duty written once when the gate leaves Idle (TASKS r36 S1: the load-edge kick).
+    pub fan_load_kick_pct: u8,
     /// Hold the fan duty while the error is within this many °C (stops target chatter).
     pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
@@ -256,6 +278,14 @@ impl Default for GovernorConfig {
             fan_target_c: 41,
             fan_target_c_performance: 34,
             fan_target_c_balanced: 34,
+            // Above the PROGRAM default load targets (34), so the default config is valid too;
+            // the shipped example (load 28) sets 34 explicitly.
+            fan_target_idle_c: 36,
+            fan_idle_power_w: 5.0,
+            fan_load_power_w: 10.0,
+            fan_load_dwell_s: 10,
+            fan_idle_dwell_s: 60,
+            fan_load_kick_pct: 30,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
@@ -419,6 +449,34 @@ impl GovernorConfig {
             cfg.fan_target_c_balanced,
             &mut warnings,
         );
+        cfg.fan_target_idle_c = get_i32(
+            ini,
+            "fan_target_idle_c",
+            cfg.fan_target_idle_c,
+            &mut warnings,
+        );
+        cfg.fan_idle_power_w =
+            get_f64(ini, "fan_idle_power_w", cfg.fan_idle_power_w, &mut warnings);
+        cfg.fan_load_power_w =
+            get_f64(ini, "fan_load_power_w", cfg.fan_load_power_w, &mut warnings);
+        cfg.fan_load_dwell_s = get_u16(
+            ini,
+            "fan_load_dwell_s",
+            cfg.fan_load_dwell_s as u16,
+            &mut warnings,
+        ) as u64;
+        cfg.fan_idle_dwell_s = get_u16(
+            ini,
+            "fan_idle_dwell_s",
+            cfg.fan_idle_dwell_s as u16,
+            &mut warnings,
+        ) as u64;
+        cfg.fan_load_kick_pct = get_u8(
+            ini,
+            "fan_load_kick_pct",
+            cfg.fan_load_kick_pct,
+            &mut warnings,
+        );
         cfg.fan_deadband_c = get_i32(ini, "fan_deadband_c", cfg.fan_deadband_c, &mut warnings);
         cfg.fan_die_target_c =
             get_i32(ini, "fan_die_target_c", cfg.fan_die_target_c, &mut warnings);
@@ -530,6 +588,49 @@ impl GovernorConfig {
             errors.push(format!(
                 "[governor] fan_rate_pct={} must be in 1..=100",
                 self.fan_rate_pct
+            ));
+        }
+        // TASKS r36 S1: the idle gate must be sane, or the fan either never releases or never
+        // comes back. The idle target must sit ABOVE the load targets -- that is the whole
+        // point (the cold-side bleed only runs while the skin is below the target).
+        if !(1..=60).contains(&self.fan_target_idle_c) {
+            errors.push(format!(
+                "[governor] fan_target_idle_c={} must be in 1..=60 C",
+                self.fan_target_idle_c
+            ));
+        }
+        if self.fan_target_idle_c <= self.fan_target_c_balanced
+            || self.fan_target_idle_c <= self.fan_target_c_performance
+        {
+            errors.push(format!(
+                "[governor] fan_target_idle_c={} must be ABOVE the load targets ({}/{}) or the \
+                 idle bleed can never trigger",
+                self.fan_target_idle_c, self.fan_target_c_balanced, self.fan_target_c_performance
+            ));
+        }
+        if !(self.fan_idle_power_w >= 0.0 && self.fan_idle_power_w < self.fan_load_power_w) {
+            errors.push(format!(
+                "[governor] fan_idle_power_w={} must be < fan_load_power_w={} (otherwise the gate \
+                 is ambiguous)",
+                self.fan_idle_power_w, self.fan_load_power_w
+            ));
+        }
+        if self.fan_idle_dwell_s == 0 || self.fan_idle_dwell_s > 600 {
+            errors.push(format!(
+                "[governor] fan_idle_dwell_s={} must be in 1..=600 s",
+                self.fan_idle_dwell_s
+            ));
+        }
+        if self.fan_load_dwell_s > 600 {
+            errors.push(format!(
+                "[governor] fan_load_dwell_s={} must be <= 600 s",
+                self.fan_load_dwell_s
+            ));
+        }
+        if self.fan_load_kick_pct > 100 {
+            errors.push(format!(
+                "[governor] fan_load_kick_pct={} must be <= 100",
+                self.fan_load_kick_pct
             ));
         }
         if !(0..=10).contains(&self.fan_deadband_c) {
@@ -670,6 +771,22 @@ fn get_u8(ini: &Ini, key: &str, default: u8, warnings: &mut Vec<String>) -> u8 {
     }
 }
 
+/// Read an optional float, keeping `default` and warning on a typo.
+fn get_f64(ini: &Ini, key: &str, default: f64, warnings: &mut Vec<String>) -> f64 {
+    match ini.get("governor", key) {
+        None => default,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!(
+                    "[governor] {key}={raw:?} is not a number; keeping {default}"
+                ));
+                default
+            }
+        },
+    }
+}
+
 /// Read an optional unsigned integer up to 65535, keeping `default` and warning on a typo.
 fn get_u16(ini: &Ini, key: &str, default: u16, warnings: &mut Vec<String>) -> u16 {
     match ini.get("governor", key) {
@@ -754,6 +871,35 @@ mod tests {
 
     /// Round 33.1 S2: the target follows the EFFECTIVE tier; battery folds to power-saver, so
     /// it keeps the global target (the idle/battery noise is not re-tuned).
+    /// TASKS r36 S1: the idle gate's shipped values and its one hard invariant (the idle
+    /// target must sit ABOVE the load targets, or the idle bleed can never trigger).
+    #[test]
+    fn the_idle_gate_is_shipped_sane() {
+        let cfg = shipped();
+        assert_eq!(cfg.fan_target_idle_c, 34);
+        assert_eq!(cfg.fan_idle_power_w, 5.0);
+        assert_eq!(cfg.fan_load_power_w, 10.0);
+        assert_eq!(cfg.fan_idle_dwell_s, 60);
+        assert_eq!(cfg.fan_load_dwell_s, 10);
+        assert_eq!(cfg.fan_load_kick_pct, 30);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+        let bad = GovernorConfig {
+            fan_target_idle_c: 28,
+            ..shipped()
+        };
+        let errs = bad.validate().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("fan_target_idle_c")),
+            "{errs:?}"
+        );
+        let bad = GovernorConfig {
+            fan_idle_power_w: 12.0,
+            ..shipped()
+        };
+        assert!(bad.validate().is_err(), "idle >= load must be refused");
+    }
+
     #[test]
     fn the_fan_target_follows_the_effective_tier() {
         let cfg = parse_shipped(include_str!("../../../systemd/sv.conf.example"));

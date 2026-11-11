@@ -539,7 +539,25 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // AC balanced use 32 °C (measured: cooler VR, no trust false trips); battery folds to
         // power-saver, which keeps the global target so idle/battery noise is unchanged.
         let tier = self.policy.effective_tier(self.loop_state.battery_now);
-        let target_c = self.config.fan_target_for(tier);
+        let load_target_c = self.config.fan_target_for(tier);
+        // TASKS r36 S1: the idle/load gate picks the target. Idle uses a target at/above the
+        // idle skin so the cold-side bleed can hand the fan back; Load uses the tier's value.
+        let gate = self.fan.gate_step(
+            ctx.telemetry.power_watts,
+            ctx.skin_for_fan.map(|skin| skin.round() as i32),
+            ctx.now,
+            &crate::fan::IdleGateCfg {
+                idle_target_c: self.config.fan_target_idle_c,
+                load_target_c,
+                idle_power_w: self.config.fan_idle_power_w,
+                load_power_w: self.config.fan_load_power_w,
+                idle_dwell_s: self.config.fan_idle_dwell_s,
+                load_dwell_s: self.config.fan_load_dwell_s,
+                kick_pct: self.config.fan_load_kick_pct,
+                deadband_c: self.config.fan_deadband_c,
+            },
+        );
+        let target_c = gate.target_c;
         let cfg = crate::FanDutyCfg {
             duty_min: self.config.fan_duty_min,
             duty_max: self.config.fan_duty_max,
@@ -564,6 +582,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             untrusted_for: self.sensor.untrusted_for(ctx.now),
             reassert_cool: self.curve.params().reassert_cool,
             dry_run: self.config.dry_run,
+            kick: gate.kick,
             cfg: &cfg,
         };
         if self.fan.step(input, &mut self.hw, &mut self.journal)
