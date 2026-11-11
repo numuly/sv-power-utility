@@ -304,6 +304,14 @@ pub struct SkinSample {
     /// Where the fan speed came from this tick (2026-11-07 R2/R4). A source change clears the
     /// duty history immediately; a single missing duty sample does not.
     pub fan_source: Option<FanSource>,
+    /// TASKS r36 S1: the machine is IDLE and the continuous fan is RELEASED (duty 0).
+    ///
+    /// The die-envelope vote is a steady-state relation measured with the fan in the loop; at
+    /// idle the package's residual heat does not reach the chassis, so a lagged die from a
+    /// recent load looks like "skin below the envelope" and forces the fail-safe `cool` curve.
+    /// Measured: every idle edge after a load produced one such trip and a 5-minute cool
+    /// period. The vote is skipped in exactly this state; the VR/range votes still run.
+    pub idle_released: bool,
 }
 
 /// The hottest of two optional readings; `None` only when both are absent. The ONE home of the
@@ -511,11 +519,14 @@ impl SkinTrust {
         }
         let v = skin?;
 
-        if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
-            // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
-            // comparison a steady-state test instead of a noise test.
-            if f64::from(v) < die_lag - delta_hi_c(power_lag) - f64::from(DIE_VOTE_MARGIN_C) {
-                return Some("skin below the die envelope");
+        // TASKS r36 S1: not judged while the fan is released at idle (see `idle_released`).
+        if !s.idle_released {
+            if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
+                // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
+                // comparison a steady-state test instead of a noise test.
+                if f64::from(v) < die_lag - delta_hi_c(power_lag) - f64::from(DIE_VOTE_MARGIN_C) {
+                    return Some("skin below the die envelope");
+                }
             }
         }
 
@@ -649,6 +660,7 @@ mod tests {
             power_w: pw,
             fan_duty_pct: None,
             fan_source: None,
+            idle_released: false,
         }
     }
 
@@ -752,6 +764,27 @@ mod tests {
             SKIN_DEBOUNCE_TICKS,
         );
         assert_eq!(tr.reason(), "skin out of range");
+    }
+
+    /// TASKS r36 S1: while the continuous fan is RELEASED at idle, the die-envelope vote is
+    /// skipped (its relation assumes the fan is in the loop) -- the same sample that trips with
+    /// the fan running must pass. The VR/range votes are untouched.
+    #[test]
+    fn the_die_envelope_vote_is_skipped_while_the_fan_is_released_at_idle() {
+        let mut tr = primed();
+        let mut idle = s(Some(27), Some(27), Some(45), Some(34), Some(3.0));
+        idle.idle_released = true;
+        drive(&mut tr, &idle, JUDGE, SKIN_DEBOUNCE_TICKS);
+        assert!(
+            tr.trusted(),
+            "a cool skin with a lagged warm die is the IDLE state, not a fault"
+        );
+
+        // The same reading with the fan in the loop is still rejected.
+        let mut tr = primed();
+        let running = s(Some(27), Some(27), Some(45), Some(34), Some(3.0));
+        drive(&mut tr, &running, JUDGE, SKIN_DEBOUNCE_TICKS);
+        assert_eq!(tr.reason(), "skin below the die envelope");
     }
 
     #[test]

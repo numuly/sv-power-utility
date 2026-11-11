@@ -400,6 +400,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             fan_duty_pct: (fan_source == crate::FanSource::Continuous)
                 .then_some(f64::from(self.fan.duty())),
             fan_source: Some(fan_source),
+            // TASKS r36 S1: the die-envelope vote does not apply while the fan is released at
+            // idle (the relation it encodes assumes the fan is in the loop).
+            idle_released: self.config.fan_continuous
+                && self.fan.duty() == 0
+                && telemetry
+                    .power_watts
+                    .is_some_and(|power| power < self.config.fan_idle_power_w),
         };
         let outcome = self.sensor.observe(&skin_sample, now);
         let trusted = outcome.trusted;
