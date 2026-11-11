@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(cfg.fan_kp_pct_c, 6);
         assert_eq!(cfg.fan_ki_centi_pct_c, 20);
         assert_eq!(cfg.fan_target_c, 34);
-        assert_eq!(cfg.fan_target_c_performance, 32);
+        assert_eq!(cfg.fan_target_c_performance, 28);
         assert_eq!(cfg.fan_target_c_balanced, 28);
         assert_eq!(cfg.fan_release_bleed_centi_pct, 500);
         assert!(cfg.skin_trust);
@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn the_fan_target_follows_the_effective_tier() {
         let cfg = parse_shipped(include_str!("../../../systemd/sv.conf.example"));
-        assert_eq!(cfg.fan_target_for(crate::Spp::Performance), 32);
+        assert_eq!(cfg.fan_target_for(crate::Spp::Performance), 28);
         assert_eq!(cfg.fan_target_for(crate::Spp::Balanced), 28);
         assert_eq!(cfg.fan_target_for(crate::Spp::PowerSaver), 34);
         // A battery run folds to power-saver before this call, so 34 is the battery target.

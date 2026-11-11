@@ -90,7 +90,7 @@ fan_target_c = 34
 # 32 °C sits exactly on the VR hard line (~52 °C) at 17 W, so the envelope cut the cap to 7-15 W;
 # 28 °C held VR ~45 °C with the cap steady at 15 (PL moves 16 -> 2). Noise is unobservable on
 # this machine -- this is the price the owner chose for the clock.
-fan_target_c_performance = 32
+fan_target_c_performance = 28
 # TASKS r35 S2 (owner 2026-11-11): 28 °C, aligned with the performance target. At 32 °C the
 # balanced envelope sat on the VR hard line and sawtoothed (7-15 W, 16 moves in 4 min); the
 # stronger fan is what lets the 17 W cap hold. NOTE the price, measured on this machine: at 28 °C
