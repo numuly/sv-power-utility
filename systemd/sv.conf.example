@@ -108,8 +108,12 @@ fan_target_c_balanced = 28
 fan_target_idle_c = 34
 fan_idle_power_w = 5.0
 fan_load_power_w = 10.0
-fan_idle_dwell_s = 60
-fan_load_dwell_s = 10
+# Measured on this machine (r36): a 10 s load dwell plus the 5 s tick put the re-acquire at
+# ~21 s, and a 60 s idle dwell plus the 80 s bleed (5 %/tick from 80 %) put the release at
+# ~137 s -- both past the round's own bounds (<=10 s / <=2 min). 5 s / 30 s meet them while
+# still ignoring a single-tick power blip.
+fan_idle_dwell_s = 30
+fan_load_dwell_s = 5
 fan_load_kick_pct = 30
 
 # fan_die_target_c = 88   # the fast term (die is the load-following constraint)

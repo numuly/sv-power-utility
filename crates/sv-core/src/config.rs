@@ -283,8 +283,8 @@ impl Default for GovernorConfig {
             fan_target_idle_c: 36,
             fan_idle_power_w: 5.0,
             fan_load_power_w: 10.0,
-            fan_load_dwell_s: 10,
-            fan_idle_dwell_s: 60,
+            fan_load_dwell_s: 5,
+            fan_idle_dwell_s: 30,
             fan_load_kick_pct: 30,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
@@ -879,8 +879,8 @@ mod tests {
         assert_eq!(cfg.fan_target_idle_c, 34);
         assert_eq!(cfg.fan_idle_power_w, 5.0);
         assert_eq!(cfg.fan_load_power_w, 10.0);
-        assert_eq!(cfg.fan_idle_dwell_s, 60);
-        assert_eq!(cfg.fan_load_dwell_s, 10);
+        assert_eq!(cfg.fan_idle_dwell_s, 30);
+        assert_eq!(cfg.fan_load_dwell_s, 5);
         assert_eq!(cfg.fan_load_kick_pct, 30);
         assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
 
