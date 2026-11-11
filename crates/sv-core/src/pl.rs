@@ -172,6 +172,12 @@ impl PlController {
             (None, _) | (_, None) => true,
         };
         let hysteresis = self.last_dir == Some(StepDir::Down);
+        // TASKS r37 S1: after a deep cut the fan can be moving for a long time (58-100 %), and
+        // the old `duty_stable` gate then blocked every up step even with VR at 34-38 -- the
+        // loop could never climb back. Far from the room line (VR <= 43) the fan's motion is
+        // no longer evidence that the cap is not coolable, so it does not gate the up step;
+        // the `pl_envelope_step` room branch still requires die <= DIE_ROOM_C.
+        let allow_up = rate_ok && (duty_stable || far_from_line);
         // 3 W is the executor's safe envelope floor.
         let after_vr = crate::pl_envelope_step(
             ceiling,
@@ -179,7 +185,7 @@ impl PlController {
             input.vr,
             Some(input.t),
             3,
-            rate_ok && duty_stable,
+            allow_up,
             hysteresis,
         );
         // §12.1-4: the fan is the skin's actuator, so PL's skin role is a single hard backstop
@@ -271,6 +277,64 @@ mod tests {
         assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
         // No change: no re-assert.
         assert!(!pl.apply_tier(20, now));
+    }
+
+    /// TASKS r37 S1: a deep cut (the fan is still moving 58<->100 %) must not lock the loop at
+    /// the floor while VR is far from the room line; near the line the duty gate still applies.
+    #[test]
+    fn a_deep_cut_recovers_while_the_fan_moves_but_vr_is_far_from_the_line() {
+        let now = BootTime(100);
+        let mut pl = PlController::new(None);
+        assert!(pl.apply_tier(20, now));
+        let step = |vr: Option<i32>, die: i32, duty: u8, at: u64| PlInput {
+            t: die,
+            vr,
+            skin: Some(30),
+            duty: Some(duty),
+            envelope: false,
+            intent: Spp::Performance,
+            battery: false,
+            step_interval: 0,
+            now: BootTime(at),
+        };
+        // Seed at the ceiling, then the hard reflex cuts -3 W (VR 52). Compare the LOOP's
+        // value (`env_w`): the applied `pl1` is additionally capped by the continuous ceiling,
+        // which is 17 in production and 20 only in the temporary P20 build.
+        pl.step(step(Some(45), 80, 40, 100), &mut TestJournal);
+        pl.step(step(Some(52), 80, 60, 120), &mut TestJournal);
+        assert_eq!(pl.env_w, Some(17));
+
+        // Recovery: VR 40 (far from the line) with the fan swinging 58 -> 100 -> 58.
+        let mut envs = Vec::new();
+        for (i, duty) in [58u8, 100, 58, 100].into_iter().enumerate() {
+            pl.step(
+                step(Some(40), 80, duty, 140 + 20 * i as u64),
+                &mut TestJournal,
+            );
+            envs.push(pl.env_w.unwrap_or(0));
+        }
+        assert!(
+            envs.windows(2).all(|w| w[1] >= w[0]) && envs.last().is_some_and(|w| *w > 17),
+            "a deep cut must recover while VR is far from the line: {envs:?}"
+        );
+
+        // Near the line (49 C) the unstable fan still blocks the up step.
+        let mut pl = PlController::new(None);
+        assert!(pl.apply_tier(20, now));
+        pl.step(step(Some(45), 80, 40, 100), &mut TestJournal);
+        pl.step(step(Some(52), 80, 60, 120), &mut TestJournal);
+        let before = pl.env_w.unwrap_or(0);
+        for (i, duty) in [58u8, 100, 58].into_iter().enumerate() {
+            pl.step(
+                step(Some(49), 80, duty, 140 + 20 * i as u64),
+                &mut TestJournal,
+            );
+        }
+        assert_eq!(
+            pl.env_w.unwrap_or(0),
+            before,
+            "near the line the duty-stability gate must still hold the cap"
+        );
     }
 
     /// Round 33.1 S1: a downgrade CLAMPS, it must not raise an envelope the VR loop already
