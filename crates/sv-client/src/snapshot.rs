@@ -59,6 +59,15 @@ impl Snapshot {
         }
     }
 
+    /// The power-limit regime from the executor (TASKS r38 S1): `envelope|vendor|none`.
+    #[must_use]
+    pub fn pl_mode(&self) -> Option<&str> {
+        match &self.status {
+            Reply::Status { pl_mode, .. } => pl_mode.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The tier the OS lever actually follows (may differ from the intent file on battery).
     #[must_use]
     pub fn effective_tier(&self) -> Option<&str> {
@@ -150,6 +159,7 @@ mod tests {
             fan: fan.to_owned(),
             profile_config: BTreeMap::new(),
             limits: None,
+            pl_mode: None,
             power_mode: None,
             power_watts: None,
             power_window_s: None,

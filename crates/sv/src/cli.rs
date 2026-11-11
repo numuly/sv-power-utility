@@ -830,6 +830,7 @@ pub fn format_status(
         fan,
         limits,
         limits_known,
+        pl_mode,
         power_watts,
         power_window_s,
         effective_tier,
@@ -871,12 +872,14 @@ pub fn format_status(
             fan_source.value.as_deref().unwrap_or("unknown")
         )),
     }
-    lines.push(match (limits, limits_known) {
-        (Some(limits), _) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
+    lines.push(match (limits, pl_mode.as_deref(), limits_known) {
+        (Some(limits), _, _) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
+        // TASKS r38 S1: the firmware's own 0xFF policy is a regime, not "no cap".
+        (None, Some("vendor"), _) => format!("{:<8}vendor (0xFF)", "PL"),
         // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap;
         // saying `firmware default` here was a lie after an executor restart.
-        (None, false) => format!("{:<8}unknown (not confirmed)", "PL"),
-        (None, true) => format!("{:<8}firmware default", "PL"),
+        (None, _, false) => format!("{:<8}unknown (not confirmed)", "PL"),
+        (None, _, true) => format!("{:<8}firmware default", "PL"),
     });
     lines.push(match (power_watts, power_window_s) {
         // TASKS S4 (F7): the rate is an average since the previous sample, so say the window
@@ -2374,6 +2377,27 @@ mod tests {
             text.contains("PL      unknown (not confirmed)"),
             "an unconfirmed cap must not read as `firmware default`:\n{text}"
         );
+        // TASKS r38 S1: the vendor 0xFF regime is named, not "firmware default".
+        let vendor: Reply = serde_json::from_str(
+            r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,
+                "ppd_error":null,"fan":"override:80","profile_config":{},"limits":null,
+                "pl_mode":"vendor","limits_known":true,"power_mode":null,"power_watts":null,
+                "effective_tier":"performance"}"#,
+        )
+        .expect("a status reply");
+        let text = format_status(
+            &vendor,
+            None,
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &control("sv"),
+            None,
+            None,
+            &sv_client::ppd::PpdRead::default(),
+        )
+        .expect("status renders");
+        assert!(text.contains("PL      vendor (0xFF)"), "{text}");
+        assert!(!text.contains("firmware default"), "{text}");
         assert!(!text.contains("firmware default"));
     }
 

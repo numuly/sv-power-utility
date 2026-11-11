@@ -105,6 +105,7 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "fan_idle_dwell_s",
     "fan_load_dwell_s",
     "fan_load_kick_pct",
+    "vendor_perf",
 ];
 
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
@@ -239,6 +240,9 @@ pub struct GovernorConfig {
     pub fan_idle_dwell_s: u64,
     /// The duty written once when the gate leaves Idle (TASKS r36 S1: the load-edge kick).
     pub fan_load_kick_pct: u8,
+    /// TASKS r38 S1: let the performance tier use the firmware's own 0xFF policy (`SEPL(0)`)
+    /// instead of a tier envelope. Default false; only AC + `intent=performance`.
+    pub vendor_perf: bool,
     /// Hold the fan duty while the error is within this many °C (stops target chatter).
     pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
@@ -286,6 +290,7 @@ impl Default for GovernorConfig {
             fan_load_dwell_s: 5,
             fan_idle_dwell_s: 30,
             fan_load_kick_pct: 30,
+            vendor_perf: false,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
@@ -482,6 +487,7 @@ impl GovernorConfig {
             get_i32(ini, "fan_die_target_c", cfg.fan_die_target_c, &mut warnings);
         cfg.fan_die_scale = get_i32(ini, "fan_die_scale", cfg.fan_die_scale, &mut warnings);
         set_bool(ini, "skin_trust", &mut cfg.skin_trust, &mut warnings);
+        set_bool(ini, "vendor_perf", &mut cfg.vendor_perf, &mut warnings);
         if let Some(raw) = ini.get("governor", "skin_gate_c") {
             let raw = raw.trim();
             if raw.is_empty() {

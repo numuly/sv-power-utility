@@ -72,6 +72,7 @@ fn status(fan: &str) -> Reply {
         profile_config: BTreeMap::new(),
         // A cap in force, so the PL hand-back is exercised too.
         limits: Some(sv_ipc::typed::LimitsInForce { pl1: 10, pl2: 10 }),
+        pl_mode: None,
         power_mode: None,
         power_watts: None,
         effective_tier: None,

@@ -329,6 +329,10 @@ pub struct Server<A: Acpi, J: Journal> {
     /// them (it hands PL back to the firmware) while `ApplySystemPowerProfile`/`Resume`
     /// must keep re-asserting them (a mode change and a wake both re-derive 0xCA/0xCB).
     applied_limits: Option<sv_core::PowerLimits>,
+    /// The power-limit regime (TASKS r38 S1): `envelope` after a `SetPowerLimits`, `vendor`
+    /// after an `ApplySystemPowerProfile{Performance}` with no custom limits (the firmware's
+    /// own 0xFF), `none` after a `ClearPowerLimits`. `None` = nothing decided since start.
+    pl_mode: Option<&'static str>,
     /// Whether `applied_limits` is a CONFIRMED answer rather than "not written yet"
     /// (TASKS S2, F3). `false` at start and after a partial write, so a client can say
     /// `unknown (not confirmed)` instead of claiming the firmware default governs.
@@ -399,6 +403,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             journal,
             claim: "auto".to_owned(),
             applied_limits: None,
+            pl_mode: None,
             limits_known: false,
             applied_mode: None,
             rapl: None,
@@ -515,6 +520,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 if let Ok(limits) = sv_core::PowerLimits::new(pl1, pl2) {
                     self.applied_limits = Some(limits);
                     self.limits_known = true;
+                    self.pl_mode = Some("envelope");
                 }
             }
             // The curve the executor keeps pinned must follow the one it last wrote. A
@@ -538,11 +544,24 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // A successful clear is a CONFIRMED answer too: the firmware's own table
                 // governs 0xCA/0xCB (TASKS S2).
                 self.limits_known = true;
+                self.pl_mode = Some("none");
                 // TASKS S1: the curve this sequence re-asserted LAST is the one a later
                 // mode change / resume must keep re-asserting. Leaving `ctx.desired_curve`
                 // alone here would put the idle `quiet` back on the next mode change.
                 if let Some(curve) = curve {
                     self.ctx.desired_curve = curve;
+                }
+            }
+            // TASKS r38 S1: applying the SYSTEM performance profile with no custom limits is
+            // exactly the firmware's own 0xFF policy (SEPL(0)); it is what the vendor perf
+            // path leaves in force. With limits present the planner appends them first, so the
+            // regime is `envelope`, not `vendor`.
+            if let Request::ApplySystemPowerProfile {
+                spp: sv_core::Spp::Performance,
+            } = request
+            {
+                if self.applied_limits.is_none() {
+                    self.pl_mode = Some("vendor");
                 }
             }
             // Remember the mode so a resume re-applies what the operator chose, not the
@@ -589,6 +608,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 Request::SetPowerLimits { .. } | Request::ClearPowerLimits { .. }
             ) {
                 self.applied_limits = None;
+                self.pl_mode = None;
                 // The EC is in a state we cannot name: do not report "firmware default".
                 self.limits_known = false;
             }
@@ -763,6 +783,9 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // whether THIS process ever confirmed a write, so a client can tell
             // "the firmware's table governs" from "I was just restarted and do not know".
             limits_known: self.limits_known,
+            // TASKS r38 S1: the regime, so a client can say `PL vendor (0xFF)` instead of
+            // mistaking "no custom cap" for "firmware default".
+            pl_mode: self.pl_mode.map(str::to_owned),
             // What the executor last APPLIED, in the client's own vocabulary. `ppd` is
             // what the daemon reports and may disagree once a client applies a mode
             // directly, so a UI needs this one to say what is in force.
@@ -1332,7 +1355,7 @@ mod tests {
         let mut s = server(RunMode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":null,"limits_known":false}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":null,"pl_mode":null,"limits_known":false}"#
         );
         let mut live = server(RunMode::Live, &[]);
         assert!(live
@@ -1714,6 +1737,44 @@ mod tests {
             reply.contains(r#""power-saver":{"fan_profile":null}"#),
             "{reply}"
         );
+    }
+
+    /// TASKS r38 S1: the power-limit regime follows the requests -- `vendor` only when the
+    /// system PERFORMANCE profile is applied with NO custom limits (the planner appends
+    /// `desired_limits` when the context has them, which would make it `envelope`).
+    #[test]
+    fn the_pl_mode_reports_vendor_envelope_and_none() {
+        let mode = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["pl_mode"].as_str().map(str::to_owned)
+        };
+        let mut s = server(RunMode::Live, &[]);
+        assert_eq!(mode(&mut s), None, "nothing decided yet");
+
+        // Clear first (what the governor does), then apply the system performance profile.
+        assert!(s
+            .handle_line(r#"{"command":"clear-power-limits"}"#)
+            .contains("ack"));
+        assert_eq!(mode(&mut s).as_deref(), Some("none"));
+        assert!(s
+            .handle_line(r#"{"command":"apply-system-power-profile","spp":"performance"}"#)
+            .contains("ack"));
+        assert_eq!(mode(&mut s).as_deref(), Some("vendor"));
+        assert!(s
+            .handle_line(r#"{"command":"status"}"#)
+            .contains(r#""limits":null"#));
+
+        // A cap in force is the envelope regime again.
+        assert!(s
+            .handle_line(r#"{"command":"set-power-limits","pl1":17,"pl2":17}"#)
+            .contains("ack"));
+        assert_eq!(mode(&mut s).as_deref(), Some("envelope"));
+        // And a clear returns to `none`.
+        assert!(s
+            .handle_line(r#"{"command":"clear-power-limits"}"#)
+            .contains("ack"));
+        assert_eq!(mode(&mut s).as_deref(), Some("none"));
     }
 
     /// TASKS S6 (F2): the executor no longer observes PPD, so the field is a constant

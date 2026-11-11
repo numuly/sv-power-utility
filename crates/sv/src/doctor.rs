@@ -252,11 +252,20 @@ fn check_limits(snap: &Snapshot) -> Check {
         mode,
         authoritative,
         limits_known,
+        pl_mode,
         ..
     }) = &snap.status
     else {
         return ok("limits", "not reported (no status reply)");
     };
+    // TASKS r38 S1: in vendor mode the EXPECTED state is "no custom cap" (the firmware's
+    // 0xFF governs 0xCA/0xCB); that is a decision, not an unconfirmed write.
+    if pl_mode.as_deref() == Some("vendor") {
+        return ok(
+            "limits",
+            "vendor 0xFF policy in force (performance tier); the firmware's own table governs",
+        );
+    }
     // Shadow cannot write, so "not confirmed" is the honest and expected answer there.
     if *limits_known || !(*authoritative && mode == "live") {
         return ok(

@@ -116,6 +116,16 @@ pub trait HwClient: Send + Sync {
         }
     }
 
+    /// Enter the firmware's own performance policy (`SEPL(0)` -> 0xFF), the only way to get
+    /// more than the executor's 20 W cap (TASKS r38 S1). Defaulted to a refusal so a mock
+    /// cannot silently claim the package was unlocked.
+    fn enter_vendor_perf(&self) -> ApplyOutcome {
+        ApplyOutcome {
+            ok: false,
+            warnings: vec!["vendor performance is not supported by this client".to_owned()],
+        }
+    }
+
     /// Pin the durable fan policy to `CEFM=0` (OWNERSHIP.md §2.3). Defaulted to a refusal so a
     /// mock cannot silently claim it pinned the firmware.
     fn pin_durable_curve(&self) -> ApplyOutcome {

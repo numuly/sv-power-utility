@@ -30,6 +30,16 @@ pub struct PlInput {
     pub now: BootTime,
 }
 
+/// Which regime the power limits are in (TASKS r38 S1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlMode {
+    /// The tier envelope (10/10, 17/17, 17/20) with its heartbeat.
+    #[default]
+    TierEnvelope,
+    /// The firmware's own performance policy (`SEPL(0)` = 0xFF): no custom cap, no PL writes.
+    VendorPerf,
+}
+
 /// The PL loop's state.
 #[derive(Clone, Debug)]
 pub struct PlController {
@@ -51,6 +61,14 @@ pub struct PlController {
     last_up_at: Option<BootTime>,
     /// The fan duty seen at the previous PL step (TASKS r35 S1: no up step while it moves).
     last_duty: Option<u8>,
+    /// TASKS r38 S1: the regime (see [`PlMode`]).
+    mode: PlMode,
+    /// In [`PlMode::VendorPerf`]: a `15/15` fallback is in force because VR crossed 55.
+    vendor_fallback: bool,
+    /// Consecutive PL steps with VR >= 55 (the fallback needs three).
+    vr55_streak: u32,
+    /// When VR first went <= 50 in the fallback (the 60 s restore timer).
+    vr50_since: Option<BootTime>,
 }
 
 /// The direction of the last envelope move (TASKS r35 S1).
@@ -72,6 +90,10 @@ impl PlController {
             last_dir: None,
             last_up_at: None,
             last_duty: None,
+            mode: PlMode::TierEnvelope,
+            vendor_fallback: false,
+            vr55_streak: 0,
+            vr50_since: None,
         }
     }
 
@@ -119,6 +141,11 @@ impl PlController {
     /// is that fixed cap; with `pl_per_tier` it is the envelope loop's running value.
     #[must_use]
     pub fn limits(&self, pl_per_tier: bool, intent: Spp, battery: bool) -> Option<PowerLimits> {
+        // TASKS r38 S1: in vendor mode the firmware's 0xFF is the cap -- except while the
+        // 15/15 VR fallback is in force, which the heartbeat must keep re-asserting.
+        if self.mode == PlMode::VendorPerf {
+            return self.vendor_fallback.then(|| PowerLimits::clamped(15));
+        }
         if pl_per_tier {
             let w = self.env_w.unwrap_or_else(|| intent.pl_envelope_w());
             Some(self.applied_limits(w, battery))
@@ -140,9 +167,109 @@ impl PlController {
         crate::pl_loop_ceiling(intent.pl_envelope_w(), battery)
     }
 
+    /// The current regime (TASKS r38 S1).
+    #[must_use]
+    pub fn mode(&self) -> PlMode {
+        self.mode
+    }
+
+    /// Whether the 15/15 VR fallback is in force inside [`PlMode::VendorPerf`].
+    #[must_use]
+    pub fn vendor_fallback(&self) -> bool {
+        self.vendor_fallback
+    }
+
+    /// Enter/leave vendor mode (the caller performs the EC sequence; this only resets state).
+    pub fn set_mode(&mut self, mode: PlMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.vendor_fallback = false;
+            self.vr55_streak = 0;
+            self.vr50_since = None;
+            self.last_send = None;
+        }
+    }
+
+    /// The vendor-mode safety net (TASKS r38 S1): VR >= 55 for three PL steps -> `15/15`;
+    /// VR <= 50 for 60 s -> back to the firmware's 0xFF. No envelope, no heartbeat here.
+    pub fn vendor_step<H: HwClient, J: Journal>(
+        &mut self,
+        vr: Option<i32>,
+        now: BootTime,
+        hw: &mut H,
+        journal: &mut J,
+        dry_run: bool,
+    ) {
+        if self.mode != PlMode::VendorPerf {
+            return;
+        }
+        let vr = vr.unwrap_or(0);
+        if self.vendor_fallback {
+            if vr <= 50 {
+                let since = *self.vr50_since.get_or_insert(now);
+                if now.saturating_since(since) >= 60 {
+                    if dry_run {
+                        journal.event("[dry-run] would restore the firmware 0xFF policy");
+                        return;
+                    }
+                    // The restore is the same two-step as the entry: CLEAR first, or the
+                    // executor appends `desired_limits` to the apply sequence and the 0xFF is
+                    // immediately overwritten with 15/15 (r38 S2 measured exactly that).
+                    let cleared = hw.clear_power_limits(None);
+                    for warning in &cleared.warnings {
+                        journal.warn(warning);
+                    }
+                    if !cleared.ok {
+                        journal.warn(
+                            "vendor perf: clear before the 0xFF restore failed; staying at 15/15",
+                        );
+                        return;
+                    }
+                    let outcome = hw.enter_vendor_perf();
+                    for warning in &outcome.warnings {
+                        journal.warn(warning);
+                    }
+                    if outcome.ok {
+                        journal.event("vendor perf: VR back to <= 50 C for 60 s; restored 0xFF");
+                        self.vendor_fallback = false;
+                        self.vr50_since = None;
+                        self.vr55_streak = 0;
+                    }
+                }
+            } else {
+                self.vr50_since = None;
+            }
+            return;
+        }
+        if vr >= 55 {
+            self.vr55_streak = self.vr55_streak.saturating_add(1);
+        } else {
+            self.vr55_streak = 0;
+        }
+        if self.vr55_streak >= 3 {
+            journal.warn(&format!(
+                "vendor perf: VR {vr}C >= 55 for 3 steps; falling back to 15/15 W"
+            ));
+            if !dry_run {
+                let outcome = hw.set_power_limits(PowerLimits::clamped(15));
+                for warning in &outcome.warnings {
+                    journal.warn(warning);
+                }
+                if outcome.ok {
+                    self.vendor_fallback = true;
+                }
+            }
+            self.vr55_streak = 0;
+        }
+    }
+
     /// One VR/die envelope step. `envelope` = the skin is untrusted, so the skin backstop is
     /// skipped and the VR/die envelope is the fail-safe.
     pub fn step<J: Journal>(&mut self, input: PlInput, journal: &mut J) -> PlStep {
+        // TASKS r38 S1: vendor mode has no envelope; `vendor_step` runs the VR net instead.
+        if self.mode == PlMode::VendorPerf {
+            return PlStep::default();
+        }
         let step_due = self
             .last_step
             .is_none_or(|last| input.now.saturating_since(last) >= input.step_interval);
@@ -245,6 +372,113 @@ mod tests {
         fn event(&self, _msg: &str) {}
         fn warn(&self, _msg: &str) {}
         fn fatal(&self, _msg: &str) {}
+    }
+
+    /// Records the EC writes; `status` is unused by the PL controller (it takes the VR reading
+    /// as an input).
+    #[derive(Default)]
+    struct RecHw(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::port::HwClient for RecHw {
+        fn status(&self) -> Option<crate::observe::StatusView> {
+            None
+        }
+        fn apply_profile(&self, _curve: crate::Curve) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_power_limits(&self, limits: crate::PowerLimits) -> crate::ApplyOutcome {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("pl {}/{}", limits.pl1(), limits.pl2()));
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn clear_power_limits(&self, _curve: Option<crate::Curve>) -> crate::ApplyOutcome {
+            self.0.lock().unwrap().push("clear".to_owned());
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn enter_vendor_perf(&self) -> crate::ApplyOutcome {
+            self.0.lock().unwrap().push("vendor".to_owned());
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+    }
+
+    /// TASKS r38 S1: vendor mode writes no envelope, falls back at VR 55 (three steps) and
+    /// restores 0xFF after 60 s at/below 50.
+    #[test]
+    fn vendor_mode_has_no_envelope_and_a_vr_fallback() {
+        let hw = RecHw::default();
+        let log = hw.0.clone();
+        let mut pl = PlController::new(None);
+        pl.set_mode(PlMode::VendorPerf);
+        assert_eq!(pl.mode(), PlMode::VendorPerf);
+        assert!(pl.limits(true, Spp::Performance, false).is_none());
+
+        // No envelope writes at all while vendor.
+        let mut journal = TestJournal;
+        pl.step(
+            PlInput {
+                t: 50,
+                vr: Some(48),
+                skin: Some(30),
+                duty: Some(80),
+                envelope: false,
+                intent: Spp::Performance,
+                battery: false,
+                step_interval: 20,
+                now: BootTime(100),
+            },
+            &mut journal,
+        );
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "vendor mode must not write the envelope"
+        );
+
+        // VR 55 for three steps -> 15/15.
+        for tick in 0..3u64 {
+            let mut hw = RecHw(log.clone());
+            pl.vendor_step(Some(55), BootTime(120 + tick), &mut hw, &mut journal, false);
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["pl 15/15".to_owned()]);
+        assert!(pl.vendor_fallback());
+        assert_eq!(
+            pl.limits(true, Spp::Performance, false)
+                .map(|l| (l.pl1(), l.pl2())),
+            Some((15, 15)),
+            "the fallback cap is what the heartbeat re-asserts"
+        );
+
+        // VR <= 50 for 60 s -> restore 0xFF through the client.
+        for step in 0..4u64 {
+            let mut hw = RecHw(log.clone());
+            pl.vendor_step(
+                Some(49),
+                BootTime(200 + step * 20),
+                &mut hw,
+                &mut journal,
+                false,
+            );
+        }
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["pl 15/15", "clear", "vendor"],
+            "the restore must CLEAR first (else the apply carries the old cap), then apply 0xFF"
+        );
+        assert!(!pl.vendor_fallback());
+        assert!(pl.limits(true, Spp::Performance, false).is_none());
     }
 
     #[test]

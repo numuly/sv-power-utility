@@ -113,6 +113,30 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Enter the firmware's own performance policy (TASKS r38 S1): `SEPL(0)` = 0xFF. The
+    /// planner only appends custom limits when `Context::desired_limits` is set, so the
+    /// CONTROLLER must clear them first (`clear_power_limits(None)`) or the 0xFF is
+    /// immediately overwritten with a tier value.
+    #[must_use]
+    pub fn enter_vendor_perf(&self) -> ApplyOutcome {
+        let mut warnings = Vec::new();
+        let ok = match self.send(Request::ApplySystemPowerProfile {
+            spp: sv_core::Spp::Performance,
+        }) {
+            Some(Reply::Ack) => true,
+            Some(Reply::Refused { note }) => {
+                warnings.push(note);
+                false
+            }
+            _ => {
+                warnings
+                    .push("apply-system-power-profile refused or executor unreachable".to_owned());
+                false
+            }
+        };
+        ApplyOutcome { ok, warnings }
+    }
+
     /// Read-only EC telemetry (Stage A3).
     ///
     /// `None` means **telemetry unavailable**, never "no sensors", so callers must not
@@ -338,6 +362,10 @@ impl<T: Transport> HwClient for Client<T> {
 
     fn clear_power_limits(&self, curve: Option<Curve>) -> ApplyOutcome {
         Client::clear_power_limits(self, curve)
+    }
+
+    fn enter_vendor_perf(&self) -> ApplyOutcome {
+        Client::enter_vendor_perf(self)
     }
 
     fn pin_durable_curve(&self) -> ApplyOutcome {

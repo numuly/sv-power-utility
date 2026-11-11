@@ -244,6 +244,8 @@ struct View {
     claim: String,
     mode: String,
     spp: String,
+    /// TASKS r38 S1: `envelope|vendor|none`, so the tooltip can say `vendor (0xFF)`.
+    pl_mode: Option<String>,
     /// The user tier, three-state (round 22): invalid is shown as unknown, not defaulted.
     tier: TierRead,
     /// The tier the OS lever is actually following (SV-TASKS §7.2), read from the status:
@@ -344,6 +346,7 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
         .profile
         .unwrap_or_else(|| "-".to_owned());
     view.limits = snapshot.limits();
+    view.pl_mode = snapshot.pl_mode().map(str::to_owned);
     view.effective_tier = snapshot.effective_tier().unwrap_or("").to_owned();
     view.t_max = snapshot.max_temp();
     view.reachable = true;
@@ -531,10 +534,11 @@ impl ksni::Tray for Tray {
                 view.t_max
                     .map_or_else(|| "-".to_owned(), |x| format!("{x:.1} C")),
                 t.pl_cap,
-                view.limits.map_or_else(
-                    || t.firmware_default.to_owned(),
-                    |(a, b)| format!("{a}/{b} W")
-                )
+                match (view.limits, view.pl_mode.as_deref()) {
+                    (Some((a, b)), _) => format!("{a}/{b} W"),
+                    (None, Some("vendor")) => "vendor (0xFF)".to_owned(),
+                    _ => t.firmware_default.to_owned(),
+                }
             )
         };
         ksni::ToolTip {

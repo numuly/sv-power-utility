@@ -514,8 +514,64 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         Ok(())
     }
 
+    /// TASKS r38 S1: enter/leave the firmware's 0xFF policy for the performance tier.
+    ///
+    /// Entry is `ClearPowerLimits(None)` then `ApplySystemPowerProfile{Performance}`: the clear
+    /// is not decoration -- the apply sequence appends `ctx.desired_limits` when it is set, so
+    /// without it the 0xFF is immediately overwritten by 17/20 (measured in r37).
+    fn vendor_step(&mut self, ctx: &mut TickContext) {
+        let want = self.config.vendor_perf
+            && self.policy.intent == crate::Intent::Manual(crate::Spp::Performance)
+            && self.policy.mode == crate::ControlMode::Sv
+            && !self.on_battery();
+        let in_vendor = self.pl.mode() == crate::pl::PlMode::VendorPerf;
+        if want && !in_vendor {
+            if self.config.dry_run {
+                self.journal
+                    .event("[dry-run] would enter the vendor 0xFF performance policy");
+                return;
+            }
+            let cleared = self.hw.clear_power_limits(None);
+            for warning in &cleared.warnings {
+                self.journal.warn(warning);
+            }
+            if !cleared.ok {
+                self.journal
+                    .warn("vendor perf: clearing the custom limits failed; not entering 0xFF");
+                return;
+            }
+            let outcome = self.hw.enter_vendor_perf();
+            for warning in &outcome.warnings {
+                self.journal.warn(warning);
+            }
+            if outcome.ok {
+                self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+                self.journal
+                    .event("vendor perf: entered the firmware 0xFF policy (SEPL=0)");
+            }
+        } else if !want && in_vendor {
+            if !self.config.dry_run {
+                let outcome = self.hw.clear_power_limits(Some(Curve::Cool));
+                for warning in &outcome.warnings {
+                    self.journal.warn(warning);
+                }
+            }
+            self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            self.journal
+                .event("vendor perf: exited -> eco 10 W (fail-safe)");
+        }
+        self.pl.vendor_step(
+            ctx.telemetry.vr_c,
+            ctx.now,
+            &mut self.hw,
+            &mut self.journal,
+            self.config.dry_run,
+        );
+    }
+
     /// Step 12: the VR/die envelope loop (it shares `pl_step_interval`).
     fn pl_step(&mut self, ctx: &mut TickContext) {
+        self.vendor_step(ctx);
         if !self.config.pl_per_tier {
             return;
         }

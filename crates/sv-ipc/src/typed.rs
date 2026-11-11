@@ -347,6 +347,12 @@ pub enum Reply {
         /// UI should show so it does not display `performance` while EPP is forced to `power`.
         /// `None` when the tier cannot be read (truth-or-unknown, never a guess).
         effective_tier: Option<String>,
+        /// Which power-limit regime the executor is in (TASKS r38 S1, additive):
+        /// `envelope` = a tier value was written, `vendor` = the firmware's own 0xFF policy
+        /// (`SEPL(0)`, no custom cap), `none` = cleared. `None` = an executor that predates the
+        /// field (unknown, never "firmware default").
+        #[serde(default)]
+        pl_mode: Option<String>,
         /// Whether **this executor process** has confirmed a power limit at least once
         /// (TASKS S2, F3): a successful `SetPowerLimits` or `ClearPowerLimits` makes it true,
         /// a restart or a partial write makes it false.
@@ -456,6 +462,11 @@ mod tests {
             panic!("expected a status reply");
         };
         assert!(!limits_known);
+        // TASKS r38 S1: `pl_mode` is additive too; an old reply is "unknown", not "none".
+        let Reply::Status { pl_mode, .. } = reply else {
+            panic!("expected a status reply");
+        };
+        assert_eq!(pl_mode, None);
         // And a new reply carries it explicitly.
         let raw = raw.replace(
             r#""effective_tier":null"#,
@@ -479,6 +490,7 @@ mod tests {
                 fan: "auto:cool".to_owned(),
                 profile_config: std::collections::BTreeMap::new(),
                 limits: None,
+                pl_mode: None,
                 power_mode: None,
                 power_watts: Some(3.5),
                 power_window_s: None,

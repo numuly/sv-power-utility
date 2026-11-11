@@ -127,6 +127,18 @@
 > `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
 > `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-11 第三十八轮（performance 接 0xFF：实现完成，实测不达标 → 默认关闭）**：
+> 按 r37 设计实现 `PlMode::VendorPerf`（`vendor_perf` 默认 false）：进入 = `ClearPowerLimits(None)`
+> → `ApplySystemPowerProfile{Performance}`（先 clear，否则 apply 带的 `desired_limits` 会把 0xFF
+> 打回 17/20）；vendor 下 PL 不写不心跳、`limits:null`、`pl_mode=vendor`；VR ≥55 三拍 → 15/15，
+> VR ≤50 60 s → 恢复 0xFF（恢复同样先 clear）。`Reply::Status.pl_mode`（additive）、
+> `sv status` 的 `PL vendor (0xFF)`、doctor/tray 同步。**8 min 真机（n=1）**：负载沿 die 94、
+> 峰值 4.0 GHz，但 VR 39→**58.15** —— 皮肤目标 28 达标时 VR 还在爬（vendor 下 PL 被关，VR 只剩
+> 风扇），采样器安全闸中止；governor 的 VR 兜底在 56 ℃ 降到 15/15、VR 回 47.5。**验收的
+> VR ≤55 不达标**，按任务书回退：`vendor_perf=false`、intent=auto；退出/revert 三条全部通过
+> （system→eco、balanced→17/17、revert→17/20）。下一轮若要启用，需要“VR 目标 / 更强 kick /
+> 首拍即兜底”。**未认证、无 24 h、无 tag。** 证据 `ec/evidence/r38-vendor-perf-20261111.md`。
+
 > **2026-11-11 第三十七轮（深降档恢复 + 厂商 0xFF 研究）**：r36 S2 的 P20 臂暴露生产缺陷——
 > 20 W + turbo 起步 die 冲 92 → 硬降 −3 W/步到 4 W，之后 r35 S1 的“风扇占空比稳定才许上步”
 > 在深降档后永不满足，8 min 只回到 5–7 W。S1 修法：`allow_up = rate_ok && (duty_stable ||
