@@ -153,9 +153,19 @@ impl PlController {
         let current = self.env_w.unwrap_or(ceiling);
         // TASKS r35 S1: an up step needs the 60 s rate AND a fan that has stopped moving; a
         // step right after a down step also needs the tighter room line.
+        // Far from the room line the loop may climb faster (TASKS r35 S1): one watt per minute
+        // is right near the line, but a deep cut would otherwise take 8+ minutes to recover.
+        let far_from_line = input
+            .vr
+            .is_some_and(|v| v <= crate::VR_ROOM_C - 2 * crate::PL_ROOM_HYST_C);
+        let up_interval = if far_from_line {
+            crate::PL_UP_FAST_S
+        } else {
+            crate::PL_UP_INTERVAL_S
+        };
         let rate_ok = self
             .last_up_at
-            .is_none_or(|at| input.now.saturating_since(at) >= crate::PL_UP_INTERVAL_S);
+            .is_none_or(|at| input.now.saturating_since(at) >= up_interval);
         let duty_stable = match (self.last_duty, input.duty) {
             (Some(prev), Some(now)) => now.abs_diff(prev) < crate::PL_DUTY_STABLE_PCT,
             // No duty yet (a released fan or the first step): nothing is ramping.

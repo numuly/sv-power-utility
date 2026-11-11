@@ -497,6 +497,15 @@ pub fn pl_envelope_step(
 /// (measured: 7-14 W sawtooth, VR peak 53.8), so the climb is now one watt per minute.
 pub const PL_UP_INTERVAL_S: u64 = 60;
 
+/// The FASTER up-step cadence while VR is well clear of the room line (TASKS r35 S1).
+///
+/// One watt per minute is the right pace NEAR the line, but from a deep cut (the first load
+/// transient pulls 17 W down to 8-9 W) it took 8+ minutes to climb back -- the whole 4-minute
+/// steady window of a measurement arm sat at 9-12 W. While VR is at or below
+/// `VR_ROOM_C - 2 * PL_ROOM_HYST_C` (43 C) the fan is nowhere near the line, so the loop may
+/// climb at the old 20 s cadence. Both cadences still require a steady fan.
+pub const PL_UP_FAST_S: u64 = 20;
+
 /// How far below the room line VR must come back before the loop steps up again after a down
 /// step (TASKS r35 S1). Without it the loop re-climbs onto the line it was just pushed off.
 pub const PL_ROOM_HYST_C: i32 = 2;
