@@ -36,6 +36,9 @@ pub enum PlMode {
     /// The tier envelope (10/10, 17/17, 17/20) with its heartbeat.
     #[default]
     TierEnvelope,
+    /// TASKS r39 S1: vendor perf was requested but the fan is not in position yet -- keep the
+    /// 17/20 envelope (the PL loop is still a VR actuator) and wait.
+    Staging,
     /// The firmware's own performance policy (`SEPL(0)` = 0xFF): no custom cap, no PL writes.
     VendorPerf,
 }
@@ -65,8 +68,8 @@ pub struct PlController {
     mode: PlMode,
     /// In [`PlMode::VendorPerf`]: a `15/15` fallback is in force because VR crossed 55.
     vendor_fallback: bool,
-    /// Consecutive PL steps with VR >= 55 (the fallback needs three).
-    vr55_streak: u32,
+    /// Consecutive ticks the fan has been "in position" for the staging gate (r39 S1).
+    staging_ready_ticks: u32,
     /// When VR first went <= 50 in the fallback (the 60 s restore timer).
     vr50_since: Option<BootTime>,
 }
@@ -92,7 +95,7 @@ impl PlController {
             last_duty: None,
             mode: PlMode::TierEnvelope,
             vendor_fallback: false,
-            vr55_streak: 0,
+            staging_ready_ticks: 0,
             vr50_since: None,
         }
     }
@@ -179,15 +182,29 @@ impl PlController {
         self.vendor_fallback
     }
 
-    /// Enter/leave vendor mode (the caller performs the EC sequence; this only resets state).
+    /// Enter/leave a mode (the caller performs the EC sequence; this only resets state).
     pub fn set_mode(&mut self, mode: PlMode) {
         if self.mode != mode {
             self.mode = mode;
             self.vendor_fallback = false;
-            self.vr55_streak = 0;
+            self.staging_ready_ticks = 0;
             self.vr50_since = None;
             self.last_send = None;
         }
+    }
+
+    /// Whether the fan is "in position" to survive a 0xFF switch (TASKS r39 S1): duty >= 90 %
+    /// for 5 consecutive ticks, or VR already <= 46 with duty >= 80 %. Waiting in `Staging`
+    /// is what stops the load-edge VR spike (r38: 58.15 C with the fan still at 5-30 %).
+    pub fn note_staging(&mut self, duty: u8, vr: Option<i32>) -> bool {
+        let ready = duty >= 90 || (vr.is_some_and(|v| v <= 46) && duty >= 80);
+        self.staging_ready_ticks = if ready {
+            self.staging_ready_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        // `duty >= 90` needs five ticks; the "VR already cool" case can go on the first.
+        (duty >= 90 && self.staging_ready_ticks >= 5) || (vr.is_some_and(|v| v <= 46) && duty >= 80)
     }
 
     /// The vendor-mode safety net (TASKS r38 S1): VR >= 55 for three PL steps -> `15/15`;
@@ -233,7 +250,7 @@ impl PlController {
                         journal.event("vendor perf: VR back to <= 50 C for 60 s; restored 0xFF");
                         self.vendor_fallback = false;
                         self.vr50_since = None;
-                        self.vr55_streak = 0;
+                        self.staging_ready_ticks = 0;
                     }
                 }
             } else {
@@ -241,14 +258,11 @@ impl PlController {
             }
             return;
         }
+        // TASKS r39 S1: the FIRST sample at/above 55 is the trigger (r38 lost ~15 s to a
+        // three-tick streak while VR climbed to 58).
         if vr >= 55 {
-            self.vr55_streak = self.vr55_streak.saturating_add(1);
-        } else {
-            self.vr55_streak = 0;
-        }
-        if self.vr55_streak >= 3 {
             journal.warn(&format!(
-                "vendor perf: VR {vr}C >= 55 for 3 steps; falling back to 15/15 W"
+                "vendor perf: VR {vr}C >= 55; falling back to 15/15 W"
             ));
             if !dry_run {
                 let outcome = hw.set_power_limits(PowerLimits::clamped(15));
@@ -259,7 +273,6 @@ impl PlController {
                     self.vendor_fallback = true;
                 }
             }
-            self.vr55_streak = 0;
         }
     }
 
@@ -415,6 +428,30 @@ mod tests {
         }
     }
 
+    /// TASKS r39 S1: the staging gate needs the fan in position -- 90 % for five consecutive
+    /// ticks, or an already-cool VR (<= 46) with 80 % on the first.
+    #[test]
+    fn the_staging_gate_waits_for_the_fan() {
+        let mut pl = PlController::new(None);
+        assert!(!pl.note_staging(85, Some(50)), "85 % is not in position");
+        for _ in 0..5 {
+            assert!(!pl.note_staging(89, Some(50)), "89 % never counts");
+        }
+        for tick in 0..4 {
+            assert!(
+                !pl.note_staging(95, Some(50)),
+                "four ticks at 95 % are not five ({tick})"
+            );
+        }
+        assert!(pl.note_staging(95, Some(50)), "five ticks at 95 % -> ready");
+
+        // The cool-VR shortcut: already <= 46 C with 80 % is ready on the first tick.
+        let mut pl = PlController::new(None);
+        assert!(pl.note_staging(80, Some(46)));
+        let mut pl = PlController::new(None);
+        assert!(!pl.note_staging(79, Some(46)), "below 80 % is not enough");
+    }
+
     /// TASKS r38 S1: vendor mode writes no envelope, falls back at VR 55 (three steps) and
     /// restores 0xFF after 60 s at/below 50.
     #[test]
@@ -447,11 +484,9 @@ mod tests {
             "vendor mode must not write the envelope"
         );
 
-        // VR 55 for three steps -> 15/15.
-        for tick in 0..3u64 {
-            let mut hw = RecHw(log.clone());
-            pl.vendor_step(Some(55), BootTime(120 + tick), &mut hw, &mut journal, false);
-        }
+        // TASKS r39 S1: the FIRST sample at/above 55 is the trigger (no three-tick streak).
+        let mut hw = RecHw(log.clone());
+        pl.vendor_step(Some(55), BootTime(120), &mut hw, &mut journal, false);
         assert_eq!(*log.lock().unwrap(), vec!["pl 15/15".to_owned()]);
         assert!(pl.vendor_fallback());
         assert_eq!(

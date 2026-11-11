@@ -524,32 +524,62 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             && self.policy.intent == crate::Intent::Manual(crate::Spp::Performance)
             && self.policy.mode == crate::ControlMode::Sv
             && !self.on_battery();
-        let in_vendor = self.pl.mode() == crate::pl::PlMode::VendorPerf;
-        if want && !in_vendor {
-            if self.config.dry_run {
-                self.journal
-                    .event("[dry-run] would enter the vendor 0xFF performance policy");
+        // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
+        // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
+        // actuator until the fan is in position.
+        if want && self.pl.mode() == crate::pl::PlMode::TierEnvelope {
+            self.pl.set_mode(crate::pl::PlMode::Staging);
+            self.journal
+                .event("vendor perf: staging (17/20 stays until the fan is in position)");
+        }
+        if want && self.pl.mode() == crate::pl::PlMode::Staging {
+            if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
                 return;
             }
-            let cleared = self.hw.clear_power_limits(None);
+            let cleared = if self.config.dry_run {
+                crate::ApplyOutcome {
+                    ok: true,
+                    warnings: Vec::new(),
+                }
+            } else {
+                self.hw.clear_power_limits(None)
+            };
             for warning in &cleared.warnings {
                 self.journal.warn(warning);
             }
             if !cleared.ok {
                 self.journal
-                    .warn("vendor perf: clearing the custom limits failed; not entering 0xFF");
+                    .warn("vendor perf: clearing the custom limits failed; staying staged");
                 return;
             }
-            let outcome = self.hw.enter_vendor_perf();
+            let outcome = if self.config.dry_run {
+                self.journal
+                    .event("[dry-run] would enter the vendor 0xFF performance policy");
+                crate::ApplyOutcome {
+                    ok: true,
+                    warnings: Vec::new(),
+                }
+            } else {
+                self.hw.enter_vendor_perf()
+            };
             for warning in &outcome.warnings {
                 self.journal.warn(warning);
             }
             if outcome.ok {
                 self.pl.set_mode(crate::pl::PlMode::VendorPerf);
-                self.journal
-                    .event("vendor perf: entered the firmware 0xFF policy (SEPL=0)");
+                self.journal.event(&format!(
+                    "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
+                    self.fan.duty()
+                ));
             }
-        } else if !want && in_vendor {
+            return;
+        }
+        if !want
+            && matches!(
+                self.pl.mode(),
+                crate::pl::PlMode::Staging | crate::pl::PlMode::VendorPerf
+            )
+        {
             if !self.config.dry_run {
                 let outcome = self.hw.clear_power_limits(Some(Curve::Cool));
                 for warning in &outcome.warnings {
@@ -602,7 +632,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // AC balanced use 32 °C (measured: cooler VR, no trust false trips); battery folds to
         // power-saver, which keeps the global target so idle/battery noise is unchanged.
         let tier = self.policy.effective_tier(self.loop_state.battery_now);
-        let load_target_c = self.config.fan_target_for(tier);
+        let mut load_target_c = self.config.fan_target_for(tier);
+        // TASKS r39 S1: with the vendor path active the fan is VR's only actuator, so lean on
+        // the skin target as VR rises (only in staging/vendor; balanced/eco are untouched).
+        let vendor_path = matches!(
+            self.pl.mode(),
+            crate::pl::PlMode::Staging | crate::pl::PlMode::VendorPerf
+        );
+        if vendor_path {
+            load_target_c = crate::vendor_vr_target(load_target_c, ctx.telemetry.vr_c);
+        }
         // TASKS r36 S1: the idle/load gate picks the target. Idle uses a target at/above the
         // idle skin so the cold-side bleed can hand the fan back; Load uses the tier's value.
         let gate = self.fan.gate_step(
@@ -616,7 +655,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 load_power_w: self.config.fan_load_power_w,
                 idle_dwell_s: self.config.fan_idle_dwell_s,
                 load_dwell_s: self.config.fan_load_dwell_s,
-                kick_pct: self.config.fan_load_kick_pct,
+                // TASKS r39 S1: on the vendor path the load edge kicks straight to 100 % --
+                // a 28 W start needs the fan there NOW, not a ramp (r38: VR 58 C).
+                kick_pct: if vendor_path {
+                    100
+                } else {
+                    self.config.fan_load_kick_pct
+                },
                 deadband_c: self.config.fan_deadband_c,
             },
         );

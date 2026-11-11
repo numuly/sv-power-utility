@@ -53,12 +53,12 @@ pub use core::num::NonZeroU16;
 pub use engine::{run, Daemon};
 pub use governor::{
     applied_pl_limits, battery_envelope, due_bootstrap, effective_tier, fan_duty, pl_envelope_step,
-    pl_loop_ceiling, pl_skin_backstop, plan_action, reassert_period, skin_desired, Bootstrap,
-    BootstrapDisposition, FanDutyCfg, FanOutput, Governor, Ledger, Params, SkinInputs,
-    BATTERY_PL_CAP_W, DEFAULT_SKIN_GATE_C, DIE_HARD_C, DIE_PRESSURE_C, DIE_REFLEX_C, DIE_ROOM_C,
-    INTEGRAL_ERR_CLAMP_C, PL_CONTINUOUS_CEILING_W, PL_DUTY_STABLE_PCT, PL_ROOM_HYST_C,
-    PL_UP_FAST_S, PL_UP_INTERVAL_S, SKIN_BACKSTOP_C, SKIN_BACKSTOP_STEP_W, SKIN_HARD_LINE_C,
-    VR_HARD_C, VR_PRESSURE_C, VR_ROOM_C,
+    pl_loop_ceiling, pl_skin_backstop, plan_action, reassert_period, skin_desired,
+    vendor_vr_target, Bootstrap, BootstrapDisposition, FanDutyCfg, FanOutput, Governor, Ledger,
+    Params, SkinInputs, BATTERY_PL_CAP_W, DEFAULT_SKIN_GATE_C, DIE_HARD_C, DIE_PRESSURE_C,
+    DIE_REFLEX_C, DIE_ROOM_C, INTEGRAL_ERR_CLAMP_C, PL_CONTINUOUS_CEILING_W, PL_DUTY_STABLE_PCT,
+    PL_ROOM_HYST_C, PL_UP_FAST_S, PL_UP_INTERVAL_S, SKIN_BACKSTOP_C, SKIN_BACKSTOP_STEP_W,
+    SKIN_HARD_LINE_C, VENDOR_VR_SHIFT_MAX_C, VENDOR_VR_SOFT_C, VR_HARD_C, VR_PRESSURE_C, VR_ROOM_C,
 };
 pub use ini::Ini;
 pub use model::{

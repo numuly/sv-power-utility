@@ -515,6 +515,27 @@ pub const PL_ROOM_HYST_C: i32 = 2;
 /// whether the current cap is coolable.
 pub const PL_DUTY_STABLE_PCT: u8 = 2;
 
+/// The VR line at which the vendor/staging fan starts leaning on the skin target (TASKS r39 S1).
+///
+/// In vendor mode PL is deliberately not written, so the fan is the ONLY VR actuator; the
+/// skin PI alone let VR reach 58 C at a 28 W load edge (r38). From this line upward the skin
+/// target is lowered by one degree per degree of VR, capped at
+/// [`VENDOR_VR_SHIFT_MAX_C`] degrees -- i.e. the fan runs harder as VR climbs.
+pub const VENDOR_VR_SOFT_C: i32 = 48;
+
+/// The largest downward shift [`vendor_vr_target`] may apply, in °C (TASKS r39 S1).
+pub const VENDOR_VR_SHIFT_MAX_C: i32 = 6;
+
+/// The effective skin target in vendor/staging (TASKS r39 S1): `base` minus one degree per
+/// degree of VR above [`VENDOR_VR_SOFT_C`], bounded by [`VENDOR_VR_SHIFT_MAX_C`].
+#[must_use]
+pub fn vendor_vr_target(base_target_c: i32, vr_c: Option<i32>) -> i32 {
+    let over = vr_c.map_or(0, |vr| {
+        (vr - VENDOR_VR_SOFT_C).clamp(0, VENDOR_VR_SHIFT_MAX_C)
+    });
+    base_target_c - over
+}
+
 /// The prudential CONTINUOUS power cap in watts (SKIN-THERMAL §9.3): the tier envelope above it
 /// is granted as short-term headroom only, because the VRM's long-term stress cannot be measured.
 ///
