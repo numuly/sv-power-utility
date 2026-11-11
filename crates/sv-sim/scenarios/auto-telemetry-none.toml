@@ -22,8 +22,9 @@ kind = "no_fatal"
 [[assert]]
 kind = "journal_not_contains"
 text = "auto: performance"
+# TASKS r35 S2: balanced's cap is 17 W (was 15).
 [[assert]]
 at = 200
 kind = "pl_between"
 min = 15
-max = 15
+max = 17

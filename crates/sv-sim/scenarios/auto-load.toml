@@ -27,6 +27,7 @@ text = "auto: performance (load"
 [[assert]]
 kind = "journal_contains"
 text = "auto: balanced (load"
+# TASKS r35 S2: balanced 17 / performance 20 caps.
 [[assert]]
 at = 120
 kind = "pl_between"

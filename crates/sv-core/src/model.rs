@@ -201,7 +201,11 @@ impl Spp {
     pub const fn pl_envelope_w(self) -> u8 {
         match self {
             Spp::PowerSaver => 10,
-            Spp::Balanced => 15,
+            // TASKS r35 S2 (owner 2026-11-11): balanced's long-term cap is 17 W. The S0'
+            // six-arm split showed the 15 W cap alone costs ~8% clock (C: 2392 vs 2600)
+            // and cannot be traded for stability (L walked the envelope down to 14). The
+            // VR/die envelope still steps down on pressure, so this is a ceiling, not a floor.
+            Spp::Balanced => 17,
             Spp::Performance => 20,
         }
     }

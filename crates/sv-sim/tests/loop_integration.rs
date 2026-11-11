@@ -1993,8 +1993,8 @@ fn auto_idle_stays_balanced_and_publishes_the_choice() {
     );
     assert_eq!(
         state.lock().unwrap().pl_writes.last().copied(),
-        Some((15, 15)),
-        "balanced keeps the 15 W envelope: {log}"
+        Some((17, 17)),
+        "balanced's 17 W envelope (TASKS r35 S2): {log}"
     );
     assert!(!log.contains("auto: performance"), "{log}");
 }
@@ -2022,7 +2022,7 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
         .pl_writes
         .iter()
         .zip(st.pl_at.iter())
-        .find(|((pl1, pl2), _)| (*pl1, *pl2) == (15, 20))
+        .find(|((pl1, pl2), _)| (*pl1, *pl2) == (20, 20))
         .map(|(_, at)| *at)
         .expect("a performance PL write");
     assert!(
@@ -2031,16 +2031,16 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
     );
     assert_eq!(
         st.pl_writes.last().copied(),
-        Some((15, 20)),
-        "performance's short cap: {log}"
+        Some((20, 20)),
+        "performance's own cap (TASKS r35 S2): {log}"
     );
 }
 
 #[test]
 fn auto_downgrade_has_no_high_power_tail() {
-    // 15 W load: auto upgrades to performance (20 W short cap) at tick 6. At tick 10 the user
-    // switches to the fixed `balanced`; the very next PL write must already be (15, 15), not a
-    // 20 W tail for one more interval (round 33.1 S1).
+    // 15 W load: auto upgrades to performance (20/20 after TASKS r35 S2) at tick 6. At tick 10
+    // the user switches to the fixed `balanced`; the very next PL write must already be 17/17,
+    // not a 20 W tail for one more interval (round 33.1 S1).
     let mut events = BTreeMap::new();
     events.insert(10, EventKind::IntentBalanced);
     let mut s = setup(vec![35], events, 14, None, None);
@@ -2054,7 +2054,7 @@ fn auto_downgrade_has_no_high_power_tail() {
     let (state, log) = drive(s);
     let st = state.lock().unwrap();
     assert!(
-        st.pl_writes.contains(&(15, 20)),
+        st.pl_writes.contains(&(20, 20)),
         "the upgrade happened: {:?}",
         st.pl_writes
     );
@@ -2074,8 +2074,8 @@ fn auto_downgrade_has_no_high_power_tail() {
     assert!(
         after
             .iter()
-            .all(|(write, _)| write.0 <= 15 && write.1 <= 15),
-        "no write after the switch may exceed 15 W: {after:?} ({log})"
+            .all(|(write, _)| write.0 <= 17 && write.1 <= 17),
+        "no write after the switch may exceed balanced's 17 W: {after:?} ({log})"
     );
 }
 
@@ -2117,8 +2117,8 @@ fn auto_tier_switch_never_releases_or_reacquires_the_fan() {
         st.clear_at
     );
     assert!(
-        st.pl_writes.contains(&(15, 20)),
-        "the switch did happen (15 -> 20 W): {:?}",
+        st.pl_writes.contains(&(20, 20)),
+        "the switch did happen (17 -> 20 W): {:?}",
         st.pl_writes
     );
     assert!(log.contains("auto: performance"), "{log}");
@@ -2135,7 +2135,7 @@ fn auto_manual_intent_is_never_overridden() {
         st.auto_tier.is_none(),
         "a manual intent publishes no auto choice"
     );
-    assert!(st.pl_writes.iter().all(|w| w.0 <= 15), "{:?}", st.pl_writes);
+    assert!(st.pl_writes.iter().all(|w| w.0 <= 17), "{:?}", st.pl_writes);
 }
 
 #[test]

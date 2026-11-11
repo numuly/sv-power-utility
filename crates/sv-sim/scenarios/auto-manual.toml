@@ -22,8 +22,10 @@ kind = "no_fatal"
 [[assert]]
 kind = "journal_contains"
 text = "intent: balanced"
+# TASKS r35 S2: balanced's cap is 17 W now, and the VR envelope may step it down one watt, so
+# the assertion allows 15-17 instead of the old exact 15.
 [[assert]]
 at = 200
 kind = "pl_between"
 min = 15
-max = 15
+max = 17

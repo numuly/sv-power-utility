@@ -202,14 +202,14 @@ mod tests {
             step_interval: 0,
             now,
         };
-        // The first step seeds `env_w` from the ceiling.
+        // The first step seeds `env_w` from the ceiling (TASKS r35 S2: performance is 20/20).
         pl.step(input(), &mut TestJournal);
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 15);
+        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 20);
         assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
-        // Downgrade: the same-tick clamp leaves no 20 W tail.
-        assert!(pl.apply_tier(15, now));
-        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 15);
-        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl2(), 15);
+        // Downgrade: the same-tick clamp leaves no 20 W tail (balanced is 17/17 now).
+        assert!(pl.apply_tier(17, now));
+        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 17);
+        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl2(), 17);
         // Upgrade: jump straight to the new ceiling (the chosen policy).
         assert!(pl.apply_tier(20, now));
         assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);

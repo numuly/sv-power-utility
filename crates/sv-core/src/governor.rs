@@ -479,7 +479,13 @@ pub fn pl_envelope_step(
 
 /// The prudential CONTINUOUS power cap in watts (SKIN-THERMAL §9.3): the tier envelope above it
 /// is granted as short-term headroom only, because the VRM's long-term stress cannot be measured.
-pub const PL_CONTINUOUS_CEILING_W: u8 = 15;
+///
+/// TASKS r35 S2 (owner 2026-11-11): raised 15 -> 20 after the S0' six-arm split. At 15 W even
+/// the EC's own `cool` curve stopped at 2392 MHz (92% of the official 2600) and the balanced
+/// envelope walked down to 14 W, so the cap -- not the fan -- was the ceiling. The per-tier
+/// shape is now power-saver 10/10, balanced 17/17, performance 20/20; the VR/die envelope and
+/// the battery clamp (10 W) are unchanged and still bound the loop.
+pub const PL_CONTINUOUS_CEILING_W: u8 = 20;
 
 /// Continuous-fan control parameters (SKIN-THERMAL §12 Stage 2; 0x77 / `_FSL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -981,7 +987,8 @@ mod tier_tests {
     #[test]
     fn the_pl_envelope_follows_the_tier() {
         assert_eq!(Spp::PowerSaver.pl_envelope_w(), 10);
-        assert_eq!(Spp::Balanced.pl_envelope_w(), 15);
+        // TASKS r35 S2: balanced is 17 W (was 15), performance 20.
+        assert_eq!(Spp::Balanced.pl_envelope_w(), 17);
         assert_eq!(Spp::Performance.pl_envelope_w(), 20);
     }
 
@@ -1045,9 +1052,11 @@ mod tier_tests {
         assert_eq!(pl_loop_ceiling(15, true), 10);
         assert_eq!(pl_loop_ceiling(10, true), 10);
 
-        // AC perf: the continuous cap is 15 W, the short-term PL2 is the full 20 W envelope.
-        assert_eq!(applied_pl_limits(20, false).pl1(), 15);
+        // TASKS r35 S2: AC caps are now the tier's own watts (balanced 17, performance 20);
+        // the short-term PL2 keeps the envelope, so performance is 20/20.
+        assert_eq!(applied_pl_limits(20, false).pl1(), 20);
         assert_eq!(applied_pl_limits(20, false).pl2(), 20);
+        assert_eq!(applied_pl_limits(17, false).pl1(), 17);
         assert_eq!(applied_pl_limits(12, false).pl1(), 12);
         // On battery both collapse to the cap, so the loop's value IS the applied one.
         assert_eq!(applied_pl_limits(20, true).pl1(), 10);

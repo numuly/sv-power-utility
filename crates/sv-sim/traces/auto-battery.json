@@ -10,7 +10,7 @@
   "journal": [
     {
       "at": 0,
-      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=15/15W"
+      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=17/17W"
     },
     {
       "at": 0,
@@ -34,7 +34,7 @@
     },
     {
       "at": 0,
-      "text": "temp=36C pl=15/15W (tier changed)"
+      "text": "temp=36C pl=17/17W (tier changed)"
     },
     {
       "at": 30,
@@ -70,7 +70,7 @@
     }
   ],
   "pl_writes": [
-    15,
+    17,
     10,
     10,
     10,
@@ -96,7 +96,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 30.805755940985247,
       "skin2_c": 29.315432305548715
     },
@@ -107,7 +107,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 30.61847327578277,
       "skin2_c": 29.13747921960909
     },
@@ -118,7 +118,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 30.43790251926517,
       "skin2_c": 28.965903685279635
     },
@@ -129,7 +129,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 30.26380312744966,
       "skin2_c": 28.800477141395895
     },
@@ -140,7 +140,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 30.09594317706187,
       "skin2_c": 28.640979218056945
     },
@@ -151,7 +151,7 @@
       "duty": 0,
       "ec_curve": "cool",
       "mode": "sv",
-      "pl_w": 15,
+      "pl_w": 17,
       "skin1_c": 29.934099056583552,
       "skin2_c": 28.48719744306371
     },
