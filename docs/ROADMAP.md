@@ -127,6 +127,16 @@
 > `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
 > `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-11 第三十九轮（0xFF：负载沿修好，稳态仍不达标）**：按 r38 教训加 `PlMode::Staging`
+> （先 17/20，等风扇就位：duty ≥90 % 五拍，或 VR ≤46 + duty ≥80 % 才进 0xFF）、vendor 下
+> VR 感知风扇（`vendor_vr_target`：VR 48 起每度下压皮肤 target 1 ℃，最多 6 ℃）、vendor/staging
+> 负载沿 kick **100 %**、VR 兜底改**首拍 ≥55**。8 min 真机（n=1）：**负载沿 VR 峰值 53.75**
+> （r38 58.15）→ 达标；但稳态 0xFF 段 VR 仍到 **57.1**、频率均值 **2518**（峰值 3400、风扇
+> 64–80 %），首拍兜底在 55 ℃ 拉回 15/15 再恢复，形成安全振荡。按任务书回退
+> `vendor_perf=false` + `intent=auto`；退出/revert 三条全过。下一轮唯一候选：vendor 下
+> VR ≥50 直接把 duty 拉满（等价于“28 W 期间风扇常年 100 %”），需 owner 明确同意。
+> **未认证、无 24 h、无 tag。** 证据 `ec/evidence/r39-vendor-perf-20261111.md`。
+
 > **2026-11-11 第三十八轮（performance 接 0xFF：实现完成，实测不达标 → 默认关闭）**：
 > 按 r37 设计实现 `PlMode::VendorPerf`（`vendor_perf` 默认 false）：进入 = `ClearPowerLimits(None)`
 > → `ApplySystemPowerProfile{Performance}`（先 clear，否则 apply 带的 `desired_limits` 会把 0xFF
