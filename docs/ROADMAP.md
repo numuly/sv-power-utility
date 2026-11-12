@@ -654,6 +654,11 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 ## 遗留（非阻塞）
 
+- **人为注入 vs 生产 soak 采样（r41.1 S13）**：`journal_errors`/`trust_lost` 是回看窗口
+  （5 / 6 分钟），drill 注入的 warn 会被下一行采样收进去。r41 的 `06:30:11Z` 行就是 S1 drill
+  的注入（**新窗口从本地 14:36:12 起算**）。流程：注入前停 `sv-soak.timer`，恢复注入后
+  **≥6 分钟**再起（起早了第一行仍会回看并收到那条 warn）。
+
 - **21 W 以上只认硬线（2026-11-12 r41 S10，取舍说明）**：皮肤/VR 的两条稳态拟合只覆盖
   3–20 W（`DELTA_HI` 最高 21 W→27.5 ℃；VR 拟合 45–52）。vendor 0xFF 段实测 28 W、
   die 74、VR 53、皮肤 31，die-皮肤差 44 ℃，是**域外外推**而非传感器故障——所以 r40 起
