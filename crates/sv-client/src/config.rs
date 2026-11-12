@@ -78,6 +78,31 @@ mod tests {
         assert_eq!(config.socket, dir.join("control.sock"));
         assert_eq!(config.intent_file, dir.join("tier"));
         assert_eq!(config.mode_file, dir.join("mode"));
+        // A custom `mode_file` still leaves the sentinel's documented emergency direct read
+        // (only used when `sv policy` itself fails) on the default path; the warning must say
+        // exactly that, not the old "the tray/epp/soak hard-code it" claim.
+        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+        assert!(
+            config.warnings[0].contains("emergency direct read"),
+            "{:?}",
+            config.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The intent path has no such exception: every consumer follows it, so a custom value is
+    /// a complete configuration and must not warn.
+    #[test]
+    fn a_custom_intent_path_needs_no_warning() {
+        let dir = scratch("intent");
+        let path = dir.join("sv.conf");
+        std::fs::write(
+            &path,
+            format!("[governor]\nintent_file = {}/tier\n", dir.display()),
+        )
+        .unwrap();
+        let config = governor_config(&path);
+        assert_eq!(config.intent_file, dir.join("tier"));
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
         let _ = std::fs::remove_dir_all(&dir);
     }

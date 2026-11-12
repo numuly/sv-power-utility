@@ -164,16 +164,28 @@ fn an_out_of_range_timing_value_is_rejected() {
     assert!(GovernorConfig::default().validate().is_ok());
 }
 
-/// TASKS S7: a non-default policy path is only half-honoured; the warning must say so.
+/// TASKS r42 S3: the tray now follows the config's intent/mode paths (the shared loader), and
+/// `sv-epp.sh`, the soak sampler and the sentinel read through `sv policy`. The only remaining
+/// exception is the sentinel's emergency direct read of the MODE file (only used when
+/// `sv policy` itself fails), so only a custom `mode_file` still warns -- and it says why.
 #[test]
-fn a_non_default_policy_path_warns_about_the_other_components() {
-    let cfg = parse("[governor]\nintent_file = /tmp/sv-tier\n");
+fn a_non_default_policy_path_only_warns_about_the_sentinel_fallback() {
+    let intent = parse("[governor]\nintent_file = /tmp/sv-tier\n");
     assert!(
-        cfg.warnings.iter().any(|w| w.contains("仍用默认路径")),
-        "{:?}",
-        cfg.warnings
+        intent.warnings.is_empty(),
+        "every consumer follows intent_file now: {:?}",
+        intent.warnings
     );
-    // The default path stays silent.
+
+    let mode = parse("[governor]\nmode_file = /tmp/sv-mode\n");
+    assert_eq!(mode.warnings.len(), 1, "{:?}", mode.warnings);
+    assert!(
+        mode.warnings[0].contains("emergency direct read"),
+        "{:?}",
+        mode.warnings
+    );
+
+    // The default paths stay silent.
     assert!(parse("[governor]\nlow = 40\n").warnings.is_empty());
 }
 

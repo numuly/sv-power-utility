@@ -387,17 +387,19 @@ impl GovernorConfig {
         if let Some(v) = ini.get("governor", "mode_file") {
             cfg.mode_file = PathBuf::from(v);
         }
-        // TASKS S7: only the governor reads these paths. The tray, sv-epp.sh, the sentinel and
-        // the soak sampler hard-code /var/lib/sv/{tier,mode}, so a non-default path is a
-        // half-applied configuration; say so instead of pretending it is global.
-        if cfg.intent_file != Path::new(DEFAULT_INTENT_FILE)
-            || cfg.mode_file != Path::new(DEFAULT_MODE_FILE)
-        {
-            warnings.push(
-                "[governor] intent_file/mode_file 非默认值：sv-tray、sv-epp.sh、哨兵、\
-                 soak-sample.py 仍用默认路径 /var/lib/sv/{tier,mode}"
-                    .to_owned(),
-            );
+        // TASKS S7 / r42 S3: every consumer now follows these paths. `sv-tray` uses the shared
+        // loader (`sv_client::config::governor_config`), and `sv-epp.sh`, the soak sampler and
+        // the sentinel read the policy through `sv policy`, which loads this same file. The ONE
+        // exception is the sentinel's documented emergency fallback: when `sv policy` itself
+        // cannot run it reads /var/lib/sv/mode directly, so a non-default `mode_file` still
+        // degrades that safety net (and only that).
+        if cfg.mode_file != Path::new(DEFAULT_MODE_FILE) {
+            warnings.push(format!(
+                "[governor] mode_file is not the default: the governor, sv-tray, sv-epp.sh, the \
+                 soak sampler and the sentinel's `sv policy` read all follow it, but the \
+                 sentinel's emergency direct read (used only when `sv policy` fails) still looks \
+                 at {DEFAULT_MODE_FILE}"
+            ));
         }
         set_bool(ini, "pl_per_tier", &mut cfg.pl_per_tier, &mut warnings);
         set_bool(
