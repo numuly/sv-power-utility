@@ -43,6 +43,9 @@ pub struct FanInput<'a> {
     pub dry_run: bool,
     /// TASKS r36 S1: the load-edge kick (one write, straight to this duty).
     pub kick: Option<u8>,
+    /// TASKS r39.1: a floor for this tick (the vendor stage pre-spins the fan to 100 % before
+    /// it switches to 0xFF). `None` = the PI's own value.
+    pub duty_floor: Option<u8>,
     pub cfg: &'a FanDutyCfg,
 }
 
@@ -86,6 +89,8 @@ pub struct FanController {
     refused: u8,
     last_attempt: Option<BootTime>,
     fallback_until: Option<BootTime>,
+    /// TASKS r39.1: hold the fan at its maximum after a die hard line, until this instant.
+    hard_until: Option<BootTime>,
     /// TASKS r36 S1: Idle (target >= the idle skin, bleed to 0) vs Load (the tier's target).
     /// Starts in Load: a fresh process must not assume the machine is idle.
     gate: Gate,
@@ -105,6 +110,7 @@ impl Default for FanController {
             refused: 0,
             last_attempt: None,
             fallback_until: None,
+            hard_until: None,
             gate: Gate::Load,
             gate_candidate: None,
         }
@@ -305,6 +311,18 @@ impl FanController {
         );
         self.integral = out.integral_centi;
         let mut duty = out.duty;
+        if let Some(floor) = input.duty_floor {
+            duty = duty.max(floor.clamp(input.cfg.duty_min, input.cfg.duty_max));
+        }
+        // TASKS r39.1: after a die hard line the fan stays at maximum for 60 s. The die falls
+        // fast, so without the hold the PI (whose argument is the SKIN) walks the fan down
+        // while VR is still climbing -- r38 V2: duty 100 -> 45 % with VR 49 -> 56.
+        if input.die >= crate::DIE_HARD_C {
+            self.hard_until = Some(BootTime(input.now.0.saturating_add(60)));
+        }
+        if self.hard_until.is_some_and(|until| input.now < until) {
+            duty = input.cfg.duty_max.max(input.cfg.duty_min);
+        }
         // TASKS r36 S1: the tick the gate leaves Idle is kicked to a working duty instead of
         // waiting for the PI to walk up from 0 while the skin heats.
         if let Some(kick) = input.kick {

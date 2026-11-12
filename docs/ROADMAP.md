@@ -127,6 +127,17 @@
 > `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
 > `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-12 第三十九轮补丁（39.1）：真兜底 + stage 预转 + VR 风扇 → 0xFF 达标（除 trust）**：
+> 复核确认 r38 的失败是**两件更硬的事**：0xFF 下 `15/15` 是 claim（V 臂 4 分钟才落地、V2 从未落地），
+> 以及 die 硬线冻结积分让风扇 100→45 % 而 VR 爬到 56。改为：兜底 = `ClearPowerLimits(Some(Cool))`
+> （SEPL 1 eco ~10 W + 放扇）**并用 `power_watts` 在 10 s 内确认 ≤12 W**（Ack 不算）；vendor 下 die
+> 硬线卷积分 + 60 s 保持 100 % + VR 项；stage 先 eco→17/20、负载下预转 100 %、`duty ≥90 %×5 且
+> VR ≤48` 才切 0xFF；`pl_mode=none` 显示 `eco 10 W (cleared)`。8 min 实测：负载沿 VR 50.85、
+> 稳态 **27.9 W / 3500 MHz / VR 51.2 / 皮肤 30.15 / duty 100 %**；兜底 drill：27.9→9.7 W 于 10 s、
+> 日志 `confirmed by measurement`。**唯一未达：负载沿 1 次既有 trust loss**（非 vendor 路径）。
+> `vendor_perf=true` 但只在 `intent=performance`+AC 生效（auto 时休眠）；revert 一条命令。
+> **未认证、无 24 h、无 tag。**
+
 > **2026-11-11 第三十九轮（0xFF：负载沿修好，稳态仍不达标）**：按 r38 教训加 `PlMode::Staging`
 > （先 17/20，等风扇就位：duty ≥90 % 五拍，或 VR ≤46 + duty ≥80 % 才进 0xFF）、vendor 下
 > VR 感知风扇（`vendor_vr_target`：VR 48 起每度下压皮肤 target 1 ℃，最多 6 ℃）、vendor/staging

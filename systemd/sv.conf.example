@@ -157,6 +157,11 @@ fan_release_bleed_centi_pct = 500
 # lines. Default false; revert = set false + restart.
 # vendor_perf = false
 
+# TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),
+# 55 in production. A DRILL may lower it (52) to exercise the cut without a real overheat;
+# it is not a tuning knob -- raising it weakens the fallback.
+# vendor_vr_fallback_c = 55
+
 # pl_step_interval = 20    # seconds between the envelope loop's moves (the plant's tau is 2-8 s)
 #
 # NOTE: max_step_w must stay small relative to deadband_c. One watt moves this

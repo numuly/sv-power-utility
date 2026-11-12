@@ -520,6 +520,28 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// is not decoration -- the apply sequence appends `ctx.desired_limits` when it is set, so
     /// without it the 0xFF is immediately overwritten by 17/20 (measured in r37).
     fn vendor_step(&mut self, ctx: &mut TickContext) {
+        // TASKS r39.1: the confirmation and the trip run FIRST, so a trip this tick cannot be
+        // skipped by the staging branch below.
+        self.pl.vendor_step(
+            crate::pl::VendorSample {
+                vr: ctx.telemetry.vr_c,
+                die: ctx.t,
+                // The MEASURED skin, not `skin_control`: when the trust vote rejects the
+                // reading, `skin_control` is the die-derived ESTIMATE (~49 C at die 74), and
+                // tripping the eco fallback on that estimate is a false trip (v5 measured
+                // exactly that).
+                skin: match (ctx.telemetry.skin1, ctx.telemetry.skin2) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+                power_w: ctx.telemetry.power_watts,
+                vr_fallback_c: self.config.vendor_vr_fallback_c,
+                now: ctx.now,
+            },
+            &mut self.hw,
+            &mut self.journal,
+            self.config.dry_run,
+        );
         let want = self.config.vendor_perf
             && self.policy.intent == crate::Intent::Manual(crate::Spp::Performance)
             && self.policy.mode == crate::ControlMode::Sv
@@ -529,10 +551,32 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // actuator until the fan is in position.
         if want && self.pl.mode() == crate::pl::PlMode::TierEnvelope {
             self.pl.set_mode(crate::pl::PlMode::Staging);
-            self.journal
-                .event("vendor perf: staging (17/20 stays until the fan is in position)");
+            self.journal.event(
+                "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
+            );
         }
         if want && self.pl.mode() == crate::pl::PlMode::Staging {
+            // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
+            // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
+            // cut the confirmation is measuring.
+            if !self.pl.staging_caps_written() {
+                if self.pl.eco_confirm_pending() {
+                    return;
+                }
+                if !self.config.dry_run {
+                    let cleared = self.hw.clear_power_limits(Some(Curve::Cool));
+                    for warning in &cleared.warnings {
+                        self.journal.warn(warning);
+                    }
+                    let perf =
+                        crate::applied_pl_limits(crate::Spp::Performance.pl_envelope_w(), false);
+                    let applied = self.hw.set_power_limits(perf);
+                    for warning in &applied.warnings {
+                        self.journal.warn(warning);
+                    }
+                }
+                self.pl.mark_staging_caps();
+            }
             if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
                 return;
             }
@@ -590,13 +634,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal
                 .event("vendor perf: exited -> eco 10 W (fail-safe)");
         }
-        self.pl.vendor_step(
-            ctx.telemetry.vr_c,
-            ctx.now,
-            &mut self.hw,
-            &mut self.journal,
-            self.config.dry_run,
-        );
     }
 
     /// Step 12: the VR/die envelope loop (it shares `pl_step_interval`).
@@ -677,6 +714,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             die_scale: self.config.fan_die_scale,
             ki_centi_pct_c: self.config.fan_ki_centi_pct_c,
             release_bleed_centi_pct: self.config.fan_release_bleed_centi_pct,
+            die_hard_wind_integral: vendor_path,
         };
         let input = crate::fan::FanInput {
             fan_continuous: self.config.fan_continuous,
@@ -691,6 +729,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             reassert_cool: self.curve.params().reassert_cool,
             dry_run: self.config.dry_run,
             kick: gate.kick,
+            // TASKS r39.1: the stage pre-spins the fan to 100 % so the 0xFF switch cannot
+            // spike VR (at 17 W the skin target alone only asks for ~45 %). Only under LOAD:
+            // at idle the stage must not scream (it simply never becomes ready there).
+            duty_floor: (self.pl.mode() == crate::pl::PlMode::Staging
+                && ctx
+                    .telemetry
+                    .power_watts
+                    .is_some_and(|watts| watts >= self.config.fan_load_power_w))
+            .then_some(100),
             cfg: &cfg,
         };
         if self.fan.step(input, &mut self.hw, &mut self.journal)

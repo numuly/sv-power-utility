@@ -876,6 +876,9 @@ pub fn format_status(
         (Some(limits), _, _) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
         // TASKS r38 S1: the firmware's own 0xFF policy is a regime, not "no cap".
         (None, Some("vendor"), _) => format!("{:<8}vendor (0xFF)", "PL"),
+        // TASKS r39.1: `none` = we cleared, and the clear writes SEPL(1), so the EC's ECO
+        // table (~10 W) governs -- not the firmware's "default" (0xFF). Say what is in force.
+        (None, Some("none"), _) => format!("{:<8}eco 10 W (cleared)", "PL"),
         // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap;
         // saying `firmware default` here was a lie after an executor restart.
         (None, _, false) => format!("{:<8}unknown (not confirmed)", "PL"),
@@ -2351,6 +2354,8 @@ mod tests {
         )
         .expect("status renders without state");
         assert!(text.contains("temps   unavailable (executor did not answer state)"));
+        // This fixture has `limits_known: true` and no `pl_mode` (an older executor), so the
+        // line still says `firmware default`; a `pl_mode: none` reply says `eco 10 W`.
         assert!(text.contains("firmware default"));
 
         // TASKS S2 (F3): a restarted executor has not confirmed a cap. The EC may still hold

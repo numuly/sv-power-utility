@@ -588,6 +588,10 @@ pub struct FanDutyCfg {
     /// the 0x79 curve. The HOT side (`err >= 0`) still HOLDS exactly as before, so the 43/h chatter
     /// the dead band was added for cannot come back. `0` = the old both-sides HOLD (exact rollback).
     pub release_bleed_centi_pct: u16,
+    /// TASKS r39.1: on the vendor path the die hard line WINDS the integral to the cap instead
+    /// of freezing it. Freezing was right for a brief die spike (tau 2-8 s), but with no PL
+    /// actuator the fan then decayed 100 -> 45 % while VR climbed (r38 V2).
+    pub die_hard_wind_integral: bool,
 }
 
 /// Bound on the per-tick error fed to the integral, in °C ([`fan_duty`]): a large transient must
@@ -644,11 +648,17 @@ pub fn fan_duty(
         };
     }
     if die_c.is_some_and(|d| d >= DIE_HARD_C) {
-        // The die falls fast (tau 2-8 s), so the forced peak is brief: FREEZE the integral here
-        // (winding it up would over-cool for minutes after a spike).
+        // The die falls fast (tau 2-8 s), so the forced peak is brief: normally FREEZE the
+        // integral (winding it up would over-cool for minutes after a spike). On the vendor
+        // path there is no PL actuator, so freezing let the fan decay 100 -> 45 % while VR
+        // climbed (r38 V2); there it winds to the cap and the controller holds 100 % for 60 s.
         return FanOutput {
             duty: 100,
-            integral_centi,
+            integral_centi: if cfg.die_hard_wind_integral {
+                cap
+            } else {
+                integral_centi
+            },
         };
     }
     let Some(skin) = skin_c else {
@@ -1261,6 +1271,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 0,
             release_bleed_centi_pct: 0,
+            die_hard_wind_integral: false,
         };
         // On target -> the idle floor.
         assert_eq!(fan_duty(Some(35.0), Some(60), 20, 0, &cfg).duty, 20);
@@ -1318,6 +1329,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 0,
             release_bleed_centi_pct: 0,
+            die_hard_wind_integral: false,
         };
         let run = |ki: i32| {
             let cfg = FanDutyCfg {
@@ -1367,6 +1379,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 50,
             release_bleed_centi_pct: 0,
+            die_hard_wind_integral: false,
         };
         // A long over-temperature never demands past the cap (anti-wind-up).
         let mut duty = 0u8;
@@ -1412,6 +1425,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 20,
             release_bleed_centi_pct: 0,
+            die_hard_wind_integral: false,
         };
         let ticks_to_release = |bleed: u16, skin: f32| {
             let cfg = FanDutyCfg {
@@ -1458,6 +1472,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 20,
             release_bleed_centi_pct: 500,
+            die_hard_wind_integral: false,
         };
         // 34.5 C is 0.5 C ABOVE the target: in band, hot side -> HOLD, forever, whatever the state.
         for prev in [1u8, 25, 60, 100] {
@@ -1497,6 +1512,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 0,
             release_bleed_centi_pct: 0,
+            die_hard_wind_integral: false,
         };
         // 6 C over target -> want 36 %, rate-limited from 20 -> 25.
         assert_eq!(fan_duty(Some(40.0), Some(50), 20, 0, &cfg).duty, 25);
@@ -1524,6 +1540,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 20,
             release_bleed_centi_pct: 500,
+            die_hard_wind_integral: false,
         };
         // Cold die: 33.5 C is 0.5 C below target -> in-band cold -> bleed one step (40 -> 35).
         assert_eq!(fan_duty(Some(33.5), Some(50), 40, 1000, &cfg).duty, 35);
@@ -1549,6 +1566,7 @@ mod tier_tests {
             die_scale: 5,
             ki_centi_pct_c: 20,
             release_bleed_centi_pct: 500,
+            die_hard_wind_integral: false,
         };
         assert_eq!(fan_duty(Some(43.0), Some(50), 30, 0, &cfg).duty, 100);
         // 42.9 C is below the line: a normal P step, NOT the forced 100 % (35 % here).

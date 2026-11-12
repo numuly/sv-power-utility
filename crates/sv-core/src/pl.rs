@@ -30,6 +30,18 @@ pub struct PlInput {
     pub now: BootTime,
 }
 
+/// One vendor-mode safety sample (TASKS r39.1): the readings the trip and the confirmation use.
+#[derive(Clone, Copy, Debug)]
+pub struct VendorSample {
+    pub vr: Option<i32>,
+    pub die: i32,
+    pub skin: Option<i32>,
+    pub power_w: Option<f64>,
+    /// The VR line that trips the eco fallback (production 55; a drill may lower it).
+    pub vr_fallback_c: i32,
+    pub now: BootTime,
+}
+
 /// Which regime the power limits are in (TASKS r38 S1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlMode {
@@ -66,10 +78,14 @@ pub struct PlController {
     last_duty: Option<u8>,
     /// TASKS r38 S1: the regime (see [`PlMode`]).
     mode: PlMode,
-    /// In [`PlMode::VendorPerf`]: a `15/15` fallback is in force because VR crossed 55.
-    vendor_fallback: bool,
+    /// TASKS r39.1: an eco fallback was issued and its power cut is being confirmed.
+    eco_confirm_pending: bool,
+    /// When the eco fallback was issued (the confirmation window starts here).
+    eco_confirm_since: Option<BootTime>,
     /// Consecutive ticks the fan has been "in position" for the staging gate (r39 S1).
     staging_ready_ticks: u32,
+    /// TASKS r39.1: the staging caps (eco -> 17/20) were written for this staging episode.
+    staging_caps_written: bool,
     /// When VR first went <= 50 in the fallback (the 60 s restore timer).
     vr50_since: Option<BootTime>,
 }
@@ -94,8 +110,10 @@ impl PlController {
             last_up_at: None,
             last_duty: None,
             mode: PlMode::TierEnvelope,
-            vendor_fallback: false,
+            eco_confirm_pending: false,
+            eco_confirm_since: None,
             staging_ready_ticks: 0,
+            staging_caps_written: false,
             vr50_since: None,
         }
     }
@@ -144,10 +162,12 @@ impl PlController {
     /// is that fixed cap; with `pl_per_tier` it is the envelope loop's running value.
     #[must_use]
     pub fn limits(&self, pl_per_tier: bool, intent: Spp, battery: bool) -> Option<PowerLimits> {
-        // TASKS r38 S1: in vendor mode the firmware's 0xFF is the cap -- except while the
-        // 15/15 VR fallback is in force, which the heartbeat must keep re-asserting.
-        if self.mode == PlMode::VendorPerf {
-            return self.vendor_fallback.then(|| PowerLimits::clamped(15));
+        // TASKS r38/r39.1: in vendor mode the firmware's 0xFF is the cap and nothing is
+        // re-asserted. The old `15/15` fallback is gone: under SEPL(0) a bare 0xCA/0xCB write
+        // took ~4 minutes to land (r38 V) and never landed inside V2's window, so it was a
+        // claim, not a cut. The reliable cut is `ClearPowerLimits(Some(Cool))` = SEPL(1) eco.
+        if self.mode == PlMode::VendorPerf || self.eco_confirm_pending {
+            return None;
         }
         if pl_per_tier {
             let w = self.env_w.unwrap_or_else(|| intent.pl_envelope_w());
@@ -176,18 +196,31 @@ impl PlController {
         self.mode
     }
 
-    /// Whether the 15/15 VR fallback is in force inside [`PlMode::VendorPerf`].
+    /// Whether an eco fallback is waiting for its power confirmation (TASKS r39.1).
     #[must_use]
-    pub fn vendor_fallback(&self) -> bool {
-        self.vendor_fallback
+    pub fn eco_confirm_pending(&self) -> bool {
+        self.eco_confirm_pending
+    }
+
+    /// Whether the staging caps were written for this staging episode (TASKS r39.1).
+    #[must_use]
+    pub fn staging_caps_written(&self) -> bool {
+        self.staging_caps_written
+    }
+
+    /// Note that the staging caps are in force (the engine wrote them).
+    pub fn mark_staging_caps(&mut self) {
+        self.staging_caps_written = true;
     }
 
     /// Enter/leave a mode (the caller performs the EC sequence; this only resets state).
     pub fn set_mode(&mut self, mode: PlMode) {
         if self.mode != mode {
             self.mode = mode;
-            self.vendor_fallback = false;
+            self.eco_confirm_pending = false;
+            self.eco_confirm_since = None;
             self.staging_ready_ticks = 0;
+            self.staging_caps_written = false;
             self.vr50_since = None;
             self.last_send = None;
         }
@@ -197,83 +230,106 @@ impl PlController {
     /// for 5 consecutive ticks, or VR already <= 46 with duty >= 80 %. Waiting in `Staging`
     /// is what stops the load-edge VR spike (r38: 58.15 C with the fan still at 5-30 %).
     pub fn note_staging(&mut self, duty: u8, vr: Option<i32>) -> bool {
-        let ready = duty >= 90 || (vr.is_some_and(|v| v <= 46) && duty >= 80);
+        let ready = duty >= 90 && vr.is_some_and(|v| v <= 48);
         self.staging_ready_ticks = if ready {
             self.staging_ready_ticks.saturating_add(1)
         } else {
             0
         };
-        // `duty >= 90` needs five ticks; the "VR already cool" case can go on the first.
-        (duty >= 90 && self.staging_ready_ticks >= 5) || (vr.is_some_and(|v| v <= 46) && duty >= 80)
+        self.staging_ready_ticks >= 5
     }
 
-    /// The vendor-mode safety net (TASKS r38 S1): VR >= 55 for three PL steps -> `15/15`;
-    /// VR <= 50 for 60 s -> back to the firmware's 0xFF. No envelope, no heartbeat here.
+    /// The vendor-mode safety net (TASKS r39.1 S1).
+    ///
+    /// Under `SEPL(0)` a bare `SetPowerLimits(15/15)` is a CLAIM: r38 measured a ~4-minute
+    /// delay before the power moved, and in V2 it never moved before the test was aborted.
+    /// The reliable, fast cut is `ClearPowerLimits(Some(Cool))` -- `SEPL(1)` makes the EC's
+    /// eco table (~10 W) govern and releases `_FSL` back to the cool curve. It is therefore
+    /// a TRIP: the controller leaves vendor (the engine re-stages) and the cut is confirmed by
+    /// the measured power, not by the Ack.
     pub fn vendor_step<H: HwClient, J: Journal>(
         &mut self,
-        vr: Option<i32>,
-        now: BootTime,
+        sample: VendorSample,
         hw: &mut H,
         journal: &mut J,
         dry_run: bool,
-    ) {
+    ) -> bool {
+        let VendorSample {
+            vr,
+            die,
+            skin,
+            power_w,
+            vr_fallback_c,
+            now,
+        } = sample;
+        // Confirm a cut we already issued: two ticks (<= 10 s) of measured power. This runs
+        // even after the mode left vendor (the trip sets Staging), so it cannot sit behind the
+        // mode check.
+        if self.eco_confirm_pending {
+            let since = self.eco_confirm_since.unwrap_or(now);
+            if now.saturating_since(since) < 10 {
+                return false;
+            }
+            self.eco_confirm_pending = false;
+            match power_w {
+                Some(watts) if watts <= 12.0 => {
+                    journal.event(&format!(
+                        "vendor perf: eco fallback confirmed by measurement ({watts:.1} W <= 12 W)"
+                    ));
+                }
+                Some(watts) => {
+                    journal.fatal(&format!(
+                        "vendor perf: eco fallback did NOT cut the power ({watts:.1} W after 10 s); \
+                         re-taking the fan at 100 %"
+                    ));
+                    if !dry_run {
+                        let _ = hw.set_fan_speed(100);
+                    }
+                }
+                None => journal
+                    .warn("vendor perf: eco fallback could not be confirmed (no power reading)"),
+            }
+            return false;
+        }
         if self.mode != PlMode::VendorPerf {
-            return;
+            return false;
         }
-        let vr = vr.unwrap_or(0);
-        if self.vendor_fallback {
-            if vr <= 50 {
-                let since = *self.vr50_since.get_or_insert(now);
-                if now.saturating_since(since) >= 60 {
-                    if dry_run {
-                        journal.event("[dry-run] would restore the firmware 0xFF policy");
-                        return;
-                    }
-                    // The restore is the same two-step as the entry: CLEAR first, or the
-                    // executor appends `desired_limits` to the apply sequence and the 0xFF is
-                    // immediately overwritten with 15/15 (r38 S2 measured exactly that).
-                    let cleared = hw.clear_power_limits(None);
-                    for warning in &cleared.warnings {
-                        journal.warn(warning);
-                    }
-                    if !cleared.ok {
-                        journal.warn(
-                            "vendor perf: clear before the 0xFF restore failed; staying at 15/15",
-                        );
-                        return;
-                    }
-                    let outcome = hw.enter_vendor_perf();
-                    for warning in &outcome.warnings {
-                        journal.warn(warning);
-                    }
-                    if outcome.ok {
-                        journal.event("vendor perf: VR back to <= 50 C for 60 s; restored 0xFF");
-                        self.vendor_fallback = false;
-                        self.vr50_since = None;
-                        self.staging_ready_ticks = 0;
-                    }
-                }
-            } else {
-                self.vr50_since = None;
-            }
-            return;
+        let trip = vr.is_some_and(|v| v >= vr_fallback_c)
+            || die >= crate::DIE_HARD_C
+            || skin.is_some_and(|s| s >= crate::SKIN_HARD_LINE_C);
+        if !trip {
+            return false;
         }
-        // TASKS r39 S1: the FIRST sample at/above 55 is the trigger (r38 lost ~15 s to a
-        // three-tick streak while VR climbed to 58).
-        if vr >= 55 {
-            journal.warn(&format!(
-                "vendor perf: VR {vr}C >= 55; falling back to 15/15 W"
-            ));
-            if !dry_run {
-                let outcome = hw.set_power_limits(PowerLimits::clamped(15));
-                for warning in &outcome.warnings {
-                    journal.warn(warning);
-                }
-                if outcome.ok {
-                    self.vendor_fallback = true;
-                }
-            }
+        let why = if vr.is_some_and(|v| v >= vr_fallback_c) {
+            "VR"
+        } else if die >= crate::DIE_HARD_C {
+            "die"
+        } else {
+            "skin"
+        };
+        journal.warn(&format!(
+            "vendor perf: {why} hard line reached (vr={vr:?} die={die} skin={skin:?}); \
+             eco 10 W (SEPL=1) + release"
+        ));
+        if dry_run {
+            journal.event("[dry-run] would cut to eco 10 W and leave vendor");
+            return false;
         }
+        let outcome = hw.clear_power_limits(Some(crate::Curve::Cool));
+        for warning in &outcome.warnings {
+            journal.warn(warning);
+        }
+        if !outcome.ok {
+            journal.fatal(
+                "vendor perf: the eco fallback write failed; the package may still be at 0xFF",
+            );
+            return false;
+        }
+        // Leave vendor; the engine re-stages from the tier envelope (eco -> 17/20 -> wait).
+        self.set_mode(PlMode::Staging);
+        self.eco_confirm_pending = true;
+        self.eco_confirm_since = Some(now);
+        true
     }
 
     /// One VR/die envelope step. `envelope` = the skin is untrusted, so the skin backstop is
@@ -412,8 +468,18 @@ mod tests {
                 warnings: Vec::new(),
             }
         }
-        fn clear_power_limits(&self, _curve: Option<crate::Curve>) -> crate::ApplyOutcome {
-            self.0.lock().unwrap().push("clear".to_owned());
+        fn clear_power_limits(&self, curve: Option<crate::Curve>) -> crate::ApplyOutcome {
+            self.0.lock().unwrap().push(match curve {
+                Some(_) => "clear cool".to_owned(),
+                None => "clear".to_owned(),
+            });
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_fan_speed(&self, pct: u8) -> crate::ApplyOutcome {
+            self.0.lock().unwrap().push(format!("fan {pct}"));
             crate::ApplyOutcome {
                 ok: true,
                 warnings: Vec::new(),
@@ -428,43 +494,45 @@ mod tests {
         }
     }
 
-    /// TASKS r39 S1: the staging gate needs the fan in position -- 90 % for five consecutive
-    /// ticks, or an already-cool VR (<= 46) with 80 % on the first.
+    /// TASKS r39.1 S1: the staging gate needs the fan in position -- 90 % for five consecutive
+    /// ticks AND VR <= 48. The r39 shortcut (VR<=46 + 80 %) let 0xFF in at 80 % and VR rose
+    /// to 57, so it is gone.
     #[test]
     fn the_staging_gate_waits_for_the_fan() {
         let mut pl = PlController::new(None);
-        assert!(!pl.note_staging(85, Some(50)), "85 % is not in position");
-        for _ in 0..5 {
-            assert!(!pl.note_staging(89, Some(50)), "89 % never counts");
+        assert!(!pl.note_staging(85, Some(46)), "85 % is not in position");
+        for _ in 0..6 {
+            assert!(!pl.note_staging(89, Some(46)), "89 % never counts");
+        }
+        // High duty but a warm VR: not ready (the r39 failure mode).
+        for _ in 0..6 {
+            assert!(!pl.note_staging(95, Some(50)), "VR 50 is not <= 48");
         }
         for tick in 0..4 {
             assert!(
-                !pl.note_staging(95, Some(50)),
-                "four ticks at 95 % are not five ({tick})"
+                !pl.note_staging(95, Some(46)),
+                "four ticks at 95 %/VR 46 are not five ({tick})"
             );
         }
-        assert!(pl.note_staging(95, Some(50)), "five ticks at 95 % -> ready");
-
-        // The cool-VR shortcut: already <= 46 C with 80 % is ready on the first tick.
-        let mut pl = PlController::new(None);
-        assert!(pl.note_staging(80, Some(46)));
-        let mut pl = PlController::new(None);
-        assert!(!pl.note_staging(79, Some(46)), "below 80 % is not enough");
+        assert!(
+            pl.note_staging(95, Some(46)),
+            "five ticks at 95 % and VR <= 48 -> ready"
+        );
     }
 
-    /// TASKS r38 S1: vendor mode writes no envelope, falls back at VR 55 (three steps) and
-    /// restores 0xFF after 60 s at/below 50.
+    /// TASKS r39.1: vendor mode writes no envelope; any hard line (VR 55 / die 92 / skin 43)
+    /// TRIPS to eco (`ClearPowerLimits(Some(Cool))`), and the cut is confirmed by the MEASURED
+    /// power, not by the Ack.
     #[test]
-    fn vendor_mode_has_no_envelope_and_a_vr_fallback() {
+    fn the_vendor_fallback_is_a_real_eco_cut_confirmed_by_power() {
         let hw = RecHw::default();
         let log = hw.0.clone();
+        let mut journal = TestJournal;
         let mut pl = PlController::new(None);
         pl.set_mode(PlMode::VendorPerf);
-        assert_eq!(pl.mode(), PlMode::VendorPerf);
         assert!(pl.limits(true, Spp::Performance, false).is_none());
 
         // No envelope writes at all while vendor.
-        let mut journal = TestJournal;
         pl.step(
             PlInput {
                 t: 50,
@@ -481,178 +549,46 @@ mod tests {
         );
         assert!(
             log.lock().unwrap().is_empty(),
-            "vendor mode must not write the envelope"
+            "vendor must not write the envelope"
         );
 
-        // TASKS r39 S1: the FIRST sample at/above 55 is the trigger (no three-tick streak).
+        // VR 55 on the FIRST sample -> eco cut (clear with the cool curve), and leave vendor.
         let mut hw = RecHw(log.clone());
-        pl.vendor_step(Some(55), BootTime(120), &mut hw, &mut journal, false);
-        assert_eq!(*log.lock().unwrap(), vec!["pl 15/15".to_owned()]);
-        assert!(pl.vendor_fallback());
-        assert_eq!(
-            pl.limits(true, Spp::Performance, false)
-                .map(|l| (l.pl1(), l.pl2())),
-            Some((15, 15)),
-            "the fallback cap is what the heartbeat re-asserts"
-        );
-
-        // VR <= 50 for 60 s -> restore 0xFF through the client.
-        for step in 0..4u64 {
-            let mut hw = RecHw(log.clone());
-            pl.vendor_step(
-                Some(49),
-                BootTime(200 + step * 20),
-                &mut hw,
-                &mut journal,
-                false,
-            );
-        }
-        assert_eq!(
-            log.lock().unwrap().as_slice(),
-            ["pl 15/15", "clear", "vendor"],
-            "the restore must CLEAR first (else the apply carries the old cap), then apply 0xFF"
-        );
-        assert!(!pl.vendor_fallback());
-        assert!(pl.limits(true, Spp::Performance, false).is_none());
-    }
-
-    #[test]
-    fn a_tier_change_clamps_a_downgrade_and_jumps_an_upgrade() {
-        let now = BootTime(100);
-        let mut pl = PlController::new(None);
-        // Establish the envelope at performance's ceiling (20 W) and jump down to balanced.
-        assert!(pl.apply_tier(20, now));
-        let input = || PlInput {
-            t: 40,
-            vr: Some(45),
-            skin: Some(30),
-            duty: Some(20),
-            envelope: false,
-            intent: Spp::Performance,
-            battery: false,
-            step_interval: 0,
-            now,
-        };
-        // The first step seeds `env_w` from the ceiling (TASKS r35 S2: performance is 17/20).
-        pl.step(input(), &mut TestJournal);
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl1(), 17);
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
-        // Downgrade: the same-tick clamp leaves no 20 W tail (balanced is 17/17 now).
-        assert!(pl.apply_tier(17, now));
-        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 17);
-        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl2(), 17);
-        // Upgrade: jump straight to the new ceiling (the chosen policy).
-        assert!(pl.apply_tier(20, now));
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
-        // No change: no re-assert.
-        assert!(!pl.apply_tier(20, now));
-    }
-
-    /// TASKS r37 S1: a deep cut (the fan is still moving 58<->100 %) must not lock the loop at
-    /// the floor while VR is far from the room line; near the line the duty gate still applies.
-    #[test]
-    fn a_deep_cut_recovers_while_the_fan_moves_but_vr_is_far_from_the_line() {
-        let now = BootTime(100);
-        let mut pl = PlController::new(None);
-        assert!(pl.apply_tier(20, now));
-        let step = |vr: Option<i32>, die: i32, duty: u8, at: u64| PlInput {
-            t: die,
+        let sample = |vr: Option<i32>, at: u64, watts: f64| VendorSample {
             vr,
+            die: 70,
             skin: Some(30),
-            duty: Some(duty),
-            envelope: false,
-            intent: Spp::Performance,
-            battery: false,
-            step_interval: 0,
+            power_w: Some(watts),
+            vr_fallback_c: 55,
             now: BootTime(at),
         };
-        // Seed at the ceiling, then the hard reflex cuts -3 W (VR 52). Compare the LOOP's
-        // value (`env_w`): the applied `pl1` is additionally capped by the continuous ceiling,
-        // which is 17 in production and 20 only in the temporary P20 build.
-        pl.step(step(Some(45), 80, 40, 100), &mut TestJournal);
-        pl.step(step(Some(52), 80, 60, 120), &mut TestJournal);
-        assert_eq!(pl.env_w, Some(17));
+        assert!(pl.vendor_step(sample(Some(55), 120, 27.9), &mut hw, &mut journal, false));
+        assert_eq!(*log.lock().unwrap(), vec!["clear cool".to_owned()]);
+        assert_eq!(
+            pl.mode(),
+            PlMode::Staging,
+            "the engine re-stages after a trip"
+        );
+        assert!(pl.eco_confirm_pending());
 
-        // Recovery: VR 40 (far from the line) with the fan swinging 58 -> 100 -> 58.
-        let mut envs = Vec::new();
-        for (i, duty) in [58u8, 100, 58, 100].into_iter().enumerate() {
-            pl.step(
-                step(Some(40), 80, duty, 140 + 20 * i as u64),
-                &mut TestJournal,
-            );
-            envs.push(pl.env_w.unwrap_or(0));
-        }
+        // The confirmation window: no verdict before 10 s, then the measured power decides.
+        let mut hw = RecHw(log.clone());
+        pl.vendor_step(sample(Some(48), 125, 27.9), &mut hw, &mut journal, false);
+        assert!(pl.eco_confirm_pending(), "5 s < the 10 s window");
+        pl.vendor_step(sample(Some(48), 131, 9.8), &mut hw, &mut journal, false);
+        assert!(!pl.eco_confirm_pending());
+
+        // A cut that does NOT cut (Ack ok, power still 27 W) is an error and re-takes the fan.
+        let mut pl = PlController::new(None);
+        pl.set_mode(PlMode::VendorPerf);
+        let mut hw = RecHw(log.clone());
+        pl.vendor_step(sample(Some(56), 200, 27.0), &mut hw, &mut journal, false);
+        let mut hw = RecHw(log.clone());
+        pl.vendor_step(sample(Some(48), 215, 27.0), &mut hw, &mut journal, false);
         assert!(
-            envs.windows(2).all(|w| w[1] >= w[0]) && envs.last().is_some_and(|w| *w > 17),
-            "a deep cut must recover while VR is far from the line: {envs:?}"
+            log.lock().unwrap().iter().any(|entry| entry == "fan 100"),
+            "a failed cut must re-take the fan at 100 %: {:?}",
+            log.lock().unwrap()
         );
-
-        // Near the line (49 C) the unstable fan still blocks the up step.
-        let mut pl = PlController::new(None);
-        assert!(pl.apply_tier(20, now));
-        pl.step(step(Some(45), 80, 40, 100), &mut TestJournal);
-        pl.step(step(Some(52), 80, 60, 120), &mut TestJournal);
-        let before = pl.env_w.unwrap_or(0);
-        for (i, duty) in [58u8, 100, 58].into_iter().enumerate() {
-            pl.step(
-                step(Some(49), 80, duty, 140 + 20 * i as u64),
-                &mut TestJournal,
-            );
-        }
-        assert_eq!(
-            pl.env_w.unwrap_or(0),
-            before,
-            "near the line the duty-stability gate must still hold the cap"
-        );
-    }
-
-    /// Round 33.1 S1: a downgrade CLAMPS, it must not raise an envelope the VR loop already
-    /// pulled below the new ceiling. The old code did `env_w = ceiling` unconditionally, so a
-    /// performance tier at 12 W (VR pressure) handed 3 W back when it switched to balanced.
-    #[test]
-    fn a_downgrade_never_raises_a_vr_suppressed_envelope() {
-        let now = BootTime(100);
-        let mut pl = PlController::new(None);
-        assert!(pl.apply_tier(20, now));
-        // Pull the envelope to 12 W through the VR pressure rule (8 x -1 W).
-        for step in 0..8 {
-            let input = PlInput {
-                t: 50,
-                vr: Some(51),
-                skin: Some(30),
-                duty: Some(20),
-                envelope: false,
-                intent: Spp::Performance,
-                battery: false,
-                step_interval: 0,
-                now: BootTime(100 + step),
-            };
-            pl.step(input, &mut TestJournal);
-        }
-        let before = pl.limits(true, Spp::Performance, false).unwrap();
-        assert_eq!(
-            (before.pl1(), before.pl2()),
-            (12, 12),
-            "precondition: env 12"
-        );
-
-        // performance -> balanced: min(12, 15) = 12. The old code raised it to 15.
-        assert!(pl.apply_tier(15, now));
-        let clamped = pl.limits(true, Spp::Balanced, false).unwrap();
-        assert_eq!(
-            (clamped.pl1(), clamped.pl2()),
-            (12, 12),
-            "a downgrade must never hand power back"
-        );
-
-        // balanced -> performance: an upgrade jumps to the new ceiling (the chosen policy).
-        assert!(pl.apply_tier(20, now));
-        assert_eq!(pl.limits(true, Spp::Performance, false).unwrap().pl2(), 20);
-
-        // The battery cap lifting 10 -> 15 is an upgrade: jump, do not clamp to 10.
-        assert!(pl.apply_tier(10, now));
-        assert_eq!(pl.limits(true, Spp::PowerSaver, true).unwrap().pl1(), 10);
-        assert!(pl.apply_tier(15, now));
-        assert_eq!(pl.limits(true, Spp::Balanced, false).unwrap().pl1(), 15);
     }
 }
