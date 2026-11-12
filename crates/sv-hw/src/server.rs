@@ -245,12 +245,35 @@ fn on_battery(dir: &Path) -> Option<bool> {
 /// against the live executor's behaviour (DESIGN §13.5 step 1).
 pub trait Journal: Send {
     fn event(&self, msg: &str);
+
+    /// Something surprising but survivable: a refused EC write, a partial write, a transport
+    /// error (TASKS r41 S1). Defaults to [`Journal::event`], so a test fake that only models
+    /// one sink keeps its single line stream.
+    fn warn(&self, msg: &str) {
+        self.event(msg);
+    }
+}
+
+/// The syslog priority prefix for a journald stream (TASKS r41 S1).
+///
+/// journald parses a leading `<N>` on a stream it owns into `PRIORITY=`; without it a
+/// `warn` lands at 6 (info) and no evidence filter can see it. A plain file/journald-absent
+/// sink gets no marker: `<4>` in a text log is noise, not information.
+fn warn_prefix(journal_stream: bool) -> &'static str {
+    if journal_stream {
+        "<4>"
+    } else {
+        ""
+    }
 }
 
 /// A journal writing timestamped lines to a file, or to stderr when no path is set.
 #[derive(Debug)]
 pub struct FileJournal {
     sink: Option<std::fs::File>,
+    /// The stderr sink is systemd's journal stream (`JOURNAL_STREAM` set), so `warn` must
+    /// carry the priority prefix. A `--log` file never does.
+    journal_stream: bool,
 }
 
 impl FileJournal {
@@ -261,17 +284,24 @@ impl FileJournal {
             .create(true)
             .append(true)
             .open(path)?;
-        Ok(Self { sink: Some(file) })
+        Ok(Self {
+            sink: Some(file),
+            journal_stream: false,
+        })
     }
 
+    /// The stderr sink. `JOURNAL_STREAM` (set by systemd for the unit's stderr) is read here,
+    /// once, so every later line agrees on whether it is talking to the journal.
     #[must_use]
     pub fn to_stderr() -> Self {
-        Self { sink: None }
+        Self {
+            sink: None,
+            journal_stream: std::env::var_os("JOURNAL_STREAM").is_some(),
+        }
     }
-}
 
-impl Journal for FileJournal {
-    fn event(&self, msg: &str) {
+    /// Write one already-formatted message to the configured sink.
+    fn write_line(&self, msg: &str) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -290,6 +320,22 @@ impl Journal for FileJournal {
                 eprint!("{line}");
             }
         }
+    }
+}
+
+impl Journal for FileJournal {
+    fn event(&self, msg: &str) {
+        self.write_line(msg);
+    }
+
+    fn warn(&self, msg: &str) {
+        // Only the stderr sink can be the journal's; `--log` files stay pure text.
+        let prefix = if self.sink.is_none() {
+            warn_prefix(self.journal_stream)
+        } else {
+            ""
+        };
+        self.write_line(&format!("{prefix}{msg}"));
     }
 }
 
@@ -585,6 +631,8 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             self.ctx.desired_limits = self.applied_limits;
         } else if self.mode == RunMode::Live && !execution.failed.is_empty() {
             // TASKS S10 (round 26): a partial write leaves the EC in a state we cannot name.
+            // TASKS r41 S1: this is a real (survivable) fault, so it is a `warn` -- the soak's
+            // `journal_errors` must see it now that warn carries a priority.
             // Keeping the old claim/limits would report the pre-write truth as if it still
             // held. Bare `auto` is the in-vocabulary "unknown" (`Observed::Unknown`), so the
             // governor reconciles instead of trusting a lie.
@@ -612,7 +660,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // The EC is in a state we cannot name: do not report "firmware default".
                 self.limits_known = false;
             }
-            self.journal.event(&format!(
+            self.journal.warn(&format!(
                 "partial write: {} action(s) not applied; claim={}{}",
                 execution.failed.len(),
                 self.claim,
@@ -813,7 +861,9 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // the governor acts on (DESIGN §4.3/B1).
                 if let Some((expr, err)) = execution.failed.first() {
                     let note = format!("EC write failed: {expr}: {err}");
-                    self.journal.event(&note);
+                    // TASKS r41 S1: a failed EC write is exactly what the audit trail exists
+                    // for; `warn` carries the journal priority so it cannot hide at 6.
+                    self.journal.warn(&note);
                     return Reply::Refused { note };
                 }
                 match self.mode {
@@ -903,7 +953,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 Ok(_) => {}
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(err) => {
-                    log_event(&server, format!("poll error: {err}"));
+                    log_warn(&server, format!("poll error: {err}"));
                     continue;
                 }
             }
@@ -949,7 +999,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // A spurious wake (the flag was for a connection another path consumed):
                 // just poll again, no sleep.
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(err) => log_event(&server, format!("accept error: {err}")),
+                Err(err) => log_warn(&server, format!("accept error: {err}")),
             }
         }
         Ok(())
@@ -968,6 +1018,11 @@ fn lock_server<'a, A: Acpi, J: Journal>(
 
 fn log_event<A: Acpi, J: Journal>(server: &Arc<Mutex<Server<A, J>>>, message: String) {
     lock_server(server).journal.event(&message);
+}
+
+/// [`log_event`] for a survivable fault (TASKS r41 S1: transport errors are `warn`).
+fn log_warn<A: Acpi, J: Journal>(server: &Arc<Mutex<Server<A, J>>>, message: String) {
+    lock_server(server).journal.warn(&message);
 }
 
 /// A client that closes before the reply is a normal connection lifecycle event, not a daemon
@@ -999,7 +1054,7 @@ fn log_connection_error<A: Acpi, J: Journal>(
     if client_went_away(err.kind()) {
         log_event(server, client_went_away_text(err.kind()).to_owned());
     } else {
-        log_event(server, format!("connection error: {err}"));
+        log_warn(server, format!("connection error: {err}"));
     }
 }
 
@@ -1015,7 +1070,7 @@ fn handle_connection<A: Acpi, J: Journal>(
     let mut reader = match stream.try_clone() {
         Ok(clone) => BufReader::new(clone),
         Err(err) => {
-            log_event(&server, format!("connection error: {err}"));
+            log_warn(&server, format!("connection error: {err}"));
             return;
         }
     };
@@ -1223,6 +1278,54 @@ mod tests {
             mode,
             VecJournal::default(),
         )
+    }
+
+    /// TASKS r41 S1: `warn` is a real journal priority only on the journal's own stream. A
+    /// `--log` file must stay pure text (`<4>` there is noise nobody parses).
+    #[test]
+    fn only_the_stderr_journal_stream_gets_the_warn_prefix() {
+        let path = std::env::temp_dir().join(format!(
+            "sv-journal-warn-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let journal = FileJournal::to_file(&path).expect("temp journal");
+            journal.warn("partial write: 1 action(s) not applied");
+            journal.event("live: sent 1 action(s)");
+        }
+        let text = std::fs::read_to_string(&path).expect("journal text");
+        assert!(text.contains("partial write"), "{text}");
+        assert!(
+            !text.contains("<4>"),
+            "a log file must not carry the syslog prefix: {text}"
+        );
+        assert!(!text.contains("warn: "), "{text}");
+        let _ = std::fs::remove_file(&path);
+
+        // The stderr sink on a journal stream DOES prefix; the choice is made at open time
+        // (`to_stderr` reads JOURNAL_STREAM), which is the part a unit test can pin without
+        // capturing the process's stderr.
+        assert_eq!(warn_prefix(true), "<4>");
+        assert_eq!(warn_prefix(false), "");
+    }
+
+    /// A fake that only models `event` must keep working: `warn` defaults to it rather than
+    /// making every test double implement a second sink.
+    #[test]
+    fn warn_defaults_to_event_for_a_single_sink_journal() {
+        struct OnlyEvent(std::sync::Mutex<Vec<String>>);
+        impl Journal for OnlyEvent {
+            fn event(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_owned());
+            }
+        }
+        let fake = OnlyEvent(std::sync::Mutex::new(Vec::new()));
+        fake.warn("a failed write");
+        assert_eq!(fake.0.lock().unwrap().as_slice(), ["a failed write"]);
     }
 
     #[test]

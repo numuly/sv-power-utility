@@ -307,7 +307,10 @@ impl PlController {
         } else {
             "skin"
         };
-        journal.warn(&format!(
+        // TASKS r41 S1: an expected hard-line trip is the controller DOING ITS JOB, not a
+        // fault. It used to be `warn`, which after the priority fix would inflate the soak's
+        // `journal_errors` on a normal vendor episode; the failed WRITE below stays a fault.
+        journal.event(&format!(
             "vendor perf: {why} hard line reached (vr={vr:?} die={die} skin={skin:?}); \
              eco 10 W (SEPL=1) + release"
         ));

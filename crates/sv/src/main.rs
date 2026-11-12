@@ -570,12 +570,16 @@ fn run_daemon(
     init_logging();
     // Surface parse problems (typos keep their default) and refuse to start on
     // semantic mistakes that could cause a write storm (DESIGN.md §4.6).
+    //
+    // TASKS r41 S1: these go through the just-installed subscriber, not `eprintln!`. A
+    // governor that cannot start is exactly the `fatal` the soak/sentinel evidence must see;
+    // printing around the journal left it at PRIORITY 6 (invisible to `journal_errors`).
     for warning in &config.warnings {
-        eprintln!("sv: warn: {warning}");
+        tracing::warn!(target: "sv", "{warning}");
     }
     if let Err(errors) = config.validate() {
         for error in &errors {
-            eprintln!("sv: FATAL: invalid configuration: {error}");
+            tracing::error!(target: "sv", "invalid configuration: {error}");
         }
         return Err(CliError::error(
             "refusing to start with an invalid [governor] configuration",
