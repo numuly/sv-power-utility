@@ -397,8 +397,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             die_c: Some(t),
             vr_c: telemetry.vr_c,
             power_w: telemetry.power_watts,
-            fan_duty_pct: (fan_source == crate::FanSource::Continuous)
-                .then_some(f64::from(self.fan.duty())),
+            // TASKS r41 S3: ALWAYS pass the duty while the continuous fan is configured.
+            // Gating it on `fan_source == Continuous` made the "fan re-acquired" edge
+            // unreachable in production: at idle the duty is 0 and the source is `Released`
+            // (or `Ec` right after a hand-back), so the first loaded tick arrived as
+            // `None -> Some(n)` and the settle window never restarted -- the exact sample
+            // r40 S1 needed. `fan_source` still drives the freeze vote's history reset.
+            fan_duty_pct: fan_duty_for_vote(self.config.fan_continuous, self.fan.duty()),
             fan_source: Some(fan_source),
             // TASKS r36 S1: the die-envelope vote does not apply while the fan is released at
             // idle (the relation it encodes assumes the fan is in the loop).
@@ -1164,6 +1169,16 @@ pub fn run(
     Daemon::new(clock, temps, hw, journal, host, config).run()
 }
 
+/// The continuous fan's duty as the trust vote sees it (TASKS r41 S3).
+///
+/// `None` means "the continuous fan is off, so the freeze vote falls back to the old
+/// skin-vs-die test". It is keyed on the CONFIG, not on this tick's `fan_source`: a released
+/// fan at idle reports duty 0 and source `Released`, and a source-keyed `None` hid the
+/// 0 -> positive re-acquire edge (the one shape the settle restart exists for).
+fn fan_duty_for_vote(fan_continuous: bool, duty: u8) -> Option<f64> {
+    fan_continuous.then(|| f64::from(duty))
+}
+
 /// The banner suffix for retired config keys that are *actually present* in this file.
 ///
 /// `GovernorConfig::warnings` carries one line per retired key (`[governor] high is retired
@@ -1465,6 +1480,17 @@ mod tests {
             crate::engine::DaemonError::Protocol("shape".to_owned());
         assert_eq!(err.to_string(), "protocol check failed: shape");
         assert_eq!(crate::engine::RETRY_BACKOFF_S, 60);
+    }
+
+    /// TASKS r41 S3: the vote's duty follows the CONFIG, so a released/EC-owned fan at idle
+    /// still reports `Some(0)` and the next positive duty is a visible re-acquire; with the
+    /// continuous fan off the vote keeps the old skin-vs-die path (`None`).
+    #[test]
+    fn the_vote_sees_the_duty_whenever_the_continuous_fan_is_configured() {
+        assert_eq!(fan_duty_for_vote(true, 0), Some(0.0));
+        assert_eq!(fan_duty_for_vote(true, 50), Some(50.0));
+        assert_eq!(fan_duty_for_vote(false, 0), None);
+        assert_eq!(fan_duty_for_vote(false, 50), None);
     }
 
     #[test]

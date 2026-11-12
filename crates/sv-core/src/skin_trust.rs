@@ -307,9 +307,12 @@ pub struct SkinSample {
     pub power_w: Option<f64>,
     /// The continuous fan's duty in percent that was in force during this tick.
     ///
-    /// `None` when the continuous fan is off (the EC curve owns the fan), so the freeze vote
-    /// falls back to the old skin-vs-die test. `Some` lets it tell "the controller is holding
-    /// the skin" from "the sensor is stuck" (2026-11-07).
+    /// `None` only when the continuous fan is NOT configured (the EC curve owns the fan), so
+    /// the freeze vote falls back to the old skin-vs-die test. When it IS configured the duty
+    /// is always present -- including `0` while the fan is released or EC-owned -- so a
+    /// re-acquire is visible as `0 -> positive` (TASKS r41 S3; the old `fan_source ==
+    /// Continuous` gate made that edge unreachable at idle). `Some` lets the vote tell "the
+    /// controller is holding the skin" from "the sensor is stuck" (2026-11-07).
     pub fan_duty_pct: Option<f64>,
     /// Where the fan speed came from this tick (2026-11-07 R2/R4). A source change clears the
     /// duty history immediately; a single missing duty sample does not.

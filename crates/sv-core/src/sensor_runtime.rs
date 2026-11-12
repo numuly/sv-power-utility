@@ -283,16 +283,21 @@ mod tests {
         assert!(!trusted, "a steady skin far below the envelope must trip");
     }
 
-    /// A fan re-acquire (0 % -> positive) is the other edge shape the round names.
+    /// A fan re-acquire (0 % -> positive) is the other edge shape the round names. TASKS r41
+    /// S3: this is the PRODUCTION shape -- at idle the fan is `Released` with duty 0 (not
+    /// `Continuous`), so the old source-keyed gate never saw the edge the settle restart
+    /// exists for. The duty now arrives whenever the continuous fan is configured.
     #[test]
     fn a_fan_reacquire_restarts_the_settle() {
         let mut rt = SensorRuntime::default();
         let mut idle = sample(30, 45, 3.0);
+        idle.fan_source = Some(crate::FanSource::Released);
         idle.fan_duty_pct = Some(0.0);
         for i in 0..30u64 {
             rt.observe(&idle, BootTime(i * 5));
         }
         let mut load = sample(30, 60, 12.0);
+        load.fan_source = Some(crate::FanSource::Continuous);
         load.fan_duty_pct = Some(50.0);
         assert!(rt.observe(&load, BootTime(200)).load_edge);
     }

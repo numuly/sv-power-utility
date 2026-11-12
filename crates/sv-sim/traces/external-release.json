@@ -377,6 +377,10 @@
     },
     {
       "at": 305,
+      "text": "load edge: trust settle restarted (power step / fan re-acquired; skin=Some(35) die=63C)"
+    },
+    {
+      "at": 305,
       "text": "fan duty: 5% -> 10% (skin=Some(34.768204) die=63 trusted=true)"
     },
     {
