@@ -466,6 +466,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             sensors(socket_override.unwrap_or_else(|| config.socket.clone()))
         }
+        Action::Probe => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("probe takes no arguments"));
+            }
+            probe(&socket_override.unwrap_or_else(|| config.socket.clone()))
+        }
         Action::Intent => {
             println!("{}", cli::intent(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
@@ -744,6 +750,27 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
     }
 }
 
+/// `sv probe` -- the sentinel's liveness probe (TASKS r41 S6).
+///
+/// ONE `snapshot-lean` and nothing else: no policy snapshot, no `busctl`, no rendering. The
+/// question is only "does the executor answer a status right now?" -- exit 0 means yes, exit 3
+/// means no. `status` also reads the policy files and spawns `busctl` for the PPD line, which
+/// is why the sentinel must not use it under its 3 s timeout.
+fn probe(socket: &std::path::Path) -> Result<ExitCode, CliError> {
+    /// Short enough that the sentinel's own `timeout 3` never has to fire, long enough that a
+    /// healthy executor under load still answers.
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let snapshot = sv_client::snapshot::read_lean(socket, PROBE_TIMEOUT)
+        .map_err(|err| CliError::unreachable(format!("executor probe failed: {err}")))?;
+    if matches!(snapshot.status, Reply::Status { .. }) {
+        Ok(ExitCode::from(EXIT_OK))
+    } else {
+        Err(CliError::unreachable(
+            "executor probe: the reply was not a status",
+        ))
+    }
+}
+
 /// One `status` round trip, for the read-only forms of `pl` and `fan-profile`.
 fn read_status(socket: &std::path::Path) -> Result<Reply, CliError> {
     let client = unix_client(socket);
@@ -851,6 +878,15 @@ mod tests {
     fn a_surplus_argument_is_a_usage_error() {
         let err = run(&["status", "surplus"]).unwrap_err();
         assert_eq!(err.code(), sv::cli::EXIT_USAGE);
+    }
+
+    /// TASKS r41 S6: the sentinel's probe must fail with the documented "no usable answer"
+    /// code (3), not look like a usage error or a generic runtime failure.
+    #[test]
+    fn the_probe_reports_an_unreachable_executor_as_exit_3() {
+        let err = probe(std::path::Path::new("/nonexistent/sv-probe.sock")).unwrap_err();
+        assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE);
+        assert!(err.to_string().contains("probe"), "{err}");
     }
 
     #[test]

@@ -175,6 +175,8 @@ pub enum Action {
     FanProfile,
     /// Read-only EC telemetry, printed as the bare `EcState` (not a reply envelope).
     Sensors,
+    /// The sentinel's minimal liveness probe: one `snapshot-lean`, no policy, no output.
+    Probe,
     /// `sv doctor`: eight read-only consistency checks, one line each.
     Doctor,
     /// `sv policy`: the one read-only view of the policy files (TASKS C1).
@@ -379,6 +381,20 @@ pub const COMMANDS: &[Command] = &[
         notes: "",
         action: Action::Daemon,
         group: Group::Governor,
+        hidden: true,
+    },
+    // TASKS r41 S6: the sentinel's liveness probe. Hidden because it is an internal verb, but
+    // runnable: one `snapshot-lean`, no policy read, no `busctl`, no output on success.
+    Command {
+        name: "probe",
+        args: "",
+        summary: "answer-only executor liveness probe (exit 0/3, no output)",
+        notes: "Sends ONE `snapshot-lean` to the configured socket and exits 0 when the \
+                executor answered with a status; exit 3 when it did not. It reads no policy \
+                file and spawns no `busctl` (unlike `status`), so it is cheap enough for the \
+                sentinel to run every 20 s under a 3 s timeout. Hidden: not a user verb.",
+        action: Action::Probe,
+        group: Group::Debug,
         hidden: true,
     },
     Command {
@@ -1792,24 +1808,24 @@ mod tests {
         assert!(flat.contains("the executor's CLAIM, not an EC read-back"));
     }
 
-    /// The 2026-11-07 subtraction: exactly two hidden verbs remain, and the deleted aliases
-    /// are really gone (the protocol request types stay in `sv-ipc`/`sv-hw`).
+    /// The 2026-11-07 subtraction plus the r41 probe: three hidden verbs remain, and the deleted
+    /// aliases are really gone (the protocol request types stay in `sv-ipc`/`sv-hw`).
     #[test]
-    fn only_sensors_and_daemon_are_hidden_and_the_old_aliases_are_gone() {
+    fn only_sensors_daemon_and_probe_are_hidden_and_the_old_aliases_are_gone() {
         let hidden: Vec<&str> = COMMANDS
             .iter()
             .filter(|command| command.hidden)
             .map(|command| command.name)
             .collect();
-        assert_eq!(hidden, ["sensors", "daemon"]);
+        assert_eq!(hidden, ["sensors", "daemon", "probe"]);
         assert_eq!(
             COMMANDS.iter().filter(|command| !command.hidden).count(),
             13,
-            "the short help has 13 commands"
+            "the short help still has 13 commands"
         );
         let all = full_help_all();
         assert!(all.contains("HIDDEN (still runnable)"), "{all}");
-        for name in ["sensors", "daemon"] {
+        for name in ["sensors", "daemon", "probe"] {
             assert!(all.contains(name), "sv help --all must list {name}");
         }
         for name in [

@@ -24,7 +24,7 @@
 #  15. direct fallback         -> release `_FSL` THEN pin the cool curve (round 28 S2)
 #  16. slow stop (3 s)         -> still lands inside STOP_WAIT_SECS (round 28 S3)
 #  17. stop never succeeds     -> bounded give-up, NO direct write (round 28 S3)
-#  18. executor wedged (active/running, status times out) -> ONE bounded restart after 3 probes
+#  18. executor wedged (active/running, `sv probe` times out) -> ONE bounded restart after 3 probes
 #  19. a successful probe      -> clears the counter, no restart
 #  20. still failing after the restart -> no storm (cooldown), no trip
 set -euo pipefail
@@ -62,12 +62,13 @@ if [ "\$1" = "policy" ]; then
   [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
   exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
 fi
-# TASKS S7: the sentinel probes an ACTIVE/running executor with \`sv --config ... status\`.
-# The probe is recorded in its OWN log so it cannot disturb an action count, and
-# DRILL_STATUS_FAIL models a wedged executor (the CLI exits non-zero, or times out).
+# TASKS S7/r41 S6: the sentinel probes an ACTIVE/running executor with
+# \`sv --config ... probe\` (one snapshot-lean; no policy read, no busctl). The probe is
+# recorded in its OWN log so it cannot disturb an action count, and DRILL_STATUS_FAIL
+# models a wedged executor (the CLI exits non-zero, or times out).
 for arg in "\$@"; do
-  if [ "\$arg" = "status" ]; then
-    echo "status \$*" >> "\${DRILL_PROBE_LOG:-/dev/null}"
+  if [ "\$arg" = "probe" ]; then
+    echo "probe \$*" >> "\${DRILL_PROBE_LOG:-/dev/null}"
     [ -n "\${DRILL_STATUS_FAIL:-}" ] && exit 4
     exit 0
   fi

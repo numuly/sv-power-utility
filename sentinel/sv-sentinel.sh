@@ -149,7 +149,7 @@ RUN_STAMP="$STATE_DIR/last_run"
 EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
 # Last executor state signature, so a crash loop does not re-log the same line every tick.
 EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
-# Consecutive failed status probes of an active/running executor (TASKS S7/F8).
+# Consecutive failed `sv probe` runs against an active/running executor (TASKS S7/F8).
 EXECUTOR_PROBE_FILE="$STATE_DIR/executor_probe_fails"
 # A direct fail-safe write that did not land (round 29 S1): retried on later ticks while the
 # executor stays inactive, and logged once per executor state otherwise.
@@ -512,8 +512,10 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
   # forever while the fan stays at the last duty (only a heat trip would notice, ~60 s too
   # late). This is a bounded, read-only probe -- NOT a thermal trip; the trip path above is
   # untouched, and an inactive/failed unit is never probed (that path starts it instead).
+  # TASKS r41 S6: `sv probe` is ONE `snapshot-lean` -- no policy read, no `busctl` -- so the
+  # 3 s timeout measures the executor, not the CLI's display work.
   if [ "$EXEC_DEAD" -eq 0 ] && [ "$EXEC_STATE" = "active" ] && [ "$EXEC_SUB" = "running" ]; then
-    if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" status >/dev/null 2>&1; then
+    if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" probe >/dev/null 2>&1; then
       if [ -s "$EXECUTOR_PROBE_FILE" ] && [ "$(cat "$EXECUTOR_PROBE_FILE" 2>/dev/null || echo 0)" != 0 ]; then
         log "executor $EXECUTOR_UNIT answers again; probe failure count cleared"
       fi
@@ -525,7 +527,7 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
       state_write "$EXECUTOR_PROBE_FILE" "$probe_fails"
       if [ "$probe_fails" -eq 1 ]; then
         # Once per failure streak: the state file is the dedupe, not a per-tick log.
-        log "WARN: executor $EXECUTOR_UNIT is active but not answering a status probe (1/${PROBE_FAILS_REQUIRED}; will restart it if this persists)"
+        log "WARN: executor $EXECUTOR_UNIT is active but not answering a probe (1/${PROBE_FAILS_REQUIRED}; will restart it if this persists)"
       fi
       if [ "$probe_fails" -ge "$PROBE_FAILS_REQUIRED" ]; then
         if executor_start_allowed; then
@@ -544,7 +546,7 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
               sleep 1
               waited=$((waited + 1))
             done
-            if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" status >/dev/null 2>&1; then
+            if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" probe >/dev/null 2>&1; then
               log "executor $EXECUTOR_UNIT answers after the bounded restart"
             else
               log "ERROR: executor $EXECUTOR_UNIT still does not answer after the bounded restart (will not retry for ${EXECUTOR_COOLDOWN_SECS}s)"
