@@ -33,8 +33,13 @@ pub struct TrustOutcome {
     pub reason: String,
 }
 
-/// A power rise between two ticks that counts as a LOAD EDGE, in watts (TASKS r40 S1).
-pub const LOAD_EDGE_STEP_W: f64 = 5.0;
+/// The smallest power step that counts as a LOAD EDGE, in watts (TASKS r40 S1 / r41 S4).
+///
+/// The edge must also CROSS [`crate::skin_trust::SKIN_ENVELOPE_MAX_W`]: a 2 W step across 21 W (20 <-> 22)
+/// is not a load transient, and the old "any |delta| > 5 W" rule let periodic 6 W jitter keep
+/// re-opening the settle window and permanently silence the vote (r41 review). Both directions
+/// count: the drop out of vendor (28 -> 10 W) is the same class of transient.
+pub const LOAD_EDGE_STEP_W: f64 = 8.0;
 
 /// The skin-trust vote plus the sensor-loss fail-safe state.
 #[derive(Clone, Debug, Default)]
@@ -57,11 +62,19 @@ impl SensorRuntime {
         // seconds while the skin lags (tau ~137 s), so the steady-state die envelope vote
         // rejects the skin (measured at 28 W + turbo: die 94, skin 27 -> "skin below the die
         // envelope"). Re-open the settle window on the edge; the thresholds are untouched.
-        // A step in EITHER direction: the drop out of vendor (28 -> 10 W) is the same class
-        // of transient -- the power crosses back into the fits' domain while the die/power
-        // lags still carry the load's heat (measured: one trust loss 15 s after the exit).
+        // TASKS r41 S4: an edge is a CROSSING of the fit's 21 W domain boundary with a real
+        // step (>= 8 W). The old "any |delta| > 5 W" admitted two non-edges: 10 <-> 16 W
+        // (inside the domain, 6 W of normal jitter) and 20 <-> 22 W (across it, but only 2 W).
+        // Either one repeating kept the settle window permanently open, which is a silent
+        // vote. A step in EITHER direction counts: the drop out of vendor (28 -> 10 W) is the
+        // same class of transient -- the power crosses back into the fits' domain while the
+        // die/power lags still carry the load's heat (measured: one trust loss 15 s after it).
         let step = match (self.last_power, sample.power_w) {
-            (Some(prev), Some(now_w)) => (now_w - prev).abs() > LOAD_EDGE_STEP_W,
+            (Some(prev), Some(now_w)) => {
+                ((prev < crate::skin_trust::SKIN_ENVELOPE_MAX_W)
+                    != (now_w < crate::skin_trust::SKIN_ENVELOPE_MAX_W))
+                    && (now_w - prev).abs() >= LOAD_EDGE_STEP_W
+            }
             _ => false,
         };
         let reacquired = matches!(
@@ -262,6 +275,84 @@ mod tests {
             assert!(
                 out.trusted,
                 "the lagging skin after the edge is a transient, not a fault ({i})"
+            );
+        }
+    }
+
+    /// TASKS r41 S4: an edge is a crossing of the 21 W domain boundary AND a real step. The
+    /// two shapes the old rule admitted (inside-domain jitter, a 2 W step across the line) are
+    /// no longer edges; the two real ones (17 -> 28, 28 -> 10) still are.
+    #[test]
+    fn only_a_real_step_across_the_power_domain_is_a_load_edge() {
+        // The trust state opens with a 120 s settle window of its own, so every scenario warms
+        // up first (the edge must be the ONLY reason to restart it).
+        fn warm(power: f64, die: i32) -> SensorRuntime {
+            let mut rt = SensorRuntime::default();
+            for i in 0..30u64 {
+                rt.observe(&sample(30, die, power), BootTime(i * 5));
+            }
+            rt
+        }
+
+        // 10 <-> 16 W: inside the fit's domain, 6 W of ordinary jitter.
+        let mut rt = warm(16.0, 55);
+        for (i, power) in [10.0, 16.0, 10.0, 16.0].into_iter().enumerate() {
+            let out = rt.observe(&sample(30, 55, power), BootTime(200 + i as u64 * 5));
+            assert!(!out.load_edge, "{power} W is not an edge ({i})");
+        }
+
+        // 20 <-> 22 W: crosses the boundary, but a 2 W step is not a load transient.
+        let mut rt = warm(20.0, 55);
+        for (i, power) in [22.0, 20.0, 22.0, 20.0].into_iter().enumerate() {
+            let out = rt.observe(&sample(30, 55, power), BootTime(200 + i as u64 * 5));
+            assert!(!out.load_edge, "{power} W is a 2 W step, not an edge ({i})");
+        }
+
+        // Up across the line: the load onset.
+        let mut rt = warm(17.0, 55);
+        assert!(rt.observe(&sample(30, 60, 28.0), BootTime(200)).load_edge);
+
+        // Down across the line: leaving vendor.
+        let mut rt = warm(28.0, 70);
+        assert!(rt.observe(&sample(30, 68, 10.0), BootTime(200)).load_edge);
+    }
+
+    /// TASKS r41 S4: the same 10 <-> 16 W scenario must NOT hide a real fault. A steady low
+    /// skin under a hot die at 10 W is still the sensor fault the vote exists for.
+    #[test]
+    fn the_narrower_edge_rule_still_lets_a_real_sensor_fault_trip() {
+        let mut rt = SensorRuntime::default();
+        for i in 0..30u64 {
+            let out = rt.observe(&sample(35, 60, 16.0), BootTime(i * 5));
+            assert!(out.trusted, "the warm-up itself is a healthy reading ({i})");
+        }
+        let mut trusted = true;
+        for i in 0..6u64 {
+            let out = rt.observe(&sample(25, 90, 10.0), BootTime(200 + i * 5));
+            assert!(
+                !out.load_edge,
+                "a 6 W drop inside the domain must not restart the settle"
+            );
+            trusted = out.trusted;
+        }
+        assert!(!trusted, "die 90 / skin 25 at 10 W must still trip");
+    }
+
+    /// TASKS r41 S4: one crossing re-opens the settle ONCE; the later edges inside the window
+    /// are the same transient, not a new one.
+    #[test]
+    fn a_crossing_restarts_the_settle_only_once() {
+        let mut rt = SensorRuntime::default();
+        for i in 0..30u64 {
+            rt.observe(&sample(30, 55, 17.0), BootTime(i * 5));
+        }
+        assert!(rt.observe(&sample(30, 60, 28.0), BootTime(200)).load_edge);
+        // Both directions, still inside the settle window opened at t=200.
+        for (i, power) in [10.0, 28.0, 10.0].into_iter().enumerate() {
+            let out = rt.observe(&sample(30, 60, power), BootTime(205 + i as u64 * 5));
+            assert!(
+                !out.load_edge,
+                "the settle window ignores edge {power} ({i})"
             );
         }
     }
