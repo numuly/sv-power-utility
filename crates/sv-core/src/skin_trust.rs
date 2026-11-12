@@ -56,6 +56,16 @@ const DELTA_HI: [(f64, f64); 9] = [
     (21.0, 28.0),
 ];
 
+/// The highest package power the die-envelope fit covers, in watts (TASKS r40 S1).
+///
+/// `DELTA_HI`/`DELTA_LO` end at 21 W, the top of the project's measured 3-20 W envelope. The
+/// vendor 0xFF path runs the package at ~28 W, where the measured die-skin gap is ~44 C
+/// (die 74 / skin 30) -- far outside the fit (27.5 C at 19-21 W). Judging the skin against an
+/// EXTRAPOLATED steady-state line is not a sensor test, so above this power the die-envelope
+/// vote is skipped (range and VR votes still run). This is a validity domain, not a threshold
+/// relaxation: the fit itself is unchanged.
+pub const SKIN_ENVELOPE_MAX_W: f64 = 21.0;
+
 /// The margin added to the L1 upper bound, in °C (SKIN-THERMAL §9.1(b), user-confirmed).
 pub const SKIN_HI_MARGIN_C: i32 = 2;
 
@@ -528,7 +538,12 @@ impl SkinTrust {
         let v = skin?;
 
         // TASKS r36 S1: not judged while the fan is released at idle (see `idle_released`).
-        if !s.idle_released {
+        // TASKS r40 S1: nor above the fit's calibrated power domain. The vendor 0xFF path
+        // runs the package at ~28 W where die 74 / skin 30 is NORMAL (a 44 C gap; the fit
+        // predicts 27.5 C at its top entry, 21 W). Judging against an extrapolated line is not
+        // a sensor test. The INSTANT power decides (the lag needs ~2 tau to reach 28 W, and
+        // the trip happens within three ticks of the edge). Range and VR votes still run.
+        if !s.idle_released && !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W) {
             if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
                 // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
                 // comparison a steady-state test instead of a noise test.
@@ -792,6 +807,33 @@ mod tests {
         let mut tr = primed();
         let running = s(Some(27), Some(27), Some(45), Some(34), Some(3.0));
         drive(&mut tr, &running, JUDGE, SKIN_DEBOUNCE_TICKS);
+        assert_eq!(tr.reason(), "skin below the die envelope");
+    }
+
+    /// TASKS r40 S1: above the fit's 21 W domain the die-envelope vote is skipped -- the
+    /// vendor 0xFF path runs at ~28 W where die 74 / skin 30 is NORMAL (the fit predicts a
+    /// 27.5 C gap, the machine really has 44 C). The same reading at 17 W still trips.
+    #[test]
+    fn the_die_envelope_vote_is_skipped_outside_its_power_domain() {
+        let mut tr = primed();
+        drive(
+            &mut tr,
+            &s(Some(30), Some(30), Some(74), Some(51), Some(28.0)),
+            JUDGE,
+            SKIN_DEBOUNCE_TICKS + 2,
+        );
+        assert!(
+            tr.trusted(),
+            "28 W is outside the 3-20 W fit; die 74/skin 30 is the vendor path, not a fault (reason: {})",
+            tr.reason()
+        );
+
+        // Inside the domain: let the lags settle (the die/power low-pass needs ~2 tau) and
+        // then the same disagreement must still trip.
+        let mut tr = primed();
+        let inside = s(Some(30), Some(30), Some(60), Some(45), Some(17.0));
+        hold(&mut tr, &inside, JUDGE, JUDGE + 300);
+        assert!(!tr.trusted(), "inside the domain the vote still trips");
         assert_eq!(tr.reason(), "skin below the die envelope");
     }
 
