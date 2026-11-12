@@ -387,12 +387,15 @@ pub const COMMANDS: &[Command] = &[
     // runnable: one `snapshot-lean`, no policy read, no `busctl`, no output on success.
     Command {
         name: "probe",
-        args: "",
+        args: "[--ec]",
         summary: "answer-only executor liveness probe (exit 0/3, no output)",
-        notes: "Sends ONE `snapshot-lean` to the configured socket and exits 0 when the \
-                executor answered with a status; exit 3 when it did not. It reads no policy \
-                file and spawns no `busctl` (unlike `status`), so it is cheap enough for the \
-                sentinel to run every 20 s under a 3 s timeout. Hidden: not a user verb.",
+        notes: "Sends ONE `status` to the configured socket and exits 0 when the executor \
+                answered with a status; exit 3 when it did not. It reads no policy file, \
+                spawns no `busctl` and performs no EC read (TASKS r42 S7: the EC read path is \
+                covered by the governor's telemetry every 5 s), so it is cheap enough for the \
+                sentinel to run every 20 s under a 3 s timeout. `--ec` keeps the lean \
+                snapshot (`SnapshotLean`, 7 EC reads) for manual end-to-end diagnosis. \
+                Hidden: not a user verb.",
         action: Action::Probe,
         group: Group::Debug,
         hidden: true,

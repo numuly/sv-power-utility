@@ -518,8 +518,9 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
   # forever while the fan stays at the last duty (only a heat trip would notice, ~60 s too
   # late). This is a bounded, read-only probe -- NOT a thermal trip; the trip path above is
   # untouched, and an inactive/failed unit is never probed (that path starts it instead).
-  # TASKS r41 S6: `sv probe` is ONE `snapshot-lean` -- no policy read, no `busctl` -- so the
-  # 3 s timeout measures the executor, not the CLI's display work.
+  # TASKS r41 S6 / r42 S7: `sv probe` is ONE `status` -- no policy read, no `busctl`, and no
+  # EC read (the governor's 5 s telemetry covers that path), so the 3 s timeout measures the
+  # executor's ability to answer, not the CLI's display work.
   if [ "$EXEC_DEAD" -eq 0 ] && [ "$EXEC_STATE" = "active" ] && [ "$EXEC_SUB" = "running" ]; then
     if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" probe >/dev/null 2>&1; then
       if [ -s "$EXECUTOR_PROBE_FILE" ] && [ "$(cat "$EXECUTOR_PROBE_FILE" 2>/dev/null || echo 0)" != 0 ]; then

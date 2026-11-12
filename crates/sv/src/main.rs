@@ -466,10 +466,17 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             sensors(socket_override.unwrap_or_else(|| config.socket.clone()))
         }
         Action::Probe => {
-            if !extra.is_empty() {
-                return Err(CliError::usage("probe takes no arguments"));
-            }
-            probe(&socket_override.unwrap_or_else(|| config.socket.clone()))
+            // TASKS r42 S7: the default is ONE `status` (no EC read); `--ec` keeps the old
+            // lean snapshot for manual end-to-end diagnosis.
+            let ec = match extra.as_slice() {
+                [] => false,
+                [flag] if flag == "--ec" => true,
+                _ => return Err(CliError::usage("probe takes no arguments, or --ec")),
+            };
+            probe(
+                &socket_override.unwrap_or_else(|| config.socket.clone()),
+                ec,
+            )
         }
         Action::Intent => {
             println!("{}", cli::intent(&config, &extra, json)?);
@@ -749,24 +756,42 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
     }
 }
 
-/// `sv probe` -- the sentinel's liveness probe (TASKS r41 S6).
+/// `sv probe [--ec]` -- the sentinel's liveness probe (TASKS r41 S6; `Status` default r42 S7).
 ///
-/// ONE `snapshot-lean` and nothing else: no policy snapshot, no `busctl`, no rendering. The
-/// question is only "does the executor answer a status right now?" -- exit 0 means yes, exit 3
-/// means no. `status` also reads the policy files and spawns `busctl` for the PPD line, which
-/// is why the sentinel must not use it under its 3 s timeout.
-fn probe(socket: &std::path::Path) -> Result<ExitCode, CliError> {
+/// The default is ONE `Request::Status` and nothing else: no policy snapshot, no `busctl`, and
+/// **no EC read**. The question is only "does the executor answer a request right now?" -- exit
+/// 0 means yes, exit 3 means no. The CLI's `status` also reads the policy files and spawns
+/// `busctl` for the PPD line, which is why the sentinel must not use it; and `snapshot-lean`
+/// spent 7 EC reads per probe for a path the governor already exercises every 5 s.
+///
+/// `--ec` keeps the lean snapshot (`SnapshotLean`, 7 EC reads) for manual end-to-end diagnosis
+/// -- it is the rollback shape, not the sentinel's probe.
+fn probe(socket: &std::path::Path, ec: bool) -> Result<ExitCode, CliError> {
     /// Short enough that the sentinel's own `timeout 3` never has to fire, long enough that a
     /// healthy executor under load still answers.
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    let snapshot = sv_client::snapshot::read_lean(socket, PROBE_TIMEOUT)
-        .map_err(|err| CliError::unreachable(format!("executor probe failed: {err}")))?;
-    if matches!(snapshot.status, Reply::Status { .. }) {
-        Ok(ExitCode::from(EXIT_OK))
-    } else {
-        Err(CliError::unreachable(
+    if ec {
+        // Same deadline and the same old-executor fallback as before; the point is the EC read
+        // path, not liveness.
+        let snapshot = sv_client::snapshot::read_lean(socket, PROBE_TIMEOUT)
+            .map_err(|err| CliError::unreachable(format!("executor probe (--ec) failed: {err}")))?;
+        return if matches!(snapshot.status, Reply::Status { .. }) {
+            Ok(ExitCode::from(EXIT_OK))
+        } else {
+            Err(CliError::unreachable(
+                "executor probe (--ec): the reply was not a status",
+            ))
+        };
+    }
+    let client = sv::Client::new(sv::UnixTransport::with_timeout(socket, PROBE_TIMEOUT));
+    match client.send(Request::Status) {
+        Some(Reply::Status { .. }) => Ok(ExitCode::from(EXIT_OK)),
+        Some(_) => Err(CliError::unreachable(
             "executor probe: the reply was not a status",
-        ))
+        )),
+        None => Err(CliError::unreachable(format!(
+            "executor probe failed: no usable answer from {socket:?}"
+        ))),
     }
 }
 
@@ -873,19 +898,98 @@ mod tests {
         assert!(err.to_string().contains("--all"), "{err}");
     }
 
+    /// TASKS r42 S7: the default probe is ONE `status` and accepts only a status answer; a
+    /// legal but different reply (an Ack) is exit 3. `--ec` keeps the lean snapshot for manual
+    /// end-to-end diagnosis (it is the rollback shape, not the sentinel's probe).
+    #[test]
+    fn the_probe_asks_for_status_and_ec_asks_for_the_snapshot() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        fn one_shot(
+            reply: &str,
+        ) -> (
+            std::path::PathBuf,
+            Arc<Mutex<String>>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "sv-probe-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("control.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let reply = reply.to_owned();
+            let seen = Arc::new(Mutex::new(String::new()));
+            let seen_for_server = Arc::clone(&seen);
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut line = String::new();
+                    if let Ok(clone) = stream.try_clone() {
+                        let _ = std::io::BufReader::new(clone).read_line(&mut line);
+                    }
+                    *seen_for_server.lock().unwrap() = line;
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            });
+            (path, seen, server)
+        }
+
+        let status = r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,"ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,"power_mode":null,"power_watts":4.0,"effective_tier":null}"#;
+        let snapshot = format!(
+            r#"{{"reply":"snapshot","status":{status},"state":{{"temperatures_c":{{"skin1":40.5}},"aml":{{}},"platform":{{}}}}}}"#
+        );
+
+        let (path, seen, server) = one_shot(status);
+        assert_eq!(probe(&path, false).unwrap(), ExitCode::from(EXIT_OK));
+        server.join().unwrap();
+        assert!(
+            seen.lock().unwrap().contains(r#""command":"status""#),
+            "the default probe must ask for status: {:?}",
+            seen.lock().unwrap()
+        );
+
+        let (path, seen, server) = one_shot(&snapshot);
+        assert_eq!(probe(&path, true).unwrap(), ExitCode::from(EXIT_OK));
+        server.join().unwrap();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .contains(r#""command":"snapshot-lean""#),
+            "--ec must keep the lean snapshot: {:?}",
+            seen.lock().unwrap()
+        );
+
+        let (path, _seen, server) = one_shot(r#"{"reply":"ack"}"#);
+        let err = probe(&path, false).unwrap_err();
+        assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE);
+        assert!(err.to_string().contains("not a status"), "{err}");
+        server.join().unwrap();
+    }
+
     #[test]
     fn a_surplus_argument_is_a_usage_error() {
         let err = run(&["status", "surplus"]).unwrap_err();
         assert_eq!(err.code(), sv::cli::EXIT_USAGE);
     }
 
-    /// TASKS r41 S6: the sentinel's probe must fail with the documented "no usable answer"
-    /// code (3), not look like a usage error or a generic runtime failure.
+    /// TASKS r41 S6 / r42 S7: the probe must fail with the documented "no usable answer" code
+    /// (3), not look like a usage error or a generic runtime failure -- in BOTH modes.
     #[test]
     fn the_probe_reports_an_unreachable_executor_as_exit_3() {
-        let err = probe(std::path::Path::new("/nonexistent/sv-probe.sock")).unwrap_err();
-        assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE);
-        assert!(err.to_string().contains("probe"), "{err}");
+        let path = std::path::Path::new("/nonexistent/sv-probe.sock");
+        for ec in [false, true] {
+            let err = probe(path, ec).unwrap_err();
+            assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "ec={ec}");
+            assert!(err.to_string().contains("probe"), "{err}");
+        }
     }
 
     /// TASKS r42 S1: a socket that accepts and never answers costs ONE status deadline. The
