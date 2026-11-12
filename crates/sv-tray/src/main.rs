@@ -311,11 +311,21 @@ fn set_intent(tier: &str) {
 }
 
 fn read_view(socket: &Path) -> View {
-    read_view_with_timeout(socket, Duration::from_secs(8))
+    let mut view = read_view_with_timeout(socket, Duration::from_secs(8));
+    // TASKS r41 S7: PPD is a DISPLAY-only value read by spawning `busctl`, which alone can
+    // take longer than the menu's 140 ms budget. The slow paths (startup and the 5 s refresh)
+    // read it once here; the menu hook merges this cached value instead of calling `busctl`.
+    view.spp = sv_client::read_active_profile()
+        .profile
+        .unwrap_or_else(|| "-".to_owned());
+    view
 }
 
 /// Read one `Snapshot` with the caller's deadline. The typed decoder (and the fallback for an
 /// executor that predates `Snapshot`) lives in `sv-client`, so the tray never parses JSON.
+///
+/// Deliberately does NOT read PPD (TASKS r41 S7): this is the menu-open path too, and its
+/// deadline covers the executor only. `read_view` adds the cached-by-design profile.
 fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     // TASKS C2: the tray reads the policy through the ONE snapshot reader. The paths are the
     // production defaults (a non-default `--config` is already reported as only half-honoured).
@@ -340,11 +350,6 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     };
     view.claim = snapshot.claim().to_owned();
     view.mode = snapshot.mode().to_owned();
-    // TASKS S6 (F2): the executor no longer observes PPD; read it locally. A failed read is
-    // "-" (never a cached profile).
-    view.spp = sv_client::read_active_profile()
-        .profile
-        .unwrap_or_else(|| "-".to_owned());
     view.limits = snapshot.limits();
     view.pl_mode = snapshot.pl_mode().map(str::to_owned);
     view.effective_tier = snapshot.effective_tier().unwrap_or("").to_owned();
@@ -495,8 +500,12 @@ impl ksni::Tray for Tray {
     /// a wedged executor cannot delay the menu. On any timeout/incomplete answer the cached
     /// view stays, so the menu still opens in <= 300 ms.
     fn menu_about_to_show(&mut self) {
-        if let Some(fresh) = read_view_fresh(&self.socket, MENU_REFRESH_TIMEOUT) {
+        if let Some(mut fresh) = read_view_fresh(&self.socket, MENU_REFRESH_TIMEOUT) {
             if let Ok(mut view) = self.view.lock() {
+                // TASKS r41 S7: the refresh covers the executor only. Keep the PPD profile the
+                // slow path cached -- reading it here would put a `busctl` spawn inside the
+                // menu deadline (measured > 140 ms even on a healthy bus).
+                fresh.spp = view.spp.clone();
                 *view = fresh;
             }
         }
@@ -1351,6 +1360,32 @@ mod menu_refresh_tests {
         (path, server)
     }
 
+    /// A listener that answers one `snapshot-lean` with a full status + a temperature: the
+    /// menu hook's happy path (TASKS r41 S7).
+    fn snapshot_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!(
+            "sv-tray-snapshot-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let listener = UnixListener::bind(&path).expect("bind the snapshot socket");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut line = String::new();
+                if let Ok(clone) = stream.try_clone() {
+                    let _ = BufReader::new(clone).read_line(&mut line);
+                }
+                let status = r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,"ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,"power_mode":null,"power_watts":4.0,"effective_tier":null}"#;
+                let reply = format!(
+                    r#"{{"reply":"snapshot","status":{status},"state":{{"temperatures_c":{{"skin1":41.5}},"aml":{{}},"platform":{{}}}}}}"#
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(b"\n");
+            }
+        });
+        (path, server)
+    }
+
     /// Menu labels from a view, without needing a session bus (ksni's menu types are plain).
     fn menu_labels(view: View, socket: &Path) -> Vec<String> {
         let (signals, _rx) = mpsc::channel();
@@ -1568,6 +1603,46 @@ mod menu_refresh_tests {
             elapsed < Duration::from_millis(300),
             "read_view took {elapsed:?}, the menu would be delayed"
         );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// TASKS r41 S7: the menu hook refreshes the executor state within its deadline but keeps
+    /// the PPD profile from the slow path -- the hook must not spawn `busctl`.
+    #[test]
+    fn the_menu_hook_keeps_the_cached_ppd_profile() {
+        let (path, server) = snapshot_socket("menu-ppd");
+        let cached = View {
+            claim: "auto:cool".to_owned(),
+            mode: "live".to_owned(),
+            spp: "performance".to_owned(),
+            reachable: true,
+            t_max: Some(30.0),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached));
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            socket: path.clone(),
+            signals,
+        };
+
+        tray.menu_about_to_show();
+
+        let refreshed = view.lock().unwrap();
+        assert!(refreshed.reachable, "the executor answered");
+        assert_eq!(
+            refreshed.claim, "auto:quiet",
+            "the executor half of the view must refresh"
+        );
+        assert_eq!(refreshed.t_max, Some(41.5));
+        assert_eq!(
+            refreshed.spp, "performance",
+            "the PPD profile is cached by the slow path, not re-read in the menu"
+        );
+        drop(refreshed);
+
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
