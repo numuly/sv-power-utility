@@ -71,6 +71,11 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// Per-request deadline for the menu-open refresh (2026-11-07 A1). Two requests at most
 /// (status + state), so a silent executor costs <= 280 ms and the menu still opens.
 const MENU_REFRESH_TIMEOUT: Duration = Duration::from_millis(140);
+/// Deadline for the refresh that runs after a menu CLICK (TASKS r42 S2). The `RadioGroup`
+/// callbacks run on the ksni task that serves the handle, so the 8 s `read_view` deadline used
+/// to freeze the menu when the executor was wedged. Same budget as the menu-open hook: the
+/// point is to notice the change and get out, not to wait for a dead executor.
+const CLICK_REFRESH_TIMEOUT: Duration = MENU_REFRESH_TIMEOUT;
 /// How long the tray may keep showing the last temperature while `state` keeps failing.
 ///
 /// 30 s is six 5 s refreshes: enough to ride out a single transient, short enough that a
@@ -421,9 +426,18 @@ struct Tray {
 
 impl Tray {
     fn refresh(&self) {
-        let fresh = read_view(&self.config);
+        // TASKS r42 S2: a click runs on the ksni task, so the 8 s `read_view` deadline would
+        // freeze the menu. A short deadline + "keep the cached view" is enough; the 5 s loop
+        // refreshes everything else. (Same rule as the menu-open hook.)
+        let Some(mut fresh) = read_view_fresh(&self.config, CLICK_REFRESH_TIMEOUT) else {
+            return;
+        };
         match self.view.lock() {
-            Ok(mut view) => *view = fresh,
+            Ok(mut view) => {
+                // Keep the PPD profile the slow path cached (TASKS r41 S7).
+                fresh.spp = view.spp.clone();
+                *view = fresh;
+            }
             // TASKS S16: a poisoned lock (a panic while another thread held it) must not be
             // papered over with a default view -- keep what the guard still holds and say so.
             Err(err) => {
@@ -1702,6 +1716,65 @@ mod menu_refresh_tests {
         assert_eq!(view.control.name(), Some("system"));
         assert!(!view.reachable, "no executor listens on the temp socket");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r42 S2: a click must not block the ksni task for the 8 s `read_view` deadline.
+    /// With a silent executor both buttons return in one short deadline and the cached
+    /// claim/temperature survive; the 5 s loop does the next full refresh.
+    #[test]
+    fn a_menu_click_does_not_wait_for_a_silent_executor() {
+        let (path, server) = silent_socket("click");
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-click-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: path.clone(),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            ..GovernorConfig::default()
+        };
+        let cached = View {
+            claim: "auto:quiet".to_owned(),
+            reachable: true,
+            t_max: Some(42.0),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached.clone()));
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            config,
+            signals,
+        };
+
+        let start = Instant::now();
+        tray.set_tier("performance");
+        let tier_elapsed = start.elapsed();
+        let start = Instant::now();
+        tray.set_mode("system");
+        let mode_elapsed = start.elapsed();
+
+        assert!(
+            tier_elapsed < Duration::from_millis(300),
+            "set_tier blocked the menu for {tier_elapsed:?}"
+        );
+        assert!(
+            mode_elapsed < Duration::from_millis(300),
+            "set_mode blocked the menu for {mode_elapsed:?}"
+        );
+        let kept = view.lock().unwrap();
+        assert_eq!(kept.claim, "auto:quiet", "the cached claim must survive");
+        assert_eq!(
+            kept.t_max,
+            Some(42.0),
+            "the cached temperature must survive"
+        );
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
