@@ -1778,6 +1778,55 @@ mod menu_refresh_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The other half of TASKS r42 S2: with a HEALTHY executor the click refresh must update
+    /// the view immediately (the short deadline is not a "never refresh" switch).
+    #[test]
+    fn a_click_refreshes_the_view_when_the_executor_answers() {
+        let (path, server) = snapshot_socket("click-ok");
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-click-ok-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: path.clone(),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            ..GovernorConfig::default()
+        };
+        let cached = View {
+            claim: "auto:cool".to_owned(),
+            reachable: true,
+            t_max: Some(30.0),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached));
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            config,
+            signals,
+        };
+
+        tray.set_tier("performance");
+        let refreshed = view.lock().unwrap();
+        assert_eq!(
+            refreshed.claim, "auto:quiet",
+            "the click must pick up the executor's current claim"
+        );
+        assert_eq!(refreshed.t_max, Some(41.5), "and its current temperature");
+        assert_eq!(
+            refreshed.tier.name(),
+            Some("performance"),
+            "and the tier it just wrote (through the config's intent_file)"
+        );
+        drop(refreshed);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_menu_hook_keeps_the_cached_view_when_the_refresh_times_out() {
         let (path, server) = silent_socket("menu");
