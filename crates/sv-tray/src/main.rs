@@ -83,6 +83,12 @@ const CLICK_REFRESH_TIMEOUT: Duration = MENU_REFRESH_TIMEOUT;
 /// S1). The timestamp lives in the main loop, NOT in [`View`]: `View` equality drives the
 /// "no change, no update" A1 optimization and a per-tick timestamp would defeat it.
 const TEMP_STALE_AFTER: Duration = Duration::from_secs(30);
+/// TASKS r43.3 T10: how long a missing power READING may reuse the last measured watts.
+///
+/// Three refresh periods: the executor can legitimately return `null` for one frame (two
+/// display reads closer than its 0.5 s RAPL window), so a single empty frame must not blank the
+/// header; a permanently broken RAPL path ends at no `W` instead of an old number.
+const POWER_STALE_AFTER: Duration = Duration::from_secs(15);
 /// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
 /// `target/release/...` when `autostart on` is run from a development build.
 const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
@@ -113,9 +119,6 @@ struct Text {
     manual_first: &'static str,
     no_power: &'static str,
     sensor_lost: &'static str,
-    next_manual: &'static str,
-    next_battery: &'static str,
-    next_hold: &'static str,
     record_stale: &'static str,
     /// Labels (the full-width `：`/`: ` goes in `colon`).
     temp_label: &'static str,
@@ -125,7 +128,6 @@ struct Text {
     skin: &'static str,
     /// `vr` is the processor supply temperature; the user word is `供电`.
     supply: &'static str,
-    fan: &'static str,
     fan_sv: &'static str,
     fan_ec: &'static str,
     fan_released: &'static str,
@@ -152,9 +154,6 @@ const EN: Text = Text {
     manual_first: "manual tier wins",
     no_power: "no power reading",
     sensor_lost: "sensor lost",
-    next_manual: "switch back to Auto to resume",
-    next_battery: "plug in to return to Balanced",
-    next_hold: "resume once the evidence is back",
     record_stale: "record stale",
     temp_label: "Temp",
     fan_label: "Fan",
@@ -162,7 +161,6 @@ const EN: Text = Text {
     colon: ": ",
     skin: "skin",
     supply: "supply",
-    fan: "fan",
     fan_sv: "sv auto",
     fan_ec: "EC curve",
     fan_released: "EC curve (released)",
@@ -189,9 +187,6 @@ const ZH: Text = Text {
     manual_first: "手动档优先",
     no_power: "无功率读数",
     sensor_lost: "传感器失联",
-    next_manual: "切回自动后恢复调度",
-    next_battery: "插电后回 平衡",
-    next_hold: "恢复后继续（不升档）",
     record_stale: "记录过期",
     temp_label: "温度",
     fan_label: "风扇",
@@ -199,7 +194,6 @@ const ZH: Text = Text {
     colon: "：",
     skin: "皮肤",
     supply: "供电",
-    fan: "风扇",
     fan_sv: "sv 自动",
     fan_ec: "EC 曲线",
     fan_released: "EC 曲线（已释放）",
@@ -357,15 +351,27 @@ impl View {
         base
     }
 
-    fn status_base(&self, t: &Text) -> String {
+    /// Who controls the machine and at which tier, WITHOUT the numeric suffix. The tooltip
+    /// (r43.2, owner: one line) uses exactly this; the status line adds power/temperature.
+    fn status_head(&self, t: &Text) -> String {
+        self.status_parts(t).0
+    }
+
+    /// `(head, show_power, show_temperature)` for the state. One classification, so the header
+    /// and the tooltip cannot disagree.
+    fn status_parts(&self, t: &Text) -> (String, bool, bool) {
         if !self.reachable {
-            return t.unreachable_prefix.to_owned();
+            return (t.unreachable_prefix.to_owned(), false, false);
         }
         if self.control.source == PolicySource::Invalid {
-            return format!("{}（{}）", t.firmware, t.mode_invalid);
+            return (
+                format!("{}（{}）", t.firmware, t.mode_invalid),
+                false,
+                false,
+            );
         }
         if self.control.name() == Some("system") {
-            return self.with_temp(t.firmware.to_owned());
+            return (t.firmware.to_owned(), false, true);
         }
         if self.manual {
             let duty = self
@@ -373,44 +379,51 @@ impl View {
                 .strip_prefix("override:")
                 .and_then(|d| d.parse::<u8>().ok())
                 .unwrap_or(0);
-            return format!("{} · {duty} %", t.manual);
+            return (format!("{} · {duty} %", t.manual), false, false);
         }
         if self.tier.source == PolicySource::Invalid {
             let chosen = self
                 .tier
                 .name()
                 .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t));
-            return format!("{chosen}（{}）", t.tier_invalid);
+            return (format!("{chosen}（{}）", t.tier_invalid), false, false);
         }
-        let head = if self.on_ac == Some(false) {
-            format!("{}（{}）", t.tier_labels[1], t.battery)
-        } else if self.tier.name() == Some("auto") {
+        if self.on_ac == Some(false) {
+            return (format!("{}（{}）", t.tier_labels[1], t.battery), true, true);
+        }
+        if self.tier.name() == Some("auto") {
             let effective = self.effective_label(t);
             let effective = if self.auto_source == Some(PolicySource::Invalid) {
                 format!("{effective}（{}）", t.record_stale)
             } else {
                 effective
             };
-            format!("{} → {effective}", t.auto_word)
-        } else {
+            return (format!("{} → {effective}", t.auto_word), true, true);
+        }
+        (
             self.tier
                 .name()
-                .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t))
-        };
-        let mut parts = vec![head];
-        if let Some(watts) = self.power_w {
-            parts.push(format!("{watts:.1} W"));
-        }
-        if let Some(temp) = self.t_max {
-            parts.push(format!("{temp:.0} °C"));
-        }
-        parts.join(" · ")
+                .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t)),
+            true,
+            true,
+        )
     }
 
-    /// `固件管理 · 27 °C` (no power: the governor is dormant).
-    fn with_temp(&self, head: String) -> String {
-        self.t_max
-            .map_or(head.clone(), |temp| format!("{head} · {temp:.0} °C"))
+    /// The status line: head + power + an integer °C, per the state's flags.
+    fn status_base(&self, t: &Text) -> String {
+        let (head, show_power, show_temperature) = self.status_parts(t);
+        let mut parts = vec![head];
+        if show_power {
+            if let Some(watts) = self.power_w {
+                parts.push(format!("{watts:.1} W"));
+            }
+        }
+        if show_temperature {
+            if let Some(temp) = self.t_max {
+                parts.push(format!("{temp:.0} °C"));
+            }
+        }
+        parts.join(" · ")
     }
 
     /// Whether the machine is hot (skin >= 43 C or VR >= 52 C: the governor's own lines).
@@ -483,53 +496,6 @@ impl View {
             return Some(format!("{}（{}）", t.hold, t.no_power));
         }
         None
-    }
-
-    /// The tooltip's auto line: the NEXT step only (`13 W 持续 5 s → 性能`).
-    fn auto_next_tooltip(&self, t: &Text) -> String {
-        if let Some(paused) = self.auto_paused(t) {
-            let reason = self.auto_reason.as_deref().unwrap_or("");
-            return if self.tier.name() != Some("auto") {
-                t.next_manual.to_owned()
-            } else if reason == "battery" {
-                t.next_battery.to_owned()
-            } else {
-                format!("{paused} · {}", t.next_hold)
-            };
-        }
-        let reason = self.auto_reason.as_deref().unwrap_or("");
-        let (perf, balanced) = (t.tier_labels[3], t.tier_labels[2]);
-        if reason.starts_with("load (entry") {
-            return match self.auto_entry_elapsed {
-                Some(seconds) => format!(
-                    "{} s 后 {perf}",
-                    sv_core::policy_state::AUTO_ENTRY_S.saturating_sub(seconds)
-                ),
-                None => "--".to_owned(),
-            };
-        }
-        if reason.starts_with("idle (exit") {
-            return match self.auto_exit_elapsed {
-                Some(seconds) => format!(
-                    "{} s 后 {balanced}",
-                    sv_core::policy_state::AUTO_EXIT_S.saturating_sub(seconds)
-                ),
-                None => "--".to_owned(),
-            };
-        }
-        if self.effective_tier == "performance" {
-            format!(
-                "<{} W 持续 {} s → {balanced}",
-                sv_core::policy_state::AUTO_EXIT_W,
-                sv_core::policy_state::AUTO_EXIT_S
-            )
-        } else {
-            format!(
-                "{} W 持续 {} s → {perf}",
-                sv_core::policy_state::AUTO_ENTRY_W,
-                sv_core::policy_state::AUTO_ENTRY_S
-            )
-        }
     }
 
     /// The details' auto row: `平衡 → 13 W/5 s 后 性能` (the rule lives here; the tooltip only
@@ -687,6 +653,27 @@ fn carry_last_temp(
             last_temp_at.is_some_and(|at| now.saturating_duration_since(at) < TEMP_STALE_AFTER);
         if still_fresh {
             fresh.t_max = cached;
+        }
+    }
+}
+
+/// Keep the last measured watts for a BOUNDED time when one display read has no power.
+///
+/// TASKS r43.3 T10: the executor's RAPL rate needs two samples >= 0.5 s apart, and every
+/// display query shares one baseline, so the tray's 5 s tick and a menu-open 0.14 s later can
+/// legitimately produce one `null`. Only a REACHABLE view inherits the value (an outage must
+/// not show old watts), and the bound keeps a broken RAPL path from lying forever.
+fn carry_last_power(
+    fresh: &mut View,
+    cached: Option<f64>,
+    last_power_at: Option<Instant>,
+    now: Instant,
+) {
+    if fresh.reachable && fresh.power_w.is_none() {
+        let still_fresh =
+            last_power_at.is_some_and(|at| now.saturating_duration_since(at) < POWER_STALE_AFTER);
+        if still_fresh {
+            fresh.power_w = cached;
         }
     }
 }
@@ -899,31 +886,14 @@ impl ksni::Tray for Tray {
 
     /// Three lines at most: the state line, the fan claim, the PL/PPD line (r43 §3). The claim
     /// is a CLAIM (0x79 is write-only) and the tooltip never presents it as a read-back.
-    /// Three lines (r43.2 T7): the status line, the auto NEXT step, and skin/supply/fan.
-    /// The rule itself lives in the details; PL/PPD/executor/AC are in `sv status`.
+    /// ONE line (r43.2, owner's final call): the current tier only (`自动 → 平衡`, `性能`,
+    /// `省电（电池）`, `固件管理`, `手动 · 45 %`, `执行器不可达`, `自动 → 平衡（记录过期）`).
+    /// Power/temperature/fan/PL/PPD/rules/next live in the header, the details or the CLI.
     fn tool_tip(&self) -> ksni::ToolTip {
         let view = self.snapshot();
-        let t = text();
-        let mut lines = vec![view.status_line(&t)];
-        if !view.reachable {
-            lines.push(view.error);
-        } else {
-            lines.push(format!(
-                "{}{}{}",
-                t.auto_word,
-                t.colon,
-                view.auto_next_tooltip(&t)
-            ));
-            lines.push(format!(
-                "{} · {} {}",
-                view.temps_line(&t),
-                t.fan,
-                view.fan_summary(&t)
-            ));
-        }
         ksni::ToolTip {
             title: "SV Power Utility".to_owned(),
-            description: lines.join("\n"),
+            description: view.status_head(&text()),
             ..Default::default()
         }
     }
@@ -1411,8 +1381,10 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
     // already correct (it used to show the defaults until the first refresh).
     let initial = read_view(&config);
-    // The last successful temperature timestamp lives here, not in `View` (round 18 S1).
+    // The last successful temperature/power timestamps live here, not in `View` (round 18 S1;
+    // the power carry is TASKS r43.3 T10).
     let mut last_temp_at = initial.t_max.is_some().then(Instant::now);
+    let mut last_power_at = initial.power_w.is_some().then(Instant::now);
     let view = Arc::new(Mutex::new(initial));
 
     let handle = match spawn_tray(Arc::clone(&view), config.clone(), signals) {
@@ -1439,12 +1411,22 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
                 if fresh.t_max.is_some() {
                     last_temp_at = Some(now);
                 }
+                // TASKS r43.3 T10: a `null` power frame (two display reads inside the
+                // executor's 0.5 s RAPL window) reuses the last measured watts for 15 s. An
+                // unreachable executor clears the stamp: an outage must not show old power.
+                if fresh.power_w.is_some() {
+                    last_power_at = Some(now);
+                } else if !fresh.reachable {
+                    last_power_at = None;
+                }
                 // A single silent `state` answer used to blank the temperature (`-`) even
                 // though the executor had just answered `status` (TASKS S2, round 16). It is
                 // carried only while the last success is younger than TEMP_STALE_AFTER
                 // (round 18 S1): a permanently broken `state` must end at `-`, not an old lie.
                 let cached_temp = view.lock().ok().and_then(|cached| cached.t_max);
                 carry_last_temp(&mut fresh, cached_temp, last_temp_at, now);
+                let cached_power = view.lock().ok().and_then(|cached| cached.power_w);
+                carry_last_power(&mut fresh, cached_power, last_power_at, now);
                 // Recompute/update only when something visible changed (2026-11-07 A1).
                 // ksni already diffs the D-Bus signal; this saves the view replacement and
                 // the handle call on an idle machine.
@@ -1960,76 +1942,84 @@ mod menu_refresh_tests {
         .contains(t.mode_invalid));
     }
 
-    /// r43.2 §12: the tooltip is THREE lines -- status / the auto NEXT step / skin+supply+fan.
-    /// PL, PPD, memory, charger, the executor and the AC state are not here any more.
+    /// r43.2 (owner's final call): the tooltip is ONE line -- the current tier only. Power,
+    /// temperature, fan, PL, PPD, the rule/next step and `●` are elsewhere.
     #[test]
-    fn the_tooltip_is_three_lines_without_technical_words() {
+    fn the_tooltip_is_one_line_with_the_tier_only() {
         let t = text();
         let tip = tray_with(view_at(true), Path::new("/tmp/does-not-matter")).tool_tip();
-        let lines: Vec<&str> = tip.description.lines().collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(
-            lines[0].starts_with(&format!("{} → ", t.auto_word)),
-            "{lines:?}"
+        assert_eq!(
+            tip.description,
+            format!("{} → {}", t.auto_word, t.tier_labels[2])
         );
         assert!(
-            lines[1].starts_with(&format!("{}{}", t.auto_word, t.colon)),
-            "{lines:?}"
+            !tip.description.contains('●')
+                && !tip.description.contains(" W")
+                && !tip.description.contains("°C")
+                && !tip.description.contains('%'),
+            "{}",
+            tip.description
         );
-        assert!(
-            lines[2].contains(t.skin) && lines[2].contains(t.supply),
-            "{lines:?}"
-        );
-        assert!(lines[2].contains(t.fan), "{lines:?}");
-        for word in ["PL", "PPD", "VR", "override:", "内存", "充电", "执行器"] {
-            assert!(
-                !lines.iter().any(|line| line.contains(word)),
-                "{word} must not be in the tooltip: {lines:?}"
+
+        let variants = [
+            (
+                View {
+                    reachable: false,
+                    ..view_at(true)
+                },
+                t.unreachable_prefix.to_owned(),
+            ),
+            (
+                View {
+                    control: sv_core::classify_control(sv_core::PolicyRead::Value(
+                        "system".to_owned(),
+                    )),
+                    ..view_at(true)
+                },
+                t.firmware.to_owned(),
+            ),
+            (
+                View {
+                    manual: true,
+                    claim: "override:45".to_owned(),
+                    ..view_at(true)
+                },
+                format!("{} · 45 %", t.manual),
+            ),
+            (
+                View {
+                    on_ac: Some(false),
+                    ..view_at(true)
+                },
+                format!("{}（{}）", t.tier_labels[1], t.battery),
+            ),
+            (
+                View {
+                    tier: sv_core::classify_tier(sv_core::PolicyRead::Value(
+                        "performance".to_owned(),
+                    )),
+                    effective_tier: "performance".to_owned(),
+                    ..view_at(true)
+                },
+                t.tier_labels[3].to_owned(),
+            ),
+            (
+                View {
+                    auto_source: Some(PolicySource::Invalid),
+                    ..view_at(true)
+                },
+                format!(
+                    "{} → {}（{}）",
+                    t.auto_word, t.tier_labels[2], t.record_stale
+                ),
+            ),
+        ];
+        for (view, want) in variants {
+            assert_eq!(
+                tray_with(view, Path::new("/tmp/x")).tool_tip().description,
+                want
             );
         }
-
-        let unreachable = tray_with(
-            View {
-                reachable: false,
-                error: "timeout".to_owned(),
-                ..View::default()
-            },
-            Path::new("/tmp/x"),
-        );
-        let tip = unreachable.tool_tip();
-        let lines: Vec<&str> = tip.description.lines().collect();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(lines[0], format!("● {}", t.unreachable_prefix));
-        assert!(lines[1].contains("timeout"), "{lines:?}");
-
-        let firmware = tray_with(
-            View {
-                control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
-                ..view_at(true)
-            },
-            Path::new("/tmp/x"),
-        );
-        let tip = firmware.tool_tip();
-        let lines: Vec<&str> = tip.description.lines().collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines[0].starts_with(t.firmware), "{lines:?}");
-
-        let manual = tray_with(
-            View {
-                manual: true,
-                claim: "override:45".to_owned(),
-                ..view_at(true)
-            },
-            Path::new("/tmp/x"),
-        );
-        let tip = manual.tool_tip();
-        let lines: Vec<&str> = tip.description.lines().collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(lines[0], format!("{} · 45 %", t.manual));
-        assert!(
-            lines[2].contains("45 %"),
-            "the fan duty is user-facing: {lines:?}"
-        );
     }
 
     /// r43.1 (owner): the icon NEVER changes. Every state returns the same name -- the state
@@ -2270,22 +2260,13 @@ mod menu_refresh_tests {
         assert!(rows[3].contains(t.tier_invalid), "{rows:?}");
     }
 
-    /// r43.2: the details' auto row is `平衡 → 13 W/5 s 后 性能` (rule), the tooltip's second
-    /// line is `自动：13 W 持续 5 s → 性能` (next); they never repeat. Entry/exit pending
-    /// become `2 s 后 …` / `15 s 后 …`; an old record says `--`; paused states say why.
+    /// r43.2: the details' auto row is `平衡 → 13 W/5 s 后 性能`; entry/exit pending become
+    /// `2 s 后 …` / `15 s 后 …`; an old record says `--`; paused states say why. The tooltip
+    /// is the tier only, so the next step cannot leak into it.
     #[test]
     fn the_auto_row_counts_the_dwell_and_the_next_step() {
         let t = text();
         let rows = |view: View| details_labels(&tray_with(view, Path::new("/tmp/x"))).join("\n");
-        let tip = |view: View| {
-            tray_with(view, Path::new("/tmp/x"))
-                .tool_tip()
-                .description
-                .lines()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned()
-        };
 
         let entry = View {
             auto_load: Some(13.2),
@@ -2298,10 +2279,10 @@ mod menu_refresh_tests {
             "{}",
             rows(entry.clone())
         );
-        let entry_tip = tip(entry.clone());
-        assert!(
-            entry_tip.contains(&format!("2 s 后 {}", t.tier_labels[3])),
-            "{entry_tip}"
+        assert_eq!(
+            tray_with(entry, Path::new("/tmp/x")).tool_tip().description,
+            format!("{} → {}", t.auto_word, t.tier_labels[2]),
+            "the tooltip is the tier only, even while a dwell is pending"
         );
 
         let exit = View {
@@ -2316,7 +2297,6 @@ mod menu_refresh_tests {
             "{}",
             rows(exit.clone())
         );
-        assert!(tip(exit).contains(&format!("15 s 后 {}", t.tier_labels[2])));
 
         // An old auto-tier file: valid record, unknown clocks -> `--`.
         let old = View {
@@ -2325,15 +2305,8 @@ mod menu_refresh_tests {
             auto_source: Some(PolicySource::File),
             ..view_at(true)
         };
-        assert!(rows(old.clone()).contains("→ --"), "{}", rows(old.clone()));
-        let old_tip = tip(old.clone());
-        assert!(old_tip.ends_with("--"), "{old_tip}");
-
-        // The rule (details) and the next (tooltip) do not repeat each other.
-        let idle = view_at(true);
-        assert!(rows(idle.clone()).contains("13 W/5 s 后"));
-        let idle_tip = tip(idle);
-        assert!(!idle_tip.contains("13 W/5 s"), "{idle_tip}");
+        let old_rows = rows(old);
+        assert!(old_rows.contains("→ --"), "{old_rows}");
 
         // Paused states name the reason instead of a countdown.
         for (view, needle) in [
@@ -2412,6 +2385,58 @@ mod menu_refresh_tests {
 
     /// TASKS S16: a poisoned view lock must keep the last values and say so, not render a
     /// default panel that looks like a dead executor.
+    /// TASKS r43.3 T10: one `null` power frame (two display reads inside the executor's 0.5 s
+    /// RAPL window) reuses the last measured watts for 15 s; an outage clears it. The header
+    /// keeps its `W` for that bounded time and drops it afterwards, and the carried value is
+    /// identical to the cache, so the A1 "no change, no update" rule still holds.
+    #[test]
+    fn a_missing_power_read_carries_the_last_watts_for_a_bounded_time() {
+        let t = text();
+        let no_power = View {
+            power_w: None,
+            ..view_at(true)
+        };
+        let cached = 3.8;
+        let now = Instant::now();
+        let last = now - Duration::from_secs(14);
+
+        let mut within = no_power.clone();
+        carry_last_power(&mut within, Some(cached), Some(last), now);
+        assert_eq!(within.power_w, Some(cached));
+        assert!(
+            within.status_line(&t).contains("3.8 W"),
+            "the header keeps the watts: {}",
+            within.status_line(&t)
+        );
+        let mut store = within.clone();
+        assert!(
+            !replace_if_changed(&mut store, within.clone()),
+            "a carried value must not trigger an SNI update"
+        );
+
+        let mut stale = no_power.clone();
+        let at = last + POWER_STALE_AFTER + Duration::from_secs(1);
+        carry_last_power(&mut stale, Some(cached), Some(last), at);
+        assert_eq!(stale.power_w, None, "an old value must not be repeated");
+        assert!(
+            !stale.status_line(&t).contains(" W"),
+            "no stale watts: {}",
+            stale.status_line(&t)
+        );
+
+        let mut down = View {
+            reachable: false,
+            ..no_power
+        };
+        carry_last_power(&mut down, Some(cached), Some(last), now);
+        assert_eq!(down.power_w, None, "an outage never shows old watts");
+        assert!(
+            !down.status_line(&t).contains(" W"),
+            "{}",
+            down.status_line(&t)
+        );
+    }
+
     #[test]
     fn a_poisoned_view_keeps_the_last_values_and_says_so() {
         let (signals, _rx) = mpsc::channel();
