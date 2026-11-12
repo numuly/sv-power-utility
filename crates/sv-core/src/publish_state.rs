@@ -48,7 +48,15 @@ impl PublishState {
         }
         self.last_auto_tier = Some((tier, reason.to_owned()));
         self.last_auto_at = Some(now);
-        if let Err(err) = host.write_auto_tier(tier.name(), load, reason, now.0) {
+        if let Err(err) = host.write_auto_tier(
+            tier.name(),
+            load,
+            reason,
+            now.0,
+            outcome.since.map(|t| t.0),
+            outcome.entry_since.map(|t| t.0),
+            outcome.exit_since.map(|t| t.0),
+        ) {
             journal.warn(&format!("cannot publish the auto tier: {err}"));
         }
     }

@@ -336,16 +336,24 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_auto_tier(
         &self,
         tier: &str,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
+        since: Option<u64>,
+        entry_since: Option<u64>,
+        exit_since: Option<u64>,
     ) -> Result<(), String> {
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         self.0.lock().unwrap().auto_tier = Some(format!(
-            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}"
+            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
+            clock(since),
+            clock(entry_since),
+            clock(exit_since)
         ));
         Ok(())
     }
@@ -1988,7 +1996,9 @@ fn auto_idle_stays_balanced_and_publishes_the_choice() {
     let (state, log) = drive(s);
     assert_eq!(
         state.lock().unwrap().auto_tier.as_deref(),
-        Some("tier=balanced\nload=3.00\nreason=idle\nboottime=1000"),
+        Some(
+            "tier=balanced\nload=3.00\nreason=idle\nboottime=1000\nsince=\nentry_since=\nexit_since="
+        ),
         "{log}"
     );
     assert_eq!(

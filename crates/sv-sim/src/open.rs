@@ -325,6 +325,9 @@ impl Host for ReplayHost {
         _load: Option<f64>,
         _reason: &str,
         _boot_time: u64,
+        _since: Option<u64>,
+        _entry_since: Option<u64>,
+        _exit_since: Option<u64>,
     ) -> Result<(), String> {
         Ok(())
     }

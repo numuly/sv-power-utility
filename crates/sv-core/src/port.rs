@@ -171,12 +171,18 @@ pub trait Host: Send + Sync {
     ///
     /// # Errors
     /// The file could not be written (the caller journals a warning).
+    // Seven parameters on purpose: the three clocks are additive keys in the same record,
+    // and grouping them in a struct would change every Host implementation for no gain.
+    #[allow(clippy::too_many_arguments)]
     fn write_auto_tier(
         &self,
         tier: &str,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
+        since: Option<u64>,
+        entry_since: Option<u64>,
+        exit_since: Option<u64>,
     ) -> Result<(), String>;
 
     /// Touch the liveness beacon with the current BOOTTIME, when one is configured.

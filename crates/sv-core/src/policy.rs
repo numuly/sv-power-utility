@@ -238,6 +238,15 @@ pub struct AutoTierRead {
     pub reason: Option<String>,
     pub source: PolicySource,
     pub error: Option<String>,
+    /// TASKS r43 T3: the scheduler's clocks (BOOTTIME seconds), additive keys in the same
+    /// record. `None` = the writer predates them (or the record is unusable), never a guess.
+    pub since: Option<u64>,
+    pub entry_since: Option<u64>,
+    pub exit_since: Option<u64>,
+    /// How old the published RECORD is at read time (`now - boottime`). Distinct from `since`
+    /// (when the tier began): the file is re-written every 60 s, so its age is what "记录（N s
+    /// 前）" must mean.
+    pub age: Option<u64>,
 }
 
 /// Parse and validate the governor's auto-tier file.
@@ -257,6 +266,10 @@ pub fn classify_auto_tier(
         reason: None,
         source: PolicySource::Invalid,
         error: Some(format!("auto-tier file invalid: {reason}")),
+        since: None,
+        entry_since: None,
+        exit_since: None,
+        age: None,
     };
     match read {
         PolicyRead::Missing => AutoTierRead {
@@ -265,11 +278,16 @@ pub fn classify_auto_tier(
             reason: None,
             source: PolicySource::Missing,
             error: None,
+            since: None,
+            entry_since: None,
+            exit_since: None,
+            age: None,
         },
         PolicyRead::Invalid(reason) => invalid(reason),
         PolicyRead::Value(text) => {
             let (mut tier, mut load, mut reason, mut boot_id, mut boottime) =
                 (None, None, None, None, None);
+            let (mut since, mut entry_since, mut exit_since) = (None, None, None);
             for line in text.lines() {
                 let Some((key, value)) = line.split_once('=') else {
                     continue;
@@ -280,6 +298,10 @@ pub fn classify_auto_tier(
                     "reason" => reason = Some(value.trim().to_owned()),
                     "boot_id" => boot_id = Some(value.trim().to_owned()),
                     "boottime" => boottime = value.trim().parse::<u64>().ok(),
+                    // TASKS r43 T3: a missing/empty key is `None` (an old writer), never 0.
+                    "since" => since = value.trim().parse::<u64>().ok(),
+                    "entry_since" => entry_since = value.trim().parse::<u64>().ok(),
+                    "exit_since" => exit_since = value.trim().parse::<u64>().ok(),
                     _ => {}
                 }
             }
@@ -302,6 +324,13 @@ pub fn classify_auto_tier(
                 reason,
                 source: PolicySource::File,
                 error: None,
+                since,
+                entry_since,
+                exit_since,
+                age: match (now, boottime) {
+                    (Some(now), Some(published)) => Some(now.saturating_sub(published)),
+                    _ => None,
+                },
             }
         }
     }
@@ -505,6 +534,20 @@ pub struct PolicySnapshot {
     pub auto_load: Option<f64>,
     /// Why the auto controller is on `effective_tier` (`idle`/`load`/`hold`/...).
     pub auto_reason: Option<String>,
+    /// TASKS r43 T3: the auto record's provenance (`file`/`missing`/`invalid`) and reason, so
+    /// the tray can say "记录过期" instead of showing a stale tier as current.
+    pub auto_source: PolicySource,
+    pub auto_error: Option<String>,
+    /// The scheduler's clocks (BOOTTIME seconds) and the elapsed seconds at READ time.
+    /// `None` = unknown (an old writer, or a record that cannot be trusted).
+    pub auto_since: Option<u64>,
+    pub auto_entry_since: Option<u64>,
+    pub auto_exit_since: Option<u64>,
+    pub auto_since_elapsed: Option<u64>,
+    pub auto_entry_elapsed: Option<u64>,
+    pub auto_exit_elapsed: Option<u64>,
+    /// How old the auto record itself is (its `boottime`), not how long the tier has held.
+    pub auto_age: Option<u64>,
     pub manual_fan: ManualFanState,
     pub fan_source: Option<FanSource>,
     pub fan_source_source: PolicySource,
@@ -657,6 +700,44 @@ impl PolicySnapshot {
                 "auto_reason".to_owned(),
                 self.auto_reason.clone().unwrap_or_default(),
             ),
+            (
+                "auto_source".to_owned(),
+                self.auto_source.as_str().to_owned(),
+            ),
+            ("auto_error".to_owned(), oneline(&self.auto_error)),
+            (
+                "auto_since".to_owned(),
+                self.auto_since.map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_entry_since".to_owned(),
+                self.auto_entry_since
+                    .map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_exit_since".to_owned(),
+                self.auto_exit_since
+                    .map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_since_elapsed".to_owned(),
+                self.auto_since_elapsed
+                    .map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_entry_elapsed".to_owned(),
+                self.auto_entry_elapsed
+                    .map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_exit_elapsed".to_owned(),
+                self.auto_exit_elapsed
+                    .map_or_else(String::new, |v| v.to_string()),
+            ),
+            (
+                "auto_age".to_owned(),
+                self.auto_age.map_or_else(String::new, |v| v.to_string()),
+            ),
             ("manual_fan".to_owned(), self.manual_fan.name().to_owned()),
             (
                 "fan_source".to_owned(),
@@ -705,7 +786,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 22)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 31)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -715,6 +796,16 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("effective_tier", self.effective_tier.name())?;
         st.serialize_field("auto_load", &self.auto_load)?;
         st.serialize_field("auto_reason", &self.auto_reason)?;
+        // TASKS r43 T3: additive fields; an older `sv policy --json` consumer ignores them.
+        st.serialize_field("auto_source", self.auto_source.as_str())?;
+        st.serialize_field("auto_error", &self.auto_error)?;
+        st.serialize_field("auto_since", &self.auto_since)?;
+        st.serialize_field("auto_entry_since", &self.auto_entry_since)?;
+        st.serialize_field("auto_exit_since", &self.auto_exit_since)?;
+        st.serialize_field("auto_since_elapsed", &self.auto_since_elapsed)?;
+        st.serialize_field("auto_entry_elapsed", &self.auto_entry_elapsed)?;
+        st.serialize_field("auto_exit_elapsed", &self.auto_exit_elapsed)?;
+        st.serialize_field("auto_age", &self.auto_age)?;
         st.serialize_field("manual_fan", self.manual_fan.name())?;
         st.serialize_field("fan_source", &self.fan_source.map(|source| source.as_str()))?;
         st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
@@ -984,6 +1075,15 @@ mod tests {
             effective_tier: Spp::PowerSaver,
             auto_load: None,
             auto_reason: None,
+            auto_source: PolicySource::Missing,
+            auto_error: None,
+            auto_since: None,
+            auto_entry_since: None,
+            auto_exit_since: None,
+            auto_since_elapsed: None,
+            auto_entry_elapsed: None,
+            auto_exit_elapsed: None,
+            auto_age: None,
             manual_fan: ManualFanState::Inactive,
             fan_source: Some(crate::skin_trust::FanSource::Released),
             fan_source_source: PolicySource::File,
@@ -1008,6 +1108,15 @@ mod tests {
                 "effective_tier",
                 "auto_load",
                 "auto_reason",
+                "auto_source",
+                "auto_error",
+                "auto_since",
+                "auto_entry_since",
+                "auto_exit_since",
+                "auto_since_elapsed",
+                "auto_entry_elapsed",
+                "auto_exit_elapsed",
+                "auto_age",
                 "manual_fan",
                 "fan_source",
                 "fan_source_source",
@@ -1053,6 +1162,15 @@ mod tests {
             effective_tier: Spp::Balanced,
             auto_load: Some(3.5),
             auto_reason: Some("idle".to_owned()),
+            auto_source: PolicySource::File,
+            auto_error: None,
+            auto_since: Some(100),
+            auto_entry_since: None,
+            auto_exit_since: None,
+            auto_since_elapsed: Some(4),
+            auto_entry_elapsed: None,
+            auto_exit_elapsed: None,
+            auto_age: Some(4),
             manual_fan: ManualFanState::Invalid,
             fan_source: None,
             fan_source_source: PolicySource::Missing,
@@ -1071,6 +1189,10 @@ mod tests {
         assert_eq!(value["effective_tier"], "balanced");
         assert_eq!(value["auto_load"], 3.5);
         assert_eq!(value["auto_reason"], "idle");
+        assert_eq!(value["auto_source"], "file");
+        assert_eq!(value["auto_since"], 100);
+        assert_eq!(value["auto_since_elapsed"], 4);
+        assert_eq!(value["auto_age"], 4);
         assert_eq!(value["manual_fan"], "invalid");
         assert!(value["fan_source"].is_null(), "unknown is null, not a word");
         assert!(value["on_ac"].is_null());

@@ -36,6 +36,14 @@ pub struct AutoOutcome {
     pub reason: String,
     /// The package power the decision used, when readable.
     pub load: Option<f64>,
+    /// TASKS r43 T3: when the current tier began (BOOTTIME). `None` = never decided yet.
+    /// Additive: the auto-tier file grew these three keys; readers that predate them see
+    /// `None` and the tray renders `--`.
+    pub since: Option<BootTime>,
+    /// When the pending entry dwell began (load >= entry, waiting for `AUTO_ENTRY_S`).
+    pub entry_since: Option<BootTime>,
+    /// When the pending exit dwell began (load < exit, waiting for `AUTO_EXIT_S`).
+    pub exit_since: Option<BootTime>,
 }
 
 /// The AC-load auto-tier state machine (round 33 S3).
@@ -84,6 +92,37 @@ impl AutoTier {
         self.load
     }
 
+    /// TASKS r43 T3: the scheduler's clocks, for the published `auto-tier` record (the tray
+    /// turns them into `entry 3/5 s` / `exit 45/60 s` / `下一步 2 s 后`).
+    #[must_use]
+    pub fn since(&self) -> Option<BootTime> {
+        self.since
+    }
+
+    #[must_use]
+    pub fn entry_since(&self) -> Option<BootTime> {
+        self.entry_since
+    }
+
+    #[must_use]
+    pub fn exit_since(&self) -> Option<BootTime> {
+        self.exit_since
+    }
+
+    /// One outcome with the current clocks attached (TASKS r43 T3): every return path must
+    /// carry them, or the tray would show a stale/absent timer.
+    fn outcome(&self, tier: Spp, changed: bool, reason: String, load: Option<f64>) -> AutoOutcome {
+        AutoOutcome {
+            tier,
+            changed,
+            reason,
+            load,
+            since: self.since,
+            entry_since: self.entry_since,
+            exit_since: self.exit_since,
+        }
+    }
+
     fn clear_timers(&mut self) {
         self.entry_since = None;
         self.exit_since = None;
@@ -120,12 +159,7 @@ impl AutoTier {
     ) -> AutoOutcome {
         if let Some(tier) = manual {
             self.reset_manual(tier);
-            return AutoOutcome {
-                tier,
-                changed: false,
-                reason: "manual".to_owned(),
-                load: None,
-            };
+            return self.outcome(tier, false, "manual".to_owned(), None);
         }
         self.load = power;
         // Hold on unknown/unsafe evidence: never upgrade from a missing reading, a sensor
@@ -140,23 +174,13 @@ impl AutoTier {
                 "hold (no power)"
             }
             .to_owned();
-            return AutoOutcome {
-                tier: self.tier,
-                changed: false,
-                reason: self.reason.clone(),
-                load: power,
-            };
+            return self.outcome(self.tier, false, self.reason.clone(), power);
         }
         if battery {
             // The AC tier is kept for the next AC plug; `effective_tier` forces power-saver.
             self.clear_timers();
             self.reason = "battery".to_owned();
-            return AutoOutcome {
-                tier: self.tier,
-                changed: false,
-                reason: self.reason.clone(),
-                load: power,
-            };
+            return self.outcome(self.tier, false, self.reason.clone(), power);
         }
         let load = power.unwrap_or(0.0);
         // Split dwells: an upgrade may follow a recent downgrade quickly (a game resumed after
@@ -216,12 +240,7 @@ impl AutoTier {
                 self.reason = "idle".to_owned();
             }
         }
-        AutoOutcome {
-            tier: self.tier,
-            changed,
-            reason: self.reason.clone(),
-            load: power,
-        }
+        self.outcome(self.tier, changed, self.reason.clone(), power)
     }
 }
 
@@ -573,6 +592,73 @@ mod tests {
         // `mode=system` holds.
         let out = auto.step(at(400), Some(20.0), None, false, ControlMode::System, false);
         assert_eq!(out.reason, "hold (mode=system)");
+    }
+
+    /// TASKS r43 T3: every outcome carries the scheduler's clocks, so the published
+    /// `auto-tier` record can say `entry 3/5 s` / `exit 45/60 s` without the reader guessing.
+    #[test]
+    fn the_auto_outcome_carries_the_dwell_clocks() {
+        let mut auto = AutoTier::default();
+
+        // Balanced, below entry: no pending timer, no tier start.
+        let out = step(&mut auto, 0, Some(3.0));
+        assert_eq!(out.tier, Spp::Balanced);
+        assert_eq!(
+            (out.since, out.entry_since, out.exit_since),
+            (None, None, None)
+        );
+
+        // The load crosses entry: the pending dwell starts at this tick (no tier change yet).
+        let out = step(&mut auto, 10, Some(14.0));
+        assert_eq!(out.reason, "load (entry pending)");
+        assert_eq!(out.entry_since, Some(at(10)));
+        assert_eq!(out.since, None);
+
+        // Five seconds later the tier flips: `since` is stamped, the pending timer cleared.
+        let out = step(&mut auto, 15, Some(14.0));
+        assert_eq!(out.tier, Spp::Performance);
+        assert!(out.changed);
+        assert_eq!(out.entry_since, None);
+        assert_eq!(out.since, Some(at(15)));
+
+        // The load falls below exit: the exit dwell starts, `since` keeps the tier start.
+        let out = step(&mut auto, 30, Some(5.0));
+        assert_eq!(out.reason, "idle (exit pending)");
+        assert_eq!(out.exit_since, Some(at(30)));
+        assert_eq!(out.since, Some(at(15)));
+
+        // Sixty seconds of that: back to balanced with a fresh `since`.
+        let out = step(&mut auto, 90, Some(5.0));
+        assert_eq!(out.tier, Spp::Balanced);
+        assert_eq!(out.exit_since, None);
+        assert_eq!(out.since, Some(at(90)));
+
+        // A hold (no power) clears the pending timers but keeps the tier's start.
+        let out = step(&mut auto, 120, None);
+        assert_eq!(out.reason, "hold (no power)");
+        assert_eq!(out.entry_since, None);
+        assert_eq!(out.exit_since, None);
+        assert_eq!(out.since, Some(at(90)));
+
+        // Battery clears them too; the AC tier is kept for the next plug.
+        let out = auto.step(at(150), Some(20.0), None, true, ControlMode::Sv, false);
+        assert_eq!(out.reason, "battery");
+        assert_eq!((out.entry_since, out.exit_since), (None, None));
+
+        // A manual intent resets the whole controller: no clocks at all.
+        let out = auto.step(
+            at(160),
+            Some(20.0),
+            Some(Spp::PowerSaver),
+            false,
+            ControlMode::Sv,
+            false,
+        );
+        assert_eq!(out.reason, "manual");
+        assert_eq!(
+            (out.since, out.entry_since, out.exit_since),
+            (None, None, None)
+        );
     }
 
     #[test]

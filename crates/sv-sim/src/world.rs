@@ -787,15 +787,25 @@ impl Host for SimHost {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_auto_tier(
         &self,
         tier: &str,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
+        since: Option<u64>,
+        entry_since: Option<u64>,
+        exit_since: Option<u64>,
     ) -> Result<(), String> {
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
-        let text = format!("tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}");
+        let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
+        let text = format!(
+            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
+            clock(since),
+            clock(entry_since),
+            clock(exit_since)
+        );
         if let Ok(mut world) = self.0.lock() {
             world.auto_tier = Some(text);
         }

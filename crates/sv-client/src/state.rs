@@ -125,6 +125,10 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
             reason: None,
             source: sv_core::PolicySource::Missing,
             error: None,
+            since: None,
+            entry_since: None,
+            exit_since: None,
+            age: None,
         }
     };
     let ac_tier = match intent_value {
@@ -135,6 +139,10 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .map(|text| sv_core::policy::parse_epp_applied(&text))
             .unwrap_or((None, None, None));
+    // TASKS r43 T3: the elapsed values are computed HERE, at read time, so every surface
+    // (tray/tooltip/`sv policy`) agrees and no caller has to re-read `/proc/uptime`.
+    let elapsed =
+        |since: Option<u64>| now.and_then(|now| since.map(|since| now.saturating_sub(since)));
     PolicySnapshot {
         control: control.effective(),
         control_source: control.source,
@@ -145,6 +153,15 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         effective_tier: sv_core::effective_tier(ac_tier, power == Some(true), control_mode),
         auto_load: auto.load,
         auto_reason: auto.reason,
+        auto_source: auto.source,
+        auto_error: auto.error,
+        auto_since: auto.since,
+        auto_entry_since: auto.entry_since,
+        auto_exit_since: auto.exit_since,
+        auto_since_elapsed: elapsed(auto.since),
+        auto_entry_elapsed: elapsed(auto.entry_since),
+        auto_exit_elapsed: elapsed(auto.exit_since),
+        auto_age: auto.age,
         manual_fan: ManualFanState::from_manual(&manual),
         fan_source: fan_source
             .value
@@ -259,6 +276,74 @@ mod tests {
         let snap = read_policy_snapshot(&cfg);
         assert_eq!(snap.fan_source, None);
         assert_eq!(snap.fan_source_source, sv_core::PolicySource::Missing);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// TASKS r43 T3: the three clocks are additive keys. A new record yields them plus the
+    /// elapsed seconds at READ time; an OLD record (no keys) yields `None`, never 0.
+    #[test]
+    fn the_auto_record_carries_the_dwell_clocks_and_their_age() {
+        let dir = scratch("auto-clock");
+        let cfg = config(&dir);
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(dir.join("tier"), "auto\n").unwrap();
+        let now = uptime_seconds().expect("uptime");
+        std::fs::write(
+            dir.join("auto-tier"),
+            format!(
+                "tier=performance\nload=14.00\nreason=load\nboottime={}\nsince={}\nentry_since={}\nexit_since=\n",
+                now.saturating_sub(2),
+                now.saturating_sub(10),
+                now.saturating_sub(8)
+            ),
+        )
+        .unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.auto_source, sv_core::PolicySource::File);
+        assert_eq!(snap.auto_since, Some(now.saturating_sub(10)));
+        assert_eq!(snap.auto_entry_since, Some(now.saturating_sub(8)));
+        assert_eq!(snap.auto_exit_since, None);
+        assert!(
+            snap.auto_since_elapsed
+                .is_some_and(|seconds| (9..=12).contains(&seconds)),
+            "{:?}",
+            snap.auto_since_elapsed
+        );
+        assert!(
+            snap.auto_entry_elapsed
+                .is_some_and(|seconds| (7..=10).contains(&seconds)),
+            "{:?}",
+            snap.auto_entry_elapsed
+        );
+        assert_eq!(snap.auto_exit_elapsed, None);
+        // The record's own age comes from its `boottime` (2 s here), not from `since`.
+        assert!(
+            snap.auto_age
+                .is_some_and(|seconds| (1..=4).contains(&seconds)),
+            "{:?}",
+            snap.auto_age
+        );
+
+        // An old record (no clock keys) is valid, but its clocks are unknown -- not 0.
+        std::fs::write(
+            dir.join("auto-tier"),
+            "tier=balanced\nload=3.00\nreason=idle\n",
+        )
+        .unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.auto_source, sv_core::PolicySource::File);
+        assert_eq!(
+            (
+                snap.auto_since,
+                snap.auto_entry_since,
+                snap.auto_exit_since,
+                snap.auto_since_elapsed,
+                snap.auto_entry_elapsed,
+                snap.auto_exit_elapsed
+            ),
+            (None, None, None, None, None, None)
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

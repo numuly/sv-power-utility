@@ -128,15 +128,15 @@ struct Text {
     auto_dwell: &'static str,
     auto_next: &'static str,
     auto_actual: &'static str,
+    auto_record: &'static str,
     hold: &'static str,
-    entry_pending: &'static str,
-    exit_pending: &'static str,
     manual_first: &'static str,
     no_power: &'static str,
     sensor_lost: &'static str,
     next_manual: &'static str,
     next_battery: &'static str,
     next_hold: &'static str,
+    record_stale: &'static str,
 }
 
 const EN: Text = Text {
@@ -176,15 +176,15 @@ const EN: Text = Text {
     auto_dwell: "Dwell",
     auto_next: "Next",
     auto_actual: "Effective",
+    auto_record: "Record",
     hold: "Hold",
-    entry_pending: "entry pending",
-    exit_pending: "exit pending",
     manual_first: "manual tier wins",
     no_power: "no power reading",
     sensor_lost: "sensor lost",
     next_manual: "switch back to Auto to resume scheduling",
     next_battery: "plug in to return to auto -> balanced",
     next_hold: "resume once the evidence is back (never upgrades)",
+    record_stale: "record stale",
 };
 
 const ZH: Text = Text {
@@ -224,15 +224,15 @@ const ZH: Text = Text {
     auto_dwell: "驻留",
     auto_next: "下一步",
     auto_actual: "实际",
+    auto_record: "记录",
     hold: "保持",
-    entry_pending: "entry 判定中",
-    exit_pending: "exit 判定中",
     manual_first: "手动档优先",
     no_power: "无功率读数",
     sensor_lost: "传感器失联",
     next_manual: "切回“自动”后恢复调度",
     next_battery: "插电后回 auto → balanced",
     next_hold: "恢复证据后继续（不升档）",
+    record_stale: "记录过期",
 };
 
 fn text_for(lang: &str) -> Text {
@@ -348,6 +348,14 @@ struct View {
     epp: Option<String>,
     /// The configured fan target for the effective tier (`/etc/sv.conf`).
     fan_target_c: Option<i32>,
+    // ---- r43 T3: the auto scheduler's published clocks (elapsed, computed at read time) ----
+    auto_source: Option<PolicySource>,
+    auto_error: Option<String>,
+    auto_since_elapsed: Option<u64>,
+    auto_entry_elapsed: Option<u64>,
+    auto_exit_elapsed: Option<u64>,
+    /// How old the published record is (its own `boottime`), for `记录: file（3 s 前）`.
+    auto_age: Option<u64>,
 }
 
 impl View {
@@ -401,7 +409,13 @@ impl View {
         } else if self.on_ac == Some(false) {
             format!("{}（{}）", t.tier_labels[1], t.battery)
         } else if self.tier.name() == Some("auto") {
-            format!("{} · {}", t.smart, self.effective_label(t))
+            let effective = self.effective_label(t);
+            let effective = if self.auto_source == Some(PolicySource::Invalid) {
+                format!("{effective}（{}）", t.record_stale)
+            } else {
+                effective
+            };
+            format!("{} · {effective}", t.smart)
         } else {
             self.tier
                 .name()
@@ -521,6 +535,16 @@ impl View {
         let reason = self.auto_reason.as_deref().unwrap_or("");
         let load = self.auto_load.or(self.power_w);
         let tier = self.effective_label(t);
+        // TASKS r43 T3: the dwell progress uses the published clock; an old record has no
+        // clock, so it says `--` instead of inventing 0 s.
+        let progress = |elapsed: Option<u64>, label: &str, limit: u64| match elapsed {
+            Some(seconds) => format!("{label} {}/{} s", seconds.min(limit), limit),
+            None => format!("{label} --/{} s", limit),
+        };
+        let remaining = |elapsed: Option<u64>, limit: u64| match elapsed {
+            Some(seconds) => format!("{} s 后", limit.saturating_sub(seconds)),
+            None => "--".to_owned(),
+        };
 
         // "Now": the controller's own reason decides the wording (never a guess).
         let now = if self.tier.name() != Some("auto") {
@@ -540,13 +564,13 @@ impl View {
             format!(
                 "{tier} · {} W（{}）",
                 load.map_or_else(|| "--".to_owned(), |w| format!("{w:.1}")),
-                t.entry_pending
+                progress(self.auto_entry_elapsed, "entry", entry_s)
             )
         } else if reason.starts_with("idle (exit") {
             format!(
                 "{tier} · {} W（{}）",
                 load.map_or_else(|| "--".to_owned(), |w| format!("{w:.1}")),
-                t.exit_pending
+                progress(self.auto_exit_elapsed, "exit", exit_s)
             )
         } else {
             format!(
@@ -556,7 +580,7 @@ impl View {
             )
         };
 
-        // "Next": T1 has no elapsed times, so this is a direction, not a countdown.
+        // "Next": a countdown when the dwell is pending, a direction otherwise.
         let next = if self.tier.name() != Some("auto") {
             t.next_manual.to_owned()
         } else if reason == "battery" {
@@ -565,12 +589,15 @@ impl View {
             t.next_hold.to_owned()
         } else if self.effective_tier == "performance" {
             if reason.starts_with("idle (exit") {
-                format!("{} <{exit_w} W → balanced", t.hold)
+                format!("{} → balanced", remaining(self.auto_exit_elapsed, exit_s))
             } else {
                 format!("<{exit_w} W 并保持 {exit_s} s → balanced")
             }
         } else if reason.starts_with("load (entry") {
-            format!("{} {entry_s} s → performance", t.hold)
+            format!(
+                "{} → performance",
+                remaining(self.auto_entry_elapsed, entry_s)
+            )
         } else {
             format!("{entry_w} W 并保持 {entry_s} s → performance")
         };
@@ -584,6 +611,25 @@ impl View {
             self.fan_target_c
                 .map_or_else(|| "--".to_owned(), |c| c.to_string())
         );
+
+        // "Record": where the auto tier came from, and how old the clock is. A stale/invalid
+        // record is named -- showing its tier as current would be the "declaration = truth"
+        // lie this project keeps closing.
+        let source = self.auto_source.map_or("missing", PolicySource::as_str);
+        let record = match self.auto_source {
+            Some(PolicySource::File) => match self.auto_age {
+                Some(seconds) => format!("{}: {source}（{seconds} s 前）", t.auto_record),
+                None => format!("{}: {source}", t.auto_record),
+            },
+            Some(PolicySource::Invalid) => format!(
+                "{}: {source}（{}）",
+                t.auto_record,
+                self.auto_error
+                    .clone()
+                    .unwrap_or_else(|| t.invalid.to_owned())
+            ),
+            _ => format!("{}: --", t.auto_record),
+        };
 
         vec![
             t.auto_schedule.to_owned(),
@@ -600,6 +646,7 @@ impl View {
             ),
             format!("{}: {next}", t.auto_next),
             format!("{}: {actual}", t.auto_actual),
+            record,
         ]
     }
 }
@@ -677,6 +724,12 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
     view.fan_target_c = sv_core::Spp::parse(&view.effective_tier)
         .ok()
         .map(|tier| config.fan_target_for(tier));
+    view.auto_source = Some(policy.auto_source);
+    view.auto_error = policy.auto_error.clone();
+    view.auto_since_elapsed = policy.auto_since_elapsed;
+    view.auto_entry_elapsed = policy.auto_entry_elapsed;
+    view.auto_exit_elapsed = policy.auto_exit_elapsed;
+    view.auto_age = policy.auto_age;
     view.reachable = true;
     view
 }
@@ -944,6 +997,9 @@ impl ksni::Tray for Tray {
         }
         if view.control.source == PolicySource::Invalid || view.control.name() != Some("sv") {
             return "preferences-system".to_owned();
+        }
+        if view.tier.name() == Some("auto") && view.auto_source == Some(PolicySource::Invalid) {
+            return "dialog-warning".to_owned();
         }
         if view.effective_tier == "performance" {
             return "speedometer".to_owned();
@@ -2268,6 +2324,99 @@ mod menu_refresh_tests {
             "{flat}"
         );
         assert!(flat.contains(&format!("{}:", t.auto_next)), "{flat}");
+    }
+
+    /// TASKS r43 T3: the auto block counts the dwell from the published clocks, and an OLD
+    /// record (no clocks) says `--` instead of inventing zero.
+    #[test]
+    fn the_auto_details_count_the_dwell_and_the_next_step() {
+        let t = text();
+        let entry = tray_with(
+            View {
+                auto_load: Some(13.2),
+                auto_reason: Some("load (entry pending)".to_owned()),
+                auto_entry_elapsed: Some(3),
+                auto_source: Some(PolicySource::File),
+                auto_age: Some(20),
+                ..view_at(true)
+            },
+            Path::new("/tmp/does-not-matter"),
+        );
+        let flat = details_labels(&entry).join("\n");
+        assert!(flat.contains("entry 3/5 s"), "{flat}");
+        assert!(flat.contains("2 s 后 → performance"), "{flat}");
+        assert!(
+            flat.contains(&format!("{}: file（20 s 前）", t.auto_record)),
+            "the record's age is shown: {flat}"
+        );
+
+        let exit = tray_with(
+            View {
+                auto_load: Some(6.5),
+                auto_reason: Some("idle (exit pending)".to_owned()),
+                effective_tier: "performance".to_owned(),
+                auto_exit_elapsed: Some(45),
+                auto_source: Some(PolicySource::File),
+                ..view_at(true)
+            },
+            Path::new("/tmp/does-not-matter"),
+        );
+        let flat = details_labels(&exit).join("\n");
+        assert!(flat.contains("exit 45/60 s"), "{flat}");
+        assert!(flat.contains("15 s 后 → balanced"), "{flat}");
+
+        // An old auto-tier file: valid record, unknown clocks -> `--`, never a fake 0/5 s.
+        let old = tray_with(
+            View {
+                auto_load: Some(13.2),
+                auto_reason: Some("load (entry pending)".to_owned()),
+                auto_source: Some(PolicySource::File),
+                ..view_at(true)
+            },
+            Path::new("/tmp/does-not-matter"),
+        );
+        let flat = details_labels(&old).join("\n");
+        assert!(flat.contains("entry --/5 s"), "{flat}");
+        assert!(flat.contains(&format!("{}: --", t.auto_next)), "{flat}");
+    }
+
+    /// TASKS r43 §8.3: a stale/invalid auto record is named in the header and warns with the
+    /// icon; it is not shown as a current tier.
+    #[test]
+    fn a_stale_auto_record_is_named_not_shown_as_current() {
+        let t = text();
+        let stale = View {
+            auto_source: Some(PolicySource::Invalid),
+            auto_error: Some("auto-tier file invalid: stale (90s old)".to_owned()),
+            ..view_at(true)
+        };
+        assert!(
+            stale.status_line(&t).contains(t.record_stale),
+            "{}",
+            stale.status_line(&t)
+        );
+        assert_eq!(
+            tray_with(stale.clone(), Path::new("/tmp/x")).icon_name(),
+            "dialog-warning"
+        );
+        let flat = details_labels(&tray_with(stale, Path::new("/tmp/x"))).join("\n");
+        assert!(flat.contains("stale (90s old)"), "{flat}");
+
+        // A missing record is `--`, not an error.
+        let missing = tray_with(
+            View {
+                auto_source: Some(PolicySource::Missing),
+                ..view_at(true)
+            },
+            Path::new("/tmp/x"),
+        );
+        let rows = details_labels(&missing);
+        assert!(
+            rows.iter()
+                .any(|row| row == &format!("{}: --", t.auto_record)),
+            "{rows:?}"
+        );
+        assert!(!missing.snapshot().status_line(&t).contains(t.record_stale));
     }
 
     /// TASKS S16: a poisoned view lock must keep the last values and say so, not render a
