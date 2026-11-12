@@ -86,6 +86,10 @@ pub struct PlController {
     staging_ready_ticks: u32,
     /// TASKS r39.1: the staging caps (eco -> 17/20) were written for this staging episode.
     staging_caps_written: bool,
+    /// TASKS r41 S2: when the vendor eco-cut was last ATTEMPTED (bounded retry, never per tick).
+    last_write_attempt: Option<BootTime>,
+    /// TASKS r41 S2: when the staging caps were last ATTEMPTED (same bound).
+    last_caps_attempt: Option<BootTime>,
     /// When VR first went <= 50 in the fallback (the 60 s restore timer).
     vr50_since: Option<BootTime>,
 }
@@ -114,6 +118,8 @@ impl PlController {
             eco_confirm_since: None,
             staging_ready_ticks: 0,
             staging_caps_written: false,
+            last_write_attempt: None,
+            last_caps_attempt: None,
             vr50_since: None,
         }
     }
@@ -213,6 +219,22 @@ impl PlController {
         self.staging_caps_written = true;
     }
 
+    /// Whether the staging caps may be ATTEMPTED this tick (TASKS r41 S2).
+    ///
+    /// A refusing executor used to be retried every 5 s (`clear` + `set` + `mark`, with the
+    /// 17/20 never actually in force) -- a write storm that also claimed the caps were set.
+    /// The retry is bounded like every other refused write here.
+    #[must_use]
+    pub fn staging_caps_due(&self, now: BootTime) -> bool {
+        self.last_caps_attempt
+            .is_none_or(|last| now.saturating_since(last) >= crate::RETRY_BACKOFF_S)
+    }
+
+    /// Record a staging-caps ATTEMPT (not its success), so a refusal cannot become a storm.
+    pub fn note_staging_caps_attempt(&mut self, now: BootTime) {
+        self.last_caps_attempt = Some(now);
+    }
+
     /// Enter/leave a mode (the caller performs the EC sequence; this only resets state).
     pub fn set_mode(&mut self, mode: PlMode) {
         if self.mode != mode {
@@ -221,6 +243,9 @@ impl PlController {
             self.eco_confirm_since = None;
             self.staging_ready_ticks = 0;
             self.staging_caps_written = false;
+            // A new episode may write at once: the backoff bounds RETRIES, not the first try.
+            self.last_write_attempt = None;
+            self.last_caps_attempt = None;
             self.vr50_since = None;
             self.last_send = None;
         }
@@ -300,6 +325,15 @@ impl PlController {
         if !trip {
             return false;
         }
+        // TASKS r41 S2: a REFUSED cut used to be re-attempted (and re-journalled) every 5 s
+        // for as long as the line stayed crossed. The attempt -- not its success -- is what is
+        // recorded, so the bound cannot be gamed by a permanently refusing executor.
+        if self
+            .last_write_attempt
+            .is_some_and(|last| now.saturating_since(last) < crate::RETRY_BACKOFF_S)
+        {
+            return false;
+        }
         let why = if vr.is_some_and(|v| v >= vr_fallback_c) {
             "VR"
         } else if die >= crate::DIE_HARD_C {
@@ -318,14 +352,18 @@ impl PlController {
             journal.event("[dry-run] would cut to eco 10 W and leave vendor");
             return false;
         }
+        self.last_write_attempt = Some(now);
         let outcome = hw.clear_power_limits(Some(crate::Curve::Cool));
         for warning in &outcome.warnings {
             journal.warn(warning);
         }
         if !outcome.ok {
-            journal.fatal(
-                "vendor perf: the eco fallback write failed; the package may still be at 0xFF",
-            );
+            // Once per ATTEMPT (not per tick): the backoff above spaces the retries.
+            journal.warn(&format!(
+                "vendor perf: the eco fallback write failed; the package may still be at 0xFF \
+                 (retrying in {} s)",
+                crate::RETRY_BACKOFF_S
+            ));
             return false;
         }
         // Leave vendor; the engine re-stages from the tier envelope (eco -> 17/20 -> wait).
@@ -450,7 +488,6 @@ mod tests {
     /// as an input).
     #[derive(Default)]
     struct RecHw(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
     impl crate::port::HwClient for RecHw {
         fn status(&self) -> Option<crate::observe::StatusView> {
             None
@@ -593,5 +630,106 @@ mod tests {
             "a failed cut must re-take the fan at 100 %: {:?}",
             log.lock().unwrap()
         );
+    }
+
+    /// Counts what the audit trail would show: `(warn, fatal)`.
+    #[derive(Clone, Default)]
+    struct CountingJournal(std::sync::Arc<std::sync::Mutex<(usize, usize)>>);
+
+    impl crate::port::Journal for CountingJournal {
+        fn event(&self, _msg: &str) {}
+        fn warn(&self, _msg: &str) {
+            if let Ok(mut counts) = self.0.lock() {
+                counts.0 += 1;
+            }
+        }
+        fn fatal(&self, _msg: &str) {
+            if let Ok(mut counts) = self.0.lock() {
+                counts.1 += 1;
+            }
+        }
+    }
+
+    /// A refusing executor: every `clear_power_limits` is counted and REJECTED.
+    struct FailClearHw(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::port::HwClient for FailClearHw {
+        fn status(&self) -> Option<crate::observe::StatusView> {
+            None
+        }
+        fn apply_profile(&self, _curve: crate::Curve) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_power_limits(&self, _limits: crate::PowerLimits) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn clear_power_limits(&self, _curve: Option<crate::Curve>) -> crate::ApplyOutcome {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::ApplyOutcome {
+                ok: false,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_fan_speed(&self, _pct: u8) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn enter_vendor_perf(&self) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+    }
+
+    /// TASKS r41 S2: a REFUSED eco cut must not be re-attempted every tick. 12 ticks of 5 s are
+    /// ONE attempt; the next one comes on the 60 s bound. The failure is a `warn` per attempt,
+    /// never a `fatal` (the retry is the remedy, not a stopped loop), and the mode stays vendor
+    /// so the trip still protects the next tick after the bound.
+    #[test]
+    fn a_refused_vendor_cut_retries_on_the_bound_not_every_tick() {
+        let clears = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hw = FailClearHw(std::sync::Arc::clone(&clears));
+        let mut journal = CountingJournal::default();
+        let mut pl = PlController::new(None);
+        pl.set_mode(PlMode::VendorPerf);
+        let sample = |at: u64| VendorSample {
+            vr: Some(56),
+            die: 70,
+            skin: Some(30),
+            power_w: Some(27.0),
+            vr_fallback_c: 55,
+            now: BootTime(at),
+        };
+
+        for tick in 0..12u64 {
+            pl.vendor_step(sample(100 + tick * 5), &mut hw, &mut journal, false);
+        }
+        assert_eq!(
+            clears.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "twelve 5 s ticks are one attempt"
+        );
+        assert_eq!(pl.mode(), PlMode::VendorPerf, "a refusal keeps vendor");
+
+        // The bound is measured from the ATTEMPT (t=100), so t=160 is the second try.
+        pl.vendor_step(sample(160), &mut hw, &mut journal, false);
+        assert_eq!(
+            clears.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one retry after 60 s"
+        );
+
+        let counts = journal.0.lock().unwrap();
+        assert_eq!(counts.0, 2, "one warn per attempt");
+        assert_eq!(counts.1, 0, "a bounded retry is not a fatal");
     }
 }

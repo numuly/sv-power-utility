@@ -568,24 +568,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if want && self.pl.mode() == crate::pl::PlMode::Staging {
             // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
             // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
-            // cut the confirmation is measuring.
-            if !self.pl.staging_caps_written() {
-                if self.pl.eco_confirm_pending() {
-                    return;
-                }
-                if !self.config.dry_run {
-                    let cleared = self.hw.clear_power_limits(Some(Curve::Cool));
-                    for warning in &cleared.warnings {
-                        self.journal.warn(warning);
-                    }
-                    let perf =
-                        crate::applied_pl_limits(crate::Spp::Performance.pl_envelope_w(), false);
-                    let applied = self.hw.set_power_limits(perf);
-                    for warning in &applied.warnings {
-                        self.journal.warn(warning);
-                    }
-                }
-                self.pl.mark_staging_caps();
+            // cut the confirmation is measuring. TASKS r41 S2: both writes must LAND before
+            // the episode counts as staged, and a refusal is retried on the 60 s bound.
+            if !self.stage_caps_step(ctx.now) {
+                return;
             }
             if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
                 return;
@@ -644,6 +630,49 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal
                 .event("vendor perf: exited -> eco 10 W (fail-safe)");
         }
+    }
+
+    /// Write the staging caps once and report whether the episode may advance (TASKS r41 S2).
+    ///
+    /// `clear` (eco, which is the reliable cut under SEPL(0)) then `set 17/20` (the tier cap the
+    /// envelope loop starts from). Both must be acknowledged before the controller records
+    /// them: the old code marked success unconditionally, so a refusing executor left the loop
+    /// believing 17/20 was in force while the EC still had whatever it had. A failure stays in
+    /// `Staging` (never 0xFF) and is retried after [`crate::RETRY_BACKOFF_S`].
+    fn stage_caps_step(&mut self, now: crate::BootTime) -> bool {
+        if self.pl.staging_caps_written() {
+            return true;
+        }
+        // An eco trip's cut is still being confirmed by measurement: re-arming now would mask
+        // the power change the confirmation is reading.
+        if self.pl.eco_confirm_pending() {
+            return false;
+        }
+        if !self.pl.staging_caps_due(now) {
+            return false;
+        }
+        if !self.config.dry_run {
+            self.pl.note_staging_caps_attempt(now);
+            let cleared = self.hw.clear_power_limits(Some(Curve::Cool));
+            for warning in &cleared.warnings {
+                self.journal.warn(warning);
+            }
+            let perf = crate::applied_pl_limits(crate::Spp::Performance.pl_envelope_w(), false);
+            let applied = self.hw.set_power_limits(perf);
+            for warning in &applied.warnings {
+                self.journal.warn(warning);
+            }
+            if !(cleared.ok && applied.ok) {
+                self.journal.warn(&format!(
+                    "vendor perf: staging caps (eco -> {perf}) were not applied; staying staged \
+                     (retrying in {} s)",
+                    crate::RETRY_BACKOFF_S
+                ));
+                return false;
+            }
+        }
+        self.pl.mark_staging_caps();
+        true
     }
 
     /// Step 12: the VR/die envelope loop (it shares `pl_step_interval`).
@@ -1231,8 +1260,12 @@ mod tests {
     struct TestHwInner {
         fan_calls: AtomicUsize,
         clear_calls: AtomicUsize,
+        pl_calls: AtomicUsize,
+        vendor_calls: AtomicUsize,
         fan_ok: AtomicBool,
         clear_ok: AtomicBool,
+        pl_ok: AtomicBool,
+        vendor_ok: AtomicBool,
     }
 
     impl HwClient for TestHw {
@@ -1243,7 +1276,11 @@ mod tests {
             ApplyOutcome::default()
         }
         fn set_power_limits(&self, _limits: PowerLimits) -> ApplyOutcome {
-            ApplyOutcome::default()
+            self.inner.pl_calls.fetch_add(1, Ordering::SeqCst);
+            ApplyOutcome {
+                ok: self.inner.pl_ok.load(Ordering::SeqCst),
+                warnings: Vec::new(),
+            }
         }
         fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
             self.inner.fan_calls.fetch_add(1, Ordering::SeqCst);
@@ -1261,6 +1298,13 @@ mod tests {
         }
         fn pin_durable_curve(&self) -> ApplyOutcome {
             ApplyOutcome::default()
+        }
+        fn enter_vendor_perf(&self) -> ApplyOutcome {
+            self.inner.vendor_calls.fetch_add(1, Ordering::SeqCst);
+            ApplyOutcome {
+                ok: self.inner.vendor_ok.load(Ordering::SeqCst),
+                warnings: Vec::new(),
+            }
         }
     }
 
@@ -1303,6 +1347,114 @@ mod tests {
         assert_eq!(hand_back(false, true, true, true), (0, 1));
         // Nothing owed (manual / already released).
         assert_eq!(hand_back(false, false, true, true), (0, 0));
+    }
+
+    /// TASKS r41 S2: the staging caps (eco clear -> 17/20) are recorded as `ok` ONLY when BOTH
+    /// writes land. A refusal stays in Staging (no 0xFF), and the retry is bounded by 60 s --
+    /// the old code marked success unconditionally and re-sent every tick.
+    #[test]
+    fn the_staging_caps_are_marked_only_when_both_writes_land() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        // The 17/20 write is refused: `pl_ok` keeps its false default.
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig::default(),
+        );
+        daemon.pl.set_mode(crate::pl::PlMode::Staging);
+
+        assert!(!daemon.stage_caps_step(crate::BootTime(100)));
+        assert!(
+            !daemon.pl.staging_caps_written(),
+            "a refusal is not in force"
+        );
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 1);
+
+        // Inside the 60 s bound nothing is re-sent (the tick is 5 s, so this is 11 ticks).
+        for at in [105, 115, 155] {
+            assert!(!daemon.stage_caps_step(crate::BootTime(at)));
+        }
+        assert_eq!(
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+            1,
+            "the refused write must not be retried every tick"
+        );
+
+        // The retry lands, so the episode may advance; afterwards nothing is written.
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        assert!(daemon.stage_caps_step(crate::BootTime(160)));
+        assert!(daemon.pl.staging_caps_written());
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 2);
+        assert!(daemon.stage_caps_step(crate::BootTime(400)));
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// TASKS r41 S2: vendor entry is gated on the staging caps. With a refusing executor the
+    /// engine must not reach `enter_vendor_perf` (0xFF) at all -- it stays staged, where the
+    /// tier envelope and the VR net still protect.
+    #[test]
+    fn a_staging_caps_failure_never_enters_vendor_perf() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(false, Ordering::SeqCst);
+        hw.inner.pl_ok.store(false, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let config = GovernorConfig {
+            vendor_perf: true,
+            fan_continuous: true,
+            ..GovernorConfig::default()
+        };
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            config,
+        );
+        // Make the effective tier `performance` on AC without running the policy files.
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.pl.set_mode(crate::pl::PlMode::Staging);
+
+        let mut ctx = TickContext {
+            t: 60,
+            now: crate::BootTime(100),
+            telemetry: crate::Telemetry {
+                status: crate::StatusView::new("auto:cool", BTreeMap::new()),
+                power_watts: Some(17.0),
+                skin1: Some(30),
+                skin2: Some(30),
+                skin_raw_c: Some(30.0),
+                vr_c: Some(44),
+                aml: None,
+            },
+            trusted: true,
+            envelope: false,
+            skin_control: Some(30),
+            skin_for_fan: Some(30.0),
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+            tier_changed: false,
+        };
+        // Even with five ready ticks the fan gate must not be reached while the caps failed.
+        for _ in 0..6 {
+            daemon.vendor_step(&mut ctx);
+            daemon.pl.note_staging(95, Some(44));
+        }
+        assert!(!daemon.pl.staging_caps_written());
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF must never be entered on unconfirmed staging caps"
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
     }
 
     /// Round 31 S5: the public paths moved to the crate root but stay reachable through
