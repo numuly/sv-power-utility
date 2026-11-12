@@ -71,8 +71,11 @@ impl SensorRuntime {
         // die/power lags still carry the load's heat (measured: one trust loss 15 s after it).
         let step = match (self.last_power, sample.power_w) {
             (Some(prev), Some(now_w)) => {
-                ((prev < crate::skin_trust::SKIN_ENVELOPE_MAX_W)
-                    != (now_w < crate::skin_trust::SKIN_ENVELOPE_MAX_W))
+                // `<=` on purpose: the vote's domain test skips only when `power > 21`, so
+                // exactly 21 W is still IN the domain. Using `<` here would call 21 -> 10 W
+                // "a crossing" and 21 -> 30 W "not one" -- the opposite of the domain.
+                ((prev <= crate::skin_trust::SKIN_ENVELOPE_MAX_W)
+                    != (now_w <= crate::skin_trust::SKIN_ENVELOPE_MAX_W))
                     && (now_w - prev).abs() >= LOAD_EDGE_STEP_W
             }
             _ => false,
@@ -315,6 +318,13 @@ mod tests {
         // Down across the line: leaving vendor.
         let mut rt = warm(28.0, 70);
         assert!(rt.observe(&sample(30, 68, 10.0), BootTime(200)).load_edge);
+
+        // Exactly at the boundary is still in-domain (the vote skips only `> 21`): 21 -> 10 W
+        // is NOT a crossing, and 21 -> 30 W is (9 W).
+        let mut rt = warm(21.0, 55);
+        assert!(!rt.observe(&sample(30, 60, 10.0), BootTime(200)).load_edge);
+        let mut rt = warm(21.0, 55);
+        assert!(rt.observe(&sample(30, 60, 30.0), BootTime(200)).load_edge);
     }
 
     /// TASKS r41 S4: the same 10 <-> 16 W scenario must NOT hide a real fault. A steady low
