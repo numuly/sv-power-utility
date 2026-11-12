@@ -55,6 +55,14 @@ export SV_NO_TURBO_PATH="$SB/sys/no_turbo"
 export SV_EPP_GLOB="$SB/sys/cpu*/cpufreq/energy_performance_preference"
 export SV_EPP_STATE="$SB/state/epp-state"
 export SV_EPP_APPLIED="$SB/state/epp-applied"
+# The drill must not depend on the HOST's AC state (a laptop may be on battery): every AC
+# case reads a stub Mains node with online=1. The battery case overrides it per run.
+mkdir -p "$SB/power/AC" "$SB/power-battery/AC"
+printf 'Mains\n' > "$SB/power/AC/type"
+printf '1\n' > "$SB/power/AC/online"
+printf 'Mains\n' > "$SB/power-battery/AC/type"
+printf '0\n' > "$SB/power-battery/AC/online"
+export SV_POWER_SUPPLY_DIR="$SB/power"
 
 echo 1 > "$SV_NO_TURBO_PATH"
 # Create the EPP attributes BEFORE any glob runs: a pattern whose last component does not
@@ -228,12 +236,9 @@ expect_lever 1 balance_performance "balanced tier"
 # --- on battery the tier is overruled ------------------------------------------------
 # `sv policy` reads the power-supply class dir; the drill points it at a stub Mains node that
 # reports `online=0`, so a performance tier must still come out as (1, powe
-mkdir -p "$SB/power/AC"
-printf 'Mains\n' > "$SB/power/AC/type"
-printf '0\n' > "$SB/power/AC/online"
 printf 'sv\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
-run_case "sv + battery + performance" SV_POWER_SUPPLY_DIR="$SB/power"
+run_case "sv + battery + performance" SV_POWER_SUPPLY_DIR="$SB/power-battery"
 expect_lever 1 power "performance on battery"
 
 # --- invalid mode file falls back to system (the safe direction) ---------------------

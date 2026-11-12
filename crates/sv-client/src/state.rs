@@ -350,10 +350,32 @@ mod tests {
 
     /// Round 33 S3: `intent=auto` uses the governor's published tier for the effective tier
     /// and the OS lever, so `sv-epp` writes the EPP that matches the PL actually applied.
+    /// Pin the machine on AC for this test: `read_policy_snapshot` reads the REAL
+    /// power-supply nodes, and the suite may run on a battery (the effective tier would then
+    /// correctly fold to power-saver, turning a green test red on an unplugged laptop). The
+    /// `SV_POWER_SUPPLY_DIR` override is the documented drill seam; the fake node reports AC.
+    struct AcOnly(std::path::PathBuf);
+    impl Drop for AcOnly {
+        fn drop(&mut self) {
+            std::env::remove_var("SV_POWER_SUPPLY_DIR");
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn pin_ac(dir: &Path) -> AcOnly {
+        let supply = dir.join("power");
+        let ac = supply.join("AC");
+        std::fs::create_dir_all(&ac).expect("fake AC node");
+        std::fs::write(ac.join("type"), "Mains\n").expect("type");
+        std::fs::write(ac.join("online"), "1\n").expect("online");
+        std::env::set_var("SV_POWER_SUPPLY_DIR", &supply);
+        AcOnly(supply)
+    }
+
     #[test]
     fn auto_uses_the_published_tier_for_the_lever() {
         let dir = scratch("auto");
         let cfg = config(&dir);
+        let _ac = pin_ac(&dir);
         std::fs::write(dir.join("mode"), "sv\n").unwrap();
         std::fs::write(dir.join("tier"), "auto\n").unwrap();
         std::fs::write(
