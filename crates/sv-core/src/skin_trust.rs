@@ -543,7 +543,11 @@ impl SkinTrust {
         // predicts 27.5 C at its top entry, 21 W). Judging against an extrapolated line is not
         // a sensor test. The INSTANT power decides (the lag needs ~2 tau to reach 28 W, and
         // the trip happens within three ticks of the edge). Range and VR votes still run.
-        if !s.idle_released && !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W) {
+        // TASKS r40 S1: above the measured power envelope NEITHER steady-state fit is valid
+        // (the vendor 0xFF path runs 28 W, VR 53, skin 31; both fits were calibrated at
+        // 3-20 W / VR 45-52). The range check and the hard lines still protect.
+        let in_domain = !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W);
+        if !s.idle_released && in_domain {
             if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
                 // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
                 // comparison a steady-state test instead of a noise test.
@@ -553,7 +557,7 @@ impl SkinTrust {
             }
         }
 
-        if let Some(vr_lag) = self.vr_lag {
+        if let (true, Some(vr_lag)) = (in_domain, self.vr_lag) {
             let expect = VR_A + VR_B * vr_lag;
             if f64::from(v) < expect - f64::from(VR_TOL_C) - f64::from(VR_VOTE_MARGIN_C) {
                 // TASKS S0: a lone VR disagreement is NOT a fault. The line is a steady-state
@@ -822,9 +826,16 @@ mod tests {
             JUDGE,
             SKIN_DEBOUNCE_TICKS + 2,
         );
+        // The VR fit is out of domain at 28 W too (vendor: VR 53 / skin 31).
+        hold(
+            &mut tr,
+            &s(Some(30), Some(30), Some(74), Some(53), Some(28.0)),
+            JUDGE + 20,
+            JUDGE + 120,
+        );
         assert!(
             tr.trusted(),
-            "28 W is outside the 3-20 W fit; die 74/skin 30 is the vendor path, not a fault (reason: {})",
+            "28 W is outside the 3-20 W fits; die 74 / VR 53 / skin 30 is the vendor path, not a fault (reason: {})",
             tr.reason()
         );
 
