@@ -57,8 +57,11 @@ impl SensorRuntime {
         // seconds while the skin lags (tau ~137 s), so the steady-state die envelope vote
         // rejects the skin (measured at 28 W + turbo: die 94, skin 27 -> "skin below the die
         // envelope"). Re-open the settle window on the edge; the thresholds are untouched.
+        // A step in EITHER direction: the drop out of vendor (28 -> 10 W) is the same class
+        // of transient -- the power crosses back into the fits' domain while the die/power
+        // lags still carry the load's heat (measured: one trust loss 15 s after the exit).
         let step = match (self.last_power, sample.power_w) {
-            (Some(prev), Some(now_w)) => now_w - prev > LOAD_EDGE_STEP_W,
+            (Some(prev), Some(now_w)) => (now_w - prev).abs() > LOAD_EDGE_STEP_W,
             _ => false,
         };
         let reacquired = matches!(

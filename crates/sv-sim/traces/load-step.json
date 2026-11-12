@@ -380,6 +380,10 @@
       "text": "skin-first: skin=Some(36)C die=56C trusted=false: quiet -> cool"
     },
     {
+      "at": 800,
+      "text": "load edge: trust settle restarted (power step / fan re-acquired; skin=Some(30) die=35C)"
+    },
+    {
       "at": 805,
       "text": "fan duty: 100% -> 95% (skin=Some(21.0) die=27 trusted=false)"
     },
@@ -520,15 +524,15 @@
       "text": "temp=30C bootstrap@180s: forcing desired=cool"
     },
     {
-      "at": 1175,
+      "at": 1220,
       "text": "skin trust restored: back on the measured skin path"
     },
     {
-      "at": 1175,
+      "at": 1220,
       "text": "skin-first: skin=Some(26)C die=29C trusted=true: cool -> quiet"
     },
     {
-      "at": 1175,
+      "at": 1220,
       "text": "temp=29C reconcile: cur=cool -> desired=quiet"
     }
   ],
@@ -3132,10 +3136,10 @@
     },
     {
       "at": 1180,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.101516080090953,
@@ -3143,10 +3147,10 @@
     },
     {
       "at": 1185,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.08282578484403,
@@ -3154,10 +3158,10 @@
     },
     {
       "at": 1190,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.064805319636395,
@@ -3165,10 +3169,10 @@
     },
     {
       "at": 1195,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.047430678839696,
@@ -3176,10 +3180,10 @@
     },
     {
       "at": 1200,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.030678717148582,
@@ -3187,10 +3191,10 @@
     },
     {
       "at": 1205,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 26.01452711874812,
@@ -3198,10 +3202,10 @@
     },
     {
       "at": 1210,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 25.998954367586197,
@@ -3209,10 +3213,10 @@
     },
     {
       "at": 1215,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 25.98393971871131,
@@ -3220,10 +3224,10 @@
     },
     {
       "at": 1220,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 29.104999999999997,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 25.969463170637553,

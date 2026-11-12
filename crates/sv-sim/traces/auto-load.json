@@ -74,6 +74,10 @@
     },
     {
       "at": 300,
+      "text": "load edge: trust settle restarted (power step / fan re-acquired; skin=Some(40) die=42C)"
+    },
+    {
+      "at": 300,
       "text": "temp=42C pl=17/20W (heartbeat)"
     },
     {
