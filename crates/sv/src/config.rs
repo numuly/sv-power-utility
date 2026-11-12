@@ -14,28 +14,14 @@ pub use sv_core::config::{
 pub use sv_core::Ini;
 
 /// Read an INI file into the shared parser, plus a warning when the file EXISTS but cannot be
-/// read (TASKS S5). Not-found is the normal "use defaults" case; any other error must not look
-/// like a clean, default config -- the operator would believe their file is in effect.
-#[must_use]
-pub fn load_ini(path: &Path) -> (Ini, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => (Ini::parse(&text), None),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Ini::default(), None),
-        Err(err) => (
-            Ini::default(),
-            Some(format!(
-                "cannot read {}: {err} -- using built-in defaults",
-                path.display()
-            )),
-        ),
-    }
-}
+/// read (TASKS S5). The implementation moved to `sv-client` in TASKS r42 S3 so the tray uses
+/// the same loader; this path stays for the existing callers.
+pub use sv_client::config::load_ini;
 
 /// Load governor tunables from an INI file, falling back to defaults.
 ///
 /// The pure parsing/validation is [`GovernorConfig::from_ini`]; this is only the file read.
 #[must_use]
 pub fn load(path: &Path) -> GovernorConfig {
-    let (ini, read_warning) = load_ini(path);
-    GovernorConfig::from_ini(&ini, read_warning)
+    sv_client::config::governor_config(path)
 }

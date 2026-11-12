@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sv_client::paths::{mode_index, socket_from_config, tier_index};
+use sv_client::paths::{mode_index, tier_index};
 
 /// Sentinel index for "no radio item is selected" (TASKS S14).
 ///
@@ -59,12 +59,10 @@ use sv_client::paths::{mode_index, socket_from_config, tier_index};
 /// end selects nothing, which is what an INVALID policy file must show. Highlighting a
 /// fallback while the label says `invalid` claims a state the file does not have.
 const NO_SELECTION: usize = usize::MAX;
-use sv_client::paths::{
-    DEFAULT_GOVERNOR_CONFIG as CONF, DEFAULT_INTENT_FILE as INTENT, DEFAULT_MODE_FILE as MODE,
-};
+use sv_client::paths::DEFAULT_GOVERNOR_CONFIG as CONF;
 use sv_client::policy::write_policy_file;
-use sv_client::TIERS;
-use sv_core::{ControlRead, PolicySource, TierRead};
+use sv_client::{governor_config, TIERS};
+use sv_core::{ControlRead, GovernorConfig, PolicySource, TierRead};
 
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
 /// this is the only thing that wakes it -- there is no polling tick. 5 s is the documented
@@ -293,10 +291,6 @@ impl View {
     }
 }
 
-fn socket_path() -> PathBuf {
-    socket_from_config(Path::new(CONF))
-}
-
 /// Express the user's tier: write the intent file the governor reads (TASKS T3).
 ///
 /// **Write-then-rename**, not in place: the intent file may be owned by root (the soak driver
@@ -304,14 +298,17 @@ fn socket_path() -> PathBuf {
 /// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
 /// group-writable (sv-ctl), so creating our own temp file there and renaming over the
 /// target needs only directory write, and the rename is atomic for the governor reading it.
-fn set_intent(tier: &str) {
-    if let Err(err) = write_policy_file(std::path::Path::new(INTENT), tier) {
-        eprintln!("sv-tray: cannot set intent {INTENT}: {err}");
+fn set_intent(config: &GovernorConfig, tier: &str) {
+    if let Err(err) = write_policy_file(&config.intent_file, tier) {
+        eprintln!(
+            "sv-tray: cannot set intent {}: {err}",
+            config.intent_file.display()
+        );
     }
 }
 
-fn read_view(socket: &Path) -> View {
-    let mut view = read_view_with_timeout(socket, Duration::from_secs(8));
+fn read_view(config: &GovernorConfig) -> View {
+    let mut view = read_view_with_timeout(config, Duration::from_secs(8));
     // TASKS r41 S7: PPD is a DISPLAY-only value read by spawning `busctl`, which alone can
     // take longer than the menu's 140 ms budget. The slow paths (startup and the 5 s refresh)
     // read it once here; the menu hook merges this cached value instead of calling `busctl`.
@@ -326,14 +323,10 @@ fn read_view(socket: &Path) -> View {
 ///
 /// Deliberately does NOT read PPD (TASKS r41 S7): this is the menu-open path too, and its
 /// deadline covers the executor only. `read_view` adds the cached-by-design profile.
-fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
-    // TASKS C2: the tray reads the policy through the ONE snapshot reader. The paths are the
-    // production defaults (a non-default `--config` is already reported as only half-honoured).
-    let config = sv_core::GovernorConfig {
-        socket: socket.to_path_buf(),
-        ..sv_core::GovernorConfig::default()
-    };
-    let policy = sv_client::read_policy_snapshot(&config);
+fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
+    // TASKS C2: the tray reads the policy through the ONE snapshot reader, with the SAME
+    // governor config the CLI uses (TASKS r42 S3: socket, intent_file, mode_file, ...).
+    let policy = sv_client::read_policy_snapshot(config);
     let mut view = View {
         tier: policy.tier_read(),
         control: policy.control_read(),
@@ -341,7 +334,7 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
     };
     // Round 29 E3: full status + the LEAN EC state (7 reads instead of 11). An older executor
     // refuses `snapshot-lean` and the client falls back to `snapshot`.
-    let snapshot = match sv_client::snapshot::read_lean(socket, timeout) {
+    let snapshot = match sv_client::snapshot::read_lean(&config.socket, timeout) {
         Ok(snapshot) => snapshot,
         Err(err) => {
             view.error = err;
@@ -362,8 +355,8 @@ fn read_view_with_timeout(socket: &Path, timeout: Duration) -> View {
 ///
 /// A status answer without a state answer is not enough for the menu (the temperature line
 /// would go blank), and a timeout is exactly the "executor wedged" case the hook must survive.
-fn read_view_fresh(socket: &Path, timeout: Duration) -> Option<View> {
-    let view = read_view_with_timeout(socket, timeout);
+fn read_view_fresh(config: &GovernorConfig, timeout: Duration) -> Option<View> {
+    let view = read_view_with_timeout(config, timeout);
     (view.reachable && view.t_max.is_some()).then_some(view)
 }
 
@@ -420,13 +413,15 @@ enum Signal {
 
 struct Tray {
     view: Arc<Mutex<View>>,
-    socket: PathBuf,
+    /// The governor config this tray follows: the executor socket AND the policy-file paths
+    /// (TASKS r42 S3 -- a custom `intent_file`/`mode_file` must reach the buttons too).
+    config: GovernorConfig,
     signals: Sender<Signal>,
 }
 
 impl Tray {
     fn refresh(&self) {
-        let fresh = read_view(&self.socket);
+        let fresh = read_view(&self.config);
         match self.view.lock() {
             Ok(mut view) => *view = fresh,
             // TASKS S16: a poisoned lock (a panic while another thread held it) must not be
@@ -455,14 +450,17 @@ impl Tray {
 
     /// Express a tier (TASKS T3): a policy preset for the governor, not a hardware write.
     fn set_tier(&mut self, tier: &str) {
-        set_intent(tier);
+        set_intent(&self.config, tier);
         self.refresh();
     }
 
     /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
     fn set_mode(&mut self, mode: &str) {
-        if let Err(err) = write_policy_file(std::path::Path::new(MODE), mode) {
-            eprintln!("sv-tray: cannot set mode {MODE}: {err}");
+        if let Err(err) = write_policy_file(&self.config.mode_file, mode) {
+            eprintln!(
+                "sv-tray: cannot set mode {}: {err}",
+                self.config.mode_file.display()
+            );
         }
         self.refresh();
     }
@@ -500,7 +498,7 @@ impl ksni::Tray for Tray {
     /// a wedged executor cannot delay the menu. On any timeout/incomplete answer the cached
     /// view stays, so the menu still opens in <= 300 ms.
     fn menu_about_to_show(&mut self) {
-        if let Some(mut fresh) = read_view_fresh(&self.socket, MENU_REFRESH_TIMEOUT) {
+        if let Some(mut fresh) = read_view_fresh(&self.config, MENU_REFRESH_TIMEOUT) {
             if let Ok(mut view) = self.view.lock() {
                 // TASKS r41 S7: the refresh covers the executor only. Keep the PPD profile the
                 // slow path cached -- reading it here would put a `busctl` spawn inside the
@@ -978,12 +976,12 @@ fn start_visible(launch: Launch, persisted_hidden: bool) -> bool {
 
 fn spawn_tray(
     view: Arc<Mutex<View>>,
-    socket: PathBuf,
+    config: GovernorConfig,
     signals: Sender<Signal>,
 ) -> Result<Handle<Tray>, String> {
     Tray {
         view,
-        socket,
+        config,
         signals,
     }
     .spawn()
@@ -1079,19 +1077,20 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         }
     }
 
-    let socket = socket_path();
+    // TASKS r42 S3: ONE loader for the socket AND the policy-file paths the CLI uses.
+    let config = governor_config(Path::new(CONF));
     if launch == Launch::Manual {
         // The user asked for the app: the remembered state must not fight the next login.
         persist_at(hidden_state, false);
     }
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
     // already correct (it used to show the defaults until the first refresh).
-    let initial = read_view(&socket);
+    let initial = read_view(&config);
     // The last successful temperature timestamp lives here, not in `View` (round 18 S1).
     let mut last_temp_at = initial.t_max.is_some().then(Instant::now);
     let view = Arc::new(Mutex::new(initial));
 
-    let handle = match spawn_tray(Arc::clone(&view), socket.clone(), signals) {
+    let handle = match spawn_tray(Arc::clone(&view), config.clone(), signals) {
         Ok(handle) => handle,
         Err(err) => {
             eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
@@ -1100,7 +1099,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
     };
     println!(
         "sv-tray: registered on the session bus, following {}",
-        socket.display()
+        config.socket.display()
     );
 
     loop {
@@ -1111,7 +1110,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
             Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                let mut fresh = read_view(&socket);
+                let mut fresh = read_view(&config);
                 if fresh.t_max.is_some() {
                     last_temp_at = Some(now);
                 }
@@ -1305,6 +1304,15 @@ mod menu_refresh_tests {
     use ksni::Tray as _;
     use sv_client::policy::unique_suffix;
 
+    /// The config the test tray follows: the test listener's socket plus the documented policy
+    /// paths (read-only in these tests). TASKS r42 S3 moved these paths INTO the config.
+    fn test_config(socket: &Path) -> GovernorConfig {
+        GovernorConfig {
+            socket: socket.to_path_buf(),
+            ..GovernorConfig::default()
+        }
+    }
+
     /// A listener that accepts one connection and never answers: the "executor wedged" case.
     fn silent_socket(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
         let path = std::env::temp_dir().join(format!(
@@ -1391,7 +1399,7 @@ mod menu_refresh_tests {
         let (signals, _rx) = mpsc::channel();
         let tray = Tray {
             view: Arc::new(Mutex::new(view)),
-            socket: socket.to_path_buf(),
+            config: test_config(socket),
             signals,
         };
         tray.menu()
@@ -1409,7 +1417,7 @@ mod menu_refresh_tests {
     #[test]
     fn a_missing_state_read_carries_temperature_only_for_a_bounded_time() {
         let (path, server) = status_only_socket("temp");
-        let fresh = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
+        let fresh = read_view_with_timeout(&test_config(&path), MENU_REFRESH_TIMEOUT);
         assert!(
             fresh.reachable,
             "status answered, so the executor is reachable"
@@ -1493,7 +1501,7 @@ mod menu_refresh_tests {
         let (signals, _rx) = mpsc::channel();
         let tray = Tray {
             view: Arc::new(Mutex::new(view)),
-            socket: PathBuf::from("/tmp/does-not-matter"),
+            config: test_config(Path::new("/tmp/does-not-matter")),
             signals,
         };
         let items = tray.menu();
@@ -1538,7 +1546,7 @@ mod menu_refresh_tests {
         .join();
         let tray = Tray {
             view,
-            socket: PathBuf::from("/tmp/does-not-matter"),
+            config: test_config(Path::new("/tmp/does-not-matter")),
             signals,
         };
         let snap = tray.snapshot();
@@ -1596,7 +1604,7 @@ mod menu_refresh_tests {
     fn a_silent_executor_costs_at_most_the_menu_deadline() {
         let (path, server) = silent_socket("view");
         let start = Instant::now();
-        let view = read_view_with_timeout(&path, MENU_REFRESH_TIMEOUT);
+        let view = read_view_with_timeout(&test_config(&path), MENU_REFRESH_TIMEOUT);
         let elapsed = start.elapsed();
         assert!(!view.reachable, "a silent executor is unreachable");
         assert!(
@@ -1624,7 +1632,7 @@ mod menu_refresh_tests {
         let (signals, _rx) = mpsc::channel();
         let mut tray = Tray {
             view: Arc::clone(&view),
-            socket: path.clone(),
+            config: test_config(&path),
             signals,
         };
 
@@ -1647,6 +1655,56 @@ mod menu_refresh_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// TASKS r42 S3: a custom `intent_file`/`mode_file` reaches the tray's WRITES and its
+    /// DISPLAY. Before this, the buttons wrote the compiled-in `/var/lib/sv/{tier,mode}` while
+    /// `sv intent` honoured the config -- the button looked broken.
+    #[test]
+    fn a_custom_policy_path_reaches_the_trays_writes_and_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-cfg-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            // Nothing listens here: the view must still be built from the policy files.
+            socket: dir.join("control.sock"),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            fan_source_file: dir.join("fan-source"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            ..GovernorConfig::default()
+        };
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::new(Mutex::new(View::default())),
+            config: config.clone(),
+            signals,
+        };
+
+        tray.set_tier("performance");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tier")).unwrap().trim(),
+            "performance",
+            "the tier button must write the config's intent_file"
+        );
+        tray.set_mode("system");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mode")).unwrap().trim(),
+            "system",
+            "the mode button must write the config's mode_file"
+        );
+
+        // The same paths feed the view (the old code read the compiled-in defaults here).
+        let view = read_view_with_timeout(&config, Duration::from_millis(100));
+        assert_eq!(view.tier.name(), Some("performance"));
+        assert_eq!(view.control.name(), Some("system"));
+        assert!(!view.reachable, "no executor listens on the temp socket");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_menu_hook_keeps_the_cached_view_when_the_refresh_times_out() {
         let (path, server) = silent_socket("menu");
@@ -1660,7 +1718,7 @@ mod menu_refresh_tests {
         let (signals, _rx) = mpsc::channel();
         let mut tray = Tray {
             view: Arc::clone(&view),
-            socket: path.clone(),
+            config: test_config(&path),
             signals,
         };
 

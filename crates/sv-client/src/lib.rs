@@ -9,6 +9,7 @@
 )]
 //! sv-client — the shared client layer (round-20 P6).
 //!
+//! * [`config`] — the one governor-config loader shared by the CLI and the tray.
 //! * [`paths`] — the shared paths, tier order and menu indices; no binary spells
 //!   `/var/lib/sv/...` for itself any more.
 //! * [`policy`] — the one atomic policy-file writer (the old `sv-policy` crate).
@@ -22,6 +23,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod config;
 pub mod paths;
 pub mod policy;
 pub mod ppd;
@@ -30,6 +32,7 @@ pub mod rpc;
 pub mod snapshot;
 pub mod state;
 
+pub use config::{governor_config, load_ini};
 pub use paths::{mode_index, tier_index, TIERS};
 pub use policy::{unique_suffix, write_policy_file};
 pub use ppd::{read_active_profile, PpdRead};
