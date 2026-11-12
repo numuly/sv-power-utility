@@ -454,6 +454,14 @@ impl SkinTrust {
     }
 
     /// Restart the settle window: a resume moves every sensor at once, which must not be judged.
+    /// Whether the settle window is still open (TASKS r40 S1: a second load edge inside it
+    /// changes nothing, and restarting it every step would mute the vote for minutes).
+    #[must_use]
+    pub fn in_settle(&self, now: BootTime) -> bool {
+        self.settle_since
+            .is_some_and(|since| now.saturating_since(since) < SKIN_SETTLE_S)
+    }
+
     pub fn note_gap(&mut self, now: BootTime) {
         self.settle_since = Some(now);
         self.bad_streak = 0;

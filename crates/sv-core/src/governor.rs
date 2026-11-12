@@ -515,6 +515,14 @@ pub const PL_ROOM_HYST_C: i32 = 2;
 /// whether the current cap is coolable.
 pub const PL_DUTY_STABLE_PCT: u8 = 2;
 
+/// Whether the vendor 0xFF path applies (TASKS r40 S2): enabled, AC, and the EFFECTIVE tier is
+/// performance. "Effective" is what folds `auto` in: a ≥13 W load upgrades auto to performance
+/// and lands here, while `mode=system` folds to balanced and never does.
+#[must_use]
+pub fn wants_vendor_perf(enabled: bool, effective_tier: Spp, on_battery: bool) -> bool {
+    enabled && !on_battery && effective_tier == Spp::Performance
+}
+
 /// The VR line at which the vendor/staging fan starts leaning on the skin target (TASKS r39 S1).
 ///
 /// In vendor mode PL is deliberately not written, so the fan is the ONLY VR actuator; the

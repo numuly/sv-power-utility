@@ -25,16 +25,24 @@ pub struct LoopState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustOutcome {
     pub trusted: bool,
+    /// TASKS r40 S1: a power step / fan re-acquire restarted the settle window this tick.
+    pub load_edge: bool,
     /// The trust state changed (the caller journals restored/lost).
     pub changed: bool,
     /// Why it was lost (empty when trusted).
     pub reason: String,
 }
 
+/// A power rise between two ticks that counts as a LOAD EDGE, in watts (TASKS r40 S1).
+pub const LOAD_EDGE_STEP_W: f64 = 5.0;
+
 /// The skin-trust vote plus the sensor-loss fail-safe state.
 #[derive(Clone, Debug, Default)]
 pub struct SensorRuntime {
     trust: SkinTrust,
+    /// TASKS r40 S1: the previous tick's power and fan duty, for the load-edge detector.
+    last_power: Option<f64>,
+    last_duty: Option<f64>,
     /// The temperature sensor is absent (the loss edge has been handled).
     down: bool,
     /// The sensor-loss fail-safe (cool curve + PL release) landed.
@@ -45,10 +53,29 @@ pub struct SensorRuntime {
 impl SensorRuntime {
     /// Feed one tick to the trust vote.
     pub fn observe(&mut self, sample: &SkinSample, now: BootTime) -> TrustOutcome {
+        // TASKS r40 S1: a load edge is a TRANSIENT, not a sensor fault. The die rises in
+        // seconds while the skin lags (tau ~137 s), so the steady-state die envelope vote
+        // rejects the skin (measured at 28 W + turbo: die 94, skin 27 -> "skin below the die
+        // envelope"). Re-open the settle window on the edge; the thresholds are untouched.
+        let step = match (self.last_power, sample.power_w) {
+            (Some(prev), Some(now_w)) => now_w - prev > LOAD_EDGE_STEP_W,
+            _ => false,
+        };
+        let reacquired = matches!(
+            (self.last_duty, sample.fan_duty_pct),
+            (Some(prev), Some(now_duty)) if prev <= 0.0 && now_duty > 0.0
+        );
+        let load_edge = (step || reacquired) && !self.trust.in_settle(now);
+        if load_edge {
+            self.trust.note_gap(now);
+        }
+        self.last_power = sample.power_w;
+        self.last_duty = sample.fan_duty_pct;
         let was = self.trust.trusted();
         let trusted = self.trust.step(sample, now);
         TrustOutcome {
             trusted,
+            load_edge,
             changed: trusted != was,
             reason: self.trust.reason().to_owned(),
         }
@@ -195,5 +222,75 @@ impl HandbackState {
         } else {
             FanSource::Released
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skin_trust::SkinSample;
+
+    fn sample(skin: i32, die: i32, power: f64) -> SkinSample {
+        SkinSample {
+            skin1: Some(skin),
+            skin2: Some(skin),
+            die_c: Some(die),
+            vr_c: Some(45),
+            power_w: Some(power),
+            fan_duty_pct: Some(50.0),
+            fan_source: Some(crate::FanSource::Continuous),
+            idle_released: false,
+        }
+    }
+
+    /// TASKS r40 S1: a load edge (die jumps, skin lags, power steps) must NOT be judged by
+    /// the steady-state die envelope -- the settle window restarts and the vote stays quiet.
+    #[test]
+    fn a_load_edge_does_not_trip_the_die_envelope_vote() {
+        let mut rt = SensorRuntime::default();
+        for i in 0..30u64 {
+            rt.observe(&sample(30, 50, 17.0), BootTime(i * 5));
+        }
+        let out = rt.observe(&sample(30, 90, 28.0), BootTime(200));
+        assert!(out.load_edge, "a 17 -> 28 W step is a load edge");
+        assert!(out.trusted);
+        for i in 0..6u64 {
+            let out = rt.observe(&sample(30, 93, 28.0), BootTime(205 + i * 5));
+            assert!(
+                out.trusted,
+                "the lagging skin after the edge is a transient, not a fault ({i})"
+            );
+        }
+    }
+
+    /// The same reading WITHOUT a load edge is still a fault: a steady low skin under a steady
+    /// die must trip (the fix only moves the timing, not the thresholds).
+    #[test]
+    fn a_steady_low_skin_still_trips() {
+        let mut rt = SensorRuntime::default();
+        for i in 0..30u64 {
+            rt.observe(&sample(30, 60, 17.0), BootTime(i * 5));
+        }
+        let mut trusted = true;
+        for i in 0..6u64 {
+            trusted = rt
+                .observe(&sample(25, 60, 17.0), BootTime(200 + i * 5))
+                .trusted;
+        }
+        assert!(!trusted, "a steady skin far below the envelope must trip");
+    }
+
+    /// A fan re-acquire (0 % -> positive) is the other edge shape the round names.
+    #[test]
+    fn a_fan_reacquire_restarts_the_settle() {
+        let mut rt = SensorRuntime::default();
+        let mut idle = sample(30, 45, 3.0);
+        idle.fan_duty_pct = Some(0.0);
+        for i in 0..30u64 {
+            rt.observe(&idle, BootTime(i * 5));
+        }
+        let mut load = sample(30, 60, 12.0);
+        load.fan_duty_pct = Some(50.0);
+        assert!(rt.observe(&load, BootTime(200)).load_edge);
     }
 }

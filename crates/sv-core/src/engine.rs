@@ -409,6 +409,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     .is_some_and(|power| power < self.config.fan_idle_power_w),
         };
         let outcome = self.sensor.observe(&skin_sample, now);
+        if outcome.load_edge {
+            self.journal.event(&format!(
+                "load edge: trust settle restarted (power step / fan re-acquired; skin={:?} die={}C)",
+                telemetry.skin1, t
+            ));
+        }
         let trusted = outcome.trusted;
         if outcome.changed {
             if trusted {
@@ -542,10 +548,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
-        let want = self.config.vendor_perf
-            && self.policy.intent == crate::Intent::Manual(crate::Spp::Performance)
-            && self.policy.mode == crate::ControlMode::Sv
-            && !self.on_battery();
+        // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
+        // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
+        // and never does.
+        let want = crate::wants_vendor_perf(
+            self.config.vendor_perf,
+            self.policy.effective_tier(self.loop_state.battery_now),
+            self.on_battery(),
+        );
         // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
         // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
         // actuator until the fan is in position.
