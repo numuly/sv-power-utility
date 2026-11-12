@@ -181,13 +181,14 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = prepare_socket(&socket) {
-        eprintln!("sv-hw: {err}");
-        return ExitCode::from(1);
-    }
-
-    // TASKS S9: the single-writer lock lives beside the socket, is taken while still root
-    // (the runtime directory may not be writable after the drop) and is held until exit.
+    // TASKS S9 (round 26) / r41 S9: the single-writer lock is taken BEFORE the socket is
+    // prepared or bound. It lives beside the socket, is taken while still root (the runtime
+    // directory may not be writable after the drop) and is held until exit.
+    //
+    // Order matters: `prepare_socket` probes whatever sits on the socket path, and that probe
+    // is exactly what hangs when the other executor is alive but wedged. Taking the lock first
+    // makes "another live executor" a definite, immediate answer from the kernel instead of a
+    // connect() whose outcome decides whether we unlink someone else's socket.
     let _writer_lock = if mode == RunMode::Live {
         match sv_hw::server::acquire_writer_lock(std::path::Path::new(sv_hw::server::WRITER_LOCK)) {
             Ok(file) => Some(file),
@@ -199,6 +200,11 @@ fn main() -> ExitCode {
     } else {
         None
     };
+
+    if let Err(err) = prepare_socket(&socket) {
+        eprintln!("sv-hw: {err}");
+        return ExitCode::from(1);
+    }
 
     let listener = match UnixListener::bind(&socket) {
         Ok(listener) => listener,
