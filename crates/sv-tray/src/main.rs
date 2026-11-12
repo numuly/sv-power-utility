@@ -93,16 +93,21 @@ const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
 struct Text {
     unreachable_prefix: &'static str,
     manual: &'static str,
-    mode: &'static str,
     mode_invalid: &'static str,
     tier_invalid: &'static str,
-    power: &'static str,
-    tier: &'static str,
     firmware_default: &'static str,
+    fan: &'static str,
+    pl: &'static str,
+    auto_next: &'static str,
     tier_labels: [&'static str; 4],
     quit: &'static str,
     // ---- r43: one status line, one tier axis, a firmware toggle and a details submenu ----
     smart: &'static str,
+    auto_word: &'static str,
+    paused: &'static str,
+    hot_word: &'static str,
+    cont: &'static str,
+    ec: &'static str,
     firmware: &'static str,
     invalid: &'static str,
     battery: &'static str,
@@ -110,26 +115,9 @@ struct Text {
     firmware_toggle: &'static str,
     recommended: &'static str,
     ppd: &'static str,
-    ac: &'static str,
-    temp: &'static str,
-    fan: &'static str,
-    executor: &'static str,
-    pl: &'static str,
-    source: &'static str,
     skin: &'static str,
     memory: &'static str,
     charger: &'static str,
-    load_word: &'static str,
-    fan_target: &'static str,
-    claim_note: &'static str,
-    auto_schedule: &'static str,
-    auto_now: &'static str,
-    auto_rule: &'static str,
-    auto_dwell: &'static str,
-    auto_next: &'static str,
-    auto_actual: &'static str,
-    auto_record: &'static str,
-    hold: &'static str,
     manual_first: &'static str,
     no_power: &'static str,
     sensor_lost: &'static str,
@@ -142,15 +130,20 @@ struct Text {
 const EN: Text = Text {
     unreachable_prefix: "executor unreachable",
     manual: "Manual",
-    mode: "mode",
     mode_invalid: "mode file invalid",
     tier_invalid: "intent file invalid",
-    power: "Power",
-    tier: "Tier",
     firmware_default: "firmware default",
+    fan: "Fan",
+    pl: "PL",
+    auto_next: "Next",
     tier_labels: ["Auto", "Power saver", "Balanced", "Performance"],
     quit: "Quit tray",
     smart: "Smart",
+    auto_word: "Auto",
+    paused: "paused",
+    hot_word: "hot",
+    cont: "continuous",
+    ec: "EC",
     firmware: "Firmware",
     invalid: "invalid",
     battery: "battery",
@@ -158,26 +151,9 @@ const EN: Text = Text {
     firmware_toggle: "Firmware control (sv dormant)",
     recommended: "recommended",
     ppd: "PPD",
-    ac: "AC",
-    temp: "Temperature",
-    fan: "Fan",
-    executor: "Executor",
-    pl: "PL",
-    source: "source",
     skin: "skin",
     memory: "memory",
     charger: "charger",
-    load_word: "load",
-    fan_target: "fan target",
-    claim_note: "executor claim",
-    auto_schedule: "Auto schedule",
-    auto_now: "Now",
-    auto_rule: "Rule",
-    auto_dwell: "Dwell",
-    auto_next: "Next",
-    auto_actual: "Effective",
-    auto_record: "Record",
-    hold: "Hold",
     manual_first: "manual tier wins",
     no_power: "no power reading",
     sensor_lost: "sensor lost",
@@ -190,15 +166,20 @@ const EN: Text = Text {
 const ZH: Text = Text {
     unreachable_prefix: "执行器不可达",
     manual: "手动",
-    mode: "模式",
     mode_invalid: "mode 文件无效",
     tier_invalid: "档位文件无效",
-    power: "电源",
-    tier: "档位",
     firmware_default: "固件默认",
+    fan: "风扇",
+    pl: "PL",
+    auto_next: "下一步",
     tier_labels: ["自动", "省电", "平衡", "性能"],
     quit: "退出托盘",
     smart: "智能",
+    auto_word: "自动",
+    paused: "暂停",
+    hot_word: "热",
+    cont: "连续",
+    ec: "EC",
     firmware: "固件管理",
     invalid: "无效",
     battery: "电池",
@@ -206,26 +187,9 @@ const ZH: Text = Text {
     firmware_toggle: "由固件管理（sv 休眠）",
     recommended: "推荐",
     ppd: "PPD",
-    ac: "AC",
-    temp: "温度",
-    fan: "风扇",
-    executor: "执行器",
-    pl: "功耗上限",
-    source: "来源",
     skin: "皮肤",
     memory: "内存",
     charger: "充电",
-    load_word: "负载",
-    fan_target: "风扇目标",
-    claim_note: "执行器声明",
-    auto_schedule: "自动调度",
-    auto_now: "现在",
-    auto_rule: "规则",
-    auto_dwell: "驻留",
-    auto_next: "下一步",
-    auto_actual: "实际",
-    auto_record: "记录",
-    hold: "保持",
     manual_first: "手动档优先",
     no_power: "无功率读数",
     sensor_lost: "传感器失联",
@@ -385,6 +349,17 @@ impl View {
     /// The state order is the design's (r43 §5): unreachable > firmware > manual > smart/fixed;
     /// an invalid policy file is named where it changes the answer, never silently defaulted.
     fn status_line(&self, t: &Text) -> String {
+        let base = self.status_base(t);
+        // r43.1: the icon is fixed, so a hot machine is named in WORDS here (the one place a
+        // `● 热` marker is visible without opening the menu).
+        if self.reachable && self.hot() {
+            format!("● {} · {base}", t.hot_word)
+        } else {
+            base
+        }
+    }
+
+    fn status_base(&self, t: &Text) -> String {
         if !self.reachable {
             return t.unreachable_prefix.to_owned();
         }
@@ -443,28 +418,6 @@ impl View {
                 .is_some_and(|vr| vr >= 52.0)
     }
 
-    /// The power-limit line (shared by the tooltip and the details).
-    fn pl_line(&self, t: &Text) -> String {
-        match (self.limits, self.pl_mode.as_deref()) {
-            (Some((a, b)), mode) => {
-                format!("{a}/{b} W（{}）", mode.unwrap_or("envelope"))
-            }
-            (None, Some("vendor")) => "vendor (0xFF)".to_owned(),
-            _ => t.firmware_default.to_owned(),
-        }
-    }
-
-    /// The fan line: the executor's CLAIM (0x79 is write-only, so this is not a read-back).
-    fn fan_line(&self, t: &Text) -> String {
-        format!(
-            "{}（{}；{} {}）",
-            self.claim,
-            t.claim_note,
-            t.source,
-            self.fan_source.map_or("-", sv_core::FanSource::as_str)
-        )
-    }
-
     /// `皮肤 27.2/25.8 · VR 32.5 · 内存 28.6 · 充电 27.8` (missing registers are `-`).
     fn temps_line(&self, t: &Text) -> String {
         let temp = |key: &str| {
@@ -487,167 +440,127 @@ impl View {
         )
     }
 
-    /// The tier line of the details (`自动 → 平衡（负载 3.8 W） · 来源 file`).
-    fn tier_detail(&self, t: &Text) -> String {
-        let chosen = self
-            .tier
-            .name()
-            .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t));
-        let mut out = chosen;
-        if self.tier.name() == Some("auto") && self.tier.source != PolicySource::Invalid {
-            out.push_str(" → ");
-            out.push_str(&self.effective_label(t));
-            if let Some(load) = self.auto_load {
-                out.push_str(&format!("（{} {load:.1} W）", t.load_word));
-            }
-        }
-        out.push_str(&format!(" · {} {}", t.source, self.tier.source.as_str()));
-        out
-    }
-
-    /// A short hint for the current load against the schedule's thresholds (r43 §8.2).
-    fn load_hint(&self) -> String {
-        match self.auto_load.or(self.power_w) {
-            Some(watts) if watts >= sv_core::policy_state::AUTO_ENTRY_W => {
-                format!("≥ entry {}", sv_core::policy_state::AUTO_ENTRY_W)
-            }
-            Some(watts) if watts < sv_core::policy_state::AUTO_EXIT_W => {
-                format!("< exit {}", sv_core::policy_state::AUTO_EXIT_W)
-            }
-            Some(_) => format!(
-                "{}–{} W",
-                sv_core::policy_state::AUTO_EXIT_W,
-                sv_core::policy_state::AUTO_ENTRY_W
-            ),
-            None => "--".to_owned(),
+    /// The fan source in one short word (`EC` when the EC curve owns the fan).
+    fn source_short(&self, t: &Text) -> &'static str {
+        match self.fan_source {
+            Some(sv_core::FanSource::Continuous) => t.cont,
+            Some(sv_core::FanSource::Manual) => t.manual,
+            Some(sv_core::FanSource::Released | sv_core::FanSource::Ec) | None => t.ec,
         }
     }
 
-    /// The auto-schedule block of the details (r43 §8.2, T1 static form: no elapsed times yet).
-    ///
-    /// It is ALWAYS present -- when the controller is paused (`system`/manual/battery/no power)
-    /// the block says why and what brings it back, instead of disappearing.
-    fn auto_lines(&self, t: &Text) -> Vec<String> {
-        let exit_w = sv_core::policy_state::AUTO_EXIT_W;
-        let entry_w = sv_core::policy_state::AUTO_ENTRY_W;
-        let entry_s = sv_core::policy_state::AUTO_ENTRY_S;
-        let exit_s = sv_core::policy_state::AUTO_EXIT_S;
+    /// The power-limit line without the regime suffix (r43.1 keeps the details short).
+    fn pl_short(&self, t: &Text) -> String {
+        match (self.limits, self.pl_mode.as_deref()) {
+            (Some((a, b)), _) => format!("{a}/{b} W"),
+            (None, Some("vendor")) => "vendor (0xFF)".to_owned(),
+            _ => t.firmware_default.to_owned(),
+        }
+    }
+
+    /// The auto controller's current state in words (`平衡 · 3.5 W`, or `暂停（手动档优先）`).
+    fn auto_now(&self, t: &Text) -> String {
         let reason = self.auto_reason.as_deref().unwrap_or("");
+        if self.tier.name() != Some("auto") {
+            return format!("{}（{}）", t.paused, t.manual_first);
+        }
+        if reason == "battery" {
+            return format!("{}（{}）", t.paused, t.battery);
+        }
+        if reason.starts_with("hold (mode=system)") {
+            return format!("{}（mode=system）", t.paused);
+        }
+        if reason.starts_with("hold (sensor") {
+            return format!("{}（{}）", t.paused, t.sensor_lost);
+        }
+        if reason.starts_with("hold (no power)") {
+            return format!("{}（{}）", t.paused, t.no_power);
+        }
         let load = self.auto_load.or(self.power_w);
         let tier = self.effective_label(t);
-        // TASKS r43 T3: the dwell progress uses the published clock; an old record has no
-        // clock, so it says `--` instead of inventing 0 s.
-        let progress = |elapsed: Option<u64>, label: &str, limit: u64| match elapsed {
-            Some(seconds) => format!("{label} {}/{} s", seconds.min(limit), limit),
-            None => format!("{label} --/{} s", limit),
-        };
-        let remaining = |elapsed: Option<u64>, limit: u64| match elapsed {
-            Some(seconds) => format!("{} s 后", limit.saturating_sub(seconds)),
-            None => "--".to_owned(),
-        };
+        load.map_or(tier.clone(), |watts| format!("{tier} · {watts:.1} W"))
+    }
 
-        // "Now": the controller's own reason decides the wording (never a guess).
-        let now = if self.tier.name() != Some("auto") {
-            format!("{} · {}", t.hold, t.manual_first)
-        } else if reason == "battery" {
-            format!(
-                "{}（{}） · auto 的 AC 档保留 balanced",
-                t.tier_labels[1], t.battery
-            )
-        } else if reason.starts_with("hold (mode=system)") {
-            format!("{} · mode=system", t.hold)
-        } else if reason.starts_with("hold (sensor") {
-            format!("{} · {}", t.hold, t.sensor_lost)
-        } else if reason.starts_with("hold (no power)") {
-            format!("{} · {}", t.hold, t.no_power)
-        } else if reason.starts_with("load (entry") {
-            format!(
-                "{tier} · {} W（{}）",
-                load.map_or_else(|| "--".to_owned(), |w| format!("{w:.1}")),
-                progress(self.auto_entry_elapsed, "entry", entry_s)
-            )
-        } else if reason.starts_with("idle (exit") {
-            format!(
-                "{tier} · {} W（{}）",
-                load.map_or_else(|| "--".to_owned(), |w| format!("{w:.1}")),
-                progress(self.auto_exit_elapsed, "exit", exit_s)
-            )
-        } else {
-            format!(
-                "{tier} · {} W（{}）",
-                load.map_or_else(|| "--".to_owned(), |w| format!("{w:.1}")),
-                self.load_hint()
-            )
-        };
-
-        // "Next": a countdown when the dwell is pending, a direction otherwise.
-        let next = if self.tier.name() != Some("auto") {
-            t.next_manual.to_owned()
-        } else if reason == "battery" {
-            t.next_battery.to_owned()
-        } else if reason.starts_with("hold") {
-            t.next_hold.to_owned()
-        } else if self.effective_tier == "performance" {
-            if reason.starts_with("idle (exit") {
-                format!("{} → balanced", remaining(self.auto_exit_elapsed, exit_s))
-            } else {
-                format!("<{exit_w} W 并保持 {exit_s} s → balanced")
-            }
-        } else if reason.starts_with("load (entry") {
-            format!(
-                "{} → performance",
-                remaining(self.auto_entry_elapsed, entry_s)
-            )
-        } else {
-            format!("{entry_w} W 并保持 {entry_s} s → performance")
-        };
-
-        let actual = format!(
-            "{} · EPP {} · PL {} · {} {} °C",
-            self.effective_label(t),
-            self.epp.as_deref().unwrap_or("--"),
-            self.pl_line(t),
-            t.fan_target,
-            self.fan_target_c
-                .map_or_else(|| "--".to_owned(), |c| c.to_string())
+    /// What moves next: a countdown while the dwell is pending, a rule otherwise (r43.1).
+    fn auto_next(&self, t: &Text) -> String {
+        let reason = self.auto_reason.as_deref().unwrap_or("");
+        let (entry_s, exit_s) = (
+            sv_core::policy_state::AUTO_ENTRY_S,
+            sv_core::policy_state::AUTO_EXIT_S,
         );
-
-        // "Record": where the auto tier came from, and how old the clock is. A stale/invalid
-        // record is named -- showing its tier as current would be the "declaration = truth"
-        // lie this project keeps closing.
-        let source = self.auto_source.map_or("missing", PolicySource::as_str);
-        let record = match self.auto_source {
-            Some(PolicySource::File) => match self.auto_age {
-                Some(seconds) => format!("{}: {source}（{seconds} s 前）", t.auto_record),
-                None => format!("{}: {source}", t.auto_record),
-            },
-            Some(PolicySource::Invalid) => format!(
-                "{}: {source}（{}）",
-                t.auto_record,
-                self.auto_error
-                    .clone()
-                    .unwrap_or_else(|| t.invalid.to_owned())
-            ),
-            _ => format!("{}: --", t.auto_record),
-        };
-
-        vec![
-            t.auto_schedule.to_owned(),
-            format!("{}: {now}", t.auto_now),
+        let (perf, balanced) = (t.tier_labels[3], t.tier_labels[2]);
+        if self.tier.name() != Some("auto") {
+            return t.next_manual.to_owned();
+        }
+        if reason == "battery" {
+            return t.next_battery.to_owned();
+        }
+        if reason.starts_with("hold") {
+            return t.next_hold.to_owned();
+        }
+        if reason.starts_with("load (entry") {
+            return match self.auto_entry_elapsed {
+                Some(seconds) => format!("{} s 后 {perf}", entry_s.saturating_sub(seconds)),
+                None => "--".to_owned(),
+            };
+        }
+        if reason.starts_with("idle (exit") {
+            return match self.auto_exit_elapsed {
+                Some(seconds) => format!("{} s 后 {balanced}", exit_s.saturating_sub(seconds)),
+                None => "--".to_owned(),
+            };
+        }
+        if self.effective_tier == "performance" {
             format!(
-                "{}: ≥{entry_w} W 持续 {entry_s} s → performance；<{exit_w} W 持续 {exit_s} s → balanced",
-                t.auto_rule
-            ),
+                "<{} W/{} s → {balanced}",
+                sv_core::policy_state::AUTO_EXIT_W,
+                exit_s
+            )
+        } else {
             format!(
-                "{}: 升 ≥{} s / 降 ≥{} s",
-                t.auto_dwell,
-                sv_core::policy_state::AUTO_MIN_UP_S,
-                sv_core::policy_state::AUTO_MIN_DOWN_S
-            ),
-            format!("{}: {next}", t.auto_next),
-            format!("{}: {actual}", t.auto_actual),
-            record,
-        ]
+                "≥{} W/{} s → {perf}",
+                sv_core::policy_state::AUTO_ENTRY_W,
+                entry_s
+            )
+        }
+    }
+
+    /// `自动 平衡 · 3.5 W → 下一步 ...`: the details' auto row (r43.1 merges now and next).
+    fn auto_summary(&self, t: &Text) -> String {
+        format!(
+            "{} {} → {}",
+            t.auto_word,
+            self.auto_now(t),
+            self.auto_next(t)
+        )
+    }
+
+    /// At most ONE abnormal row, so the details stay <= 4 (r43.1). A stale auto record loses
+    /// to a broken tier/mode file: those change what the machine is DOING, the record only
+    /// describes the scheduler.
+    fn abnormal(&self, t: &Text) -> Option<String> {
+        if self.tier.source == PolicySource::Invalid {
+            return Some(format!(
+                "{}: {}",
+                t.tier_invalid,
+                self.tier.error.clone().unwrap_or_default()
+            ));
+        }
+        if self.control.source == PolicySource::Invalid {
+            return Some(format!(
+                "{}: {}",
+                t.mode_invalid,
+                self.control.error.clone().unwrap_or_default()
+            ));
+        }
+        if self.tier.name() == Some("auto") && self.auto_source == Some(PolicySource::Invalid) {
+            return Some(format!(
+                "{}: {}",
+                t.record_stale,
+                self.auto_error.clone().unwrap_or_default()
+            ));
+        }
+        None
     }
 }
 
@@ -924,39 +837,41 @@ fn submenu(label: impl Into<String>, submenu: Vec<MenuItem<Tray>>) -> MenuItem<T
 
 /// The `详情` submenu: diagnostics only. Nothing here is actionable (r43 §2).
 fn details(view: &View, t: &Text) -> Vec<MenuItem<Tray>> {
-    let watts = view
-        .power_w
-        .map_or_else(|| "--".to_owned(), |w| format!("{w:.1} W"));
-    let supply = if view.on_ac == Some(false) {
-        t.battery
-    } else {
-        t.ac
+    if !view.reachable {
+        return vec![info(format!("{}: {}", t.unreachable_prefix, view.error))];
+    }
+    let temp = |key: &str| {
+        view.temps
+            .get(key)
+            .copied()
+            .flatten()
+            .map_or_else(|| "-".to_owned(), |value| format!("{value:.1}"))
     };
-    let mut items = vec![
-        info(format!("{}: {watts}", t.power)),
-        info(format!("{}: {}", t.temp, view.temps_line(t))),
-        info(format!("{}: {}", t.fan, view.fan_line(t))),
-        info(format!("{}: {}", t.pl, view.pl_line(t))),
+    // r43.1: THREE rows. Power/max live in the header, memory/charger in the tooltip,
+    // executor/PPD/AC in the tooltip/`sv status`, and rule/dwell/effective/record in the
+    // tooltip; only ONE abnormal row is ever added (the submenu stays <= 4).
+    let mut rows = vec![
         info(format!(
-            "{}: {} · {} {} · {} {}",
-            t.executor, view.mode, t.ppd, view.spp, t.power, supply
+            "{} {}/{} · VR {}",
+            t.skin,
+            temp("skin1"),
+            temp("skin2"),
+            temp("vr")
         )),
-        info(format!("{}: {}", t.tier, view.tier_detail(t))),
+        info(format!(
+            "{} {}（{}） · {} {}",
+            t.fan,
+            view.claim,
+            view.source_short(t),
+            t.pl,
+            view.pl_short(t)
+        )),
+        info(view.auto_summary(t)),
     ];
-    // An invalid policy file is named with its own reason, never silently replaced.
-    if view.control.source == PolicySource::Invalid {
-        if let Some(err) = &view.control.error {
-            items.push(info(format!("{}: {err}", t.mode)));
-        }
+    if let Some(row) = view.abnormal(t) {
+        rows.push(info(row));
     }
-    if view.tier.source == PolicySource::Invalid {
-        if let Some(err) = &view.tier.error {
-            items.push(info(format!("{}: {err}", t.tier)));
-        }
-    }
-    items.push(MenuItem::Separator);
-    items.extend(view.auto_lines(t).into_iter().map(info));
-    items
+    rows
 }
 
 impl ksni::Tray for Tray {
@@ -990,48 +905,53 @@ impl ksni::Tray for Tray {
     /// The five state icons (r43 §4). The names exist in breeze; a host with another theme
     /// falls back to its own generic icon by name, which is why the normal state is the last
     /// arm rather than a lookup that could fail.
+    /// r43.1 (owner): the icon is FIXED. The state is text (header/tooltip), so the icon does
+    /// not flicker between five glyphs as the machine moves between tiers.
     fn icon_name(&self) -> String {
-        let view = self.snapshot();
-        if !view.reachable || view.hot() {
-            return "dialog-warning".to_owned();
-        }
-        if view.control.source == PolicySource::Invalid || view.control.name() != Some("sv") {
-            return "preferences-system".to_owned();
-        }
-        if view.tier.name() == Some("auto") && view.auto_source == Some(PolicySource::Invalid) {
-            return "dialog-warning".to_owned();
-        }
-        if view.effective_tier == "performance" {
-            return "speedometer".to_owned();
-        }
-        if view.on_ac == Some(false) || view.effective_tier == "power-saver" {
-            return "battery-good".to_owned();
-        }
         "temperature-normal".to_owned()
     }
 
     /// Three lines at most: the state line, the fan claim, the PL/PPD line (r43 §3). The claim
     /// is a CLAIM (0x79 is write-only) and the tooltip never presents it as a read-back.
+    /// At most five lines (r43.1): state/power/temperature, the auto rule + next step, the
+    /// five EC temperatures, and the fan/PL/PPD summary. The effective EPP/fan target live in
+    /// `sv policy`/`sv status`, not here.
     fn tool_tip(&self) -> ksni::ToolTip {
         let view = self.snapshot();
         let t = text();
-        let description = if !view.reachable {
-            format!("{}\n{}", t.unreachable_prefix, view.error)
+        let mut lines = vec![view.status_line(&t)];
+        if !view.reachable {
+            lines.push(view.error);
         } else {
-            format!(
-                "{}\n{}: {}\n{} {} · {} {}",
-                view.status_line(&t),
+            if view.tier.name() == Some("auto") {
+                lines.push(format!(
+                    "{}: ≥{} W/{} s → {}；<{} W/{} s → {} · {}: {}",
+                    t.auto_word,
+                    sv_core::policy_state::AUTO_ENTRY_W,
+                    sv_core::policy_state::AUTO_ENTRY_S,
+                    t.tier_labels[3],
+                    sv_core::policy_state::AUTO_EXIT_W,
+                    sv_core::policy_state::AUTO_EXIT_S,
+                    t.tier_labels[2],
+                    t.auto_next,
+                    view.auto_next(&t)
+                ));
+            }
+            lines.push(view.temps_line(&t));
+            lines.push(format!(
+                "{} {}（{}） · {} {} · {} {}",
                 t.fan,
-                view.fan_line(&t),
+                view.claim,
+                view.source_short(&t),
                 t.pl,
-                view.pl_line(&t),
+                view.pl_short(&t),
                 t.ppd,
                 view.spp
-            )
-        };
+            ));
+        }
         ksni::ToolTip {
             title: "SV Power Utility".to_owned(),
-            description,
+            description: lines.join("\n"),
             ..Default::default()
         }
     }
@@ -1915,12 +1835,6 @@ mod menu_refresh_tests {
             labels.first().is_some_and(|line| line.contains("41.5 °C")),
             "the carried temperature must show in the status line: {labels:?}"
         );
-        assert!(
-            !details_labels(&tray_with(within, &path))
-                .iter()
-                .any(|line| line.ends_with(": - - · VR - · 内存 - · 充电 -")),
-            "a single failed read must not blank the detail row"
-        );
 
         // > 30 s: the cache expires; the menu shows `-` instead of an old number.
         let stale_at = last + TEMP_STALE_AFTER + Duration::from_secs(1);
@@ -1931,12 +1845,6 @@ mod menu_refresh_tests {
         assert!(
             labels.first().is_some_and(|line| !line.contains("°C")),
             "a stale temperature must not be shown as current: {labels:?}"
-        );
-        let rows = details_labels(&tray_with(stale.clone(), &path));
-        assert!(
-            rows.iter()
-                .any(|row| row.starts_with(&format!("{}:", text().temp))),
-            "the detail row still names the temperature: {rows:?}"
         );
         assert!(
             !labels.iter().any(|line| line.contains("41.5")),
@@ -2060,16 +1968,19 @@ mod menu_refresh_tests {
         assert!(line(mode_invalid).contains(t.mode_invalid));
     }
 
-    /// r43 §3: the tooltip is at most four lines and names the state, the fan CLAIM and PL.
+    /// r43.1 §2: the tooltip is at most FIVE lines: state/power/temperature, the auto rule +
+    /// next step, the five EC temperatures, and the fan claim/PL/PPD.
     #[test]
     fn the_tooltip_stays_short_and_names_the_claim() {
         let tray = tray_with(view_at(true), Path::new("/tmp/does-not-matter"));
         let tip = tray.tool_tip();
         let lines: Vec<&str> = tip.description.lines().collect();
-        assert!(lines.len() <= 4, "{lines:?}");
+        assert!(lines.len() <= 5, "{lines:?}");
         assert!(lines[0].contains(text().smart), "{lines:?}");
-        assert!(lines[1].contains("auto:quiet"), "{lines:?}");
-        assert!(lines[2].contains(text().pl), "{lines:?}");
+        assert!(lines[1].starts_with(text().auto_word), "{lines:?}");
+        assert!(lines[2].contains("VR"), "the five temps: {lines:?}");
+        assert!(lines[3].contains("auto:quiet"), "{lines:?}");
+        assert!(lines[3].contains(text().pl), "{lines:?}");
 
         let unreachable = tray_with(
             View {
@@ -2081,7 +1992,7 @@ mod menu_refresh_tests {
         );
         let tip = unreachable.tool_tip();
         let lines: Vec<&str> = tip.description.lines().collect();
-        assert!(lines.len() <= 4, "{lines:?}");
+        assert!(lines.len() <= 5, "{lines:?}");
         assert_eq!(lines[0], text().unreachable_prefix);
         assert!(lines[1].contains("timeout"), "{lines:?}");
 
@@ -2095,7 +2006,7 @@ mod menu_refresh_tests {
         );
         let tip = firmware.tool_tip();
         let lines: Vec<&str> = tip.description.lines().collect();
-        assert!(lines.len() <= 4, "{lines:?}");
+        assert!(lines.len() <= 5, "{lines:?}");
         assert!(lines[0].starts_with(text().firmware), "{lines:?}");
 
         let manual = tray_with(
@@ -2108,61 +2019,52 @@ mod menu_refresh_tests {
         );
         let tip = manual.tool_tip();
         let lines: Vec<&str> = tip.description.lines().collect();
-        assert!(lines.len() <= 4, "{lines:?}");
+        assert!(lines.len() <= 5, "{lines:?}");
         assert_eq!(lines[0], format!("{} · 45 %", text().manual));
     }
 
-    /// r43 §4: five icons, with the normal one as the fallback state.
+    /// r43.1 (owner): the icon NEVER changes. Every state returns the same name -- the state
+    /// is text in the header/tooltip, so the tray does not flicker as the tiers move.
     #[test]
-    fn the_icon_follows_the_state() {
-        let icon = |view: View| tray_with(view, Path::new("/tmp/does-not-matter")).icon_name();
+    fn the_icon_is_stable() {
         let base = view_at(true);
-        assert_eq!(icon(base.clone()), "temperature-normal");
-        assert_eq!(
-            icon(View {
-                effective_tier: "performance".to_owned(),
-                ..base.clone()
-            }),
-            "speedometer"
-        );
-        assert_eq!(
-            icon(View {
-                on_ac: Some(false),
-                ..base.clone()
-            }),
-            "battery-good"
-        );
-        assert_eq!(
-            icon(View {
-                control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
-                ..base.clone()
-            }),
-            "preferences-system"
-        );
-        assert_eq!(
-            icon(View {
+        let states = [
+            base.clone(),
+            View {
                 reachable: false,
                 ..base.clone()
-            }),
-            "dialog-warning"
-        );
-        assert_eq!(
-            icon(View {
+            },
+            View {
+                control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
+                ..base.clone()
+            },
+            View {
+                manual: true,
+                ..base.clone()
+            },
+            View {
+                effective_tier: "performance".to_owned(),
+                ..base.clone()
+            },
+            View {
+                on_ac: Some(false),
+                ..base.clone()
+            },
+            View {
                 t_max: Some(44.0),
                 ..base.clone()
-            }),
-            "dialog-warning",
-            "the skin hard line is a warning state"
-        );
-        assert_eq!(
-            icon(View {
-                t_max: Some(27.0),
+            },
+            View {
                 temps: [("vr".to_owned(), Some(53.0))].into_iter().collect(),
-                ..base
-            }),
-            "dialog-warning",
-            "VR >= 52 is a warning state"
-        );
+                ..base.clone()
+            },
+        ];
+        for state in states {
+            assert_eq!(
+                tray_with(state, Path::new("/tmp/x")).icon_name(),
+                "temperature-normal"
+            );
+        }
     }
 
     /// r43 §2: the tier radio writes the intent and is inert in firmware mode; the firmware
@@ -2256,25 +2158,48 @@ mod menu_refresh_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// r43 §2: `详情` is read-only, and its auto block shows now/rule/dwell/next/effective
-    /// even when the schedule is paused (manual/battery/hold are named, not omitted).
+    /// r43.1 §1: the details are THREE rows (skin/VR, fan/PL, auto now -> next) plus at most
+    /// one abnormal row; everything else moved to the tooltip/`sv status`.
     #[test]
-    fn the_details_are_read_only_and_show_the_auto_schedule() {
+    fn the_details_are_read_only_and_short() {
         let tray = tray_with(
             View {
-                auto_load: Some(11.2),
-                auto_reason: Some("between".to_owned()),
-                fan_target_c: Some(28),
-                epp: Some("balance_performance".to_owned()),
+                temps: [
+                    ("skin1".to_owned(), Some(33.0)),
+                    ("skin2".to_owned(), Some(31.1)),
+                    ("vr".to_owned(), Some(38.6)),
+                ]
+                .into_iter()
+                .collect(),
+                auto_load: Some(3.5),
+                auto_reason: Some("idle".to_owned()),
+                limits: Some((17, 17)),
                 ..view_at(true)
             },
             Path::new("/tmp/does-not-matter"),
         );
         let rows = details_labels(&tray);
+        assert!(rows.len() <= 4, "{rows:?}");
+        assert_eq!(rows.len(), 3, "three rows in the normal state: {rows:?}");
         assert!(
-            rows.iter().all(|row| !row.is_empty()),
-            "no empty detail rows"
+            rows[0].contains("33.0/31.1") && rows[0].contains("VR 38.6"),
+            "{rows:?}"
         );
+        assert!(
+            rows[1].contains("auto:quiet") && rows[1].contains("17/17 W"),
+            "{rows:?}"
+        );
+        assert!(rows[2].starts_with(text().auto_word), "{rows:?}");
+        assert!(rows[2].contains('→'), "now -> next: {rows:?}");
+        // Nothing from the old 13-row layout leaks back in.
+        let flat = rows.join("\n");
+        for gone in ["执行器", "PPD", "记录", "规则", "驻留", "实际", "自动调度"] {
+            assert!(
+                !flat.contains(gone),
+                "{gone} must not be in the details: {flat}"
+            );
+        }
+
         // Every child is an informative, non-clickable Standard row.
         let sub = tray
             .menu()
@@ -2294,90 +2219,91 @@ mod menu_refresh_tests {
             "details are read-only (a separator is the only non-row child allowed)"
         );
 
-        let t = text();
-        let flat = rows.join("\n");
-        assert!(flat.contains(t.auto_schedule), "{flat}");
-        assert!(flat.contains(&format!("{}:", t.auto_now)), "{flat}");
-        assert!(flat.contains("11.2 W"), "{flat}");
-        assert!(flat.contains(&format!("{}:", t.auto_rule)), "{flat}");
-        assert!(
-            flat.contains("13"),
-            "the entry threshold is rendered: {flat}"
-        );
-        assert!(flat.contains(&format!("{}:", t.auto_dwell)), "{flat}");
-        assert!(flat.contains(&format!("{}:", t.auto_next)), "{flat}");
-        assert!(flat.contains(&format!("{}:", t.auto_actual)), "{flat}");
-        assert!(flat.contains("balance_performance"), "{flat}");
-        assert!(flat.contains("28 °C"), "the fan target: {flat}");
-
-        // Manual intent: the block says the schedule is paused, it does not disappear.
-        let manual = tray_with(
+        // An abnormal policy file adds exactly ONE row (the fourth) and stays visible.
+        let invalid = tray_with(
             View {
-                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
                 ..view_at(true)
             },
-            Path::new("/tmp/does-not-matter"),
+            Path::new("/tmp/x"),
         );
-        let flat = details_labels(&manual).join("\n");
+        let rows = details_labels(&invalid);
+        assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(
-            flat.contains("manual tier wins") || flat.contains("手动档优先"),
-            "{flat}"
+            rows[3].contains(text().tier_invalid),
+            "the abnormal row names the file: {rows:?}"
         );
-        assert!(flat.contains(&format!("{}:", t.auto_next)), "{flat}");
     }
 
-    /// TASKS r43 T3: the auto block counts the dwell from the published clocks, and an OLD
-    /// record (no clocks) says `--` instead of inventing zero.
+    /// r43.1 §1: entry/exit pending merge into the auto row as a countdown
+    /// (`→ 2 s 后 性能` / `→ 15 s 后 平衡`); an old record (no clocks) says `--`.
     #[test]
-    fn the_auto_details_count_the_dwell_and_the_next_step() {
+    fn the_auto_row_counts_the_dwell_and_the_next_step() {
         let t = text();
-        let entry = tray_with(
-            View {
-                auto_load: Some(13.2),
-                auto_reason: Some("load (entry pending)".to_owned()),
-                auto_entry_elapsed: Some(3),
-                auto_source: Some(PolicySource::File),
-                auto_age: Some(20),
-                ..view_at(true)
-            },
-            Path::new("/tmp/does-not-matter"),
-        );
-        let flat = details_labels(&entry).join("\n");
-        assert!(flat.contains("entry 3/5 s"), "{flat}");
-        assert!(flat.contains("2 s 后 → performance"), "{flat}");
+        let row = |view: View| details_labels(&tray_with(view, Path::new("/tmp/x"))).join("\n");
+
+        let entry = row(View {
+            auto_load: Some(13.2),
+            auto_reason: Some("load (entry pending)".to_owned()),
+            auto_entry_elapsed: Some(3),
+            ..view_at(true)
+        });
+        assert!(entry.contains("13.2 W"), "{entry}");
         assert!(
-            flat.contains(&format!("{}: file（20 s 前）", t.auto_record)),
-            "the record's age is shown: {flat}"
+            entry.contains(&format!("2 s 后 {}", t.tier_labels[3])),
+            "{entry}"
         );
 
-        let exit = tray_with(
-            View {
-                auto_load: Some(6.5),
-                auto_reason: Some("idle (exit pending)".to_owned()),
-                effective_tier: "performance".to_owned(),
-                auto_exit_elapsed: Some(45),
-                auto_source: Some(PolicySource::File),
-                ..view_at(true)
-            },
-            Path::new("/tmp/does-not-matter"),
+        let exit = row(View {
+            auto_load: Some(6.5),
+            auto_reason: Some("idle (exit pending)".to_owned()),
+            effective_tier: "performance".to_owned(),
+            auto_exit_elapsed: Some(45),
+            ..view_at(true)
+        });
+        assert!(
+            exit.contains(&format!("15 s 后 {}", t.tier_labels[2])),
+            "{exit}"
         );
-        let flat = details_labels(&exit).join("\n");
-        assert!(flat.contains("exit 45/60 s"), "{flat}");
-        assert!(flat.contains("15 s 后 → balanced"), "{flat}");
 
-        // An old auto-tier file: valid record, unknown clocks -> `--`, never a fake 0/5 s.
-        let old = tray_with(
-            View {
-                auto_load: Some(13.2),
-                auto_reason: Some("load (entry pending)".to_owned()),
-                auto_source: Some(PolicySource::File),
-                ..view_at(true)
-            },
-            Path::new("/tmp/does-not-matter"),
-        );
-        let flat = details_labels(&old).join("\n");
-        assert!(flat.contains("entry --/5 s"), "{flat}");
-        assert!(flat.contains(&format!("{}: --", t.auto_next)), "{flat}");
+        // An old auto-tier file: valid record, unknown clocks -> `--`.
+        let old = row(View {
+            auto_load: Some(13.2),
+            auto_reason: Some("load (entry pending)".to_owned()),
+            auto_source: Some(PolicySource::File),
+            ..view_at(true)
+        });
+        assert!(old.contains("→ --"), "{old}");
+
+        // Paused states name the reason instead of a countdown.
+        for (view, needle) in [
+            (
+                View {
+                    auto_reason: Some("battery".to_owned()),
+                    on_ac: Some(false),
+                    ..view_at(true)
+                },
+                t.next_battery.to_owned(),
+            ),
+            (
+                View {
+                    auto_reason: Some("hold (mode=system)".to_owned()),
+                    ..view_at(true)
+                },
+                t.next_hold.to_owned(),
+            ),
+            (
+                View {
+                    tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+                    ..view_at(true)
+                },
+                t.next_manual.to_owned(),
+            ),
+        ] {
+            let flat = row(view);
+            assert!(flat.contains(&needle), "{needle} missing: {flat}");
+            assert!(flat.contains(t.paused), "{flat}");
+        }
     }
 
     /// TASKS r43 §8.3: a stale/invalid auto record is named in the header and warns with the
@@ -2395,14 +2321,18 @@ mod menu_refresh_tests {
             "{}",
             stale.status_line(&t)
         );
+        let tray = tray_with(stale, Path::new("/tmp/x"));
         assert_eq!(
-            tray_with(stale.clone(), Path::new("/tmp/x")).icon_name(),
-            "dialog-warning"
+            tray.icon_name(),
+            "temperature-normal",
+            "the icon never warns"
         );
-        let flat = details_labels(&tray_with(stale, Path::new("/tmp/x"))).join("\n");
+        let flat = details_labels(&tray).join("\n");
+        assert!(flat.contains(t.record_stale), "{flat}");
         assert!(flat.contains("stale (90s old)"), "{flat}");
 
-        // A missing record is `--`, not an error.
+        // A missing record is not an error: the header stays clean and the details stay at
+        // three rows (no abnormal row is added).
         let missing = tray_with(
             View {
                 auto_source: Some(PolicySource::Missing),
@@ -2410,13 +2340,8 @@ mod menu_refresh_tests {
             },
             Path::new("/tmp/x"),
         );
-        let rows = details_labels(&missing);
-        assert!(
-            rows.iter()
-                .any(|row| row == &format!("{}: --", t.auto_record)),
-            "{rows:?}"
-        );
         assert!(!missing.snapshot().status_line(&t).contains(t.record_stale));
+        assert_eq!(details_labels(&missing).len(), 3);
     }
 
     /// TASKS S16: a poisoned view lock must keep the last values and say so, not render a
@@ -2486,10 +2411,10 @@ mod menu_refresh_tests {
 
     #[test]
     fn the_detail_rows_say_what_they_are() {
-        assert_eq!(EN.temp, "Temperature");
-        assert_eq!(ZH.temp, "温度");
         assert_eq!(EN.details, "Details");
         assert_eq!(ZH.details, "详情");
+        assert_eq!(EN.skin, "skin");
+        assert_eq!(ZH.skin, "皮肤");
     }
 
     #[test]
