@@ -696,7 +696,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 15. `skin_trust.rs` `skin_lo_c` 仅测试用 → **修**：`#[cfg(test)]`。
 16. `sv/src/clock.rs` `boot_time()` 回退 0 → **修**：保留上次好值（注入 reader seam + 测试）。
 17. `sv/src/daemon.rs` `reassert_pl` 返回值被丢 → **修**：删返回。
-18. `sv/src/main.rs` `pl`/`fan-profile`/`fan-speed` 第二策略源 → **部分修**：daemon 选项改为**可在子命令后解析**；三个直写子命令**保留**（**降级**——它们是 `sv.service`/`sv-hw.service` 的 `ExecStopPost`、sentinel fail-safe 与 `ec/scripts` 标定工具的承重路径，门控会打断 fail-safe；保留为 `--help` 标明的调试口，tray 仍是纯策略客户端）。
+18. `sv/src/main.rs` `pl`/`fan-profile`/`fan-speed` 第二策略源 → **部分修**：daemon 选项改为**可在子命令后解析**；三个直写子命令**保留**（**降级**——它们是 `sv.service` 的 `ExecStopPost`、sentinel fail-safe 与 `ec/scripts` 标定工具的承重路径，门控会打断 fail-safe；保留为 `--help` 标明的调试口，tray 仍是纯策略客户端）。`sv-hw.service` 的 `ExecStopPost` 已在 r41 S5 删除：执行器停止时它写不了 EC，重启时又和新实例抢信箱；执行器单独停止由哨兵直写覆盖。
 19. `sv-tray` `socket_of()` 手搓 INI → **修**：改用 `sv_core::Ini`（section 感知）。
 20. `sv-hw/main.rs` `--profile-config` 默认 + 打开次序 → **部分修**：journal 与 profile 映射**改在降权前**打开/读取；默认名**不修**（**降级**——profile 映射位于 `/etc/panafanpwrd.conf` 的 `[platform.<id>.profile.<spp>] fan_profile`，而 `sv-hw.conf` 只有 `[daemon]`，改默认名会清空映射、丢 fan-profile 覆盖安全检查）。
 21. `sv-hw/executor.rs` `executed` doc 与实现不符 + `read_failure()` 无生产调用 → **修**：doc 对齐（读也计入）+ 删 `read_failure`。

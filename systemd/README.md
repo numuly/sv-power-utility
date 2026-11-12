@@ -1,5 +1,19 @@
 # systemd 单元与 drop-in
 
+## 执行器（M4，唯一 EC 写者）
+
+| 文件 | 安装路径 |
+|---|---|
+| `sv-hw.service` | `/etc/systemd/system/sv-hw.service` |
+| `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在则由 deploy.sh 安装） |
+
+- `ExecStart=/usr/local/bin/sv-hw --live --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf`
+- **没有 `ExecStopPost`**（2026-11-12，TASKS r41 S5）：停执行器时它自己已经写不了 EC，
+  重启时新实例又会和这条写抢信箱。两种真实场景各有覆盖：只停执行器 → 哨兵确认
+  inactive 后直写 `_FSL 0` + cool；停治理器 → `sv.service` 的 `ExecStopPost` 负责。
+  不要在 `sv-hw` 单元里加直写钩子。
+- 开局开信箱 + 发布 socket 后按 `run_as` 丢权。
+
 ## 治理器（M1–M3，实际部署）
 
 | 文件 | 安装路径 |

@@ -57,9 +57,14 @@ TimeoutStopSec=10
 # EC writer (PPD is display-only), so this unit passes no such flag and the binary no
 # longer links zbus/tokio. The unprivileged side reads PPD with `busctl`.
 ExecStart=/usr/local/bin/sv-hw --live --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
-# Hand the curve back on stop, through whatever executor is up. Best effort: during a
-# rollback the Python unit is not up yet, hence the '-' prefix.
-ExecStopPost=-/usr/local/bin/sv fan-profile cool
+# NO `ExecStopPost` here (removed 2026-11-12, TASKS r41 S5). It used to run
+# `sv fan-profile cool` through whatever executor was up, but stopping THIS unit is
+# exactly when that write cannot land: the executor is gone, and during a restart the new
+# instance would race the write for the mailbox. The two real cases are covered elsewhere:
+#   * executor-only stop  -> sv-sentinel sees sv-hw inactive and writes `_FSL 0` + cool
+#                            directly (its bounded fallback, no unit hook involved);
+#   * governor stop       -> sv.service's ExecStopPost (sv is still up to send it).
+# Keeping a hook here also let a stop/start flap fight the sentinel over the mailbox.
 Restart=on-failure
 RestartSec=5
 
