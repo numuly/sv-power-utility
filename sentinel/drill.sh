@@ -62,10 +62,11 @@ if [ "\$1" = "policy" ]; then
   [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
   exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
 fi
-# TASKS S7/r41 S6: the sentinel probes an ACTIVE/running executor with
-# \`sv --config ... probe\` (one snapshot-lean; no policy read, no busctl). The probe is
-# recorded in its OWN log so it cannot disturb an action count, and DRILL_STATUS_FAIL
-# models a wedged executor (the CLI exits non-zero, or times out).
+# TASKS S7/r42 S7: the sentinel probes an ACTIVE/running executor with
+# \`sv --config ... probe\` (default one `status`, no EC read; `--ec` = the lean snapshot,
+# kept for manual diagnosis). The probe is recorded in its OWN log so it cannot disturb an
+# action count, and DRILL_STATUS_FAIL models a wedged executor (the CLI exits non-zero, or
+# times out).
 for arg in "\$@"; do
   if [ "\$arg" = "probe" ]; then
     echo "probe \$*" >> "\${DRILL_PROBE_LOG:-/dev/null}"

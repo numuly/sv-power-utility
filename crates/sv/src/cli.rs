@@ -175,7 +175,8 @@ pub enum Action {
     FanProfile,
     /// Read-only EC telemetry, printed as the bare `EcState` (not a reply envelope).
     Sensors,
-    /// The sentinel's minimal liveness probe: one `snapshot-lean`, no policy, no output.
+    /// The sentinel's minimal liveness probe: default one `status` (no EC read), no policy,
+    /// no output; `--ec` keeps the lean snapshot for manual diagnosis.
     Probe,
     /// `sv doctor`: eight read-only consistency checks, one line each.
     Doctor,
@@ -383,8 +384,9 @@ pub const COMMANDS: &[Command] = &[
         group: Group::Governor,
         hidden: true,
     },
-    // TASKS r41 S6: the sentinel's liveness probe. Hidden because it is an internal verb, but
-    // runnable: one `snapshot-lean`, no policy read, no `busctl`, no output on success.
+    // TASKS r41 S6 / r42 S7: the sentinel's liveness probe. Hidden because it is an internal
+    // verb, but runnable: default one `status` (no EC read, no policy read, no `busctl`, no
+    // output); `--ec` = `SnapshotLean` (7 EC reads) for manual diagnosis.
     Command {
         name: "probe",
         args: "[--ec]",
