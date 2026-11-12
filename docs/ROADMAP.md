@@ -127,6 +127,16 @@
 > `sv off/on` 3 轮、`sv restore`、权限 drill 全过。S6：含 3 段负载 + 混合日常的预 soak 从
 > `2026-11-10T08:18:43Z` 起算（诊断）。**正式 24 h 窗口未开，须预 soak 干净 + owner 批准。**
 
+> **2026-11-12 第四十轮（trust 负载沿 + auto 接 vendor）**：复核发现 r39.1 的那 1 次 trust loss
+> 不是瞬态——vendor 段稳定在 28 W/die 74/VR 53/皮肤 31，而两条稳态拟合只覆盖 3–20 W（VR 45–52），
+> 实测 die-皮肤差 44 ℃ 而拟合只许 27.5 ℃，**是外推不是传感器故障**。修法：①相邻两拍 |Δpower|>5 W
+> （升或降）或风扇重取 → 重开 120 s settle 并记 `load edge: trust settle restarted`（settle 内忽略）；
+> ②瞬时功率 >21 W 时跳过 die/VR 两条稳态票（量程票与皮肤 43/die 92/VR 55 硬线不动，域内仍 trip）。
+> 8 min（performance）：**0 trust / 0 warn**、稳态 **27.9 W / 3500 MHz / VR 53 / 皮肤 31.55**、
+> 负载沿 VR 51.75。S2：vendor 进入条件改为**有效档位 = performance**，auto（≥13 W）同样
+> stage→0xFF：8 min auto 实测 46 s 进 vendor、负载窗 3473 MHz/VR 52.8/皮肤 30.65、停载 60 s 回
+> balanced 17/17、0 trust/warn。**未认证、无 24 h、无 tag。**
+
 > **2026-11-12 第三十九轮补丁（39.1）：真兜底 + stage 预转 + VR 风扇 → 0xFF 达标（除 trust）**：
 > 复核确认 r38 的失败是**两件更硬的事**：0xFF 下 `15/15` 是 claim（V 臂 4 分钟才落地、V2 从未落地），
 > 以及 die 硬线冻结积分让风扇 100→45 % 而 VR 爬到 56。改为：兜底 = `ClearPowerLimits(Some(Cool))`
