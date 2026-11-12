@@ -334,21 +334,20 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // executor lock, so the temperature and the power come from ONE instant. `read_lean`
             // falls back to `snapshot`, then to the two old requests, for an older executor; a
             // healthy current pair never takes either.
+            //
+            // TASKS r42 S1: the fallback inside `read_lean` covers an executor that ANSWERED a
+            // legal non-snapshot reply. A failure here is a timeout/unreachable executor, and
+            // re-asking `read_status` only doubles the wait (measured 10-15 s for a human
+            // `sv status`); report it as unreachable instead.
             let (reply, state) =
                 match sv_client::snapshot::read_lean(&socket, std::time::Duration::from_secs(5)) {
                     Ok(snapshot) if matches!(snapshot.status, Reply::Status { .. }) => {
                         (snapshot.status, Some(snapshot.state))
                     }
-                    _ => {
-                        let reply = read_status(&socket)?;
-                        if !matches!(reply, Reply::Status { .. }) {
-                            return Err(CliError::error(
-                                "executor answered with a non-status reply",
-                            ));
-                        }
-                        // A missing `state` answer costs exactly one line, never the whole command.
-                        (reply, unix_client(&socket).state())
+                    Ok(_) => {
+                        return Err(CliError::error("executor answered with a non-status reply"))
                     }
+                    Err(err) => return Err(CliError::unreachable(err)),
                 };
             let policy = sv_client::read_policy_snapshot(&config);
             let intent = policy.tier_read();
@@ -887,6 +886,41 @@ mod tests {
         let err = probe(std::path::Path::new("/nonexistent/sv-probe.sock")).unwrap_err();
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE);
         assert!(err.to_string().contains("probe"), "{err}");
+    }
+
+    /// TASKS r42 S1: a socket that accepts and never answers costs ONE status deadline. The
+    /// old outer fallback re-sent `status` after the timeout, so a human `sv status` waited
+    /// 10-15 s for an executor that was never going to answer.
+    #[test]
+    fn a_silent_executor_costs_one_status_deadline() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!(
+            "sv-status-silent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(6));
+            }
+        });
+
+        let start = Instant::now();
+        let err = run(&["--socket", path.to_str().unwrap(), "status"]).unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "a silent executor took {elapsed:?} (one 5 s deadline + slack)"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

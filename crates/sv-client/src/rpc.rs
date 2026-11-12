@@ -293,11 +293,21 @@ impl<T: Transport> Client<T> {
         // Round 26 S12: the governor's lean read first (5 temperatures + CEFM/EPLE = 7 ACPI
         // actions instead of 11). An older executor refuses the unknown command, and the full
         // `snapshot` below still answers.
-        if let Some(Reply::Snapshot { status, state }) = self.send(Request::StateTelemetry) {
-            return telemetry_from(*status, state);
+        //
+        // TASKS r42 S1: a transport failure must END the attempt, not start the next shape.
+        // `None` means "no answer within the deadline" -- the executor is unreachable or
+        // wedged, and the next two requests would only multiply the deadline (the old chain
+        // could turn one 5 s tick into 15-20 s while the fan stayed at its last duty). Only a
+        // LEGAL reply that is not the shape we asked for means "older executor; try the next".
+        match self.send(Request::StateTelemetry) {
+            Some(Reply::Snapshot { status, state }) => return telemetry_from(*status, state),
+            None => return None,
+            Some(_) => {}
         }
-        if let Some((status, state)) = self.snapshot() {
-            return telemetry_from(status, state);
+        match self.send(Request::Snapshot) {
+            Some(Reply::Snapshot { status, state }) => return telemetry_from(*status, state),
+            None => return None,
+            Some(_) => {}
         }
         // Fallback for an executor built before `Snapshot` (the CLI may run against an older
         // unit even though deploy restarts sv-hw first): two requests. Round 27 S10: feed the
@@ -377,4 +387,128 @@ impl<T: Transport> HwClient for Client<T> {
 #[must_use]
 pub fn unix_client(socket: &Path) -> Client<UnixTransport> {
     Client::new(UnixTransport::new(socket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    /// Replies one scripted answer per request and records what was asked. `None` models a
+    /// transport failure (timeout, refused connect, undecodable reply).
+    #[derive(Clone, Default)]
+    struct Scripted(Arc<Inner>);
+
+    #[derive(Default)]
+    struct Inner {
+        replies: Mutex<VecDeque<Option<Reply>>>,
+        asked: Mutex<Vec<Request>>,
+    }
+
+    impl Scripted {
+        fn with(replies: impl IntoIterator<Item = Option<Reply>>) -> Self {
+            let scripted = Self::default();
+            scripted.0.replies.lock().unwrap().extend(replies);
+            scripted
+        }
+
+        fn asked(&self) -> Vec<Request> {
+            self.0.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for Scripted {
+        fn request(&self, request: &Request) -> Option<Reply> {
+            self.0.asked.lock().unwrap().push(request.clone());
+            self.0.replies.lock().unwrap().pop_front().unwrap_or(None)
+        }
+    }
+
+    fn status() -> Reply {
+        Reply::Status {
+            mode: "live".to_owned(),
+            authoritative: true,
+            ppd: None,
+            ppd_error: None,
+            fan: "auto:cool".to_owned(),
+            profile_config: std::collections::BTreeMap::new(),
+            limits: None,
+            pl_mode: None,
+            power_mode: None,
+            power_watts: Some(4.0),
+            power_window_s: None,
+            effective_tier: None,
+            limits_known: true,
+        }
+    }
+
+    fn snapshot() -> Reply {
+        Reply::Snapshot {
+            status: Box::new(status()),
+            state: EcState::default(),
+        }
+    }
+
+    /// TASKS r42 S1: a transport failure ends the attempt. Re-asking two more shapes would
+    /// turn one 5 s tick into 15-20 s while the fan stays at its last duty.
+    #[test]
+    fn a_dead_executor_costs_exactly_one_request() {
+        let scripted = Scripted::with([None, None, None, None]);
+        let client = Client::new(scripted.clone());
+        assert!(client.telemetry().is_none());
+        assert_eq!(
+            scripted.asked(),
+            vec![Request::StateTelemetry],
+            "a timeout must not start the Snapshot/Status/State chain"
+        );
+    }
+
+    /// The fallback that must still work: an OLD executor answers a legal `Refused` to the
+    /// unknown command, so the next shape is tried (and succeeds).
+    #[test]
+    fn a_legal_refusal_still_falls_back_to_the_snapshot() {
+        let scripted = Scripted::with([
+            Some(Reply::Refused {
+                note: "unknown command".to_owned(),
+            }),
+            Some(snapshot()),
+        ]);
+        let client = Client::new(scripted.clone());
+        let telemetry = client.telemetry().expect("the snapshot answered");
+        assert_eq!(telemetry.status.fan, "auto:cool");
+        assert_eq!(
+            scripted.asked(),
+            vec![Request::StateTelemetry, Request::Snapshot]
+        );
+    }
+
+    /// The oldest executor (no `Snapshot` either): the two-request path still works, and only
+    /// runs after two LEGAL replies -- never after a timeout.
+    #[test]
+    fn the_two_request_fallback_runs_only_after_legal_replies() {
+        let scripted = Scripted::with([
+            Some(Reply::Refused {
+                note: "unknown command".to_owned(),
+            }),
+            Some(Reply::Refused {
+                note: "unknown command".to_owned(),
+            }),
+            Some(status()),
+            Some(Reply::State {
+                state: EcState::default(),
+            }),
+        ]);
+        let client = Client::new(scripted.clone());
+        assert!(client.telemetry().is_some());
+        assert_eq!(
+            scripted.asked(),
+            vec![
+                Request::StateTelemetry,
+                Request::Snapshot,
+                Request::Status,
+                Request::State
+            ]
+        );
+    }
 }
