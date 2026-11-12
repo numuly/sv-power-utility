@@ -131,6 +131,7 @@ struct Text {
     fan_sv: &'static str,
     fan_ec: &'static str,
     fan_released: &'static str,
+    unknown: &'static str,
     quiet: &'static str,
     cool: &'static str,
 }
@@ -164,6 +165,7 @@ const EN: Text = Text {
     fan_sv: "sv auto",
     fan_ec: "EC curve",
     fan_released: "EC curve (released)",
+    unknown: "unknown",
     quiet: "quiet",
     cool: "cool",
 };
@@ -179,7 +181,7 @@ const ZH: Text = Text {
     tier_labels: ["自动", "省电", "平衡", "性能"],
     quit: "退出托盘",
     details: "详情",
-    firmware_toggle: "由固件管理（sv 休眠）",
+    firmware_toggle: "由固件管理(sv 休眠)",
     recommended: "推荐",
     auto_word: "自动",
     hot_word: "热",
@@ -191,12 +193,13 @@ const ZH: Text = Text {
     temp_label: "温度",
     fan_label: "风扇",
     hint: "提示",
-    colon: "：",
+    colon: ":",
     skin: "皮肤",
     supply: "供电",
     fan_sv: "sv 自动",
     fan_ec: "EC 曲线",
-    fan_released: "EC 曲线（已释放）",
+    fan_released: "EC 曲线(已释放)",
+    unknown: "未知",
     quiet: "静音",
     cool: "散热",
 };
@@ -302,6 +305,9 @@ struct View {
     manual: bool,
     /// Where the fan speed came from last (`continuous|manual|released|ec`).
     fan_source: Option<sv_core::FanSource>,
+    /// The PROVENANCE of that value (TASKS r43.4 T14): a missing/stale/invalid file is
+    /// `unknown`, never "the EC curve" by default.
+    fan_source_source: Option<PolicySource>,
     /// The auto controller's last measured load and reason (policy snapshot).
     auto_load: Option<f64>,
     auto_reason: Option<String>,
@@ -364,11 +370,7 @@ impl View {
             return (t.unreachable_prefix.to_owned(), false, false);
         }
         if self.control.source == PolicySource::Invalid {
-            return (
-                format!("{}（{}）", t.firmware, t.mode_invalid),
-                false,
-                false,
-            );
+            return (format!("{}({})", t.firmware, t.mode_invalid), false, false);
         }
         if self.control.name() == Some("system") {
             return (t.firmware.to_owned(), false, true);
@@ -386,15 +388,15 @@ impl View {
                 .tier
                 .name()
                 .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t));
-            return (format!("{chosen}（{}）", t.tier_invalid), false, false);
+            return (format!("{chosen}({})", t.tier_invalid), false, false);
         }
         if self.on_ac == Some(false) {
-            return (format!("{}（{}）", t.tier_labels[1], t.battery), true, true);
+            return (format!("{}({})", t.tier_labels[1], t.battery), true, true);
         }
         if self.tier.name() == Some("auto") {
             let effective = self.effective_label(t);
             let effective = if self.auto_source == Some(PolicySource::Invalid) {
-                format!("{effective}（{}）", t.record_stale)
+                format!("{effective}({})", t.record_stale)
             } else {
                 effective
             };
@@ -459,16 +461,22 @@ impl View {
     /// The fan in user words: `21 %（sv 自动）`, or `EC 曲线（静音）` when the EC owns it.
     fn fan_summary(&self, t: &Text) -> String {
         if let Some(duty) = self.claim.strip_prefix("override:") {
-            return format!("{duty} %（{}）", self.source_word(t));
+            return format!("{duty} %({})", self.source_word(t));
         }
         if let Some(curve) = self.claim.strip_prefix("auto:") {
             let curve = if curve == "quiet" { t.quiet } else { t.cool };
-            return format!("{}（{curve}）", t.fan_ec);
+            return format!("{}({curve})", t.fan_ec);
         }
         t.fan_ec.to_owned()
     }
 
     fn source_word(&self, t: &Text) -> &'static str {
+        // TASKS r43.4 T14: a missing/stale/invalid fan-source file means UNKNOWN, not "the EC
+        // curve" -- the governor may still be pinning a curve, and claiming `EC` there is the
+        // same "default value pretending to be a fact" this project keeps fixing.
+        if self.fan_source_source != Some(PolicySource::File) {
+            return t.unknown;
+        }
         match self.fan_source {
             Some(sv_core::FanSource::Continuous) => t.fan_sv,
             Some(sv_core::FanSource::Manual) => t.manual,
@@ -481,19 +489,19 @@ impl View {
     fn auto_paused(&self, t: &Text) -> Option<String> {
         let reason = self.auto_reason.as_deref().unwrap_or("");
         if self.tier.name() != Some("auto") {
-            return Some(format!("{}（{}）", t.hold, t.manual_first));
+            return Some(format!("{}({})", t.hold, t.manual_first));
         }
         if reason == "battery" {
-            return Some(format!("{}（{}）", t.hold, t.battery));
+            return Some(format!("{}({})", t.hold, t.battery));
         }
         if reason.starts_with("hold (mode=system)") {
-            return Some(format!("{}（mode=system）", t.hold));
+            return Some(format!("{}(mode=system)", t.hold));
         }
         if reason.starts_with("hold (sensor") {
-            return Some(format!("{}（{}）", t.hold, t.sensor_lost));
+            return Some(format!("{}({})", t.hold, t.sensor_lost));
         }
         if reason.starts_with("hold (no power)") {
-            return Some(format!("{}（{}）", t.hold, t.no_power));
+            return Some(format!("{}({})", t.hold, t.no_power));
         }
         None
     }
@@ -613,6 +621,7 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
     view.on_ac = policy.on_ac;
     view.manual = matches!(policy.manual_fan, sv_core::ManualFanState::Active);
     view.fan_source = policy.fan_source;
+    view.fan_source_source = Some(policy.fan_source_source);
     view.auto_load = policy.auto_load;
     view.auto_reason = policy.auto_reason.clone();
     view.auto_source = Some(policy.auto_source);
@@ -631,54 +640,66 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
 /// would go blank), and a timeout is exactly the "executor wedged" case the hook must survive.
 fn read_view_fresh(config: &GovernorConfig, timeout: Duration) -> Option<View> {
     let view = read_view_with_timeout(config, timeout);
-    (view.reachable && view.t_max.is_some()).then_some(view)
+    // TASKS r43.4 T13: reachable is enough. A missing temperature/power is filled by the
+    // shared carry merge (30 s / 15 s); requiring `t_max.is_some()` here made a single failed
+    // `state` read (or a fresh RAPL baseline) skip the merge entirely.
+    view.reachable.then_some(view)
 }
 
-/// Keep the last good temperature for a BOUNDED time when one `state` read fails (TASKS S2
-/// round 16; bounded in round 18 S1).
+/// When the last successful temperature/power read happened (TASKS r43.4 T13).
 ///
-/// Only a REACHABLE view with no temperature inherits the cache: an unreachable executor must
-/// keep saying so instead of showing a number from before the outage. The cache expires after
-/// [`TEMP_STALE_AFTER`] without a successful read, so a permanently broken `state` path ends
-/// up rendering `-` rather than an ever-older number. `last_temp_at` is owned by the caller
-/// (the main loop) precisely so it never enters the [`View`] equality used by A1.
-fn carry_last_temp(
-    fresh: &mut View,
-    cached: Option<f64>,
-    last_temp_at: Option<Instant>,
-    now: Instant,
-) {
-    if fresh.reachable && fresh.t_max.is_none() {
-        let still_fresh =
-            last_temp_at.is_some_and(|at| now.saturating_duration_since(at) < TEMP_STALE_AFTER);
-        if still_fresh {
-            fresh.t_max = cached;
-        }
+/// Kept OUTSIDE [`View`] on purpose: [`View`] equality drives the A1 "no change, no update"
+/// rule, and a per-tick timestamp would defeat it.
+#[derive(Clone, Copy, Debug, Default)]
+struct CarryStamps {
+    temp: Option<Instant>,
+    power: Option<Instant>,
+}
+
+/// Note which display values a FRESH read actually carried (never the merged ones).
+///
+/// An unreachable read clears both stamps: an outage must not let old values come back.
+fn note_fresh(stamps: &mut CarryStamps, fresh: &View, now: Instant) {
+    if !fresh.reachable {
+        *stamps = CarryStamps::default();
+        return;
+    }
+    if fresh.t_max.is_some() {
+        stamps.temp = Some(now);
+    }
+    if fresh.power_w.is_some() {
+        stamps.power = Some(now);
     }
 }
 
-/// Keep the last measured watts for a BOUNDED time when one display read has no power.
+/// Fill a REACHABLE fresh view's missing display values from the cache, within the bounds.
 ///
-/// TASKS r43.3 T10: the executor's RAPL rate needs two samples >= 0.5 s apart, and every
-/// display query shares one baseline, so the tray's 5 s tick and a menu-open 0.14 s later can
-/// legitimately produce one `null`. Only a REACHABLE view inherits the value (an outage must
-/// not show old watts), and the bound keeps a broken RAPL path from lying forever.
-fn carry_last_power(
-    fresh: &mut View,
-    cached: Option<f64>,
-    last_power_at: Option<Instant>,
-    now: Instant,
-) {
-    if fresh.reachable && fresh.power_w.is_none() {
-        let still_fresh =
-            last_power_at.is_some_and(|at| now.saturating_duration_since(at) < POWER_STALE_AFTER);
-        if still_fresh {
-            fresh.power_w = cached;
-        }
+/// TASKS r43.4 T13: ONE merge for all three read paths (the 5 s tick, the menu-open hook and a
+/// menu click). They used to diverge: the menu/click path replaced the view outright and could
+/// drop the watts for a tick even though the 5 s path carried them. A missing temperature is
+/// filled for 30 s (one failed `state` read), a missing power for 15 s (the executor's RAPL
+/// window) -- and a permanently broken path ends at `-`/no `W`, not an old number.
+fn merge_carry(fresh: &mut View, cached: &View, stamps: &CarryStamps, now: Instant) {
+    if !fresh.reachable {
+        return;
+    }
+    if fresh.t_max.is_none()
+        && stamps
+            .temp
+            .is_some_and(|at| now.saturating_duration_since(at) < TEMP_STALE_AFTER)
+    {
+        fresh.t_max = cached.t_max;
+    }
+    if fresh.power_w.is_none()
+        && stamps
+            .power
+            .is_some_and(|at| now.saturating_duration_since(at) < POWER_STALE_AFTER)
+    {
+        fresh.power_w = cached.power_w;
     }
 }
 
-/// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal.
+/// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal./// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal.
 ///
 /// [`View`] deliberately carries no timestamp (round 18 S1), so a carried temperature is
 /// identical on the next tick and this returns `false`: the "no change, no update" property
@@ -712,9 +733,28 @@ struct Tray {
     /// (TASKS r42 S3 -- a custom `intent_file`/`mode_file` must reach the buttons too).
     config: GovernorConfig,
     signals: Sender<Signal>,
+    /// Shared with the main loop (TASKS r43.4 T13): the menu-open/click paths must carry the
+    /// same display values as the 5 s tick instead of replacing the view outright.
+    stamps: Arc<Mutex<CarryStamps>>,
 }
 
 impl Tray {
+    /// Note what a fresh read carried, then fill what it lacked from the cache (T13).
+    fn absorb(&self, mut fresh: View) -> View {
+        let now = Instant::now();
+        let stamps = {
+            let mut stamps = self
+                .stamps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            note_fresh(&mut stamps, &fresh, now);
+            *stamps
+        };
+        let cached = self.snapshot();
+        merge_carry(&mut fresh, &cached, &stamps, now);
+        fresh
+    }
+
     fn refresh(&self) {
         // TASKS r42 S2: a click runs on the ksni task, so the 8 s `read_view` deadline would
         // freeze the menu. A short deadline + "keep the cached view" is enough; the 5 s loop
@@ -722,6 +762,7 @@ impl Tray {
         let Some(fresh) = read_view_fresh(&self.config, CLICK_REFRESH_TIMEOUT) else {
             return;
         };
+        let fresh = self.absorb(fresh);
         match self.view.lock() {
             Ok(mut view) => *view = fresh,
             // TASKS S16: a poisoned lock (a panic while another thread held it) must not be
@@ -859,9 +900,10 @@ impl ksni::Tray for Tray {
     /// view stays, so the menu still opens in <= 300 ms.
     fn menu_about_to_show(&mut self) {
         if let Some(fresh) = read_view_fresh(&self.config, MENU_REFRESH_TIMEOUT) {
+            // TASKS r43.4 T13: the menu path goes through the same carry merge as the 5 s
+            // tick, so a just-restarted executor (no RAPL baseline yet) cannot drop the `W`.
+            let fresh = self.absorb(fresh);
             if let Ok(mut view) = self.view.lock() {
-                // TASKS r43.2 T7: the tray no longer reads PPD at all (one fewer `busctl`
-                // every 5 s); `sv status` is the place that shows the system power profile.
                 *view = fresh;
             }
         }
@@ -928,7 +970,7 @@ impl ksni::Tray for Tray {
                     .enumerate()
                     .map(|(i, (_, label))| {
                         let text = if i == 0 {
-                            format!("{label}（{}）", t.recommended)
+                            format!("{label}({})", t.recommended)
                         } else {
                             (*label).to_owned()
                         };
@@ -1273,11 +1315,13 @@ fn spawn_tray(
     view: Arc<Mutex<View>>,
     config: GovernorConfig,
     signals: Sender<Signal>,
+    stamps: Arc<Mutex<CarryStamps>>,
 ) -> Result<Handle<Tray>, String> {
     Tray {
         view,
         config,
         signals,
+        stamps,
     }
     .spawn()
     .map_err(|err| err.to_string())
@@ -1381,13 +1425,23 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
     // Read the executor once before registering the icon, so the FIRST menu/tooltip frame is
     // already correct (it used to show the defaults until the first refresh).
     let initial = read_view(&config);
-    // The last successful temperature/power timestamps live here, not in `View` (round 18 S1;
-    // the power carry is TASKS r43.3 T10).
-    let mut last_temp_at = initial.t_max.is_some().then(Instant::now);
-    let mut last_power_at = initial.power_w.is_some().then(Instant::now);
+    // TASKS r43.4 T13: the carry stamps are SHARED with the menu-open/click callbacks, so all
+    // three read paths agree on how old the displayed values are.
+    let stamps = Arc::new(Mutex::new(CarryStamps::default()));
+    {
+        let mut stamps = stamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        note_fresh(&mut stamps, &initial, Instant::now());
+    }
     let view = Arc::new(Mutex::new(initial));
 
-    let handle = match spawn_tray(Arc::clone(&view), config.clone(), signals) {
+    let handle = match spawn_tray(
+        Arc::clone(&view),
+        config.clone(),
+        signals,
+        Arc::clone(&stamps),
+    ) {
         Ok(handle) => handle,
         Err(err) => {
             eprintln!("sv-tray: no StatusNotifierItem host ({err}); the tray menu needs one");
@@ -1408,25 +1462,20 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 let mut fresh = read_view(&config);
-                if fresh.t_max.is_some() {
-                    last_temp_at = Some(now);
+                // One merge for every read path (T13): note what this read carried, then fill
+                // a missing temperature/power from the cache within its bound. An unreachable
+                // read clears the stamps, so an outage never shows old values.
+                let stamps_now = {
+                    let mut stamps = stamps
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    note_fresh(&mut stamps, &fresh, now);
+                    *stamps
+                };
+                let cached = view.lock().ok().map(|cached| cached.clone());
+                if let Some(cached) = &cached {
+                    merge_carry(&mut fresh, cached, &stamps_now, now);
                 }
-                // TASKS r43.3 T10: a `null` power frame (two display reads inside the
-                // executor's 0.5 s RAPL window) reuses the last measured watts for 15 s. An
-                // unreachable executor clears the stamp: an outage must not show old power.
-                if fresh.power_w.is_some() {
-                    last_power_at = Some(now);
-                } else if !fresh.reachable {
-                    last_power_at = None;
-                }
-                // A single silent `state` answer used to blank the temperature (`-`) even
-                // though the executor had just answered `status` (TASKS S2, round 16). It is
-                // carried only while the last success is younger than TEMP_STALE_AFTER
-                // (round 18 S1): a permanently broken `state` must end at `-`, not an old lie.
-                let cached_temp = view.lock().ok().and_then(|cached| cached.t_max);
-                carry_last_temp(&mut fresh, cached_temp, last_temp_at, now);
-                let cached_power = view.lock().ok().and_then(|cached| cached.power_w);
-                carry_last_power(&mut fresh, cached_power, last_power_at, now);
                 // Recompute/update only when something visible changed (2026-11-07 A1).
                 // ksni already diffs the D-Bus signal; this saves the view replacement and
                 // the handle call on an idle machine.
@@ -1675,6 +1724,32 @@ mod menu_refresh_tests {
         (path, server)
     }
 
+    /// A listener that answers one `snapshot-lean`: a status with NO `power_watts` (the
+    /// just-restarted-executor frame) plus one skin temperature.
+    fn snapshot_without_power(tag: &str) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!(
+            "sv-tray-nopower-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let listener = UnixListener::bind(&path).expect("bind the snapshot socket");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut line = String::new();
+                if let Ok(clone) = stream.try_clone() {
+                    let _ = BufReader::new(clone).read_line(&mut line);
+                }
+                let status = r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,"ppd_error":null,"fan":"auto:quiet","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"effective_tier":null}"#;
+                let reply = format!(
+                    r#"{{"reply":"snapshot","status":{status},"state":{{"temperatures_c":{{"skin1":41.5}},"aml":{{}},"platform":{{}}}}}}"#
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(b"\n");
+            }
+        });
+        (path, server)
+    }
+
     /// Menu labels from a view, without needing a session bus (ksni's menu types are plain).
     fn tray_with(view: View, socket: &Path) -> Tray {
         let (signals, _rx) = mpsc::channel();
@@ -1682,6 +1757,7 @@ mod menu_refresh_tests {
             view: Arc::new(Mutex::new(view)),
             config: test_config(socket),
             signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
         }
     }
 
@@ -1747,8 +1823,12 @@ mod menu_refresh_tests {
 
         // < 30 s: carry the value, and the carried view equals the cache, so the A1
         // "no change -> no handle update" path still sees equality.
+        let stamps = CarryStamps {
+            temp: Some(last),
+            power: None,
+        };
         let mut within = fresh.clone();
-        carry_last_temp(&mut within, cached.t_max, Some(last), now);
+        merge_carry(&mut within, &cached, &stamps, now);
         assert_eq!(
             within, cached,
             "inside the bound the carried view must equal the cache"
@@ -1769,7 +1849,7 @@ mod menu_refresh_tests {
         // > 30 s: the cache expires; the menu shows `-` instead of an old number.
         let stale_at = last + TEMP_STALE_AFTER + Duration::from_secs(1);
         let mut stale = fresh.clone();
-        carry_last_temp(&mut stale, cached.t_max, Some(last), stale_at);
+        merge_carry(&mut stale, &cached, &stamps, stale_at);
         assert_eq!(stale.t_max, None, "a stale value must be dropped");
         let labels = top_labels(&tray_with(stale.clone(), &path));
         assert!(
@@ -1785,7 +1865,7 @@ mod menu_refresh_tests {
         let recovered_at = stale_at + Duration::from_secs(5);
         let mut recovered = stale;
         recovered.t_max = Some(32.0);
-        carry_last_temp(&mut recovered, Some(41.5), Some(recovered_at), recovered_at);
+        merge_carry(&mut recovered, &cached, &stamps, recovered_at);
         assert_eq!(recovered.t_max, Some(32.0));
         let labels = top_labels(&tray_with(recovered, &path));
         assert!(
@@ -1868,7 +1948,7 @@ mod menu_refresh_tests {
         let battery_line = line(battery);
         assert!(
             battery_line.starts_with(&format!(
-                "{}（{}） · 3.0 W · 27 °C",
+                "{}({}) · 3.0 W · 27 °C",
                 t.tier_labels[1], t.battery
             )),
             "{battery_line}"
@@ -1904,7 +1984,7 @@ mod menu_refresh_tests {
         let stale_line = line(stale);
         assert!(
             stale_line.starts_with(&format!(
-                "{} → {}（{}）",
+                "{} → {}({})",
                 t.auto_word, t.tier_labels[2], t.record_stale
             )),
             "{stale_line}"
@@ -1991,7 +2071,7 @@ mod menu_refresh_tests {
                     on_ac: Some(false),
                     ..view_at(true)
                 },
-                format!("{}（{}）", t.tier_labels[1], t.battery),
+                format!("{}({})", t.tier_labels[1], t.battery),
             ),
             (
                 View {
@@ -2008,10 +2088,7 @@ mod menu_refresh_tests {
                     auto_source: Some(PolicySource::Invalid),
                     ..view_at(true)
                 },
-                format!(
-                    "{} → {}（{}）",
-                    t.auto_word, t.tier_labels[2], t.record_stale
-                ),
+                format!("{} → {}({})", t.auto_word, t.tier_labels[2], t.record_stale),
             ),
         ];
         for (view, want) in variants {
@@ -2087,6 +2164,7 @@ mod menu_refresh_tests {
             view: Arc::new(Mutex::new(view_at(false))),
             config,
             signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
         };
 
         let groups: Vec<RadioGroup<Tray>> = tray
@@ -2115,6 +2193,7 @@ mod menu_refresh_tests {
             view: Arc::new(Mutex::new(firmware)),
             config: tray.config.clone(),
             signals: tray.signals.clone(),
+            stamps: Arc::clone(&tray.stamps),
         };
         let checked = |tray: &Tray| {
             tray.menu()
@@ -2189,7 +2268,7 @@ mod menu_refresh_tests {
         assert_eq!(
             rows[1],
             format!("{}{}{}", t.fan_label, t.colon, t.fan_ec).to_string()
-                + &format!("（{}）", t.quiet),
+                + &format!("({})", t.quiet),
             "the EC curve owns the released fan: {rows:?}"
         );
         assert!(
@@ -2383,6 +2462,251 @@ mod menu_refresh_tests {
         assert_eq!(details_labels(&missing).len(), 3);
     }
 
+    /// TASKS r43.4 T13: the menu-open path must go through the same carry as the 5 s tick. A
+    /// fresh executor (no RAPL baseline yet) answers without `power_watts`; the cached watts
+    /// must survive, and an expired stamp or an outage must not resurrect them.
+    #[test]
+    fn the_menu_hook_carries_the_power_across_a_fresh_read() {
+        let (path, server) = snapshot_without_power("menu-power");
+        let cached = View {
+            claim: "auto:quiet".to_owned(),
+            reachable: true,
+            t_max: Some(30.0),
+            power_w: Some(3.8),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached.clone()));
+        let (signals, _rx) = mpsc::channel();
+        let now = Instant::now();
+        let stamps = Arc::new(Mutex::new(CarryStamps {
+            temp: Some(now),
+            power: Some(now),
+        }));
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            config: test_config(&path),
+            signals,
+            stamps,
+        };
+        tray.menu_about_to_show();
+        {
+            let refreshed = view.lock().unwrap();
+            assert!(refreshed.reachable);
+            assert_eq!(refreshed.t_max, Some(41.5), "the fresh temperature wins");
+            assert_eq!(
+                refreshed.power_w,
+                Some(3.8),
+                "a fresh read without RAPL power must keep the cached watts"
+            );
+        }
+        server.join().unwrap();
+
+        // The same helper with an EXPIRED power stamp does not carry.
+        let (path, server) = snapshot_without_power("menu-power-old");
+        let mut tray = Tray {
+            view: Arc::new(Mutex::new(cached.clone())),
+            config: test_config(&path),
+            signals: mpsc::channel().0,
+            stamps: Arc::new(Mutex::new(CarryStamps {
+                temp: Some(Instant::now()),
+                power: Some(Instant::now() - POWER_STALE_AFTER - Duration::from_secs(1)),
+            })),
+        };
+        let stale_view = Arc::clone(&tray.view);
+        tray.menu_about_to_show();
+        assert_eq!(
+            stale_view.lock().unwrap().power_w,
+            None,
+            "an expired power stamp must not carry"
+        );
+        server.join().unwrap();
+    }
+
+    /// TASKS r43.4 T13: the click path has the same merge as the menu hook.
+    #[test]
+    fn a_click_carries_the_power_across_a_fresh_read() {
+        let (path, server) = snapshot_without_power("click-power");
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-click-power-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: path.clone(),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            ..GovernorConfig::default()
+        };
+        let cached = View {
+            claim: "auto:quiet".to_owned(),
+            reachable: true,
+            t_max: Some(30.0),
+            power_w: Some(3.8),
+            ..View::default()
+        };
+        let view = Arc::new(Mutex::new(cached));
+        let (signals, _rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut tray = Tray {
+            view: Arc::clone(&view),
+            config,
+            signals,
+            stamps: Arc::new(Mutex::new(CarryStamps {
+                temp: Some(now),
+                power: Some(now),
+            })),
+        };
+        tray.set_tier("performance");
+        assert_eq!(
+            view.lock().unwrap().power_w,
+            Some(3.8),
+            "a click must not drop the watts either"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r43.4 T14: a missing/stale/invalid fan-source record is `未知`, never "the EC
+    /// curve" by default. A valid record keeps the three user words.
+    #[test]
+    fn an_unknown_fan_source_is_not_called_the_ec_curve() {
+        let t = text();
+        let rows = |view: View| details_labels(&tray_with(view, Path::new("/tmp/x"))).join("\n");
+
+        for source in [
+            None,
+            Some(PolicySource::Missing),
+            Some(PolicySource::Invalid),
+        ] {
+            let view = View {
+                claim: "override:45".to_owned(),
+                fan_source: None,
+                fan_source_source: source,
+                ..view_at(true)
+            };
+            let flat = rows(view);
+            assert!(
+                flat.contains(&format!("45 %({})", t.unknown)),
+                "unknown must be named: {flat}"
+            );
+            assert!(!flat.contains(t.fan_ec), "{flat}");
+        }
+        for (source, word) in [
+            (sv_core::FanSource::Continuous, t.fan_sv),
+            (sv_core::FanSource::Manual, t.manual),
+            (sv_core::FanSource::Released, t.fan_released),
+            (sv_core::FanSource::Ec, t.fan_ec),
+        ] {
+            let view = View {
+                claim: "override:45".to_owned(),
+                fan_source: Some(source),
+                fan_source_source: Some(PolicySource::File),
+                ..view_at(true)
+            };
+            let flat = rows(view);
+            assert!(flat.contains(&format!("45 %({word})")), "{flat}");
+        }
+    }
+
+    /// TASKS r43.4 T12: the tray's visible text is half-width punctuation only. `·`, `→` and
+    /// `●` stay (they are the layout, not punctuation); Chinese words are unchanged.
+    #[test]
+    fn the_tray_text_uses_half_width_punctuation() {
+        const BANNED: [char; 5] = ['（', '）', '：', '，', '；'];
+        let check = |text: &str| {
+            assert!(
+                !text.chars().any(|c| BANNED.contains(&c)),
+                "full-width punctuation in {text:?}"
+            );
+        };
+        let t = ZH;
+        for field in [
+            t.unreachable_prefix,
+            t.manual,
+            t.firmware,
+            t.mode_invalid,
+            t.tier_invalid,
+            t.invalid,
+            t.battery,
+            t.quit,
+            t.details,
+            t.firmware_toggle,
+            t.recommended,
+            t.auto_word,
+            t.hot_word,
+            t.hold,
+            t.manual_first,
+            t.no_power,
+            t.sensor_lost,
+            t.record_stale,
+            t.temp_label,
+            t.fan_label,
+            t.hint,
+            t.colon,
+            t.skin,
+            t.supply,
+            t.fan_sv,
+            t.fan_ec,
+            t.fan_released,
+            t.unknown,
+            t.quiet,
+            t.cool,
+        ] {
+            check(field);
+        }
+        for label in t.tier_labels {
+            check(label);
+        }
+        // And every GENERATED string: header, tooltip, details, menu labels, in all states.
+        let states = [
+            view_at(true),
+            View {
+                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned())),
+                effective_tier: "performance".to_owned(),
+                ..view_at(true)
+            },
+            View {
+                on_ac: Some(false),
+                ..view_at(true)
+            },
+            View {
+                control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
+                ..view_at(true)
+            },
+            View {
+                manual: true,
+                claim: "override:45".to_owned(),
+                ..view_at(true)
+            },
+            View {
+                reachable: false,
+                ..view_at(true)
+            },
+            View {
+                auto_source: Some(PolicySource::Invalid),
+                auto_reason: Some("load (entry pending)".to_owned()),
+                auto_entry_elapsed: Some(3),
+                ..view_at(true)
+            },
+            View {
+                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
+                ..view_at(true)
+            },
+        ];
+        for state in states {
+            check(&state.status_line(&t));
+            let tray = tray_with(state, Path::new("/tmp/x"));
+            check(&tray.tool_tip().description);
+            for label in top_labels(&tray) {
+                check(&label);
+            }
+            for row in details_labels(&tray) {
+                check(&row);
+            }
+        }
+    }
+
     /// TASKS S16: a poisoned view lock must keep the last values and say so, not render a
     /// default panel that looks like a dead executor.
     /// TASKS r43.3 T10: one `null` power frame (two display reads inside the executor's 0.5 s
@@ -2400,8 +2724,16 @@ mod menu_refresh_tests {
         let now = Instant::now();
         let last = now - Duration::from_secs(14);
 
+        let cached_view = View {
+            power_w: Some(cached),
+            ..no_power.clone()
+        };
+        let stamps = CarryStamps {
+            temp: None,
+            power: Some(last),
+        };
         let mut within = no_power.clone();
-        carry_last_power(&mut within, Some(cached), Some(last), now);
+        merge_carry(&mut within, &cached_view, &stamps, now);
         assert_eq!(within.power_w, Some(cached));
         assert!(
             within.status_line(&t).contains("3.8 W"),
@@ -2416,7 +2748,7 @@ mod menu_refresh_tests {
 
         let mut stale = no_power.clone();
         let at = last + POWER_STALE_AFTER + Duration::from_secs(1);
-        carry_last_power(&mut stale, Some(cached), Some(last), at);
+        merge_carry(&mut stale, &cached_view, &stamps, at);
         assert_eq!(stale.power_w, None, "an old value must not be repeated");
         assert!(
             !stale.status_line(&t).contains(" W"),
@@ -2428,7 +2760,7 @@ mod menu_refresh_tests {
             reachable: false,
             ..no_power
         };
-        carry_last_power(&mut down, Some(cached), Some(last), now);
+        merge_carry(&mut down, &cached_view, &stamps, now);
         assert_eq!(down.power_w, None, "an outage never shows old watts");
         assert!(
             !down.status_line(&t).contains(" W"),
@@ -2454,6 +2786,7 @@ mod menu_refresh_tests {
             view,
             config: test_config(Path::new("/tmp/does-not-matter")),
             signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
         };
         let snap = tray.snapshot();
         assert!(!snap.reachable);
@@ -2540,6 +2873,7 @@ mod menu_refresh_tests {
             view: Arc::clone(&view),
             config: test_config(&path),
             signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
         };
 
         let start = Instant::now();
