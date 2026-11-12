@@ -395,6 +395,11 @@ pub struct Server<A: Acpi, J: Journal> {
     /// made the governor's `power_w` `None` (a missing skin-trust/PL input) instead of a
     /// full-tick rate.
     rapl_telemetry: Option<(u64, f64)>,
+    /// TASKS r43.3 T10: the last power the DISPLAY path actually computed `(watts, window_s)`.
+    /// Two display reads closer than `RAPL_MIN_INTERVAL_S` used to blank the number (`status`,
+    /// `snapshot`, `snapshot-lean` and the tray's 5 s refresh + menu-open all share the display
+    /// baseline); the display now repeats this value instead. Never used by the telemetry path.
+    rapl_last: Option<(f64, f64)>,
     /// The RAPL counter, opened while still privileged and held open.
     ///
     /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
@@ -454,6 +459,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             applied_mode: None,
             rapl: None,
             rapl_telemetry: None,
+            rapl_last: None,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
@@ -722,19 +728,41 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             }
             return None;
         };
+        let seconds = now - then;
         let watts = rapl_rate(previous, then, energy, now);
+        // TASKS r43.3 T10: the DISPLAY path remembers its last computed value and repeats it
+        // when two reads are closer than the minimum window. The counter is a two-point
+        // difference, so any second display read inside 0.5 s used to say `null` -- the tray's
+        // header then lost `3.8 W` for a tick, and `sv status` right after a menu-open lost it
+        // too. A backwards counter or an hours-long gap CLEARS the cache: repeating a value
+        // from before a suspend/wrap would be a lie.
+        if !telemetry {
+            if let Some(value) = watts {
+                self.rapl_last = Some(value);
+            } else if energy < previous || seconds > RAPL_MAX_INTERVAL_S {
+                self.rapl_last = None;
+            }
+        }
         // Rebase only when the sample is usable; a too-short interval keeps the older
         // baseline so the next call measures over a longer, meaningful window. A too-LONG one
         // (a suspend, or nobody polling) is rebased too: the next call must measure from now,
         // not keep averaging since the last poll (TASKS S4/F7).
-        if now - then >= RAPL_MIN_INTERVAL_S {
+        if seconds >= RAPL_MIN_INTERVAL_S {
             if telemetry {
                 self.rapl_telemetry = Some((energy, now));
             } else {
                 self.rapl = Some((energy, now));
             }
         }
-        watts
+        if watts.is_some() {
+            return watts;
+        }
+        // The display path may repeat its last computed value; the telemetry path NEVER does
+        // (a stale sample must not drive an auto upgrade/downgrade).
+        if !telemetry && seconds < RAPL_MIN_INTERVAL_S && energy >= previous {
+            return self.rapl_last;
+        }
+        None
     }
 
     /// The tier whose OS lever is actually in force, for DISPLAY only (SV-TASKS §7.2): the
@@ -1381,6 +1409,70 @@ mod tests {
             .expect("the display window keeps its own baseline");
         // 6 000 000 uJ over 1.0 s = 6 W.
         assert!((display - 6.0).abs() < 0.01, "{display}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// TASKS r43.3 T10: a display read inside `RAPL_MIN_INTERVAL_S` used to blank the power.
+    /// The display path now repeats its last computed value (with the window that produced it);
+    /// the telemetry path stays strict, and a backwards counter clears the repeat.
+    #[test]
+    fn a_display_read_inside_the_window_repeats_the_last_power() {
+        let path = std::env::temp_dir().join(format!(
+            "sv-rapl-carry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "1000000\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut s = server(RunMode::Live, &[]).with_rapl(file);
+
+        // A fresh display baseline has nothing to repeat.
+        assert!(s.sample_watts_at(false, 100.0).is_none());
+        assert!(
+            s.sample_watts_at(false, 100.1).is_none(),
+            "no computed value yet -> unknown, never 0"
+        );
+
+        // A real 1 s window: 10 J / 1 s = 10 W.
+        std::fs::write(&path, "11000000\n").unwrap();
+        let (watts, window) = s.sample_watts_at(false, 101.0).unwrap();
+        assert!((watts - 10.0).abs() < 0.01, "{watts}");
+        assert!((window - 1.0).abs() < 0.01, "{window}");
+
+        // 0.2 s later: too short to mean anything, but the DISPLAY repeats the value.
+        std::fs::write(&path, "13000000\n").unwrap();
+        let (again, again_window) = s
+            .sample_watts_at(false, 101.2)
+            .expect("the display repeats its last computed power");
+        assert!((again - 10.0).abs() < 0.01, "{again}");
+        assert!((again_window - window).abs() < 1e-9, "{again_window}");
+        assert!(
+            (again_window - window).abs() < 1e-9,
+            "the repeated value keeps ITS window, not the short one"
+        );
+
+        // The telemetry path at the same cadence is still strict (no stale auto decisions).
+        assert!(s.sample_watts_at(true, 102.0).is_none());
+        std::fs::write(&path, "14000000\n").unwrap();
+        assert!(
+            s.sample_watts_at(true, 102.2).is_none(),
+            "telemetry must never use a repeated value"
+        );
+
+        // A counter that went backwards clears the repeat instead of lying.
+        std::fs::write(&path, "5000000\n").unwrap();
+        assert!(
+            s.sample_watts_at(false, 200.0).is_none(),
+            "a backwards counter is unknown"
+        );
+        std::fs::write(&path, "5000001\n").unwrap();
+        assert!(
+            s.sample_watts_at(false, 200.1).is_none(),
+            "the pre-wrap value is not repeated"
+        );
         std::fs::remove_file(&path).ok();
     }
 
