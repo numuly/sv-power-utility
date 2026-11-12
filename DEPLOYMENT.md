@@ -6,6 +6,15 @@
 > `scripts/run-all-tests.sh`。当前的档位/auto 行为以 `README.md`（`sv intent`）与
 > `docs/ROADMAP.md` 的 r33 段为准，本文不描述策略层。
 
+## 本机启用项（`/etc/sv.conf`，与 `systemd/sv.conf.example` 的差异）
+
+`deploy.sh` 只在 `/etc/sv.conf` **不存在**时安装 example，所以两者的差异是"本机状态"，
+不是"默认值"。当前本机（CF-SV1）与 example 不同的一项：
+
+- `vendor_perf = true` —— performance 档（AC）走固件的 0xFF 策略（需要同时
+  `pl_per_tier = true`；否则 `validate()` 拒绝启动）。example 保持 `false` 是 sv-sim 的
+  characterization 基线，**不要把本机值抄回 example**。
+
 ## Phase 0 — 冻结基线
 
 ```sh

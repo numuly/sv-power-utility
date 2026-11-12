@@ -149,12 +149,18 @@ fan_release_bleed_centi_pct = 500
 # Undo: `sv pl --reset` (re-applies the system power profile).
 # pl_watts = 6
 
-# TASKS r38 S1: allow the PERFORMANCE tier (AC only, intent=performance) to use the firmware's
-# own 0xFF policy (SEPL(0)) instead of a tier envelope. That is the only way past the executor's
-# 20 W SetPowerLimits cap (the vendor's own perf draws 27.9 W / 3.4 GHz). The VR hard line for
-# performance moves to 55 and a VR >= 55 fallback drops to 15/15 W; balanced/eco are unchanged
-# (17/17, 10/10). Risk: the fan runs 100 % and there is no thermal margin beyond the skin/die
-# lines. Default false; revert = set false + restart.
+# TASKS r38 S1: allow the PERFORMANCE tier (AC only, effective tier = performance) to use the
+# firmware's own 0xFF policy (SEPL(0)) instead of a tier envelope. That is the only way past the
+# executor's 20 W SetPowerLimits cap (the vendor's own perf draws 27.9 W / 3.4 GHz). The VR hard
+# line for performance is 55; a VR >= 55 trip cuts to eco (SEPL(1) ~10 W + fan release) and the
+# PL loop re-asserts the tier cap from there, not a 15/15 W "fallback". balanced/eco are
+# unchanged (17/17, 10/10). Risk: the fan runs 100 % and there is no thermal margin beyond the
+# skin/die lines.
+#
+# This file keeps `false` on purpose: it is sv-sim's characterization baseline. The machine's
+# /etc/sv.conf enables `vendor_perf = true` (see DEPLOYMENT.md "本机启用项"). Requires
+# `pl_per_tier = true`: leaving vendor with no tier envelope would have nothing to re-assert.
+# Revert = set false + restart.
 # vendor_perf = false
 
 # TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),

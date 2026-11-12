@@ -579,6 +579,17 @@ impl GovernorConfig {
                     .to_owned(),
             );
         }
+        // TASKS r41 S8: the vendor path leaves 0xFF for the tier envelope (`eco -> 17/20`).
+        // Without `pl_per_tier` there is no envelope to re-assert, so the exit would leave the
+        // firmware's eco (~10 W) or 0xFF in force indefinitely. Refuse the combination at
+        // startup rather than run a policy with no way back.
+        if self.vendor_perf && !self.pl_per_tier {
+            errors.push(
+                "[governor] vendor_perf requires pl_per_tier: leaving vendor perf has no tier \
+                 envelope to re-assert (the exit would stay at the firmware's eco/0xFF)"
+                    .to_owned(),
+            );
+        }
         // TASKS S6: the continuous fan is a control loop; a single typo here can stop the fan
         // (`rate=0`), make every write be refused (`duty_max>100`), or pin the duty
         // (`min>max`). Refuse at startup instead of discovering it on a hot machine.
@@ -915,6 +926,29 @@ mod tests {
             ..shipped()
         };
         assert!(bad.validate().is_err(), "idle >= load must be refused");
+    }
+
+    /// TASKS r41 S8: `vendor_perf` without the per-tier envelope has no exit. Refuse it at
+    /// startup instead of running a policy whose way back is the firmware's own table.
+    #[test]
+    fn vendor_perf_without_the_tier_envelope_is_refused() {
+        let ok = GovernorConfig {
+            vendor_perf: true,
+            ..shipped()
+        };
+        assert!(ok.validate().is_ok(), "{:?}", ok.validate());
+
+        let bad = GovernorConfig {
+            vendor_perf: true,
+            pl_per_tier: false,
+            ..shipped()
+        };
+        let errs = bad.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("vendor_perf requires pl_per_tier")),
+            "{errs:?}"
+        );
     }
 
     #[test]

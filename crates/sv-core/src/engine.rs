@@ -632,8 +632,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 }
             }
             self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            // TASKS r41 S8: name what actually happens. The clear is the fail-safe (SEPL(1)
+            // eco ~10 W + a `_FSL`-free curve), and the next re-assert puts the tier cap back;
+            // "exited -> eco 10 W" read as if eco were the final state.
             self.journal
-                .event("vendor perf: exited -> eco 10 W (fail-safe)");
+                .event("vendor perf: released to firmware eco; re-asserting the tier cap");
         }
     }
 

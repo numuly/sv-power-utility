@@ -252,8 +252,9 @@ impl PlController {
     }
 
     /// Whether the fan is "in position" to survive a 0xFF switch (TASKS r39 S1): duty >= 90 %
-    /// for 5 consecutive ticks, or VR already <= 46 with duty >= 80 %. Waiting in `Staging`
-    /// is what stops the load-edge VR spike (r38: 58.15 C with the fan still at 5-30 %).
+    /// for 5 consecutive ticks AND VR <= 48. Waiting in `Staging` is what stops the load-edge
+    /// VR spike (r38: 58.15 C with the fan still at 5-30 %). The r39 shortcut ("or VR <= 46
+    /// with duty >= 80 %") let 0xFF in at 80 % and VR rose to 57, so it is gone.
     pub fn note_staging(&mut self, duty: u8, vr: Option<i32>) -> bool {
         let ready = duty >= 90 && vr.is_some_and(|v| v <= 48);
         self.staging_ready_ticks = if ready {
@@ -272,6 +273,10 @@ impl PlController {
     /// eco table (~10 W) govern and releases `_FSL` back to the cool curve. It is therefore
     /// a TRIP: the controller leaves vendor (the engine re-stages) and the cut is confirmed by
     /// the measured power, not by the Ack.
+    ///
+    /// The `bool` return ("this tick issued the trip") is for TESTS only: the engine ignores it
+    /// and reads `mode()`/`eco_confirm_pending()` instead, so changing the return cannot change
+    /// production behaviour.
     pub fn vendor_step<H: HwClient, J: Journal>(
         &mut self,
         sample: VendorSample,
