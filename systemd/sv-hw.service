@@ -57,14 +57,15 @@ TimeoutStopSec=10
 # EC writer (PPD is display-only), so this unit passes no such flag and the binary no
 # longer links zbus/tokio. The unprivileged side reads PPD with `busctl`.
 ExecStart=/usr/local/bin/sv-hw --live --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
-# NO `ExecStopPost` here (removed 2026-11-12, TASKS r41 S5). It used to run
-# `sv fan-profile cool` through whatever executor was up, but stopping THIS unit is
-# exactly when that write cannot land: the executor is gone, and during a restart the new
-# instance would race the write for the mailbox. The two real cases are covered elsewhere:
-#   * executor-only stop  -> sv-sentinel sees sv-hw inactive and writes `_FSL 0` + cool
-#                            directly (its bounded fallback, no unit hook involved);
-#   * governor stop       -> sv.service's ExecStopPost (sv is still up to send it).
-# Keeping a hook here also let a stop/start flap fight the sentinel over the mailbox.
+# NO `ExecStopPost` here (removed 2026-11-12, TASKS r41 S5; wording fixed in r41.1 S12).
+# Two reasons: the hook runs AFTER this process exits and BEFORE a new instance binds, so there
+# is no listener to carry the write; and a direct-write hook would race the sentinel and the
+# restart path for the mailbox (one EC writer, AGENTS §1.2-7). The real cases are covered:
+#   * executor-only stop -> the sentinel's normal branch RESTARTS sv-hw (60 s cooldown). Direct
+#                          `_FSL 0` + cool only happens on a later heat TRIP, after it confirms
+#                          the unit is inactive; a failed direct write stays pending and is
+#                          retried on later ticks.
+#   * governor stop      -> sv.service's ExecStopPost, while `sv` is still up to send it.
 Restart=on-failure
 RestartSec=5
 

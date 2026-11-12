@@ -70,10 +70,12 @@ active，哨兵会先记日志再 `systemctl start sv-hw.service`（默认 60 �
 `sv-hw.service` 是**唯一 EC 写者**（fd 降权到 `CapEff=0`）。`deploy.sh` 会安装并**启用**它
 （连同 `sv.service`），所以它是正式运行单元，不是骨架。
 
-**没有 `ExecStopPost`**（2026-11-12，TASKS r41 S5）：停这个单元时它自己已经写不了 EC，
-而重启时新实例又会和这条写抢信箱。两种真实场景各有覆盖——只停执行器时，哨兵确认它
-inactive 后直写 `_FSL 0` + cool（有界、不经过单元）；停治理器时，`sv.service` 的
-`ExecStopPost` 在 `sv` 还活着的时候完成交接。**不要在 `sv-hw` 单元里加直写钩子。**
+**没有 `ExecStopPost`**（2026-11-12，TASKS r41 S5；措辞在 r41.1 S12 修正）：钩子在旧进程退出后、
+新实例 bind 前运行，这段时间**没有监听者**能执行这条写；而且直写钩子会和哨兵/重启路径抢信箱。
+真实场景各有覆盖——只停执行器时，哨兵的普通分支**先有界重启**它（默认 60 s 冷却）；起不来时，
+后续**热 trip** 才会在确认单元 inactive 后直写 `_FSL 0` + cool，直写失败留 pending 并在后续
+tick 重试。停治理器时，`sv.service` 的 `ExecStopPost` 在 `sv` 还活着时完成交接。
+**不要在 `sv-hw` 单元里加直写钩子。**
 
 > ⚠️ **不要**给 `sv-hw.service` 加 `After=power-profiles-daemon.service`。PPD 在
 > `multi-user.target` **之后**，本单元在它**之前**（`WantedBy=multi-user.target`），
