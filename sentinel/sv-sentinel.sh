@@ -94,6 +94,12 @@ GRACE_SECS="${SV_SENTINEL_GRACE_SECS:-90}"
 # Logging is available from the very first check: the control-mode fallback below may need to
 # say why it stayed dormant.
 log() { logger -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
+# TASKS r41.1 S14: only real problems (and a thermal TRIP) carry the syslog warning
+# priority, so the soak's `journal_errors` can see them; routine transitions (`hot:`,
+# `note:`, `forced cool`, cooldown lines) stay at notice and must not dirty a window.
+# `journalctl -p warning` is what the sampler counts -- a prefix in the TEXT is not enough
+# (r41 S1 made the same point for the governor).
+log_warn() { logger -p warning -t sv-sentinel -- "$*" 2>/dev/null || echo "sv-sentinel: $*"; }
 
 # Control mode (TASKS T5 / C2): while the firmware owns the fan/PL/EPP (`system`) there is
 # nothing for this sentinel to release -- the governor is dormant and the EC runs its own
@@ -170,7 +176,7 @@ STATE_FAIL=0
 state_write() {
   local tmp
   tmp="$(mktemp "${1}.XXXXXX" 2>/dev/null)" || {
-    log "ERROR: cannot create temp for $1 -- the sentinel cannot count or latch"
+    log_warn "ERROR: cannot create temp for $1 -- the sentinel cannot count or latch"
     STATE_FAIL=1
     return 0
   }
@@ -178,7 +184,7 @@ state_write() {
     return 0
   fi
   rm -f "$tmp"
-  log "ERROR: cannot write $1 -- the sentinel cannot count or latch"
+  log_warn "ERROR: cannot write $1 -- the sentinel cannot count or latch"
   STATE_FAIL=1
   return 0
 }
@@ -222,7 +228,7 @@ activate_fallback() {
       sleep 0.2
     done
     if [ ! -S "$EXECUTOR_SOCKET" ]; then
-      log "WARN: $FALLBACK_UNIT is active but $EXECUTOR_SOCKET never appeared within ${SOCKET_WAIT_SECS}s; the cool write below cannot land"
+      log_warn "WARN: $FALLBACK_UNIT is active but $EXECUTOR_SOCKET never appeared within ${SOCKET_WAIT_SECS}s; the cool write below cannot land"
     fi
   fi
 }
@@ -273,12 +279,12 @@ mailbox_write() {
 # retries it while the executor is still inactive. A give-up is never silent.
 direct_release() {
   if ! mailbox_write '\_SB.PC00.LPCB.EC0.TFN1._FSL 0'; then
-    log "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized (a direct retry stays pending)"
+    log_warn "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized (a direct retry stays pending)"
     state_write "$DIRECT_PENDING_FILE" 1
     return 1
   fi
   if ! cat "$ACPI_CALL" >/dev/null 2>&1; then
-    log "ERROR: direct _FSL write issued but the mailbox did not answer (a direct retry stays pending)"
+    log_warn "ERROR: direct _FSL write issued but the mailbox did not answer (a direct retry stays pending)"
     state_write "$DIRECT_PENDING_FILE" 1
     return 1
   fi
@@ -288,7 +294,7 @@ direct_release() {
      && cat "$ACPI_CALL" >/dev/null 2>&1; then
     log "pinned the cool curve directly (0x79 0x00)"
   else
-    log "ERROR: direct cool-curve write failed; the EC may keep the previous curve (the _FSL release stands)"
+    log_warn "ERROR: direct cool-curve write failed; the EC may keep the previous curve (the _FSL release stands)"
   fi
   return 0
 }
@@ -307,7 +313,7 @@ retry_direct_pending() {
     *)
       # Log once per state, not every 20 s.
       if [ "$(cat "$DIRECT_SIG_FILE" 2>/dev/null || true)" != "${state:-unknown}" ]; then
-        log "ERROR: a direct fail-safe write is still pending; $EXECUTOR_UNIT is '${state:-unknown}', so the EC must not be written"
+        log_warn "ERROR: a direct fail-safe write is still pending; $EXECUTOR_UNIT is '${state:-unknown}', so the EC must not be written"
       fi
       state_write "$DIRECT_SIG_FILE" "${state:-unknown}"
       ;;
@@ -339,7 +345,7 @@ trip() {
   #   * the governor is stopped BEFORE the write so it cannot re-assert its own curve
   #     afterwards;
   #   * and a failed write is logged instead of being swallowed by `|| true`.
-  log "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
+  log_warn "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
   activate_fallback
   timeout "$STOP_WAIT_SECS" systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
   if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
@@ -356,7 +362,7 @@ trip() {
         # TASKS S8 (round 26): an ACTIVE executor that does not answer is HUNG, not healthy.
         # One bounded restart (the unit is ours to restart), wait for its socket, retry the
         # cool write. Never write _FSL directly while the unit runs: two writers race.
-        log "WARN: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- one bounded restart, then retry (NOT writing _FSL directly)"
+        log_warn "WARN: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- one bounded restart, then retry (NOT writing _FSL directly)"
         systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
         timeout 10 systemctl restart "$EXECUTOR_UNIT" 2>/dev/null || true
         waited=0
@@ -371,11 +377,11 @@ trip() {
           # (bounded, round 28 S3), confirm it is gone, and only then write `_FSL 0` + the
           # cool curve directly. A unit that refuses to stop is left alone: a second writer
           # is worse than a seized fan.
-          log "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
+          log_warn "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
           if stop_executor_bounded; then
             direct_release || true
           else
-            log "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
+            log_warn "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
             state_write "$DIRECT_PENDING_FILE" 1
           fi
         fi
@@ -383,14 +389,14 @@ trip() {
       *)
         case "$exec_state" in
           inactive|failed)
-            log "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
+            log_warn "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
             direct_release || true
             ;;
           *)
             # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
             # worse than a seized fan (AGENTS §1.2-7), so leave the EC alone and say so. The
             # pending marker lets a later tick finish once the unit is confirmed inactive.
-            log "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly (the retry stays pending)"
+            log_warn "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly (the retry stays pending)"
             state_write "$DIRECT_PENDING_FILE" 1
             ;;
         esac
@@ -483,7 +489,7 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
   esac
   if [ "$EXEC_DEAD" -eq 1 ]; then
     if [ "$EXEC_SUB" = "auto-restart" ] && [ ! -e "$ACPI_PROC" ]; then
-      log "ERROR: $EXECUTOR_UNIT is crash-looping and $ACPI_PROC is missing -- acpi_call is not loaded (dkms broken? run sv-acpi-guard.service, then restart $EXECUTOR_UNIT)"
+      log_warn "ERROR: $EXECUTOR_UNIT is crash-looping and $ACPI_PROC is missing -- acpi_call is not loaded (dkms broken? run sv-acpi-guard.service, then restart $EXECUTOR_UNIT)"
     fi
     if executor_start_allowed; then
       log "executor $EXECUTOR_UNIT is $EXEC_SIG; starting it (the governor cannot write the EC)"
@@ -494,7 +500,7 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
       if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
         log "executor $EXECUTOR_UNIT started"
       else
-        log "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
+        log_warn "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
       fi
       state_write "$EXECUTOR_STAMP" "$(date +%s)"
     else
@@ -527,11 +533,11 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
       state_write "$EXECUTOR_PROBE_FILE" "$probe_fails"
       if [ "$probe_fails" -eq 1 ]; then
         # Once per failure streak: the state file is the dedupe, not a per-tick log.
-        log "WARN: executor $EXECUTOR_UNIT is active but not answering a probe (1/${PROBE_FAILS_REQUIRED}; will restart it if this persists)"
+        log_warn "WARN: executor $EXECUTOR_UNIT is active but not answering a probe (1/${PROBE_FAILS_REQUIRED}; will restart it if this persists)"
       fi
       if [ "$probe_fails" -ge "$PROBE_FAILS_REQUIRED" ]; then
         if executor_start_allowed; then
-          log "WARN: executor active but not answering (${probe_fails} consecutive probes); restarting it once"
+          log_warn "WARN: executor active but not answering (${probe_fails} consecutive probes); restarting it once"
           # Same remedy as the dead path: sv-hw limits its own restarts, so a parked unit
           # needs reset-failed before systemd will accept the request.
           systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
@@ -549,10 +555,10 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
             if timeout "$PROBE_TIMEOUT_SECS" "$SV_BIN" --config "$GOV_CONF" probe >/dev/null 2>&1; then
               log "executor $EXECUTOR_UNIT answers after the bounded restart"
             else
-              log "ERROR: executor $EXECUTOR_UNIT still does not answer after the bounded restart (will not retry for ${EXECUTOR_COOLDOWN_SECS}s)"
+              log_warn "ERROR: executor $EXECUTOR_UNIT still does not answer after the bounded restart (will not retry for ${EXECUTOR_COOLDOWN_SECS}s)"
             fi
           else
-            log "ERROR: failed to restart $EXECUTOR_UNIT; the governor cannot drive the EC"
+            log_warn "ERROR: failed to restart $EXECUTOR_UNIT; the governor cannot drive the EC"
           fi
         else
           if [ "$probe_fails" -eq "$PROBE_FAILS_REQUIRED" ]; then

@@ -22,6 +22,11 @@ NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
 EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 log() { logger -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
+# TASKS r41.1 S14: a write/confirm failure is a real problem and must reach the soak's
+# `journal_errors` (`journalctl -p warning`); a TEXT prefix does not set the priority
+# (r41 S1 made the same point for the governor). Routine `applied`/`handback` lines stay
+# at notice.
+log_warn() { logger -p warning -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
 
 # A write failure must be VISIBLE (S7): return non-zero so the caller can mark the applied
 # state as `error` and exit non-zero (systemd then shows the unit failed, doctor sees it).
@@ -30,7 +35,7 @@ setv() {
   [ -e "$f" ] || return 0
   [ "$(cat "$f" 2>/dev/null)" = "$want" ] && return 0
   { printf '%s' "$want" > "$f"; } 2>/dev/null && return 0
-  logger -t sv-epp -- "ERROR: cannot write $f=$want"
+  log_warn "ERROR: cannot write $f=$want"
   return 1
 }
 
@@ -59,7 +64,7 @@ write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
   local status="$1" control="$2" got_turbo="$3" got_epp="$4" reason="${5:-}"
   local tmp
   tmp="$(mktemp "${APPLIED_FILE}.XXXXXX" 2>/dev/null)" || {
-    logger -t sv-epp -- "ERROR: cannot create $APPLIED_FILE"
+    log_warn "ERROR: cannot create $APPLIED_FILE"
     return 1
   }
   {
@@ -70,14 +75,14 @@ write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
     if [ -n "$reason" ]; then printf 'reason=%s\n' "$reason"; fi
   } > "$tmp" || {
     rm -f "$tmp"
-    logger -t sv-epp -- "ERROR: cannot write $APPLIED_FILE"
+    log_warn "ERROR: cannot write $APPLIED_FILE"
     return 1
   }
   chmod 0640 "$tmp" 2>/dev/null || true
   chown root:sv-ctl "$tmp" 2>/dev/null || chmod 0644 "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$APPLIED_FILE" || {
     rm -f "$tmp"
-    logger -t sv-epp -- "ERROR: cannot install $APPLIED_FILE"
+    log_warn "ERROR: cannot install $APPLIED_FILE"
     return 1
   }
   [ "$status" = ok ] || [ "$status" = delegated ]
@@ -102,7 +107,7 @@ record_applied() { # <control> <want_turbo> <want_epp>
     case "$got_turbo" in
       0|1) ;;
       *)
-        log "ERROR: EPP hand-back cannot be confirmed: no_turbo is $got_turbo"
+        log_warn "ERROR: EPP hand-back cannot be confirmed: no_turbo is $got_turbo"
         write_applied error "$control" "$got_turbo" "$got_epp" \
           "EPP hand-back cannot be confirmed: no_turbo is $got_turbo"
         return 1
@@ -110,7 +115,7 @@ record_applied() { # <control> <want_turbo> <want_epp>
     esac
     case "$got_epp" in
       missing|mixed|unknown)
-        log "ERROR: EPP hand-back cannot be confirmed: nodes are $got_epp"
+        log_warn "ERROR: EPP hand-back cannot be confirmed: nodes are $got_epp"
         write_applied error "$control" "$got_turbo" "$got_epp" \
           "EPP hand-back cannot be confirmed: nodes are $got_epp"
         return 1
@@ -143,18 +148,18 @@ record_error() { # <control> <reason>
 state_write() {
   local tmp
   tmp="$(mktemp "${STATE_FILE}.XXXXXX" 2>/dev/null)" || {
-    logger -t sv-epp -- "ERROR: cannot create state file next to $STATE_FILE"
+    log_warn "ERROR: cannot create state file next to $STATE_FILE"
     return 1
   }
   printf '%s' "$1" > "$tmp" && mv -f "$tmp" "$STATE_FILE" || {
     rm -f "$tmp"
-    logger -t sv-epp -- "ERROR: cannot write state file $STATE_FILE"
+    log_warn "ERROR: cannot write state file $STATE_FILE"
     return 1
   }
 }
 state_clear() {
   rm -f "$STATE_FILE" || {
-    logger -t sv-epp -- "ERROR: cannot remove state file $STATE_FILE"
+    log_warn "ERROR: cannot remove state file $STATE_FILE"
     return 1
   }
 }

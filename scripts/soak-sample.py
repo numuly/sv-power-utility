@@ -40,6 +40,30 @@ def sh(cmd: str) -> str:
     return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
 
 
+# TASKS r41.1 S14: the stack reaches the journal through TWO different fields, so one
+# filter cannot see all of it:
+#   * `sv` / `sv-hw` write to stderr, and journald tags the line with the unit;
+#   * `sv-epp` / `sv-sentinel` log through `logger -p warning -t <tag>`, which sets
+#     SYSLOG_IDENTIFIER -- and a hand run / drill has no unit at all, so `-u` alone would
+#     miss it.
+# Count the union by `__CURSOR` (`sort -u` on `{"__CURSOR":...}` lines), so a line that
+# carries both is counted exactly once and a bare `logger -t sv-epp` warning is visible.
+JOURNAL_WINDOW = "-5min"
+JOURNAL_UNITS = "-u sv.service -u sv-hw.service -u sv-epp.service -u sv-sentinel.service"
+JOURNAL_TAGS = "SYSLOG_IDENTIFIER=sv-epp SYSLOG_IDENTIFIER=sv-sentinel"
+
+
+def journal_errors() -> str:
+    """PRIORITY<=4 lines attributable to our stack inside the soak window (unique)."""
+    query = (
+        "journalctl {matches} --since '{window}' -p warning --no-pager -o json "
+        "--output-fields=__CURSOR 2>/dev/null"
+    )
+    units = query.format(matches=JOURNAL_UNITS, window=JOURNAL_WINDOW)
+    tags = query.format(matches=JOURNAL_TAGS, window=JOURNAL_WINDOW)
+    return sh("{ " + units + "; " + tags + "; } | sort -u | wc -l")
+
+
 def policy() -> dict:
     """The shared policy snapshot; `{}` when the command fails (the row says so)."""
     try:
@@ -220,10 +244,10 @@ def main() -> int:
     # TASKS S15 (round 26): count by syslog PRIORITY (warning and worse), not by English
     # substrings. The old `grep -ciE 'error|panic|failed'` missed lowercase/translated
     # errors and counted a benign line containing "failed" as one.
-    row["journal_errors"] = sh(
-        "journalctl -u sv.service -u sv-hw.service --since '-5min' -p warning "
-        "--no-pager -o cat | grep -c . || true"
-    )
+    # TASKS r41.1 S14: `journal_errors` now covers the epp/sentinel units and their
+    # `logger -t` tags (see `journal_errors()`), so their real warnings are no longer
+    # invisible to the evidence.
+    row["journal_errors"] = journal_errors()
     # A trust false trip is SAFE (it only makes the fan blow more) and so produces no journal
     # error -- the verdict would otherwise PASS while carrying them (TASKS §10.2).
     row["trust_lost"] = sh(
