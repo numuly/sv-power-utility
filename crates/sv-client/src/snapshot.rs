@@ -68,6 +68,15 @@ impl Snapshot {
         }
     }
 
+    /// Package power in watts from the status (TASKS r43 T1: the tray's header/details).
+    #[must_use]
+    pub fn power_w(&self) -> Option<f64> {
+        match &self.status {
+            Reply::Status { power_watts, .. } => *power_watts,
+            _ => None,
+        }
+    }
+
     /// The tier the OS lever actually follows (may differ from the intent file on battery).
     #[must_use]
     pub fn effective_tier(&self) -> Option<&str> {
