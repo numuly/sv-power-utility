@@ -379,12 +379,50 @@ pub fn text_for(lang: &str) -> Text {
     }
 }
 
-pub fn text() -> Text {
-    let lang = std::env::var("LC_ALL")
-        .or_else(|_| std::env::var("LC_MESSAGES"))
-        .or_else(|_| std::env::var("LANG"))
+/// The UI language: gettext's own order (TASKS r64 T65).
+///
+/// `LANGUAGE` is a colon-separated priority list and applies only when the effective locale
+/// is not `C`/`POSIX`; the effective locale is `LC_ALL` -> `LC_MESSAGES` -> `LANG`. Values
+/// are normalised (no `.encoding`, no `@modifier`, lower case); an empty value counts as
+/// unset. Split out from [`text`] so it can be tested with a fake environment.
+#[must_use]
+pub fn language_from(get: impl Fn(&str) -> Option<String>) -> String {
+    fn normalized(value: &str) -> Option<String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let base = value.split('.').next().unwrap_or(value);
+        let base = base.split('@').next().unwrap_or(base);
+        let base = base.to_ascii_lowercase();
+        (!base.is_empty()).then_some(base)
+    }
+
+    let effective = normalized(&get("LC_ALL").unwrap_or_default())
+        .or_else(|| normalized(&get("LC_MESSAGES").unwrap_or_default()))
+        .or_else(|| normalized(&get("LANG").unwrap_or_default()))
         .unwrap_or_default();
-    text_for(&lang)
+    let c_locale = effective == "c" || effective == "posix";
+    if !c_locale {
+        if let Some(list) = get("LANGUAGE") {
+            for tag in list.split(':') {
+                if let Some(tag) = normalized(tag) {
+                    // Only the languages we actually carry: gettext moves on to the next
+                    // entry when a catalog is missing, so `de_DE:zh_CN` reaches Chinese.
+                    if tag.starts_with("zh") || tag == "en" || tag.starts_with("en_") {
+                        return tag;
+                    }
+                }
+            }
+        }
+    }
+    effective
+}
+
+/// The UI strings for the current environment (gettext's language order).
+#[must_use]
+pub fn text() -> Text {
+    text_for(&language_from(|key| std::env::var(key).ok()))
 }
 
 /// What the tray displays. One struct, so the tooltip and the menu cannot disagree.

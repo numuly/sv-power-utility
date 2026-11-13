@@ -988,6 +988,37 @@ fn rows_from_zh() -> Vec<String> {
     readings_rows(&view_at(true), &text_for("zh_CN.UTF-8"))
 }
 
+/// TASKS r64 T65: the language follows gettext's order, including `LANGUAGE`.
+#[test]
+fn the_language_follows_the_gettext_order() {
+    use std::collections::HashMap;
+    let lang = |vars: &[(&str, &str)]| {
+        let map: HashMap<&str, &str> = vars.iter().copied().collect();
+        text_for(&language_from(|key| {
+            map.get(key).map(|value| (*value).to_owned())
+        }))
+    };
+    assert!(lang(&[("LANG", "zh_CN.UTF-8")]).zh);
+    assert!(!lang(&[("LANG", "en_US.UTF-8")]).zh);
+    // The new behaviour: LANGUAGE wins over LANG when it names a language we carry.
+    assert!(lang(&[("LANG", "en"), ("LANGUAGE", "zh_CN:en")]).zh);
+    // LC_ALL beats LANG; an empty LC_ALL is unset.
+    assert!(lang(&[("LC_ALL", "zh_CN.UTF-8"), ("LANG", "en")]).zh);
+    assert!(!lang(&[("LC_ALL", ""), ("LANG", "en")]).zh);
+    // C/POSIX switch LANGUAGE off entirely.
+    assert!(!lang(&[("LC_ALL", "C"), ("LANGUAGE", "zh")]).zh);
+    assert!(!lang(&[("LC_ALL", "POSIX"), ("LANGUAGE", "zh")]).zh);
+    // Modifiers/encodings are stripped; other regions/languages fall back sensibly.
+    assert!(lang(&[("LANG", "zh_TW.UTF-8")]).zh);
+    assert!(lang(&[("LANG", "zh_CN@latin")]).zh);
+    assert!(!lang(&[("LANG", "de_DE.UTF-8")]).zh);
+    assert!(lang(&[("LC_MESSAGES", "zh_CN.UTF-8"), ("LANG", "en")]).zh);
+    // An unsupported first entry moves on to the next one, like gettext.
+    assert!(lang(&[("LANG", "en"), ("LANGUAGE", "de_DE:zh_CN")]).zh);
+    // `en` is always available, so it stops the list.
+    assert!(!lang(&[("LANG", "zh_CN"), ("LANGUAGE", "en:zh")]).zh);
+}
+
 /// The title names the product and the version; the tray's tooltip is untouched.
 #[test]
 fn the_title_is_the_product_plus_the_version() {

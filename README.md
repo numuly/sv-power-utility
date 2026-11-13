@@ -188,6 +188,16 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 （`sv_core::pl_envelope_step` + `pl_skin_step`，纯函数、可离线单测），日志报**实际施加**
 的 PL。旧的封装闭环（`pl_target_c` → `pl_step`）**已删除**（§11 R3）。
 
+## 语言 / Languages
+
+- **托盘界面**（图标菜单、详情、Tooltip）跟随系统语言，按 **gettext 的顺序**：
+  `LANGUAGE`（冒号列表，且 locale 不是 `C`/`POSIX` 时）→ `LC_ALL` → `LC_MESSAGES` → `LANG`；
+  值会去掉 `.encoding`/`@modifier`、转小写；`zh*` → 中文，其余 → 英文。
+  例：`LANG=en LANGUAGE=zh_CN:en sv-tray` 是中文界面，`LC_ALL=C` 是英文。
+- **命令行输出与 `sv help` 保持英文**：它们是给脚本/代理/日志看的，翻译会带来两份需要同步维护
+  的文案，漂移风险大于收益。
+- 需要中文的信息时，用 `sv overview` 或托盘，**不要解析 `sv help`**。
+
 ## 上线 / 回滚
 
 ```sh
