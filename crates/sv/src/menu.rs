@@ -22,7 +22,8 @@ const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance
 /// The interactive loop. `input`/`output` are injected so the tests never need a terminal.
 ///
 /// * `1`-`4` call [`cli::set_tier`], `f` toggles [`cli::set_firmware`], `d` prints the
-///   existing `sv status` block (no new data source), `q`/an empty line/EOF leave.
+///   existing `sv status` block (no new data source), an empty line re-reads and redraws,
+///   `q`/EOF leave.
 /// * A write failure is printed on the next line and the loop continues (TASKS r44 §7.2: the
 ///   exit-code contract does not change because a menu key failed).
 /// * The whole block is reprinted after every action: no clear, no cursor movement.
@@ -46,7 +47,11 @@ pub fn run<R: BufRead, W: Write>(
         }
         let choice = line.trim();
         if choice.is_empty() {
-            break;
+            // TASKS r47 T29: an empty line re-reads and redraws once (it never changes a
+            // setting and never exits). `q`/EOF leave; no timed redraw -- it would eat the
+            // half-typed line.
+            render(config, socket, &text, out, style)?;
+            continue;
         }
         match choice {
             "1" | "2" | "3" | "4" => {
@@ -105,7 +110,7 @@ fn render<W: Write>(
         writeln!(out, "{line}")?;
     }
     writeln!(out)?;
-    write!(out, "{}", present::PROMPT)?;
+    write!(out, "{}  {}", text.enter_refresh, present::PROMPT)?;
     out.flush()?;
     Ok(())
 }
@@ -180,18 +185,27 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_line_or_eof_exits_after_one_page() {
-        for keys in ["\n", ""] {
-            let (config, dir) = temp_config();
-            let text = drive(&config, keys);
-            assert_eq!(
-                text.matches("SV Power Utility").count(),
-                1,
-                "{keys:?}: {text}"
-            );
-            assert!(std::fs::read_to_string(&config.intent_file).is_err());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+    fn eof_exits_after_one_page() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "");
+        assert_eq!(text.matches("SV Power Utility").count(), 1, "{text}");
+        assert!(std::fs::read_to_string(&config.intent_file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r47 T29: an empty line is a refresh, not an exit, and it writes nothing.
+    #[test]
+    fn an_empty_line_refreshes_once_without_writing() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "\n\nq\n");
+        assert_eq!(text.matches("SV Power Utility").count(), 3, "{text}");
+        assert!(std::fs::read_to_string(&config.intent_file).is_err());
+        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        assert!(
+            text.contains("回车=刷新") || text.contains("Enter=refresh"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

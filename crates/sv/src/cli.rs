@@ -222,7 +222,7 @@ pub struct Command {
 pub const COMMANDS: &[Command] = &[
     Command {
         name: "overview",
-        args: "",
+        args: "[--follow [--interval N]]",
         summary: "one glance: the tray's status line and three details",
         notes: "The SAME words and layout as the tray, from the same presenter: the main \
                 line (tier left, power/temperature right) and the three detail rows \
@@ -232,7 +232,10 @@ pub const COMMANDS: &[Command] = &[
                 read them from `sv policy --json`. The nine-line executor view is \
                 `sv status`. When the executor is unreachable the block still prints (the \
                 main line says so) and the exit code is 3. The interactive page is line \
-                input only: no TUI, no raw mode, arrow keys do not work.",
+                input only: no TUI, no raw mode, arrow keys do not work. `--follow` \
+                re-reads every N seconds (default 5, 1-3600): on a terminal it redraws in \
+                place, in a pipe it appends whole blocks with no escape codes, and Ctrl-C \
+                ends it. `--follow` cannot be combined with `--json`.",
         action: Action::Overview,
         group: Group::Telemetry,
         hidden: false,
@@ -654,6 +657,7 @@ fn example_args(name: &str) -> &'static str {
         "tier" => "auto",
         "firmware" => "on",
         "policy" => "[--kv|--json]",
+        "overview" => "--follow",
         "autostart" => "on",
         "help" => "pl",
         _ => "",

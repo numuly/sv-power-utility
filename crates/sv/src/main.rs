@@ -25,6 +25,7 @@ use sv::client::unix_client;
 use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
 use sv::doctor;
+use sv::follow;
 use sv::menu;
 use sv::service;
 use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
@@ -318,10 +319,32 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Overview => {
-            if !extra.is_empty() {
-                return Err(CliError::usage("overview takes no arguments"));
+            let mode = follow::parse_args(&extra)?;
+            if json && mode != follow::Mode::Once {
+                return Err(CliError::usage(
+                    "overview --follow is for people; --json prints one snapshot",
+                ));
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            if let follow::Mode::Follow { interval_s } = mode {
+                // TASKS r47 T29: a terminal redraws in place (colour, unless NO_COLOR); a
+                // pipe appends plain blocks, so `| tee` never captures an escape byte.
+                let tty = std::io::stdout().is_terminal();
+                let style = if tty && std::env::var_os("NO_COLOR").is_none() {
+                    sv_client::present::Style::color()
+                } else {
+                    sv_client::present::Style::plain()
+                };
+                follow::run(
+                    &config,
+                    &socket,
+                    interval_s,
+                    tty,
+                    style,
+                    &mut std::io::stdout().lock(),
+                );
+                return Ok(ExitCode::from(EXIT_OK));
+            }
             // The SAME presenter the tray uses: one lean read, the policy snapshot, no new
             // data source (TASKS r44 T21).
             let view = cli::present_view(&config, &socket);

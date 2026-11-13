@@ -22,6 +22,7 @@ pub mod clock;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod follow;
 pub mod host;
 pub mod journal;
 pub mod menu;

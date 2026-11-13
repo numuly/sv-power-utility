@@ -65,6 +65,8 @@ pub struct Text {
     pub quit_short: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
+    /// `回车=刷新` / `Enter=refresh`: what an empty line does in the menu (TASKS r47 T29).
+    pub enter_refresh: &'static str,
 }
 
 const EN: Text = Text {
@@ -106,6 +108,7 @@ const EN: Text = Text {
     off_word: "off",
     quit_short: "Quit",
     bad_choice: "unknown key",
+    enter_refresh: "Enter=refresh",
 };
 
 const ZH: Text = Text {
@@ -147,6 +150,7 @@ const ZH: Text = Text {
     off_word: "关",
     quit_short: "退出",
     bad_choice: "未知键",
+    enter_refresh: "回车=刷新",
 };
 
 pub fn text_for(lang: &str) -> Text {
@@ -559,10 +563,10 @@ enum Ink {
 impl Ink {
     fn code(self) -> &'static str {
         match self {
-            // Cyan + bold (TASKS r46).
-            Ink::Accent => "36;1",
-            // Red + bold, the only two states that need attention.
-            Ink::Danger => "31;1",
+            // Bright cyan + bold (TASKS r46, brightened in r47 T28).
+            Ink::Accent => "96;1",
+            // Bright red + bold, the only two states that need attention (r47 T28).
+            Ink::Danger => "91;1",
             Ink::Dim => "2",
         }
     }
@@ -1632,7 +1636,7 @@ mod tests {
             assert!(!found.is_empty(), "{name}: no colour at all");
             for code in &found {
                 assert!(
-                    ["36;1", "31;1", "2"].contains(&code.as_str()),
+                    ["96;1", "91;1", "2"].contains(&code.as_str()),
                     "{name}: unexpected SGR {code:?} in {line:?}"
                 );
             }
@@ -1641,12 +1645,12 @@ mod tests {
             let danger = matches!(name, "hot" | "dead");
             assert_eq!(
                 head_code,
-                if danger { "31;1" } else { "36;1" },
+                if danger { "91;1" } else { "96;1" },
                 "{name}: {line:?}"
             );
             for code in codes(&menu) {
                 assert!(
-                    ["36;1", "31;1", "2"].contains(&code.as_str()),
+                    ["96;1", "91;1", "2"].contains(&code.as_str()),
                     "{name}: unexpected menu SGR {code:?}"
                 );
             }
