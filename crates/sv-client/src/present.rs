@@ -745,6 +745,11 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 
 /// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
+///
+/// TASKS r45 T24: both rows carry the same two-space indent as the main line and the detail
+/// rows, and the current tier gets a `●` in a one-cell slot of its own -- so a monochrome
+/// terminal (`NO_COLOR=1`, `TERM=dumb`) still shows the selection. The slot is reserved for
+/// every cell, whether or not it holds the mark, so the grid never moves.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let cells: Vec<String> = t
@@ -753,31 +758,36 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         .enumerate()
         .map(|(index, label)| format!("[{}] {label}", index + 1))
         .collect();
-    let width = cells
+    let cell_width = cells
         .iter()
         .map(|cell| display_width(cell))
         .max()
-        .unwrap_or(0)
-        + 3;
+        .unwrap_or(0);
     let current = view.tier.name().map(tier_index);
     let current_ink = match view.tier.name() {
         Some("auto") => tier_ink(if view.effective_tier.is_empty() {
             "balanced"
         } else {
-            &view.effective_tier
+            view.effective_tier.as_str()
         }),
         Some(name) => tier_ink(name),
         None => Ink::Normal,
     };
-    let mut tiers = String::new();
+    let mut tiers = String::from("  ");
     for (index, cell) in cells.iter().enumerate() {
-        let painted = if style.color && current == Some(index) {
-            current_ink.paint(cell)
+        let pad = " ".repeat(cell_width - display_width(cell));
+        let selected = current == Some(index);
+        let marker = if selected { "●" } else { " " };
+        // One span per cell: the (invisible) padding rides along, so the escapes stay tidy.
+        let slot = format!("{cell}{pad}{marker}");
+        if style.color && selected {
+            tiers.push_str(&current_ink.paint(&slot));
         } else {
-            cell.clone()
-        };
-        tiers.push_str(&painted);
-        tiers.push_str(&" ".repeat(width - display_width(cell)));
+            tiers.push_str(&slot);
+        }
+        // The marker slot + two spaces: an unselected cell shows the same three-space gap
+        // as before, a selected one gives two of them to the dot.
+        tiers.push_str("  ");
     }
 
     let firmware_state = if view.control.name() == Some("system") {
@@ -794,7 +804,7 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     } else {
         firmware
     };
-    let second = format!("{firmware}   [d] {}   [q] {}", t.details, t.quit_short);
+    let second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
     vec![tiers.trim_end().to_owned(), second]
 }
 
@@ -1492,7 +1502,7 @@ mod tests {
         assert_eq!(
             lines[0],
             format!(
-                "[1] {}   [2] {}   [3] {}   [4] {}",
+                "  [1] {}●  [2] {}   [3] {}   [4] {}",
                 zh.tier_labels[0], zh.tier_labels[1], zh.tier_labels[2], zh.tier_labels[3]
             )
         );
@@ -1521,14 +1531,73 @@ mod tests {
         // English follows the same template, and an unknown key gets a hint, not an exit.
         let en = text_for("en_US.UTF-8");
         let lines = menu_lines(&view, &en, Style::plain());
-        assert!(lines[0].starts_with(&format!("[1] {}", en.tier_labels[0])));
+        assert!(lines[0].starts_with(&format!("  [1] {}", en.tier_labels[0])));
         assert!(
-            lines[1].starts_with("[f] Firmware control (now off)"),
+            lines[1].starts_with("  [f] Firmware control (now off)"),
             "{:?}",
             lines[1]
         );
         assert!(bad_choice("x", &en).contains("unknown key"));
         assert!(bad_choice("x", &zh).contains("未知键"));
+    }
+
+    /// TASKS r45 T24: the menu lines are indented like the rest of the page, and the current
+    /// tier is marked with `●` in a reserved cell -- visible without any colour.
+    #[test]
+    fn the_menu_indents_and_marks_the_current_tier_without_colour() {
+        let t = text_for("zh_CN.UTF-8");
+        for (tier, marked) in [
+            ("auto", 0),
+            ("power-saver", 1),
+            ("balanced", 2),
+            ("performance", 3),
+        ] {
+            let view = View {
+                tier: classify_tier(PolicyRead::Value(tier.to_owned())),
+                effective_tier: "balanced".to_owned(),
+                ..view_at(true)
+            };
+            let lines = menu_lines(&view, &t, Style::plain());
+            for line in &lines {
+                assert!(line.starts_with("  "), "not indented: {line:?}");
+            }
+            // Exactly one marker, in the selected cell's reserved slot.
+            assert_eq!(lines[0].matches('●').count(), 1, "{tier}: {:?}", lines[0]);
+            let marked_cell = format!("{}●", t.tier_labels[marked]);
+            assert!(lines[0].contains(&marked_cell), "{tier}: {:?}", lines[0]);
+            // The `[n]` cells advance by identical widths, marker or not (no jitter).
+            let columns: Vec<usize> = (1..=4)
+                .map(|n| {
+                    let needle = format!("[{n}]");
+                    let at = lines[0].find(&needle).unwrap();
+                    display_width(&lines[0][..at])
+                })
+                .collect();
+            let steps: Vec<usize> = columns.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(
+                steps.windows(2).all(|pair| pair[0] == pair[1]),
+                "{tier}: {columns:?} in {:?}",
+                lines[0]
+            );
+        }
+
+        // No recorded tier (invalid file): no selection, every slot blank.
+        let unknown = View {
+            tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
+            ..view_at(true)
+        };
+        assert!(!menu_lines(&unknown, &t, Style::plain())[0].contains('●'));
+
+        // Styling still only adds escapes, including around the marker.
+        let view = view_at(true);
+        assert_eq!(
+            menu_lines(&view, &t, Style::color())
+                .iter()
+                .map(|line| strip_ansi(line))
+                .collect::<Vec<_>>(),
+            menu_lines(&view, &t, Style::plain())
+        );
+        assert!(menu_lines(&view, &t, Style::color())[0].contains("\x1b["));
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.
