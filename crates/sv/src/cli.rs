@@ -223,7 +223,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "overview",
         args: "[--follow [--interval N]]",
-        summary: "one glance: the tray's status line and three details",
+        summary: "one glance: the tray's status line and the readings",
         notes: "The SAME words and layout as the tray, from the same presenter: the status \
                 sentence, then the three readings (power, temperature, fan). This is the \
                 non-interactive form; a bare \
@@ -318,9 +318,8 @@ pub const COMMANDS: &[Command] = &[
         notes: "With no argument it prints the limits in force (read-only): `<pl1>/<pl2> W` \
                 or `firmware default`. `<pl1>` alone sets both limits to that value; \
                 `pl <pl1> <pl2>` sets them separately -- PL1 is the sustained limit (0xCA), \
-                PL2 the short-term one (0xCB), both 3-20 W. The governor's own envelope is \
-                the tier's envelope on AC performance, so what `sv status` reports can be \
-                set back by hand. `--reset` re-applies the system power profile, so the firmware \
+                PL2 the short-term one (0xCB), both 3-20 W. On AC the governor applies \
+                the tier's envelope, so what `sv status` reports can be set back by hand. `--reset` re-applies the system power profile, so the firmware \
                 re-derives its own limits -- it does NOT drop a custom cap (a re-assert \
                 follows the derive). `--clear` is the undo: it hands `0xCA/0xCB` back to \
                 the firmware and leaves the loop running. BOTH hand-backs release the fan \
@@ -693,7 +692,7 @@ fn short_summary(command: &Command) -> &'static str {
         "fan-profile" => "read the claim, or pick quiet/cool",
         "tier" => "read or set the tier (auto = let sv choose)",
         "firmware" => "let the firmware control it, or take it back",
-        "overview" => "one glance: the tray's status line and details",
+        "overview" => "one glance: the tray's status line and the readings",
         "off" => "stop the governor and executor (root)",
         "on" => "start the governor and executor again (root)",
         "status" => "show the executor's status (fan, limits, power)",
