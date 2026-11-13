@@ -55,8 +55,8 @@ pub struct Text {
     // ---- r44 T21: the terminal menu (the tray's own labels are unchanged) ----
     /// `由固件管理` / `Firmware control`: the menu's `[f]` row.
     pub menu_firmware: &'static str,
-    /// `现在是` / `now`, between the label and the on/off word.
-    pub now: &'static str,
+    /// `当前档位` / `Tier`: the terminal main line's label (TASKS r51).
+    pub current_tier: &'static str,
     /// Empty in Chinese (`由固件管理(现在是 关)`), a space in English (`control (now off)`).
     pub paren_gap: &'static str,
     pub on_word: &'static str,
@@ -110,7 +110,7 @@ const EN: Text = Text {
     quiet: "quiet",
     cool: "cool",
     menu_firmware: "Firmware control",
-    now: "now",
+    current_tier: "Tier",
     paren_gap: " ",
     on_word: "on",
     off_word: "off",
@@ -156,7 +156,7 @@ const ZH: Text = Text {
     quiet: "静音",
     cool: "散热",
     menu_firmware: "由固件管理",
-    now: "现在是",
+    current_tier: "当前档位",
     paren_gap: "",
     on_word: "开",
     off_word: "关",
@@ -528,6 +528,18 @@ pub fn title_line(version: &str) -> String {
     format!("SV Power Utility · {version}")
 }
 
+/// The terminal's title, dimmed when the caller asked for colour (TASKS r51: the eye should
+/// land on the tier line). The tray has its own tooltip title and never calls this.
+#[must_use]
+pub fn title_text(version: &str, style: Style) -> String {
+    let title = title_line(version);
+    if style.color {
+        Ink::Dim.paint(&title)
+    } else {
+        title
+    }
+}
+
 /// The menu prompt. Plain `> `: line input only, no raw mode (TASKS r44 T21).
 pub const PROMPT: &str = "> ";
 
@@ -666,7 +678,23 @@ pub fn strip_ansi(text: &str) -> String {
 
 /// The head column: the design's minimum is 12 cells; 22 keeps the common Chinese heads in
 /// one column, so the numbers line up across states.
-const HEAD_WIDTH: usize = 22;
+/// The `当前档位` label column, in display cells (`当前档位` is exactly 8).
+const LABEL_WIDTH: usize = 8;
+/// The head column after the label: the numbers start at 2 + 8 + 2 + 18 = 30.
+const HEAD_FIELD: usize = 18;
+/// The widest numbers line we lay out for: `12.3 W (3-17 W) · 29 °C` is 24 cells. The
+/// numbers are right-aligned in this field, so the `°C` column never moves.
+const NUMBERS_WIDTH: usize = 24;
+
+fn pad_to(text: &str, width: usize) -> String {
+    let used = display_width(text);
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn right_aligned(text: &str, width: usize) -> String {
+    let used = display_width(text);
+    format!("{}{text}", " ".repeat(width.saturating_sub(used)))
+}
 
 impl View {
     /// The ink of the WHOLE head: danger for hot/unreachable, the accent otherwise
@@ -721,12 +749,18 @@ impl View {
         head
     }
 
-    /// The terminal's main line: the head (in the state's ink, padded to [`HEAD_WIDTH`]) and
-    /// the numbers (dim). Plain text when `style` is plain -- and then byte-identical to the
-    /// first line `sv overview` prints.
+    /// The terminal's main line (TASKS r51): `当前档位  <head>  <numbers>`.
+    ///
+    /// The label is a fixed 8-cell column in the dim ink, the head carries the state's ink,
+    /// and the numbers (power, band, temperature) are right-aligned in a fixed field so the
+    /// `°C` column never moves between `1.9 W` and `12.3 W`. Plain text when `style` is
+    /// plain -- and then byte-identical to the first line `sv overview` prints.
+    ///
+    /// The label exists only here: the tray's `status_line` is unchanged.
     #[must_use]
     pub fn main_line(&self, t: &Text, style: Style) -> String {
         let head = self.main_head(t);
+        let label = pad_to(t.current_tier, LABEL_WIDTH);
         let mut numbers = Vec::new();
         if self.reachable {
             if let Some(watts) = self.power_w {
@@ -742,21 +776,24 @@ impl View {
             }
         }
         let numbers = numbers.join(" · ");
-        let gap = if numbers.is_empty() {
-            0
-        } else {
-            HEAD_WIDTH.saturating_sub(display_width(&head)).max(2)
-        };
-        let gap = " ".repeat(gap);
-        if !style.color {
-            return format!("{head}{gap}{numbers}");
+        if numbers.is_empty() {
+            return if style.color {
+                format!("{}  {}", Ink::Dim.paint(&label), self.ink().paint(&head))
+            } else {
+                format!("{label}  {head}")
+            };
         }
-        let numbers = if numbers.is_empty() {
-            String::new()
-        } else {
+        let gap = " ".repeat(HEAD_FIELD.saturating_sub(display_width(&head)).max(2));
+        let numbers = right_aligned(&numbers, NUMBERS_WIDTH);
+        if !style.color {
+            return format!("{label}  {head}{gap}{numbers}");
+        }
+        format!(
+            "{}  {}{gap}{}",
+            Ink::Dim.paint(&label),
+            self.ink().paint(&head),
             Ink::Dim.paint(&numbers)
-        };
-        format!("{}{gap}{numbers}", self.ink().paint(&head))
+        )
     }
 }
 
@@ -860,20 +897,13 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     } else {
         t.off_word
     };
-    let firmware = format!(
-        "[f] {}{}({} {firmware_state})",
-        t.menu_firmware, t.paren_gap, t.now
-    );
+    let firmware = format!("[f] {}{}({firmware_state})", t.menu_firmware, t.paren_gap);
     let firmware = if style.color && view.control.name() == Some("system") {
         Ink::Accent.paint(&firmware)
     } else {
         firmware
     };
-    let mut second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
-    if let Some(reason) = inert {
-        second.push_str("   ");
-        second.push_str(reason);
-    }
+    let second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
     vec![tiers.trim_end().to_owned(), second]
 }
 
@@ -1424,73 +1454,72 @@ mod tests {
     /// The display width is CJK-aware, and the main line's numbers start in one column for
     /// every state that shows them (design §8.1: head left, power/temperature right).
     #[test]
-    fn the_main_line_puts_the_numbers_in_one_column() {
+    fn the_main_line_has_a_label_and_a_fixed_c_column() {
         assert_eq!(display_width("自动"), 4);
         assert_eq!(display_width("ab"), 2);
         assert_eq!(display_width("自动 → 平衡"), 11);
+        assert_eq!(display_width("当前档位"), 8);
 
-        let t = text();
-        let column = |name: &str, view: &View| {
-            let line = view.main_line(&t, Style::plain());
-            let at = line
-                .find(name)
-                .unwrap_or_else(|| panic!("{name} missing: {line}"));
-            display_width(&line[..at])
-        };
-        let base = view_at(true);
-        let balanced = column("3.0 W", &base);
-        assert!(
-            balanced >= 2 + 12,
-            "the head field is at least 12 cells: {balanced}"
-        );
-        for (name, view) in [
-            (
-                "省电",
-                View {
-                    tier: classify_tier(PolicyRead::Value("power-saver".to_owned())),
-                    effective_tier: "power-saver".to_owned(),
-                    ..view_at(true)
-                },
-            ),
-            (
-                "性能",
-                View {
-                    tier: classify_tier(PolicyRead::Value("performance".to_owned())),
-                    effective_tier: "performance".to_owned(),
-                    ..view_at(true)
-                },
-            ),
-            (
-                "电池",
-                View {
-                    on_ac: Some(false),
-                    ..view_at(true)
-                },
-            ),
+        let t = text_for("zh_CN.UTF-8");
+        let line = |view: &View| view.main_line(&t, Style::plain());
+        // The label is the first thing on the line, in every state.
+        for view in [
+            view_at(true),
+            View {
+                control: classify_control(PolicyRead::Value("system".to_owned())),
+                ..view_at(true)
+            },
+            View {
+                manual: true,
+                claim: "override:45".to_owned(),
+                ..view_at(true)
+            },
+            View {
+                reachable: false,
+                ..view_at(true)
+            },
         ] {
-            assert_eq!(column("3.0 W", &view), balanced, "{name} moved the numbers");
+            assert!(line(&view).starts_with("当前档位  "), "{:?}", line(&view));
         }
-        // Long heads do not collide: at least two spaces stay between head and numbers.
+
+        // Right-aligned: the `°C` ends in one column for 1.9 W and 12.3 W.
+        let c_column = |watts: f64| {
+            let view = View {
+                power_w: Some(watts),
+                ..view_at(true)
+            };
+            let text = line(&view);
+            let at = text.rfind("°C").expect("a temperature");
+            display_width(&text[..at + "°C".len()])
+        };
+        assert_eq!(c_column(1.9), c_column(12.3));
+        // `main_line` has no page indent; the caller adds two spaces.
+        assert_eq!(c_column(1.9), LABEL_WIDTH + 2 + HEAD_FIELD + NUMBERS_WIDTH);
+
+        // A long head still keeps at least two spaces before the numbers.
         let stale = View {
             auto_source: Some(PolicySource::Invalid),
             ..view_at(true)
         };
-        let line = stale.main_line(&t, Style::plain());
+        let stale_line = line(&stale);
         assert!(
-            line.contains(&format!("{})  3.0 W", t.record_stale)),
-            "{line}"
+            stale_line.contains(&format!("({})", t.record_stale)),
+            "{stale_line}"
         );
-        // No numbers -> no trailing blanks.
-        let manual = View {
-            manual: true,
-            claim: "override:45".to_owned(),
+        let at = stale_line.find("3.0 W").expect("power");
+        let spaces = stale_line[..at]
+            .chars()
+            .rev()
+            .take_while(|c| *c == ' ')
+            .count();
+        assert!(spaces >= 2, "{stale_line:?}");
+
+        // No readings -> no trailing blanks.
+        let dead = View {
+            reachable: false,
             ..view_at(true)
         };
-        assert_eq!(
-            manual.main_line(&t, Style::plain()),
-            format!("{} · 45 %           3.0 W · 27 °C", t.manual),
-            "the readings stay even for a manual fan (TASKS r51)"
-        );
+        assert!(!line(&dead).ends_with(' '), "{:?}", line(&dead));
     }
 
     /// §8.3: styling adds no words. `strip_ansi(styled)` is the plain line, byte for byte.
@@ -1579,8 +1608,8 @@ mod tests {
         );
         assert!(
             lines[1].contains(&format!(
-                "[f] {}{}({} {})",
-                zh.menu_firmware, zh.paren_gap, zh.now, zh.off_word
+                "[f] {}{}({})",
+                zh.menu_firmware, zh.paren_gap, zh.off_word
             )),
             "{:?}",
             lines[1]
@@ -1593,8 +1622,7 @@ mod tests {
             ..view_at(true)
         };
         assert!(
-            menu_lines(&firmware, &zh, Style::plain())[1]
-                .contains(&format!("({} {})", zh.now, zh.on_word)),
+            menu_lines(&firmware, &zh, Style::plain())[1].contains(&format!("({})", zh.on_word)),
             "{:?}",
             menu_lines(&firmware, &zh, Style::plain())
         );
@@ -1604,7 +1632,7 @@ mod tests {
         let lines = menu_lines(&view, &en, Style::plain());
         assert!(lines[0].starts_with(&format!("  [1] {}", en.tier_labels[0])));
         assert!(
-            lines[1].starts_with("  [f] Firmware control (now off)"),
+            lines[1].starts_with("  [f] Firmware control (off)"),
             "{:?}",
             lines[1]
         );
@@ -1750,14 +1778,20 @@ mod tests {
                     "{name}: unexpected SGR {code:?} in {line:?}"
                 );
             }
-            // The head is exactly one accent, and only hot/dead use danger.
-            let head_code = found.first().map(String::as_str).unwrap_or("");
+            // The label is dim, so the head's ink is not necessarily the first code:
+            // it must be present, and only hot/dead may use danger.
             let danger = matches!(name, "hot" | "dead");
-            assert_eq!(
-                head_code,
-                if danger { "91;1" } else { "96;1" },
-                "{name}: {line:?}"
+            let head_code = if danger { "91;1" } else { "96;1" };
+            assert!(
+                found.iter().any(|code| code == head_code),
+                "{name}: no {head_code} in {line:?}"
             );
+            if !danger {
+                assert!(
+                    !found.iter().any(|code| code == "91;1"),
+                    "{name}: danger on a healthy state: {line:?}"
+                );
+            }
             for code in codes(&menu) {
                 assert!(
                     ["96;1", "91;1", "2"].contains(&code.as_str()),
@@ -1792,10 +1826,12 @@ mod tests {
                 "the temperature stays: {:?}",
                 line(&view)
             );
-            // Without the switch nothing changes: this is the tray's form.
+            // Without the switch nothing changes: this is the tray's form. Both forms are
+            // right-aligned, so they end in the same column; only the band differs.
             let plain = view.main_line(&t, Style::plain());
             assert!(!plain.contains("(3-"), "{tier}: {plain:?}");
-            assert_eq!(line(&view).replace(&format!(" ({range} W)"), ""), plain);
+            assert_eq!(display_width(&line(&view)), display_width(&plain), "{tier}");
+            assert!(plain.contains("3.0 W · 27 °C"), "{tier}: {plain:?}");
         }
 
         // `auto` follows the effective tier, not the recorded `auto`.
@@ -1858,18 +1894,17 @@ mod tests {
             );
         }
 
-        // The power number still starts in the same column at 1.6 W and 12.3 W.
-        let column = |watts: f64| {
+        // The numbers are right-aligned: the `°C` column is the same at 1.6 W and 12.3 W.
+        let c_column = |watts: f64| {
             let view = View {
                 power_w: Some(watts),
                 ..view_at(true)
             };
             let text = line(&view);
-            let at = text.find(&format!("{watts:.1} W")).expect("power");
-            display_width(&text[..at])
+            let at = text.rfind("°C").expect("temperature");
+            display_width(&text[..at + "°C".len()])
         };
-        assert_eq!(column(1.6), column(12.3));
-        assert_eq!(column(1.6), HEAD_WIDTH);
+        assert_eq!(c_column(1.6), c_column(12.3));
 
         // Styling still only adds escapes; the band is dim like the rest of the number.
         let view = view_at(true);
@@ -1904,7 +1939,9 @@ mod tests {
 
         let plain = menu_lines(&view, &t, Style::plain());
         assert!(!plain[0].contains('●'), "no current tier: {:?}", plain[0]);
-        assert!(plain[1].contains(t.tier_inert), "{:?}", plain[1]);
+        // TASKS r51 v2: no permanent "inert" sentence on the menu; the reason is only the
+        // note a `1`-`4` key prints (see the menu tests).
+        assert!(!plain[1].contains(t.tier_inert), "{:?}", plain[1]);
 
         // Colour: the four cells are dim, and still unmarked.
         let coloured = menu_lines(&view, &t, Style::color());
@@ -1933,7 +1970,7 @@ mod tests {
             ..view_at(true)
         };
         assert_eq!(tier_inert(&view, &t), Some(t.tier_inert_invalid));
-        assert!(menu_lines(&view, &t, Style::plain())[1].contains(t.tier_inert_invalid));
+        assert!(!menu_lines(&view, &t, Style::plain())[1].contains(t.tier_inert_invalid));
         assert_eq!(
             view.status_line(&t),
             format!("{}({}) · 3.0 W · 27 °C", t.firmware, t.mode_invalid)
@@ -1952,6 +1989,30 @@ mod tests {
             view.status_line(&t),
             format!("{}({}) · 3.0 W · 27 °C", t.tier_labels[2], t.tier_invalid)
         );
+    }
+
+    /// TASKS r51: the title is dim in a terminal; the plain form is unchanged.
+    #[test]
+    fn the_title_is_dim_only_when_coloured() {
+        let plain = title_text("2.0.0", Style::plain());
+        assert_eq!(plain, title_line("2.0.0"));
+        let coloured = title_text("2.0.0", Style::color());
+        assert!(coloured.starts_with("\x1b[2m"), "{coloured:?}");
+        assert_eq!(strip_ansi(&coloured), plain);
+    }
+
+    /// The label is terminal-only: the tray's line (and the tooltip) never gains it.
+    #[test]
+    fn the_tray_line_has_no_label() {
+        let t = text_for("zh_CN.UTF-8");
+        let view = view_at(true);
+        assert_eq!(
+            view.status_line(&t),
+            format!("{} → {} · 3.0 W · 27 °C", t.auto_word, t.tier_labels[2]),
+            "the r50 tray line, byte for byte"
+        );
+        assert!(!view.status_line(&t).contains(t.current_tier));
+        assert!(!view.status_head(&t).contains(t.current_tier));
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.

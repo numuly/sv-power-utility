@@ -256,7 +256,7 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
         rows.push(String::new());
     }
     let mut lines = vec![
-        present::title_line(env!("CARGO_PKG_VERSION")),
+        present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
         format!("  {}", view.main_line(text, style)),
         String::new(),
@@ -280,7 +280,7 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
 fn details_page(details: &Details, text: &Text, style: Style) -> Vec<String> {
     let age = details.at.elapsed().as_secs();
     let mut lines = vec![
-        present::title_line(env!("CARGO_PKG_VERSION")),
+        present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
         format!("  {}", details.view.main_line(text, style)),
         String::new(),
