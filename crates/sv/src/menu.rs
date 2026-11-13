@@ -39,7 +39,7 @@ const STATUS_ROWS: usize = 9;
 
 /// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
 /// hint/blank, 2 menu rows, blank.
-const MENU_HEIGHT: usize = 10;
+const MENU_HEIGHT: usize = 11;
 /// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
 const DETAILS_HEIGHT: usize = 16;
 
@@ -211,7 +211,7 @@ fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Opti
                 .and_then(|tier| cli::set_tier(config, tier).err())
                 .map(|err| err.to_string())
         }
-        "f" => {
+        "f" | "F" => {
             // Read the CURRENT switch from the same policy snapshot the page shows; a
             // missing file is the documented default (`system`), so `f` turns it off.
             let view = cli::present_view(config, socket);
@@ -246,18 +246,19 @@ fn page_body(
     }
 }
 
-/// `Menu`: 10 lines (TASKS r55). There is no separate tier line any more: the tier lives
-/// in the `状态:` row. The four rows are fixed, so the height never moves; a note (a key
-/// hint or an error) takes the blank line before the menu.
+/// `Menu`: 11 lines (TASKS r57): title, blank, the status SENTENCE, blank, the three
+/// readings, blank, the two menu rows, blank. The height never moves; a note (a key hint or
+/// an error) takes the blank line before the menu.
 fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
+        String::new(),
+        indent(&present::status_row(view, text, style)),
         String::new(),
     ];
     for row in present::reading_rows(view, text) {
         lines.push(indent(&row));
     }
-    lines.push(indent(&present::status_row(view, text, style)));
     lines.push(note.map_or_else(String::new, indent));
     lines.extend(present::menu_lines(view, text, style));
     lines.push(String::new());
@@ -686,6 +687,22 @@ mod tests {
             .map(|at| &out[at..])
             .expect("refresh");
         assert!(!refresh.contains(&needle), "the refresh must not repeat it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r57: `d`/`D`, `f`/`F` and `q`/`Q` are all accepted.
+    #[test]
+    fn the_menu_keys_are_case_insensitive() {
+        let (config, dir) = temp_config();
+        // `F` toggles the firmware switch (sv -> system), `D` opens the details page.
+        let out = drive(&config, "F\nD\nD\nQ\n");
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "system\n"
+        );
+        // The details page opened and closed (its heading is always the status sentence).
+        assert_eq!(out.matches("按 d 返回").count(), 1, "{out:?}");
+        assert_eq!(out.matches("SV Power Utility").count(), 4, "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
