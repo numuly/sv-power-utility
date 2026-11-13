@@ -131,8 +131,8 @@ const EN: Text = Text {
     sensor_lost_word: "sensor lost",
     hint: "Notice",
     colon: ": ",
-    skin: "skin",
-    supply: "supply",
+    skin: "Skin",
+    supply: "Supply",
     fan_sv: "sv auto",
     fan_ec: "EC curve",
     fan_released: "EC curve (released)",
@@ -151,8 +151,8 @@ const EN: Text = Text {
     executor_label: "Executor",
     normal: "normal",
     shadow: "shadow",
-    memory_label: "memory",
-    charger_label: "charger",
+    memory_label: "Memory",
+    charger_label: "Charger",
     back_word: "Back",
     band_hint: "settable",
     clause_sep: ", ",
@@ -740,34 +740,27 @@ fn readings(view: &View, t: &Text) -> [String; 3] {
     [power, temp, fan]
 }
 
-/// How a reading row separates its label from the value (TASKS r60 T55): the tray uses a
-/// colon, the terminal two spaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LabelSep {
-    Colon,
-    Spaces,
-}
-
-/// The three reading rows with the caller's separator; both surfaces go through here.
+/// The three reading rows (TASKS r63): always `label: value`, with the values aligned by
+/// padding after the colon to the longest label of the language (Chinese labels are equal;
+/// English `Temp`/`Fan` gain one/two spaces). The menu page, `sv overview` and the tray's
+/// details all go through here.
 #[must_use]
-pub fn readings_rows(view: &View, t: &Text, sep: LabelSep) -> Vec<String> {
+pub fn readings_rows(view: &View, t: &Text) -> Vec<String> {
     let [power, temp, fan] = readings(view, t);
-    let sep = match sep {
-        LabelSep::Colon => t.colon,
-        LabelSep::Spaces => "  ",
-    };
-    vec![
-        format!("{}{sep}{power}", t.power_label),
-        format!("{}{sep}{temp}", t.temp_label),
-        format!("{}{sep}{fan}", t.fan_label),
-    ]
-}
-
-/// The terminal's three rows: `功率  4.7 W (3-17 W)` -- label, TWO spaces, value, no colon
-/// (TASKS r57). Both labels are two characters, so they line up by construction.
-#[must_use]
-pub fn reading_rows(view: &View, t: &Text) -> Vec<String> {
-    readings_rows(view, t, LabelSep::Spaces)
+    let labels = [t.power_label, t.temp_label, t.fan_label];
+    let width = labels
+        .iter()
+        .map(|label| display_width(label))
+        .max()
+        .unwrap_or(0);
+    labels
+        .iter()
+        .zip([power, temp, fan])
+        .map(|(label, value)| {
+            let pad = width.saturating_sub(display_width(label));
+            format!("{label}{}{}{value}", t.colon, " ".repeat(pad))
+        })
+        .collect()
 }
 
 /// The tray's four rows (TASKS r58/r61): the SAME status sentence the tooltip and the
@@ -775,7 +768,7 @@ pub fn reading_rows(view: &View, t: &Text) -> Vec<String> {
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
     let mut rows = vec![view.status_text(t)];
-    rows.extend(readings_rows(view, t, LabelSep::Colon));
+    rows.extend(readings_rows(view, t));
     rows
 }
 
@@ -1015,7 +1008,7 @@ impl View {
 /// un-indented. The CLI adds the indent (or the JSON envelope).
 #[must_use]
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
-    (status_row(view, t, Style::plain()), reading_rows(view, t))
+    (status_row(view, t, Style::plain()), readings_rows(view, t))
 }
 
 /// The four lines `sv overview` prints: the three readings and the `状态:` row, two-space
@@ -1024,7 +1017,7 @@ pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
 pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let mut lines = vec![format!("  {}", status_row(view, t, style))];
     lines.extend(
-        reading_rows(view, t)
+        readings_rows(view, t)
             .into_iter()
             .map(|row| format!("  {row}")),
     );

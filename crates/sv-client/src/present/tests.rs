@@ -48,7 +48,7 @@ fn the_tray_follows_the_system_language() {
 fn the_detail_rows_say_what_they_are() {
     assert_eq!(EN.details, "Details");
     assert_eq!(ZH.details, "详情");
-    assert_eq!(EN.skin, "skin");
+    assert_eq!(EN.skin, "Skin");
     assert_eq!(ZH.skin, "皮肤");
 }
 
@@ -473,7 +473,7 @@ fn styling_only_adds_escape_codes() {
         }
     }
     // The plain forms never emit an escape byte.
-    for row in reading_rows(&view_at(true), &t) {
+    for row in readings_rows(&view_at(true), &t) {
         assert!(!row.contains('\x1b'));
     }
 }
@@ -485,13 +485,13 @@ fn overview_is_the_status_sentence_plus_the_readings() {
     let view = view_at(true);
     let (line, details) = overview(&view, &t);
     assert_eq!(line, status_row(&view, &t, Style::plain()));
-    assert_eq!(details, reading_rows(&view, &t));
+    assert_eq!(details, readings_rows(&view, &t));
     assert_eq!(details.len(), 3);
     let lines = overview_lines(&view, &t, Style::plain());
     assert_eq!(lines.len(), 4, "{lines:?}");
     assert_eq!(lines[0], format!("  {line}"));
     for line in &lines[1..] {
-        assert!(!line.contains(':'), "no colons in the readings: {line:?}");
+        assert!(line.contains(": "), "the readings carry a colon: {line:?}");
     }
     // Unreachable keeps the four-line shape.
     let dead = View {
@@ -806,10 +806,10 @@ fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
         ..view_at(true)
     };
     assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
-    let rows = reading_rows(&view, &t);
+    let rows = readings_rows(&view, &t);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], "功率  3.0 W");
-    assert_eq!(rows[1], "温度  27 °C");
+    assert_eq!(rows[0], "功率: 3.0 W");
+    assert_eq!(rows[1], "温度: 27 °C");
     assert_eq!(view.power_band(), None);
     assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
 
@@ -930,7 +930,7 @@ fn the_details_page_is_localized() {
         "Power",
         "Temp",
         "Fan",
-        "skin",
+        "Skin",
         "Limit",
         "System profile",
         "Executor",
@@ -954,6 +954,38 @@ fn the_details_page_is_localized() {
         assert_eq!(supply, charger, "{rows:?}");
         assert_eq!(supply, spp, "{rows:?}");
     }
+}
+
+/// TASKS r63: every reading row is `label: value`, and the values start in one column per
+/// language (padding after the colon to the longest label).
+#[test]
+fn the_reading_rows_use_colons_and_align_the_values() {
+    let zh = text_for("zh_CN.UTF-8");
+    let rows = readings_rows(&view_at(true), &zh);
+    assert_eq!(rows[0], "功率: 3.0 W (3-17 W)");
+    assert_eq!(rows[1], "温度: 27 °C");
+    assert_eq!(rows[2], "风扇: EC 曲线(静音)");
+
+    let en = text_for("en_US.UTF-8");
+    let rows = readings_rows(&view_at(true), &en);
+    for row in &rows {
+        assert!(row.contains(": "), "no colon in {row:?}");
+    }
+    let value_column = |row: &str| {
+        let at = row.find(": ").expect("a colon") + 2;
+        let rest = &row[at..];
+        let pad = rest.len() - rest.trim_start().len();
+        display_width(&row[..at]) + pad
+    };
+    assert_eq!(value_column(&rows[0]), value_column(&rows[1]), "{rows:?}");
+    assert_eq!(value_column(&rows[0]), value_column(&rows[2]), "{rows:?}");
+
+    // `sv overview` uses the same rows.
+    let (_, details) = overview(&view_at(true), &zh);
+    assert_eq!(details, rows_from_zh());
+}
+fn rows_from_zh() -> Vec<String> {
+    readings_rows(&view_at(true), &text_for("zh_CN.UTF-8"))
 }
 
 /// The title names the product and the version; the tray's tooltip is untouched.

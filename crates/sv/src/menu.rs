@@ -236,7 +236,7 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
         indent(&present::status_row(view, text, style)),
         String::new(),
     ];
-    for row in present::reading_rows(view, text) {
+    for row in present::readings_rows(view, text) {
         lines.push(indent(&row));
     }
     lines.push(note.map_or_else(String::new, indent));
@@ -704,8 +704,8 @@ mod tests {
             ..View::default()
         };
         let page = menu_page(&view, &text, Style::plain(), None).join("\n");
-        assert!(page.contains("功率  12.3 W"), "{page}");
-        assert!(page.contains("温度  30 °C"), "{page}");
+        assert!(page.contains("功率: 12.3 W"), "{page}");
+        assert!(page.contains("温度: 30 °C"), "{page}");
         let details = details_page(&view, &text, Style::plain()).join("\n");
         assert!(details.contains("功率: 12.3 W"), "{details}");
         assert!(!details.contains("数据"), "{details}");
