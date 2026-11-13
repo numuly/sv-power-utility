@@ -495,10 +495,7 @@ impl View {
             State::Firmware => format!("{} · {}", t.firmware, t.sv_dormant),
             State::ManualFan(duty) => format!("{} · {duty} %", t.manual_fan),
             State::TierInvalid => t.tier_invalid.to_owned(),
-            State::Battery => format!(
-                "{} → {} · {}",
-                t.auto_word, t.tier_labels[1], t.battery
-            ),
+            State::Battery => format!("{} → {} · {}", t.auto_word, t.tier_labels[1], t.battery),
             State::Fixed(name) => format!("{} · {}", self.tier_label(&name, t), t.manual_tier),
             State::Auto { reason, load } => {
                 let load = load.map_or_else(|| "-".to_owned(), |w| format!("{w:.1}"));
@@ -844,10 +841,7 @@ impl View {
 /// un-indented. The CLI adds the indent (or the JSON envelope).
 #[must_use]
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
-    (
-        status_row(view, t, Style::plain()),
-        reading_rows(view, t),
-    )
+    (status_row(view, t, Style::plain()), reading_rows(view, t))
 }
 
 /// The four lines `sv overview` prints: the three readings and the `状态:` row, two-space
@@ -1627,7 +1621,11 @@ mod tests {
             t_max: Some(44.0),
             ..view_at(true)
         };
-        assert!(status(&hot).ends_with(&format!(" · {}", t.hot_word)), "{:?}", status(&hot));
+        assert!(
+            status(&hot).ends_with(&format!(" · {}", t.hot_word)),
+            "{:?}",
+            status(&hot)
+        );
         assert_eq!(status(&hot).matches(t.hot_word).count(), 1);
     }
 
@@ -1650,7 +1648,10 @@ mod tests {
             let styled = status_row(&view, &t, Style::color());
             assert_eq!(strip_ansi(&styled), plain);
             if !view.reachable || view.hot() {
-                assert!(styled.contains("\x1b[91;1m"), "danger ink missing: {styled:?}");
+                assert!(
+                    styled.contains("\x1b[91;1m"),
+                    "danger ink missing: {styled:?}"
+                );
             }
         }
         // The plain form never emits an escape byte.
@@ -1992,7 +1993,10 @@ mod tests {
         assert_eq!(rows[1], format!("{}{}27 °C", t.temp_label, t.colon));
         assert_eq!(
             rows[3],
-            format!("{}{}{} · {}", t.status_label, t.colon, t.firmware, t.sv_dormant)
+            format!(
+                "{}{}{} · {}",
+                t.status_label, t.colon, t.firmware, t.sv_dormant
+            )
         );
         assert_eq!(view.power_band(), None);
         assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
@@ -2004,9 +2008,17 @@ mod tests {
         // Colour: the four cells are dim, and still unmarked.
         let coloured = menu_lines(&view, &t, Style::color());
         assert!(!coloured[0].contains('●'), "{:?}", coloured[0]);
-        assert_eq!(coloured[0].matches("\x1b[2m").count(), 4, "{:?}", coloured[0]);
         assert_eq!(
-            coloured.iter().map(|line| strip_ansi(line)).collect::<Vec<_>>(),
+            coloured[0].matches("\x1b[2m").count(),
+            4,
+            "{:?}",
+            coloured[0]
+        );
+        assert_eq!(
+            coloured
+                .iter()
+                .map(|line| strip_ansi(line))
+                .collect::<Vec<_>>(),
             plain
         );
     }
