@@ -194,6 +194,13 @@ fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text:
 fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Option<String> {
     match key {
         "1" | "2" | "3" | "4" => {
+            // TASKS r51 T37: under firmware the tray's radio is disabled, and so are these
+            // keys -- no file write, just the same reason the menu line shows. The explicit
+            // `sv tier ...` command still works for anyone who means it.
+            let view = cli::present_view(config, socket);
+            if let Some(reason) = present::tier_inert(&view, text) {
+                return Some(reason.to_owned());
+            }
             let index = key.parse::<usize>().unwrap_or(1).saturating_sub(1);
             TIER_CHOICES
                 .get(index)
@@ -374,6 +381,9 @@ mod tests {
             socket: dir.join("control.sock"),
             ..GovernorConfig::default()
         };
+        // The interesting default is the CLOSED LOOP: with no mode file the governor is
+        // dormant (`system`) and the tier keys are inert by design (TASKS r51).
+        std::fs::write(&config.mode_file, "sv\n").expect("mode file");
         (config, dir)
     }
 
@@ -412,7 +422,11 @@ mod tests {
             std::fs::read_to_string(&config.intent_file).expect("tier file"),
             "power-saver\n"
         );
-        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "sv\n",
+            "the tier key must not touch the mode file"
+        );
         // Initial page + one page change after the key.
         assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -421,16 +435,58 @@ mod tests {
     #[test]
     fn the_firmware_key_toggles_the_mode_file() {
         let (config, dir) = temp_config();
-        drive(&config, "f\nq\n");
-        assert_eq!(
-            std::fs::read_to_string(&config.mode_file).expect("mode file"),
-            "sv\n"
-        );
+        // sv -> firmware
         drive(&config, "f\nq\n");
         assert_eq!(
             std::fs::read_to_string(&config.mode_file).expect("mode file"),
             "system\n"
         );
+        // firmware -> sv
+        drive(&config, "f\nq\n");
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "sv\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r51 T37: under firmware the tier keys write nothing and say why; `f` still
+    /// switches back, and then the keys work again.
+    #[test]
+    fn the_tier_keys_are_inert_under_firmware() {
+        let (config, dir) = temp_config();
+        std::fs::write(&config.mode_file, "system\n").expect("mode file");
+        let text = present::text();
+        let out = drive(&config, "2\nq\n");
+        assert!(
+            std::fs::read_to_string(&config.intent_file).is_err(),
+            "a tier key under firmware must not write"
+        );
+        assert!(out.contains(text.tier_inert), "{out:?}");
+
+        // `f` takes the machine back; the same key now writes.
+        drive(&config, "f\nq\n");
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "sv\n"
+        );
+        drive(&config, "2\nq\n");
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).expect("tier file"),
+            "power-saver\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable mode file is its own reason (`mode 文件无效时不生效`), and also inert.
+    #[test]
+    fn the_tier_keys_are_inert_with_an_invalid_mode_file() {
+        let (config, dir) = temp_config();
+        std::fs::write(&config.mode_file, "s v\n").expect("mode file");
+        let text = present::text();
+        let out = drive(&config, "2\nq\n");
+        assert!(std::fs::read_to_string(&config.intent_file).is_err());
+        assert!(out.contains(text.tier_inert_invalid), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -466,7 +522,10 @@ mod tests {
         let (config, dir) = temp_config();
         let text = drive(&config, "\n\nq\n");
         assert!(std::fs::read_to_string(&config.intent_file).is_err());
-        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "sv\n"
+        );
         // Each empty line still redraws the same page (initial + 2).
         assert_eq!(text.matches("SV Power Utility").count(), 3, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -489,9 +548,14 @@ mod tests {
     fn a_dry_run_menu_writes_nothing() {
         let (mut config, dir) = temp_config();
         config.dry_run = true;
+        let before = std::fs::read_to_string(&config.mode_file).expect("mode file");
         drive(&config, "4\nf\nq\n");
         assert!(std::fs::read_to_string(&config.intent_file).is_err());
-        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            before,
+            "the firmware switch must not be written in a dry run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -71,6 +71,10 @@ pub struct Text {
     pub ago: &'static str,
     /// `按 d 返回` / `d: back`: how the details page returns to the menu.
     pub details_back: &'static str,
+    /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
+    pub tier_inert: &'static str,
+    /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
+    pub tier_inert_invalid: &'static str,
 }
 
 const EN: Text = Text {
@@ -115,6 +119,8 @@ const EN: Text = Text {
     data_label: "Data",
     ago: "ago",
     details_back: "d: back",
+    tier_inert: "takes no effect under firmware",
+    tier_inert_invalid: "takes no effect while the mode file is invalid",
 };
 
 const ZH: Text = Text {
@@ -159,6 +165,8 @@ const ZH: Text = Text {
     data_label: "数据",
     ago: "前",
     details_back: "按 d 返回",
+    tier_inert: "由固件管理时不生效",
+    tier_inert_invalid: "mode 文件无效时不生效",
 };
 
 pub fn text_for(lang: &str) -> Text {
@@ -257,21 +265,18 @@ impl View {
 
     /// Who controls the machine and at which tier, WITHOUT the numeric suffix. The tooltip
     /// (r43.2, owner: one line) uses exactly this; the status line adds power/temperature.
+    ///
+    /// TASKS r51 T37: the head no longer decides whether the readings are shown -- `1.9 W`
+    /// and `29 °C` are facts about the machine, not about who owns the fan.
     pub fn status_head(&self, t: &Text) -> String {
-        self.status_parts(t).0
-    }
-
-    /// `(head, show_power, show_temperature)` for the state. One classification, so the header
-    /// and the tooltip cannot disagree.
-    pub fn status_parts(&self, t: &Text) -> (String, bool, bool) {
         if !self.reachable {
-            return (t.unreachable_prefix.to_owned(), false, false);
+            return t.unreachable_prefix.to_owned();
         }
         if self.control.source == PolicySource::Invalid {
-            return (format!("{}({})", t.firmware, t.mode_invalid), false, false);
+            return format!("{}({})", t.firmware, t.mode_invalid);
         }
         if self.control.name() == Some("system") {
-            return (t.firmware.to_owned(), false, true);
+            return t.firmware.to_owned();
         }
         if self.manual {
             let duty = self
@@ -279,17 +284,15 @@ impl View {
                 .strip_prefix("override:")
                 .and_then(|d| d.parse::<u8>().ok())
                 .unwrap_or(0);
-            return (format!("{} · {duty} %", t.manual), false, false);
+            return format!("{} · {duty} %", t.manual);
         }
         if self.tier.source == PolicySource::Invalid {
-            let chosen = self
-                .tier
-                .name()
-                .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t));
-            return (format!("{chosen}({})", t.tier_invalid), false, false);
+            // The governor is using the effective tier (balanced by default); name THAT and
+            // say the file is broken, instead of showing `无效` and no tier at all.
+            return format!("{}({})", self.effective_label(t), t.tier_invalid);
         }
         if self.on_ac == Some(false) {
-            return (format!("{}({})", t.tier_labels[1], t.battery), true, true);
+            return format!("{}({})", t.tier_labels[1], t.battery);
         }
         if self.tier.name() == Some("auto") {
             let effective = self.effective_label(t);
@@ -298,27 +301,21 @@ impl View {
             } else {
                 effective
             };
-            return (format!("{} → {effective}", t.auto_word), true, true);
+            return format!("{} → {effective}", t.auto_word);
         }
-        (
-            self.tier
-                .name()
-                .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t)),
-            true,
-            true,
-        )
+        self.tier
+            .name()
+            .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t))
     }
 
-    /// The status line: head + power + an integer °C, per the state's flags.
+    /// The status line: head + the readings. `W`/`°C` appear whenever the executor answered
+    /// and gave a value -- firmware mode included (TASKS r51).
     pub fn status_base(&self, t: &Text) -> String {
-        let (head, show_power, show_temperature) = self.status_parts(t);
-        let mut parts = vec![head];
-        if show_power {
+        let mut parts = vec![self.status_head(t)];
+        if self.reachable {
             if let Some(watts) = self.power_w {
                 parts.push(format!("{watts:.1} W"));
             }
-        }
-        if show_temperature {
             if let Some(temp) = self.t_max {
                 parts.push(format!("{temp:.0} °C"));
             }
@@ -714,7 +711,7 @@ impl View {
 
     /// The head exactly as the status line shows it, marker included.
     fn main_head(&self, t: &Text) -> String {
-        let (head, _, _) = self.status_parts(t);
+        let head = self.status_head(t);
         if !self.reachable {
             return format!("● {head}");
         }
@@ -730,9 +727,8 @@ impl View {
     #[must_use]
     pub fn main_line(&self, t: &Text, style: Style) -> String {
         let head = self.main_head(t);
-        let (_, show_power, show_temperature) = self.status_parts(t);
         let mut numbers = Vec::new();
-        if show_power {
+        if self.reachable {
             if let Some(watts) = self.power_w {
                 // The band is part of the power number (`1.6 W (3-17 W)`), so it inherits
                 // the dim ink and cannot move the head's column.
@@ -741,8 +737,6 @@ impl View {
                     None => numbers.push(format!("{watts:.1} W")),
                 }
             }
-        }
-        if show_temperature {
             if let Some(celsius) = self.t_max {
                 numbers.push(format!("{celsius:.0} °C"));
             }
@@ -792,6 +786,21 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     lines
 }
 
+/// Why the tier is inert, or `None` when `sv` owns the machine and a tier takes effect
+/// (TASKS r51 T37). The menu labels and the `1`-`4` keys both ask this, so they cannot
+/// disagree -- and neither can `sv tier` (which always writes).
+#[must_use]
+pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
+    if view.control.name() == Some("sv") {
+        return None;
+    }
+    Some(if view.control.source == PolicySource::Invalid {
+        t.tier_inert_invalid
+    } else {
+        t.tier_inert
+    })
+}
+
 /// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
 ///
@@ -812,7 +821,15 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         .map(|cell| display_width(cell))
         .max()
         .unwrap_or(0);
-    let current = view.tier.name().map(tier_index);
+    // TASKS r51 T37: only a machine that `sv` actually controls has a "current" tier. Under
+    // firmware (or an unreadable mode file) all four cells are dim and unmarked, exactly
+    // like the tray's disabled radio.
+    let inert = tier_inert(view, t);
+    let current = if inert.is_none() {
+        view.tier.name().map(tier_index)
+    } else {
+        None
+    };
     let mut tiers = String::from("  ");
     for (index, cell) in cells.iter().enumerate() {
         let pad = " ".repeat(cell_width - display_width(cell));
@@ -820,12 +837,20 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         // TASKS r46 T26: the marker slot is TWO cells -- a space and the dot -- so the mark
         // never touches the label and every cell reserves the same width.
         let marker = if selected { " ●" } else { "  " };
-        // One span per cell: the (invisible) padding rides along, so the escapes stay tidy.
-        let slot = format!("{cell}{pad}{marker}");
+        // Paint the label and the mark only: the padding and the gap stay plain, so the
+        // trailing spaces can be trimmed and `strip_ansi` equals the uncoloured line.
         if style.color && selected {
-            tiers.push_str(&Ink::Accent.paint(&slot));
+            tiers.push_str(&Ink::Accent.paint(cell));
+            tiers.push_str(&pad);
+            tiers.push_str(&Ink::Accent.paint(" ●"));
+        } else if style.color && inert.is_some() {
+            tiers.push_str(&Ink::Dim.paint(cell));
+            tiers.push_str(&pad);
+            tiers.push_str(marker);
         } else {
-            tiers.push_str(&slot);
+            tiers.push_str(cell);
+            tiers.push_str(&pad);
+            tiers.push_str(marker);
         }
         tiers.push_str("  ");
     }
@@ -844,7 +869,11 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     } else {
         firmware
     };
-    let second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
+    let mut second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
+    if let Some(reason) = inert {
+        second.push_str("   ");
+        second.push_str(reason);
+    }
     vec![tiers.trim_end().to_owned(), second]
 }
 
@@ -946,14 +975,15 @@ mod tests {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         };
-        assert_eq!(line(firmware), format!("{} · 27 °C", t.firmware));
+        // TASKS r51: the readings are facts about the machine, firmware or not.
+        assert_eq!(line(firmware), format!("{} · 3.0 W · 27 °C", t.firmware));
 
         let manual = View {
             manual: true,
             claim: "override:45".to_owned(),
             ..view_at(true)
         };
-        assert_eq!(line(manual), format!("{} · 45 %", t.manual));
+        assert_eq!(line(manual), format!("{} · 45 % · 3.0 W · 27 °C", t.manual));
 
         assert_eq!(
             line(View {
@@ -1458,7 +1488,8 @@ mod tests {
         };
         assert_eq!(
             manual.main_line(&t, Style::plain()),
-            format!("{} · 45 %", t.manual)
+            format!("{} · 45 %           3.0 W · 27 °C", t.manual),
+            "the readings stay even for a manual fan (TASKS r51)"
         );
     }
 
@@ -1848,6 +1879,79 @@ mod tests {
         );
         // And `sv overview`'s line (the JSON payload) carries it.
         assert!(overview(&view, &t).0.contains("(3-17 W)"));
+    }
+
+    /// TASKS r51 T37: firmware mode still has power and temperature; the tier is inert
+    /// (no marker, dim cells, and the reason on the second menu row).
+    #[test]
+    fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
+        let t = text_for("zh_CN.UTF-8");
+        let view = View {
+            control: classify_control(PolicyRead::Value("system".to_owned())),
+            ..view_at(true)
+        };
+        assert_eq!(
+            view.status_line(&t),
+            format!("{} · 3.0 W · 27 °C", t.firmware)
+        );
+        assert_eq!(
+            view.main_line(&t, Style::plain().with_band()),
+            view.main_line(&t, Style::plain()),
+            "no band: there is no effective tier"
+        );
+        assert_eq!(view.power_band(), None);
+        assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
+
+        let plain = menu_lines(&view, &t, Style::plain());
+        assert!(!plain[0].contains('●'), "no current tier: {:?}", plain[0]);
+        assert!(plain[1].contains(t.tier_inert), "{:?}", plain[1]);
+
+        // Colour: the four cells are dim, and still unmarked.
+        let coloured = menu_lines(&view, &t, Style::color());
+        assert!(!coloured[0].contains('●'), "{:?}", coloured[0]);
+        assert_eq!(
+            coloured[0].matches("\x1b[2m").count(),
+            4,
+            "{:?}",
+            coloured[0]
+        );
+        assert_eq!(
+            coloured
+                .iter()
+                .map(|line| strip_ansi(line))
+                .collect::<Vec<_>>(),
+            plain
+        );
+    }
+
+    /// An unreadable mode file has its own wording, and is inert too.
+    #[test]
+    fn an_invalid_mode_file_is_its_own_inert_reason() {
+        let t = text_for("zh_CN.UTF-8");
+        let view = View {
+            control: classify_control(PolicyRead::Value("s v".to_owned())),
+            ..view_at(true)
+        };
+        assert_eq!(tier_inert(&view, &t), Some(t.tier_inert_invalid));
+        assert!(menu_lines(&view, &t, Style::plain())[1].contains(t.tier_inert_invalid));
+        assert_eq!(
+            view.status_line(&t),
+            format!("{}({}) · 3.0 W · 27 °C", t.firmware, t.mode_invalid)
+        );
+    }
+
+    /// An invalid tier file names the EFFECTIVE tier (`平衡(档位文件无效)`), not `无效`.
+    #[test]
+    fn an_invalid_tier_names_the_effective_tier() {
+        let t = text_for("zh_CN.UTF-8");
+        let view = View {
+            tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
+            ..view_at(true)
+        };
+        assert_eq!(
+            view.status_line(&t),
+            format!("{}({}) · 3.0 W · 27 °C", t.tier_labels[2], t.tier_invalid)
+        );
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.
