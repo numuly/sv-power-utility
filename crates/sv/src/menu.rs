@@ -245,7 +245,7 @@ fn page_body(
 /// `Menu`: 11 lines. The 4th detail row (an abnormal-policy hint) or a note takes the slot
 /// that is otherwise the blank line before the menu, so the height never moves.
 fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
-    let mut rows = present::details_rows(view, text);
+    let mut rows = present::details_rows_terminal(view, text);
     let hint = if rows.len() > 3 {
         Some(rows.remove(3))
     } else {

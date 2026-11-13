@@ -55,7 +55,8 @@ pub struct Text {
     // ---- r44 T21: the terminal menu (the tray's own labels are unchanged) ----
     /// `由固件管理` / `Firmware control`: the menu's `[f]` row.
     pub menu_firmware: &'static str,
-    /// `当前档位` / `Tier`: the terminal main line's label (TASKS r51).
+    /// `档位` / `Tier`: the terminal main line's label (TASKS r51, only when a tier is in
+    /// effect -- firmware/manual have no tier to name).
     pub current_tier: &'static str,
     /// Empty in Chinese (`由固件管理(现在是 关)`), a space in English (`control (now off)`).
     pub paren_gap: &'static str,
@@ -156,7 +157,7 @@ const ZH: Text = Text {
     quiet: "静音",
     cool: "散热",
     menu_firmware: "由固件管理",
-    current_tier: "当前档位",
+    current_tier: "档位",
     paren_gap: "",
     on_word: "开",
     off_word: "关",
@@ -401,44 +402,73 @@ impl View {
         None
     }
 
-    /// The details' auto row: `平衡 → 13 W/5 s 后 性能` (the rule lives here; the tooltip only
-    /// carries the next step, so the two never repeat the same sentence).
+    /// The auto row's rule and target: `("13 W/5 s 后", 性能)`; `None` when the record has
+    /// no clocks. The pause states are handled before this (they carry their own words).
+    fn auto_rule(&self, t: &Text) -> Option<(String, &'static str)> {
+        let reason = self.auto_reason.as_deref().unwrap_or("");
+        let (perf, balanced) = (t.tier_labels[3], t.tier_labels[2]);
+        if reason.starts_with("load (entry") {
+            let rule = self.auto_entry_elapsed.map(|seconds| {
+                format!(
+                    "{} s 后",
+                    sv_core::policy_state::AUTO_ENTRY_S.saturating_sub(seconds)
+                )
+            });
+            Some((rule?, perf))
+        } else if reason.starts_with("idle (exit") {
+            let rule = self.auto_exit_elapsed.map(|seconds| {
+                format!(
+                    "{} s 后",
+                    sv_core::policy_state::AUTO_EXIT_S.saturating_sub(seconds)
+                )
+            });
+            Some((rule?, balanced))
+        } else if self.effective_tier == "performance" {
+            Some((
+                format!(
+                    "<{} W/{} s 后",
+                    sv_core::policy_state::AUTO_EXIT_W,
+                    sv_core::policy_state::AUTO_EXIT_S
+                ),
+                balanced,
+            ))
+        } else {
+            Some((
+                format!(
+                    "{} W/{} s 后",
+                    sv_core::policy_state::AUTO_ENTRY_W,
+                    sv_core::policy_state::AUTO_ENTRY_S
+                ),
+                perf,
+            ))
+        }
+    }
+
+    /// The terminal details' auto row (TASKS r51): the rule and the next step only, because
+    /// the main line already says `自动 → 平衡` -- `13 W/5 s 后 → 性能`, or `--`.
+    ///
+    /// The tray's submenu keeps the named form (see `AutoRow::Named`): the task freezes the
+    /// tray this round, and its row has its own context.
     pub fn auto_detail(&self, t: &Text) -> String {
         if let Some(paused) = self.auto_paused(t) {
             return paused;
         }
-        let reason = self.auto_reason.as_deref().unwrap_or("");
-        let (perf, balanced) = (t.tier_labels[3], t.tier_labels[2]);
-        let next = if reason.starts_with("load (entry") {
-            match self.auto_entry_elapsed {
-                Some(seconds) => format!(
-                    "{} s 后 {perf}",
-                    sv_core::policy_state::AUTO_ENTRY_S.saturating_sub(seconds)
-                ),
-                None => "--".to_owned(),
-            }
-        } else if reason.starts_with("idle (exit") {
-            match self.auto_exit_elapsed {
-                Some(seconds) => format!(
-                    "{} s 后 {balanced}",
-                    sv_core::policy_state::AUTO_EXIT_S.saturating_sub(seconds)
-                ),
-                None => "--".to_owned(),
-            }
-        } else if self.effective_tier == "performance" {
-            format!(
-                "<{} W/{} s 后 {balanced}",
-                sv_core::policy_state::AUTO_EXIT_W,
-                sv_core::policy_state::AUTO_EXIT_S
-            )
-        } else {
-            format!(
-                "{} W/{} s 后 {perf}",
-                sv_core::policy_state::AUTO_ENTRY_W,
-                sv_core::policy_state::AUTO_ENTRY_S
-            )
-        };
-        format!("{} → {next}", self.effective_label(t))
+        match self.auto_rule(t) {
+            Some((rule, target)) => format!("{rule} → {target}"),
+            None => "--".to_owned(),
+        }
+    }
+
+    /// The r50 form: `平衡 → 13 W/5 s 后 性能`. Used by the tray's details submenu.
+    pub fn auto_detail_named(&self, t: &Text) -> String {
+        if let Some(paused) = self.auto_paused(t) {
+            return paused;
+        }
+        let effective = self.effective_label(t);
+        match self.auto_rule(t) {
+            Some((rule, target)) => format!("{effective} → {rule} {target}"),
+            None => format!("{effective} → --"),
+        }
     }
 
     /// At most ONE abnormal row, in words (`提示: 档位文件无效`); the raw error stays in
@@ -459,19 +489,44 @@ impl View {
     }
 }
 
+/// How the details' auto row names its target (TASKS r51).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoRow {
+    /// `平衡 → 13 W/5 s 后 性能` -- the tray's details submenu (frozen this round).
+    Named,
+    /// `13 W/5 s 后 → 性能` -- the terminal page, where the main line names the tier.
+    Terse,
+}
+
 /// The `详情` rows: three in the normal state, plus ONE `提示: …` row for an abnormal policy
 /// file. The tray wraps these as read-only menu items; the CLI prints them under the status
 /// line. No separator is included -- the caller decides its own chrome.
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
+    details_rows_with(view, t, AutoRow::Named)
+}
+
+/// The terminal page's rows: the same three, with the tier-free auto row (TASKS r51).
+#[must_use]
+pub fn details_rows_terminal(view: &View, t: &Text) -> Vec<String> {
+    details_rows_with(view, t, AutoRow::Terse)
+}
+
+/// The one row builder; `row` picks only the auto sentence's shape.
+#[must_use]
+pub fn details_rows_with(view: &View, t: &Text, row: AutoRow) -> Vec<String> {
     if !view.reachable {
         // The status line already says `● 执行器不可达`; the raw error stays in `sv status`.
         return vec![format!("{}{}{}", t.hint, t.colon, t.unreachable_prefix)];
     }
+    let auto = match row {
+        AutoRow::Named => view.auto_detail_named(t),
+        AutoRow::Terse => view.auto_detail(t),
+    };
     let mut rows = vec![
         format!("{}{}{}", t.temp_label, t.colon, view.temps_line(t)),
         format!("{}{}{}", t.fan_label, t.colon, view.fan_summary(t)),
-        format!("{}{}{}", t.auto_word, t.colon, view.auto_detail(t)),
+        format!("{}{}{}", t.auto_word, t.colon, auto),
     ];
     if let Some(row) = view.abnormal(t) {
         rows.push(row);
@@ -678,10 +733,13 @@ pub fn strip_ansi(text: &str) -> String {
 
 /// The head column: the design's minimum is 12 cells; 22 keeps the common Chinese heads in
 /// one column, so the numbers line up across states.
-/// The `当前档位` label column, in display cells (`当前档位` is exactly 8).
-const LABEL_WIDTH: usize = 8;
-/// The head column after the label: the numbers start at 2 + 8 + 2 + 18 = 30.
+/// The `档位` label column, in display cells (`档位` is exactly 4).
+const LABEL_WIDTH: usize = 4;
+/// The head column after the label: the numbers start at (page indent) + 4 + 2 + 18.
 const HEAD_FIELD: usize = 18;
+/// Without a label the head itself gets the label's cells too, so the numbers still start
+/// in the same column across states.
+const HEAD_FIELD_NO_LABEL: usize = HEAD_FIELD + LABEL_WIDTH + 2;
 /// The widest numbers line we lay out for: `12.3 W (3-17 W) · 29 °C` is 24 cells. The
 /// numbers are right-aligned in this field, so the `°C` column never moves.
 const NUMBERS_WIDTH: usize = 24;
@@ -760,7 +818,14 @@ impl View {
     #[must_use]
     pub fn main_line(&self, t: &Text, style: Style) -> String {
         let head = self.main_head(t);
-        let label = pad_to(t.current_tier, LABEL_WIDTH);
+        // TASKS r51: only a tier gets the label. `固件管理` and `手动 · 45 %` are not
+        // tiers, and labelling them would be odd; their head starts where the label would.
+        let has_tier = self.reachable && self.control.name() == Some("sv") && !self.manual;
+        let label = if has_tier {
+            format!("{}  ", pad_to(t.current_tier, LABEL_WIDTH))
+        } else {
+            String::new()
+        };
         let mut numbers = Vec::new();
         if self.reachable {
             if let Some(watts) = self.power_w {
@@ -778,18 +843,23 @@ impl View {
         let numbers = numbers.join(" · ");
         if numbers.is_empty() {
             return if style.color {
-                format!("{}  {}", Ink::Dim.paint(&label), self.ink().paint(&head))
+                format!("{}{}", Ink::Dim.paint(&label), self.ink().paint(&head))
             } else {
-                format!("{label}  {head}")
+                format!("{label}{head}")
             };
         }
-        let gap = " ".repeat(HEAD_FIELD.saturating_sub(display_width(&head)).max(2));
+        let field = if has_tier {
+            HEAD_FIELD
+        } else {
+            HEAD_FIELD_NO_LABEL
+        };
+        let gap = " ".repeat(field.saturating_sub(display_width(&head)).max(2));
         let numbers = right_aligned(&numbers, NUMBERS_WIDTH);
         if !style.color {
-            return format!("{label}  {head}{gap}{numbers}");
+            return format!("{label}{head}{gap}{numbers}");
         }
         format!(
-            "{}  {}{gap}{}",
+            "{}{}{gap}{}",
             Ink::Dim.paint(&label),
             self.ink().paint(&head),
             Ink::Dim.paint(&numbers)
@@ -806,7 +876,7 @@ impl View {
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
     (
         view.main_line(t, Style::plain().with_band()),
-        details_rows(view, t),
+        details_rows_terminal(view, t),
     )
 }
 
@@ -816,7 +886,7 @@ pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
 pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let mut lines = vec![format!("  {}", view.main_line(t, style))];
     lines.extend(
-        details_rows(view, t)
+        details_rows_terminal(view, t)
             .into_iter()
             .map(|row| format!("  {row}")),
     );
@@ -847,17 +917,9 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// reserved for every cell, whether or not it holds the mark, so the grid never moves.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
-    let cells: Vec<String> = t
-        .tier_labels
-        .iter()
-        .enumerate()
-        .map(|(index, label)| format!("[{}] {label}", index + 1))
-        .collect();
-    let cell_width = cells
-        .iter()
-        .map(|cell| display_width(cell))
-        .max()
-        .unwrap_or(0);
+    /// Spaces between the columns of the first row.
+    const GAP: usize = 2;
+
     // TASKS r51 T37: only a machine that `sv` actually controls has a "current" tier. Under
     // firmware (or an unreadable mode file) all four cells are dim and unmarked, exactly
     // like the tray's disabled radio.
@@ -867,30 +929,18 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     } else {
         None
     };
-    let mut tiers = String::from("  ");
-    for (index, cell) in cells.iter().enumerate() {
-        let pad = " ".repeat(cell_width - display_width(cell));
-        let selected = current == Some(index);
-        // TASKS r46 T26: the marker slot is TWO cells -- a space and the dot -- so the mark
-        // never touches the label and every cell reserves the same width.
-        let marker = if selected { " ●" } else { "  " };
-        // Paint the label and the mark only: the padding and the gap stay plain, so the
-        // trailing spaces can be trimmed and `strip_ansi` equals the uncoloured line.
-        if style.color && selected {
-            tiers.push_str(&Ink::Accent.paint(cell));
-            tiers.push_str(&pad);
-            tiers.push_str(&Ink::Accent.paint(" ●"));
-        } else if style.color && inert.is_some() {
-            tiers.push_str(&Ink::Dim.paint(cell));
-            tiers.push_str(&pad);
-            tiers.push_str(marker);
-        } else {
-            tiers.push_str(cell);
-            tiers.push_str(&pad);
-            tiers.push_str(marker);
-        }
-        tiers.push_str("  ");
-    }
+
+    // One cell per tier: `[n] label` plus a two-cell marker slot (` ●` or two spaces).
+    let cells: Vec<(String, &str, usize)> = t
+        .tier_labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let marker = if current == Some(index) { " ●" } else { "  " };
+            (format!("[{}] {label}", index + 1), marker, index)
+        })
+        .collect();
+    let cell_width = |index: usize| display_width(&cells[index].0) + display_width(cells[index].1);
 
     let firmware_state = if view.control.name() == Some("system") {
         t.on_word
@@ -898,13 +948,54 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         t.off_word
     };
     let firmware = format!("[f] {}{}({firmware_state})", t.menu_firmware, t.paren_gap);
+    let details = format!("[d] {}", t.details);
+    let quit = format!("[q] {}", t.quit_short);
+
+    // TASKS r51: the second row shares the first row's columns -- `[d]` sits under `[3]`
+    // and `[q]` under `[4]`; `[f]` spans columns 1-2, whose widths come from the tier cells.
+    let w1 = cell_width(0) + GAP;
+    let mut w2 = cell_width(1) + GAP;
+    let w3 = cell_width(2).max(display_width(&details)) + GAP;
+    let w4 = cell_width(3).max(display_width(&quit));
+    // If the spanning firmware entry would run into `[d]`, widen column 2 (never overlaps).
+    let firmware_width = display_width(&firmware);
+    if w1 + w2 < firmware_width + GAP {
+        w2 += firmware_width + GAP - (w1 + w2);
+    }
+
+    let widths = [w1, w2, w3, w4];
+    let mut first = String::from("  ");
+    for (index, (cell, marker, _)) in cells.iter().enumerate() {
+        let used = display_width(cell) + display_width(marker);
+        let pad = " ".repeat(widths[index].saturating_sub(used));
+        let selected = current == Some(index);
+        // Paint the label and the mark only: the padding stays plain, so the trailing
+        // spaces can be trimmed and `strip_ansi` equals the uncoloured line.
+        if style.color && selected {
+            first.push_str(&Ink::Accent.paint(cell));
+            first.push_str(&Ink::Accent.paint(marker));
+        } else if style.color && inert.is_some() {
+            first.push_str(&Ink::Dim.paint(cell));
+            first.push_str(marker);
+        } else {
+            first.push_str(cell);
+            first.push_str(marker);
+        }
+        first.push_str(&pad);
+    }
+
     let firmware = if style.color && view.control.name() == Some("system") {
         Ink::Accent.paint(&firmware)
     } else {
         firmware
     };
-    let second = format!("  {firmware}   [d] {}   [q] {}", t.details, t.quit_short);
-    vec![tiers.trim_end().to_owned(), second]
+    let mut second = String::from("  ");
+    second.push_str(&firmware);
+    second.push_str(&" ".repeat((w1 + w2).saturating_sub(firmware_width)));
+    second.push_str(&pad_to(&details, w3));
+    second.push_str(&quit);
+
+    vec![first.trim_end().to_owned(), second.trim_end().to_owned()]
 }
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
@@ -1212,12 +1303,14 @@ mod tests {
         assert!(details[3].contains(t.tier_invalid), "{details:?}");
     }
 
-    /// r43.2: `平衡 → 13 W/5 s 后 性能`; entry/exit pending become `2 s 后 …` / `15 s 后 …`;
-    /// an old record says `--`; paused states say why.
+    /// r43.2 / r51: `13 W/5 s 后 → 性能` (the tier is on the main line now); entry/exit
+    /// pending become `2 s 后 → …` / `15 s 后 → …`; an old record says `--`; paused states
+    /// say why.
     #[test]
     fn the_auto_row_counts_the_dwell_and_the_next_step() {
         let t = text();
-        let flat = |view: &View| rows(view).join("\n");
+        // The terminal page: tier-free auto rows.
+        let flat = |view: &View| details_rows_terminal(view, &t).join("\n");
 
         let entry = View {
             auto_load: Some(13.2),
@@ -1226,7 +1319,7 @@ mod tests {
             ..view_at(true)
         };
         assert!(
-            flat(&entry).contains(&format!("→ 2 s 后 {}", t.tier_labels[3])),
+            flat(&entry).contains(&format!("2 s 后 → {}", t.tier_labels[3])),
             "{}",
             flat(&entry)
         );
@@ -1234,6 +1327,15 @@ mod tests {
             tip(&entry),
             format!("{} → {}", t.auto_word, t.tier_labels[2]),
             "the tooltip is the tier only, even while a dwell is pending"
+        );
+        // The tray's row is frozen this round: it keeps the named form.
+        assert!(
+            details_rows(&entry, &t).join("\n").contains(&format!(
+                "{} → 2 s 后 {}",
+                t.tier_labels[2], t.tier_labels[3]
+            )),
+            "{:?}",
+            details_rows(&entry, &t)
         );
 
         let exit = View {
@@ -1244,19 +1346,24 @@ mod tests {
             ..view_at(true)
         };
         assert!(
-            flat(&exit).contains(&format!("→ 15 s 后 {}", t.tier_labels[2])),
+            flat(&exit).contains(&format!("15 s 后 → {}", t.tier_labels[2])),
             "{}",
             flat(&exit)
         );
 
-        // An old auto-tier file: valid record, unknown clocks -> `--`.
+        // An old auto-tier file: valid record, unknown clocks -> just `--` (the main line
+        // already carries the tier).
         let old = View {
             auto_load: Some(13.2),
             auto_reason: Some("load (entry pending)".to_owned()),
             auto_source: Some(PolicySource::File),
             ..view_at(true)
         };
-        assert!(flat(&old).contains("→ --"), "{}", flat(&old));
+        assert!(
+            flat(&old).contains(&format!("{}: --", t.auto_word)),
+            "{}",
+            flat(&old)
+        );
 
         // Paused states name the reason instead of a countdown.
         for (view, needle) in [
@@ -1458,29 +1565,57 @@ mod tests {
         assert_eq!(display_width("自动"), 4);
         assert_eq!(display_width("ab"), 2);
         assert_eq!(display_width("自动 → 平衡"), 11);
-        assert_eq!(display_width("当前档位"), 8);
+        assert_eq!(display_width("档位"), 4);
 
         let t = text_for("zh_CN.UTF-8");
         let line = |view: &View| view.main_line(&t, Style::plain());
-        // The label is the first thing on the line, in every state.
-        for view in [
-            view_at(true),
-            View {
-                control: classify_control(PolicyRead::Value("system".to_owned())),
-                ..view_at(true)
-            },
-            View {
-                manual: true,
-                claim: "override:45".to_owned(),
-                ..view_at(true)
-            },
-            View {
-                reachable: false,
-                ..view_at(true)
-            },
+        // The label appears only when a tier is in effect (auto/fixed/battery).
+        assert!(
+            line(&view_at(true)).starts_with("档位  "),
+            "{:?}",
+            line(&view_at(true))
+        );
+        let battery = View {
+            on_ac: Some(false),
+            ..view_at(true)
+        };
+        assert!(line(&battery).starts_with("档位  "), "{:?}", line(&battery));
+        // Firmware, a manual fan and an unreachable executor have no tier to name.
+        for (name, view) in [
+            (
+                "firmware",
+                View {
+                    control: classify_control(PolicyRead::Value("system".to_owned())),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "manual",
+                View {
+                    manual: true,
+                    claim: "override:45".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "dead",
+                View {
+                    reachable: false,
+                    ..view_at(true)
+                },
+            ),
         ] {
-            assert!(line(&view).starts_with("当前档位  "), "{:?}", line(&view));
+            assert!(
+                !line(&view).contains(t.current_tier),
+                "{name} must not carry the label: {:?}",
+                line(&view)
+            );
         }
+        assert!(line(&View {
+            control: classify_control(PolicyRead::Value("system".to_owned())),
+            ..view_at(true)
+        })
+        .starts_with(t.firmware));
 
         // Right-aligned: the `°C` ends in one column for 1.9 W and 12.3 W.
         let c_column = |watts: f64| {
@@ -1493,8 +1628,18 @@ mod tests {
             display_width(&text[..at + "°C".len()])
         };
         assert_eq!(c_column(1.9), c_column(12.3));
-        // `main_line` has no page indent; the caller adds two spaces.
+        // `main_line` has no page indent; the caller adds two spaces. Labelled and
+        // unlabelled lines end their numbers in the same column.
         assert_eq!(c_column(1.9), LABEL_WIDTH + 2 + HEAD_FIELD + NUMBERS_WIDTH);
+        let firmware = View {
+            control: classify_control(PolicyRead::Value("system".to_owned())),
+            ..view_at(true)
+        };
+        let at = line(&firmware).rfind("°C").expect("temperature");
+        assert_eq!(
+            display_width(&line(&firmware)[..at + "°C".len()]),
+            LABEL_WIDTH + 2 + HEAD_FIELD + NUMBERS_WIDTH
+        );
 
         // A long head still keeps at least two spaces before the numbers.
         let stale = View {
@@ -1571,7 +1716,7 @@ mod tests {
         let view = view_at(true);
         let (line, details) = overview(&view, &t);
         assert_eq!(line, view.main_line(&t, Style::plain().with_band()));
-        assert_eq!(details, rows(&view));
+        assert_eq!(details, details_rows_terminal(&view, &t));
         assert_eq!(
             overview_lines(&view, &t, Style::plain().with_band()),
             std::iter::once(format!("  {line}"))
@@ -2013,6 +2158,56 @@ mod tests {
         );
         assert!(!view.status_line(&t).contains(t.current_tier));
         assert!(!view.status_head(&t).contains(t.current_tier));
+    }
+
+    /// TASKS r51 T37: the menu's two rows share columns -- `[d]` sits under `[3]` and
+    /// `[q]` under `[4]` -- and `[f]` spans columns 1-2.
+    #[test]
+    fn the_menu_rows_share_their_columns() {
+        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
+            let t = text_for(lang);
+            let lines = menu_lines(&view_at(true), &t, Style::plain());
+            let column = |line: &str, needle: &str| {
+                let at = line
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle} missing in {line:?}"));
+                display_width(&line[..at])
+            };
+            assert_eq!(
+                column(&lines[0], "[3]"),
+                column(&lines[1], "[d]"),
+                "{lang}: [d] must sit under [3]: {lines:?}"
+            );
+            assert_eq!(
+                column(&lines[0], "[4]"),
+                column(&lines[1], "[q]"),
+                "{lang}: [q] must sit under [4]: {lines:?}"
+            );
+            // `[f]` starts at the first column and ends before `[d]`.
+            assert!(lines[1].starts_with("  [f] "), "{lang}: {:?}", lines[1]);
+            assert!(
+                column(&lines[1], "[f]") < column(&lines[1], "[d]"),
+                "{lang}: {:?}",
+                lines[1]
+            );
+        }
+    }
+
+    /// TASKS r51 T37: the details' auto row no longer repeats the tier (the main line has
+    /// it): `13 W/5 s 后 → 性能`, not `平衡 → 13 W/5 s 后 性能`.
+    #[test]
+    fn the_auto_row_does_not_repeat_the_tier() {
+        let t = text();
+        let rows = details_rows_terminal(&view_at(true), &t);
+        let auto = rows
+            .iter()
+            .find(|row| row.starts_with(t.auto_word))
+            .unwrap_or_else(|| panic!("no auto row: {rows:?}"));
+        assert!(auto.contains("→"), "{auto}");
+        assert!(
+            !auto.contains(&format!("{} →", t.tier_labels[2])),
+            "the effective tier is repeated: {auto}"
+        );
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.
