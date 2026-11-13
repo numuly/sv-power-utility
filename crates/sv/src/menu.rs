@@ -111,8 +111,11 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     let text = present::text();
     let mut page = Page::Menu;
     let mut note: Option<String> = None;
+    // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
+    // the previous code read a second time inside `apply` for the firmware switch.
+    let mut view = cli::present_view(config, socket);
 
-    let body = page_body(&page, config, socket, &text, style, note.as_deref());
+    let body = page_body(&page, &view, &text, style, note.as_deref());
     let mut height = body.len();
     draw_first(out, &body, present::PROMPT, in_place)?;
 
@@ -122,7 +125,8 @@ pub fn run<W: Write, F: FnMut() -> Event>(
             Event::Timeout => {
                 // A refresh shows the page without the hint/error note: it has had its few
                 // seconds. The stored note is only ever read while building a key's page.
-                let body = page_body(&page, config, socket, &text, style, None);
+                view = cli::present_view(config, socket);
+                let body = page_body(&page, &view, &text, style, None);
                 // TASKS r54: a different height cannot be refreshed in place (it would
                 // overwrite the prompt); repaint the whole page instead.
                 height = refresh_or_repaint(out, &body, height, in_place, present::PROMPT)?;
@@ -131,11 +135,13 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // The erase height is the page that is ON SCREEN, not the one we are about
                 // to draw (Menu -> Details would otherwise clear 17 lines instead of 12).
                 let on_screen = page_height(&page);
-                match act(config, socket, &mut page, line.trim(), &text) {
+                match act(config, &view, &mut page, line.trim(), &text) {
                     Step::Exit => break,
                     Step::Stay(next_note) => note = next_note,
                 }
-                let body = page_body(&page, config, socket, &text, style, note.as_deref());
+                // One read per key: the action used the view we already had.
+                view = cli::present_view(config, socket);
+                let body = page_body(&page, &view, &text, style, note.as_deref());
                 change_page(out, on_screen, &body, present::PROMPT, in_place)?;
                 height = body.len();
             }
@@ -147,7 +153,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
 }
 
 /// Apply one key and switch the page when needed.
-fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text: &Text) -> Step {
+fn act(config: &GovernorConfig, view: &View, page: &mut Page, key: &str, text: &Text) -> Step {
     if key.eq_ignore_ascii_case("q") {
         return Step::Exit;
     }
@@ -164,7 +170,7 @@ fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text:
                 *page = Page::Details;
                 return Step::Stay(None);
             }
-            Step::Stay(apply(config, socket, key, text))
+            Step::Stay(apply(config, view, key, text))
         }
         Page::Details => {
             if key.eq_ignore_ascii_case("d") {
@@ -173,7 +179,7 @@ fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text:
             }
             // Any other key leaves the snapshot (it is stale the moment something changes):
             // apply the action first, so `2` still does what it says, then go back.
-            let note = apply(config, socket, key, text);
+            let note = apply(config, view, key, text);
             *page = Page::Menu;
             Step::Stay(note)
         }
@@ -181,14 +187,13 @@ fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text:
 }
 
 /// The one action layer: the same functions the subcommands use.
-fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Option<String> {
+fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option<String> {
     match key {
         "1" | "2" | "3" | "4" => {
             // TASKS r51 T37: under firmware the tray's radio is disabled, and so are these
             // keys -- no file write, just the same reason the menu line shows. The explicit
             // `sv tier ...` command still works for anyone who means it.
-            let view = cli::present_view(config, socket);
-            if let Some(reason) = present::tier_inert(&view, text) {
+            if let Some(reason) = present::tier_inert(view, text) {
                 return Some(reason.to_owned());
             }
             let index = key.parse::<usize>().unwrap_or(1).saturating_sub(1);
@@ -198,9 +203,8 @@ fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Opti
                 .map(|err| err.to_string())
         }
         "f" | "F" => {
-            // Read the CURRENT switch from the same policy snapshot the page shows; a
-            // missing file is the documented default (`system`), so `f` turns it off.
-            let view = cli::present_view(config, socket);
+            // The CURRENT switch from the view the page is showing; a missing file is the
+            // documented default (`system`), so `f` turns it off.
             let on = view.control.name() == Some("system");
             cli::set_firmware(config, !on)
                 .err()
@@ -220,16 +224,14 @@ fn page_height(page: &Page) -> usize {
 /// The current page's body, always exactly its fixed height.
 fn page_body(
     page: &Page,
-    config: &GovernorConfig,
-    socket: &Path,
+    view: &View,
     text: &Text,
     style: Style,
     note: Option<&str>,
 ) -> Vec<String> {
-    let view = cli::present_view(config, socket);
     match page {
-        Page::Menu => menu_page(&view, text, style, note),
-        Page::Details => details_page(&view, text, style),
+        Page::Menu => menu_page(view, text, style, note),
+        Page::Details => details_page(view, text, style),
     }
 }
 
@@ -257,21 +259,21 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
 /// readings, blank, the temperature detail, blank, limits, record, blank, the `[D]/[Q]`
 /// row, blank. Every row is rebuilt on each refresh (no `数据: N s 前`, no English block).
 fn details_page(view: &View, text: &Text, style: Style) -> Vec<String> {
-    let rows = present::details_page_rows(view, text);
+    let [power, temp, fan, temps, limits, record] = present::details_page_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
         indent(&present::status_row(view, text, style)),
         String::new(),
+        indent(&power),
+        indent(&temp),
+        indent(&fan),
+        String::new(),
+        indent(&temps),
+        String::new(),
+        indent(&limits),
+        indent(&record),
     ];
-    for row in &rows[..3] {
-        lines.push(indent(row));
-    }
-    lines.push(String::new());
-    lines.push(indent(&rows[3]));
-    lines.push(String::new());
-    lines.push(indent(&rows[4]));
-    lines.push(indent(&rows[5]));
     lines.push(String::new());
     lines.push(present::details_menu_row(text));
     lines.push(String::new());
@@ -704,6 +706,29 @@ mod tests {
         assert_eq!(out.matches(back.as_str()).count(), 1, "{out:?}");
         assert_eq!(out.matches("SV Power Utility").count(), 4, "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r60 T56: the page is rendered from the view it is given -- no read inside.
+    #[test]
+    fn rendering_uses_the_view_it_is_given() {
+        let text = present::text();
+        let view = View {
+            reachable: true,
+            power_w: Some(12.3),
+            t_max: Some(30.0),
+            claim: "auto:cool".to_owned(),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Missing),
+            effective_tier: "balanced".to_owned(),
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            auto_reason: Some("idle".to_owned()),
+            ..View::default()
+        };
+        let page = menu_page(&view, &text, Style::plain(), None).join("\n");
+        assert!(page.contains("功率  12.3 W"), "{page}");
+        assert!(page.contains("温度  30 °C"), "{page}");
+        let details = details_page(&view, &text, Style::plain()).join("\n");
+        assert!(details.contains("功率  12.3 W"), "{details}");
+        assert!(!details.contains("数据"), "{details}");
     }
 
     /// TASKS r58: the details page is rebuilt on the timer too (no snapshot, no

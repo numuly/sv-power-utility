@@ -646,14 +646,19 @@ fn persist_at(path: &Path, hidden: bool) {
 fn record_quit(source: QuitSource) {
     println!("sv-tray: quit ({})", source.as_str());
     let path = state_path();
-    let hidden = read_hidden(&path);
-    let at = sv_client::state::uptime_seconds().unwrap_or(0);
-    if let Err(err) = write_state(&path, hidden, Some((source, at))) {
+    if let Err(err) = record_quit_at(&path, source) {
         eprintln!(
             "sv-tray: cannot record the quit at {}: {err}",
             path.display()
         );
     }
+}
+
+/// Write the quit record next to the hidden flag (the testable half of `record_quit`).
+fn record_quit_at(path: &Path, source: QuitSource) -> std::io::Result<()> {
+    let hidden = read_hidden(path);
+    let at = sv_client::state::uptime_seconds().unwrap_or(0);
+    write_state(path, hidden, Some((source, at)))
 }
 
 /// `HH:MM` for a BOOTTIME instant, in the machine's local time. `date` is the only
@@ -886,6 +891,7 @@ fn autostart_with(
     paths: &AutostartPaths,
     verb: &str,
     run: &mut dyn FnMut(&[&str]) -> Option<String>,
+    quit: &mut dyn FnMut(),
     out: &mut dyn Write,
 ) -> Result<(), String> {
     match verb {
@@ -923,6 +929,11 @@ fn autostart_with(
             Ok(())
         }
         "on" => {
+            // TASKS r60: retire the instance that is running NOW, or the unit we are about
+            // to start would just print "already running" and exit. The unit stop is a
+            // no-op on a first install; the socket quit covers a hand-started tray.
+            let _ = run(&["stop", "sv-tray"]);
+            quit();
             sv_client::policy::write_user_file(&paths.unit, &unit_body())
                 .and_then(|()| sv_client::policy::write_user_file(&paths.app, &app_entry()))
                 .map_err(|err| format!("cannot write the autostart entries: {err}"))?;
@@ -958,10 +969,15 @@ fn autostart_with(
 
 fn autostart(verb: Option<&str>) -> Result<(), String> {
     let mut out = std::io::stdout();
+    let token = runtime_dir().join("sv-tray.lock");
+    let mut quit = || {
+        let _ = send_command(&token, "quit");
+    };
     autostart_with(
         &AutostartPaths::production(),
         verb.unwrap_or("status"),
         &mut systemctl_user,
+        &mut quit,
         &mut out,
     )
 }
@@ -993,10 +1009,12 @@ enum QuitAction {
 }
 
 fn quit_action(unit_installed: bool, running: bool) -> QuitAction {
-    if unit_installed {
-        QuitAction::Service
-    } else if running {
+    // TASKS r60: the socket first -- that path writes `quit=ipc` and exits cleanly; the
+    // unit stop is only the fallback when nothing answers on the socket.
+    if running {
         QuitAction::Ipc
+    } else if unit_installed {
+        QuitAction::Service
     } else {
         QuitAction::Nothing
     }
@@ -1380,6 +1398,20 @@ mod invocation_tests {
         );
     }
 
+    /// TASKS r60: the IPC quit path leaves `quit=ipc` behind for `--status`.
+    #[test]
+    fn an_ipc_quit_is_recorded() {
+        let dir = scratch_dir("quit-ipc");
+        let path = dir.join("tray.state");
+        write_state(&path, false, None).unwrap();
+        record_quit_at(&path, QuitSource::Ipc).unwrap();
+        let (source, at) = read_quit(&path).expect("a quit record");
+        assert_eq!(source, "ipc");
+        assert!(at > 0, "the boottime is recorded");
+        assert!(!read_hidden(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r59: the persistent unit restarts a crash but NOT a clean quit.
     #[test]
     fn the_unit_restarts_only_failures() {
@@ -1405,13 +1437,15 @@ mod invocation_tests {
         };
         std::fs::create_dir_all(paths.login.parent().unwrap()).unwrap();
         std::fs::write(&paths.login, "old login entry").unwrap();
-        let mut calls = Vec::new();
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
         let mut run = |args: &[&str]| {
-            calls.push(args.join(" "));
+            calls.borrow_mut().push(args.join(" "));
             Some(String::new())
         };
+        let mut quit = || calls.borrow_mut().push("quit".to_owned());
         let mut out = Vec::new();
-        autostart_with(&paths, "on", &mut run, &mut out).unwrap();
+        autostart_with(&paths, "on", &mut run, &mut quit, &mut out).unwrap();
+        let calls = calls.into_inner();
         assert!(paths.unit.is_file(), "the unit is written");
         assert!(paths.app.is_file(), "the app entry is written");
         assert!(!paths.login.exists(), "the login desktop is removed");
@@ -1439,13 +1473,15 @@ mod invocation_tests {
         std::fs::write(&paths.unit, "unit").unwrap();
         std::fs::write(&paths.login, "login").unwrap();
         std::fs::write(&paths.app, "app").unwrap();
-        let mut calls = Vec::new();
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
         let mut run = |args: &[&str]| {
-            calls.push(args.join(" "));
+            calls.borrow_mut().push(args.join(" "));
             Some(String::new())
         };
+        let mut quit = || calls.borrow_mut().push("quit".to_owned());
         let mut out = Vec::new();
-        autostart_with(&paths, "off", &mut run, &mut out).unwrap();
+        autostart_with(&paths, "off", &mut run, &mut quit, &mut out).unwrap();
+        let calls = calls.into_inner();
         assert!(!paths.unit.exists());
         assert!(!paths.login.exists());
         assert!(paths.app.exists(), "the app entry keeps working");
@@ -1462,8 +1498,8 @@ mod invocation_tests {
         assert_eq!(show_action(true, true), ShowAction::Already);
         assert_eq!(show_action(true, false), ShowAction::Service);
         assert_eq!(show_action(false, false), ShowAction::Direct);
+        assert_eq!(quit_action(true, true), QuitAction::Ipc, "socket first");
         assert_eq!(quit_action(true, false), QuitAction::Service);
-        assert_eq!(quit_action(true, true), QuitAction::Service);
         assert_eq!(quit_action(false, true), QuitAction::Ipc);
         assert_eq!(quit_action(false, false), QuitAction::Nothing);
     }

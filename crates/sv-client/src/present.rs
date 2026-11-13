@@ -21,11 +21,8 @@ pub struct Text {
     /// True for Chinese. The status SENTENCES (TASKS r57) need word order, so they are
     /// built per language rather than concatenated from fragments.
     pub zh: bool,
-    pub unreachable_prefix: &'static str,
     pub manual: &'static str,
     pub firmware: &'static str,
-    pub mode_invalid: &'static str,
-    pub tier_invalid: &'static str,
     pub invalid: &'static str,
     pub battery: &'static str,
     pub tier_labels: [&'static str; 4],
@@ -41,21 +38,6 @@ pub struct Text {
     pub power_label: &'static str,
     pub temp_label: &'static str,
     pub fan_label: &'static str,
-    pub status_label: &'static str,
-    /// `，` after a clause (`负载 13.2 W，即将升档`) / `, ` in English.
-    pub comma: &'static str,
-    pub load_label: &'static str,
-    pub idle_hold: &'static str,
-    pub load_up: &'static str,
-    pub load_down: &'static str,
-    pub load_hold: &'static str,
-    pub firmware_sleep: &'static str,
-    pub manual_fan_inert: &'static str,
-    pub manual_paused: &'static str,
-    pub battery_saver: &'static str,
-    pub no_power_hold: &'static str,
-    pub sensor_lost_hold: &'static str,
-    pub waiting: &'static str,
     /// `sv 休眠` / `sv dormant`: the terminal's `固件管理 · sv 休眠`.
     pub sv_dormant: &'static str,
     /// `手动风扇` / `manual fan` (the terminal composes `手动风扇 · 45 %`).
@@ -120,11 +102,8 @@ pub struct Text {
 
 const EN: Text = Text {
     zh: false,
-    unreachable_prefix: "executor unreachable",
     manual: "Manual",
     firmware: "Firmware",
-    mode_invalid: "mode file invalid",
-    tier_invalid: "intent file invalid",
     invalid: "invalid",
     battery: "battery",
     tier_labels: ["Auto", "Power saver", "Balanced", "Performance"],
@@ -138,20 +117,6 @@ const EN: Text = Text {
     power_label: "Power",
     temp_label: "Temp",
     fan_label: "Fan",
-    status_label: "Status",
-    comma: ", ",
-    load_label: "load",
-    idle_hold: "idle, auto hold",
-    load_up: "stepping up",
-    load_down: "stepping down",
-    load_hold: "auto hold",
-    firmware_sleep: "firmware, sv dormant",
-    manual_fan_inert: "manual fan, tier ignored",
-    manual_paused: "manual tier, auto paused",
-    battery_saver: "battery, saver",
-    no_power_hold: "no power reading, hold",
-    sensor_lost_hold: "sensor lost, hold",
-    waiting: "waiting for a reading",
     sv_dormant: "sv dormant",
     manual_fan: "manual fan",
     manual_tier: "manual tier",
@@ -191,11 +156,8 @@ const EN: Text = Text {
 
 const ZH: Text = Text {
     zh: true,
-    unreachable_prefix: "执行器不可达",
     manual: "手动",
     firmware: "固件管理",
-    mode_invalid: "mode 文件无效",
-    tier_invalid: "档位文件无效",
     invalid: "无效",
     battery: "电池",
     tier_labels: ["自动", "省电", "平衡", "性能"],
@@ -209,20 +171,6 @@ const ZH: Text = Text {
     power_label: "功率",
     temp_label: "温度",
     fan_label: "风扇",
-    status_label: "状态",
-    comma: "，",
-    load_label: "负载",
-    idle_hold: "空闲，自动保持",
-    load_up: "即将升档",
-    load_down: "即将降档",
-    load_hold: "自动保持",
-    firmware_sleep: "固件管理，sv 休眠",
-    manual_fan_inert: "手动风扇，档位不生效",
-    manual_paused: "手动档，自动暂停",
-    battery_saver: "电池供电，省电",
-    no_power_hold: "无功率读数，保持",
-    sensor_lost_hold: "传感器失联，保持",
-    waiting: "等待读数",
     sv_dormant: "sv 休眠",
     manual_fan: "手动风扇",
     manual_tier: "手动档",
@@ -459,19 +407,13 @@ pub struct View {
     /// The auto controller's last measured load and reason (policy snapshot).
     pub auto_load: Option<f64>,
     pub auto_reason: Option<String>,
-    // ---- r43 T3: the auto scheduler's published clocks (elapsed, computed at read time) ----
+    /// The record's provenance (missing/file/invalid).
     pub auto_source: Option<PolicySource>,
-    pub auto_error: Option<String>,
-    pub auto_since_elapsed: Option<u64>,
-    pub auto_entry_elapsed: Option<u64>,
-    pub auto_exit_elapsed: Option<u64>,
     /// How old the published record is (its own `boottime`), for `文件(3 s 前)`.
     pub auto_age: Option<u64>,
     // ---- r58: the details page's second half (same two reads, no new request) ----
     /// The PL pair in force (`None` = the firmware table).
     pub limits: Option<(u8, u8)>,
-    /// The executor's PL regime (`envelope|vendor|none`).
-    pub pl_mode: Option<String>,
     /// The PPD profile read locally (`balanced`/`performance`/`power-saver`).
     pub spp: Option<String>,
     /// The executor mode: `live` or `shadow`.
@@ -499,51 +441,6 @@ impl View {
         self.tier_label(name, t)
     }
 
-    /// Who controls the machine and at which tier, WITHOUT the numeric suffix. The tooltip
-    /// (r43.2, owner: one line) uses exactly this; the status line adds power/temperature.
-    ///
-    /// TASKS r51 T37: the head no longer decides whether the readings are shown -- `1.9 W`
-    /// and `29 °C` are facts about the machine, not about who owns the fan.
-    pub fn status_head(&self, t: &Text) -> String {
-        if !self.reachable {
-            return t.unreachable_prefix.to_owned();
-        }
-        if self.control.source == PolicySource::Invalid {
-            return format!("{}({})", t.firmware, t.mode_invalid);
-        }
-        if self.control.name() == Some("system") {
-            return t.firmware.to_owned();
-        }
-        if self.manual {
-            let duty = self
-                .claim
-                .strip_prefix("override:")
-                .and_then(|d| d.parse::<u8>().ok())
-                .unwrap_or(0);
-            return format!("{} · {duty} %", t.manual);
-        }
-        if self.tier.source == PolicySource::Invalid {
-            // The governor is using the effective tier (balanced by default); name THAT and
-            // say the file is broken, instead of showing `无效` and no tier at all.
-            return format!("{}({})", self.effective_label(t), t.tier_invalid);
-        }
-        if self.on_ac == Some(false) {
-            return format!("{}({})", t.tier_labels[1], t.battery);
-        }
-        if self.tier.name() == Some("auto") {
-            let effective = self.effective_label(t);
-            let effective = if self.auto_source == Some(PolicySource::Invalid) {
-                format!("{effective}({})", t.record_stale)
-            } else {
-                effective
-            };
-            return format!("{} → {effective}", t.auto_word);
-        }
-        self.tier
-            .name()
-            .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t))
-    }
-
     /// Whether the machine is hot (skin >= 43 C or VR >= 52 C: the governor's own lines).
     pub fn hot(&self) -> bool {
         self.t_max.is_some_and(|temp| temp >= 43.0)
@@ -555,22 +452,24 @@ impl View {
                 .is_some_and(|vr| vr >= 52.0)
     }
 
+    /// One EC temperature, one decimal, `-` when the register reported invalid (TASKS r60).
+    fn temp_or_dash(&self, key: &str) -> String {
+        self.temps
+            .get(key)
+            .copied()
+            .flatten()
+            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.1}"))
+    }
+
     /// The five EC temperatures in ONE line with a single `°C` at the end.
     pub fn temps_line(&self, t: &Text) -> String {
-        let temp = |key: &str| {
-            self.temps
-                .get(key)
-                .copied()
-                .flatten()
-                .map_or_else(|| "-".to_owned(), |value| format!("{value:.1}"))
-        };
         format!(
             "{} {}/{} · {} {} °C",
             t.skin,
-            temp("skin1"),
-            temp("skin2"),
+            self.temp_or_dash("skin1"),
+            self.temp_or_dash("skin2"),
             t.supply,
-            temp("vr")
+            self.temp_or_dash("vr")
         )
     }
 
@@ -636,36 +535,6 @@ impl View {
         }
     }
 
-    /// The tray's r54 sentence (`状态: 手动档，自动暂停`). Unchanged this round.
-    #[must_use]
-    pub fn status_reason(&self, t: &Text) -> String {
-        match self.state() {
-            State::Unreachable => t.unreachable_prefix.to_owned(),
-            State::ModeInvalid => t.mode_invalid.to_owned(),
-            State::Firmware => t.firmware_sleep.to_owned(),
-            State::ManualFan(_) => t.manual_fan_inert.to_owned(),
-            State::TierInvalid => t.tier_invalid.to_owned(),
-            State::Battery => t.battery_saver.to_owned(),
-            State::Fixed(_) => t.manual_paused.to_owned(),
-            State::Auto { reason, load } => {
-                let load = load.map_or_else(|| "-".to_owned(), |w| format!("{w:.1}"));
-                match reason.as_str() {
-                    "load (entry pending)" => {
-                        format!("{} {load} W{}{}", t.load_label, t.comma, t.load_up)
-                    }
-                    "idle (exit pending)" => {
-                        format!("{} {load} W{}{}", t.load_label, t.comma, t.load_down)
-                    }
-                    "load" => format!("{} {load} W{}{}", t.load_label, t.comma, t.load_hold),
-                    "idle" => t.idle_hold.to_owned(),
-                    "hold (no power)" => t.no_power_hold.to_owned(),
-                    "hold (sensor lost)" => t.sensor_lost_hold.to_owned(),
-                    _ => t.waiting.to_owned(),
-                }
-            }
-        }
-    }
-
     /// The terminal's status SENTENCE (TASKS r57): one complete sentence, no `·`, no
     /// parentheses, no arrow -- `自动保持平衡档，现在空闲`.
     #[must_use]
@@ -701,24 +570,17 @@ impl View {
         if !self.reachable {
             return format!("{}  -", t.skin);
         }
-        let value = |key: &str| {
-            self.temps
-                .get(key)
-                .copied()
-                .flatten()
-                .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.1}"))
-        };
         format!(
             "{}  {}/{} · {} {} · {} {} · {} {} °C",
             t.skin,
-            value("skin1"),
-            value("skin2"),
+            self.temp_or_dash("skin1"),
+            self.temp_or_dash("skin2"),
             t.supply,
-            value("vr"),
+            self.temp_or_dash("vr"),
             t.memory_label,
-            value("memory"),
+            self.temp_or_dash("memory"),
             t.charger_label,
-            value("charger1")
+            self.temp_or_dash("charger1")
         )
     }
 
@@ -784,7 +646,7 @@ impl View {
     }
 }
 
-/// The state behind the `状态:` row (see [`View::status_reason`]).
+/// The state classification behind the status sentence.
 enum State {
     Unreachable,
     ModeInvalid,
@@ -824,37 +686,42 @@ fn readings(view: &View, t: &Text) -> [String; 3] {
     [power, temp, fan]
 }
 
+/// How a reading row separates its label from the value (TASKS r60 T55): the tray uses a
+/// colon, the terminal two spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelSep {
+    Colon,
+    Spaces,
+}
+
+/// The three reading rows with the caller's separator; both surfaces go through here.
+#[must_use]
+pub fn readings_rows(view: &View, t: &Text, sep: LabelSep) -> Vec<String> {
+    let [power, temp, fan] = readings(view, t);
+    let sep = match sep {
+        LabelSep::Colon => t.colon,
+        LabelSep::Spaces => "  ",
+    };
+    vec![
+        format!("{}{sep}{power}", t.power_label),
+        format!("{}{sep}{temp}", t.temp_label),
+        format!("{}{sep}{fan}", t.fan_label),
+    ]
+}
+
 /// The terminal's three rows: `功率  4.7 W (3-17 W)` -- label, TWO spaces, value, no colon
 /// (TASKS r57). Both labels are two characters, so they line up by construction.
 #[must_use]
 pub fn reading_rows(view: &View, t: &Text) -> Vec<String> {
-    let [power, temp, fan] = readings(view, t);
-    vec![
-        format!("{}  {power}", t.power_label),
-        format!("{}  {temp}", t.temp_label),
-        format!("{}  {fan}", t.fan_label),
-    ]
+    readings_rows(view, t, LabelSep::Spaces)
 }
 
-/// The tray's four rows (TASKS r54): the readings with colons plus the r54 status sentence.
-/// Unchanged this round -- the tray has no page to redesign.
+/// The tray's four rows (TASKS r54/r60): the readings with colons plus the SAME status
+/// sentence the tooltip and the terminal show (no `状态:` label).
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
-    let [power, temp, fan] = readings(view, t);
-    vec![
-        format!("{}{}{power}", t.power_label, t.colon),
-        format!("{}{}{temp}", t.temp_label, t.colon),
-        format!("{}{}{fan}", t.fan_label, t.colon),
-        format!("{}{}{}", t.status_label, t.colon, view.status_reason(t)),
-    ]
-}
-
-/// The terminal page's four rows (TASKS r57): the status SENTENCE first, then the three
-/// readings. Plain text; [`status_row`] paints the status.
-#[must_use]
-pub fn details_rows_terminal(view: &View, t: &Text) -> Vec<String> {
-    let mut rows = vec![view.status_text(t)];
-    rows.extend(reading_rows(view, t));
+    let mut rows = readings_rows(view, t, LabelSep::Colon);
+    rows.push(view.status_text(t));
     rows
 }
 
@@ -889,7 +756,6 @@ pub fn tooltip_line(view: &View, t: &Text) -> String {
 pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -> View {
     View {
         limits: snapshot.limits(),
-        pl_mode: snapshot.pl_mode().map(str::to_owned),
         spp,
         exec_mode: snapshot.mode().to_owned(),
         claim: snapshot.claim().to_owned(),
@@ -910,10 +776,6 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         auto_load: policy.auto_load,
         auto_reason: policy.auto_reason.clone(),
         auto_source: Some(policy.auto_source),
-        auto_error: policy.auto_error.clone(),
-        auto_since_elapsed: policy.auto_since_elapsed,
-        auto_entry_elapsed: policy.auto_entry_elapsed,
-        auto_exit_elapsed: policy.auto_exit_elapsed,
         auto_age: policy.auto_age,
     }
 }
@@ -1119,12 +981,17 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// limits/PPD row, and the record/executor row. Always six; an unreachable executor shows
 /// `-` in each.
 #[must_use]
-pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
-    let mut rows = reading_rows(view, t);
-    rows.push(view.temps_row(t));
-    rows.push(view.limits_row(t));
-    rows.push(view.record_row(t));
-    rows
+pub fn details_page_rows(view: &View, t: &Text) -> [String; 6] {
+    let [power, temp, fan] = readings(view, t);
+    let sep = "  ";
+    [
+        format!("{}{sep}{power}", t.power_label),
+        format!("{}{sep}{temp}", t.temp_label),
+        format!("{}{sep}{fan}", t.fan_label),
+        view.temps_row(t),
+        view.limits_row(t),
+        view.record_row(t),
+    ]
 }
 
 /// The details page's key row: `[D] 返回` under `[1]`, `[Q] 退出` under `[2]` -- the same
@@ -1285,7 +1152,6 @@ mod tests {
             tier: classify_tier(PolicyRead::Missing),
             control: classify_control(PolicyRead::Value("sv".to_owned())),
             limits: Some((17, 17)),
-            pl_mode: Some("envelope".to_owned()),
             spp: Some("balanced".to_owned()),
             exec_mode: "live".to_owned(),
             ..View::default()
@@ -1415,7 +1281,8 @@ mod tests {
         );
         assert_eq!(
             details[3],
-            format!("{}{}{}", t.status_label, t.colon, t.idle_hold)
+            view.status_text(&t),
+            "the 4th row is the sentence"
         );
 
         // No technical words or removed diagnostics leak into the four rows.
@@ -1451,104 +1318,8 @@ mod tests {
                 format!("{}{}-", t.power_label, t.colon),
                 format!("{}{}-", t.temp_label, t.colon),
                 format!("{}{}-", t.fan_label, t.colon),
-                format!("{}{}{}", t.status_label, t.colon, t.unreachable_prefix),
+                t.executor_silent().to_owned(),
             ]
-        );
-    }
-
-    /// TASKS r54: `状态:` is a one-to-one mapping of the fields we read, priority order.
-    #[test]
-    fn the_status_row_maps_every_state() {
-        let t = text();
-        let status = |view: &View| {
-            let details = rows(view);
-            assert_eq!(details.len(), 4, "{details:?}");
-            details[3]
-                .strip_prefix(&format!("{}{}", t.status_label, t.colon))
-                .unwrap_or_else(|| panic!("no status row: {details:?}"))
-                .to_owned()
-        };
-        let auto = |reason: &str, load: Option<f64>| View {
-            auto_reason: Some(reason.to_owned()),
-            auto_load: load,
-            ..view_at(true)
-        };
-
-        assert_eq!(
-            status(&View {
-                reachable: false,
-                ..view_at(true)
-            }),
-            t.unreachable_prefix
-        );
-        assert_eq!(
-            status(&View {
-                control: classify_control(PolicyRead::Value("s v".to_owned())),
-                ..view_at(true)
-            }),
-            t.mode_invalid
-        );
-        assert_eq!(
-            status(&View {
-                control: classify_control(PolicyRead::Value("system".to_owned())),
-                ..view_at(true)
-            }),
-            t.firmware_sleep
-        );
-        assert_eq!(
-            status(&View {
-                manual: true,
-                claim: "override:45".to_owned(),
-                ..view_at(true)
-            }),
-            t.manual_fan_inert
-        );
-        assert_eq!(
-            status(&View {
-                tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
-                ..view_at(true)
-            }),
-            t.tier_invalid
-        );
-        assert_eq!(
-            status(&View {
-                on_ac: Some(false),
-                ..view_at(true)
-            }),
-            t.battery_saver
-        );
-        assert_eq!(
-            status(&View {
-                tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
-                ..view_at(true)
-            }),
-            t.manual_paused
-        );
-        // The governor's own pending states carry the measured load.
-        assert_eq!(
-            status(&auto("load (entry pending)", Some(13.2))),
-            format!("{} 13.2 W{}{}", t.load_label, t.comma, t.load_up)
-        );
-        assert_eq!(
-            status(&auto("idle (exit pending)", Some(6.4))),
-            format!("{} 6.4 W{}{}", t.load_label, t.comma, t.load_down)
-        );
-        assert_eq!(
-            status(&auto("load", Some(13.2))),
-            format!("{} 13.2 W{}{}", t.load_label, t.comma, t.load_hold)
-        );
-        assert_eq!(status(&auto("idle", Some(1.2))), t.idle_hold);
-        assert_eq!(status(&auto("hold (no power)", None)), t.no_power_hold);
-        assert_eq!(
-            status(&auto("hold (sensor lost)", None)),
-            t.sensor_lost_hold
-        );
-        assert_eq!(status(&auto("something else", None)), t.waiting);
-        // A missing load is written `-`, never a guess.
-        assert!(
-            status(&auto("load (entry pending)", None)).contains("- W"),
-            "{}",
-            status(&auto("load (entry pending)", None))
         );
     }
 
@@ -1600,7 +1371,6 @@ mod tests {
         let t = text();
         let stale = View {
             auto_source: Some(PolicySource::Invalid),
-            auto_error: Some("auto-tier file invalid: stale (90s old)".to_owned()),
             ..view_at(true)
         };
         // TASKS r58: a stale record is named in the `记录` row, not in a status line.
@@ -1640,11 +1410,8 @@ mod tests {
         };
         let t = ZH;
         for field in [
-            t.unreachable_prefix,
             t.manual,
             t.firmware,
-            t.mode_invalid,
-            t.tier_invalid,
             t.invalid,
             t.battery,
             t.quit,
@@ -1657,19 +1424,6 @@ mod tests {
             t.power_label,
             t.temp_label,
             t.fan_label,
-            t.status_label,
-            t.load_label,
-            t.idle_hold,
-            t.load_up,
-            t.load_down,
-            t.load_hold,
-            t.firmware_sleep,
-            t.manual_fan_inert,
-            t.manual_paused,
-            t.battery_saver,
-            t.no_power_hold,
-            t.sensor_lost_hold,
-            t.waiting,
             t.hint,
             t.colon,
             t.skin,
@@ -1713,7 +1467,6 @@ mod tests {
             View {
                 auto_source: Some(PolicySource::Invalid),
                 auto_reason: Some("load (entry pending)".to_owned()),
-                auto_entry_elapsed: Some(3),
                 ..view_at(true)
             },
             View {
@@ -1734,11 +1487,7 @@ mod tests {
     #[test]
     fn the_status_sentence_table() {
         let t = text_for("zh_CN.UTF-8");
-        let sentence = |view: &View| {
-            let rows = details_rows_terminal(view, &t);
-            assert_eq!(rows.len(), 4, "{rows:?}");
-            rows[0].clone()
-        };
+        let sentence = |view: &View| view.status_text(&t);
         let auto = |reason: &str, load: Option<f64>| View {
             auto_reason: Some(reason.to_owned()),
             auto_load: load,
@@ -1867,8 +1616,8 @@ mod tests {
                 );
             }
         }
-        // The plain form never emits an escape byte.
-        for row in details_rows_terminal(&view_at(true), &t) {
+        // The plain forms never emit an escape byte.
+        for row in reading_rows(&view_at(true), &t) {
             assert!(!row.contains('\x1b'));
         }
     }
@@ -2202,11 +1951,10 @@ mod tests {
             ..view_at(true)
         };
         assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
-        let rows = details_rows_terminal(&view, &t);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0], "由固件管理，sv 已休眠");
-        assert_eq!(rows[1], "功率  3.0 W");
-        assert_eq!(rows[2], "温度  27 °C");
+        let rows = reading_rows(&view, &t);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "功率  3.0 W");
+        assert_eq!(rows[1], "温度  27 °C");
         assert_eq!(view.power_band(), None);
         assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
 
