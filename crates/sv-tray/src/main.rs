@@ -663,6 +663,9 @@ fn record_quit_at(path: &Path, source: QuitSource) -> std::io::Result<()> {
 
 /// `HH:MM` for a BOOTTIME instant, in the machine's local time. `date` is the only
 /// timezone-aware formatter available without a dependency; if it fails the age is shown.
+///
+/// Only `--status` reaches this (TASKS r61: measured ~5 ms), never the tray's 5 s loop, so
+/// one small subprocess is cheaper than carrying a timezone table.
 fn wall_clock(boot_at: u64) -> String {
     let now_boot = sv_client::state::uptime_seconds().unwrap_or(0);
     let age = now_boot.saturating_sub(boot_at);
@@ -1783,7 +1786,7 @@ mod menu_refresh_tests {
         let details = details_labels(&tray_with(within.clone(), &path));
         assert!(
             details
-                .get(1)
+                .get(2)
                 .is_some_and(|line| line.contains(&format!("{} °C", 42))),
             "the carried temperature must show in the details: {details:?}"
         );
@@ -1801,7 +1804,7 @@ mod menu_refresh_tests {
         let details = details_labels(&tray_with(stale.clone(), &path));
         assert!(
             details
-                .get(1)
+                .get(2)
                 .is_some_and(|line| line.contains("-") && !line.contains("41.5")),
             "a stale temperature must not be shown as current: {details:?}"
         );
@@ -1814,7 +1817,7 @@ mod menu_refresh_tests {
         assert_eq!(recovered.t_max, Some(32.0));
         let details = details_labels(&tray_with(recovered, &path));
         assert!(
-            details.get(1).is_some_and(|line| line.contains("32 °C")),
+            details.get(2).is_some_and(|line| line.contains("32 °C")),
             "a real reading wins immediately: {details:?}"
         );
 
@@ -2043,7 +2046,7 @@ mod menu_refresh_tests {
         );
         let rows = details_labels(&invalid);
         assert_eq!(rows.len(), 4, "{rows:?}");
-        assert!(rows[3].contains("档位文件无效"), "{rows:?}");
+        assert!(rows[0].contains("档位文件无效"), "{rows:?}");
     }
 
     /// r43.4 T12: the MENU labels are half-width too (the presenter's own strings are
@@ -2197,7 +2200,7 @@ mod menu_refresh_tests {
         assert_eq!(within.power_w, Some(cached));
         let details = sv_client::present::details_rows(&within, &t);
         assert!(
-            details[0].contains("3.8 W"),
+            details[1].contains("3.8 W"),
             "the details keep the watts: {details:?}"
         );
 
@@ -2213,7 +2216,7 @@ mod menu_refresh_tests {
         assert_eq!(stale.power_w, None, "an old value must not be repeated");
         let details = sv_client::present::details_rows(&stale, &t);
         assert!(
-            details[0].ends_with('-') && !details[0].contains("3.8"),
+            details[1].ends_with('-') && !details[1].contains("3.8"),
             "no stale watts: {details:?}"
         );
 
@@ -2224,7 +2227,7 @@ mod menu_refresh_tests {
         merge_carry(&mut down, &cached_view, &stamps, now);
         assert_eq!(down.power_w, None, "an outage never shows old watts");
         assert!(
-            sv_client::present::details_rows(&down, &t)[0].ends_with('-'),
+            sv_client::present::details_rows(&down, &t)[1].ends_with('-'),
             "{:?}",
             sv_client::present::details_rows(&down, &t)
         );
