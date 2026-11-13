@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sv_client::present::{self, Style, Text, View};
 use sv_core::GovernorConfig;
@@ -34,14 +34,11 @@ const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance
 /// Refresh period: the governor's own tick, like the tray.
 pub const REFRESH_S: u64 = 5;
 
-/// `sv status` is nine lines by contract; the details page always reserves nine.
-const STATUS_ROWS: usize = 9;
-
 /// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
 /// hint/blank, 2 menu rows, blank.
 const MENU_HEIGHT: usize = 11;
 /// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
-const DETAILS_HEIGHT: usize = 16;
+const DETAILS_HEIGHT: usize = 15;
 
 /// One thing the loop can wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,18 +82,11 @@ pub fn wait_event(receiver: &Receiver<String>, tick: Duration) -> Event {
     }
 }
 
-/// The details page is a SNAPSHOT: taken when `d` is pressed, and only its age line moves.
-struct Details {
-    view: View,
-    block: String,
-    at: Instant,
-}
-
-/// Which page is on screen. Only a key changes it; a refresh redraws the same one.
+/// Which page is on screen. Only a key changes it; a refresh redraws the same one (both
+/// pages are rebuilt from the same live read, TASKS r58).
 enum Page {
     Menu,
-    /// Boxed: the snapshot carries a whole `View`, and a menu page is nothing.
-    Details(Box<Details>),
+    Details,
 }
 
 /// What a key did.
@@ -169,18 +159,14 @@ fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text:
     match page {
         Page::Menu => {
             if key.eq_ignore_ascii_case("d") {
-                // Snapshot: one `sv status` read, the view as it is now, and the clock.
-                let block = cli::status_block(config, socket).unwrap_or_else(|err| err.to_string());
-                *page = Page::Details(Box::new(Details {
-                    view: cli::present_view(config, socket),
-                    block,
-                    at: Instant::now(),
-                }));
+                // TASKS r58: the details page is live -- no snapshot, no `数据:` age line;
+                // the same refresh timer rebuilds it.
+                *page = Page::Details;
                 return Step::Stay(None);
             }
             Step::Stay(apply(config, socket, key, text))
         }
-        Page::Details(_) => {
+        Page::Details => {
             if key.eq_ignore_ascii_case("d") {
                 *page = Page::Menu;
                 return Step::Stay(None);
@@ -227,7 +213,7 @@ fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Opti
 fn page_height(page: &Page) -> usize {
     match page {
         Page::Menu => MENU_HEIGHT,
-        Page::Details(_) => DETAILS_HEIGHT,
+        Page::Details => DETAILS_HEIGHT,
     }
 }
 
@@ -240,9 +226,10 @@ fn page_body(
     style: Style,
     note: Option<&str>,
 ) -> Vec<String> {
+    let view = cli::present_view(config, socket);
     match page {
-        Page::Menu => menu_page(&cli::present_view(config, socket), text, style, note),
-        Page::Details(details) => details_page(details, text, style),
+        Page::Menu => menu_page(&view, text, style, note),
+        Page::Details => details_page(&view, text, style),
     }
 }
 
@@ -266,26 +253,28 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
     lines
 }
 
-/// `Details`: 16 lines, a snapshot plus its age. The status area is padded to nine rows so
-/// an unreachable executor (an error line) still keeps the page height.
-fn details_page(details: &Details, text: &Text, style: Style) -> Vec<String> {
-    let age = details.at.elapsed().as_secs();
+/// `Details`: 15 lines (TASKS r58): title, blank, the status sentence, blank, the three
+/// readings, blank, the temperature detail, blank, limits, record, blank, the `[D]/[Q]`
+/// row, blank. Every row is rebuilt on each refresh (no `数据: N s 前`, no English block).
+fn details_page(view: &View, text: &Text, style: Style) -> Vec<String> {
+    let rows = present::details_page_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
-        indent(&present::status_row(&details.view, text, style)),
+        indent(&present::status_row(view, text, style)),
         String::new(),
     ];
-    let rows: Vec<&str> = details.block.lines().collect();
-    for index in 0..STATUS_ROWS {
-        lines.push(indent(rows.get(index).copied().unwrap_or("")));
+    for row in &rows[..3] {
+        lines.push(indent(row));
     }
     lines.push(String::new());
-    lines.push(format!(
-        "  {}{}{} s {}",
-        text.data_label, text.colon, age, text.ago
-    ));
-    lines.push(format!("  {}", text.details_back));
+    lines.push(indent(&rows[3]));
+    lines.push(String::new());
+    lines.push(indent(&rows[4]));
+    lines.push(indent(&rows[5]));
+    lines.push(String::new());
+    lines.push(present::details_menu_row(text));
+    lines.push(String::new());
     debug_assert_eq!(lines.len(), DETAILS_HEIGHT);
     lines
 }
@@ -581,24 +570,33 @@ mod tests {
             menu_page(&view, &text, style, Some("提示: 档位文件无效")).len(),
             MENU_HEIGHT
         );
-        // An abnormal tier adds a 4th detail row: it takes the slot, not a new line.
         let abnormal = View {
             tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
             ..view.clone()
         };
         assert_eq!(menu_page(&abnormal, &text, style, None).len(), MENU_HEIGHT);
-
-        for block in ["a\nb", "一\n二\n三\n四\n五\n六\n七\n八\n九\n十"] {
-            let details = Details {
-                view: view.clone(),
-                block: block.to_owned(),
-                at: Instant::now(),
-            };
-            let lines = details_page(&details, &text, style);
-            assert_eq!(lines.len(), DETAILS_HEIGHT, "{block:?}");
-            for (index, row) in block.lines().take(STATUS_ROWS).enumerate() {
-                assert_eq!(lines[4 + index], format!("  {row}"), "{block:?}");
-            }
+        // The details page is the same six rows whether or not the executor answered.
+        assert_eq!(details_page(&view, &text, style).len(), DETAILS_HEIGHT);
+        let dead = View {
+            reachable: false,
+            ..view.clone()
+        };
+        assert_eq!(details_page(&dead, &text, style).len(), DETAILS_HEIGHT);
+        // TASKS r58: no `数据:` age line, and the six rows are all `-` when unreachable.
+        let page = details_page(&dead, &text, style).join("\n");
+        assert!(!page.contains(text.ago), "{page}");
+        for label in [
+            text.power_label,
+            text.temp_label,
+            text.fan_label,
+            text.skin,
+            text.limit_label,
+            text.record_label,
+        ] {
+            assert!(
+                page.contains(&format!("{label}  -")),
+                "{label} must be `-`: {page}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -658,11 +656,12 @@ mod tests {
             out.contains(&format!("\x1b[{}F\x1b[J", DETAILS_HEIGHT + 1)),
             "{out:?}"
         );
-        // The details page names the snapshot and the way back; the menu page has the
-        // `[f]` row instead.
-        assert!(out.contains(text.details_back), "{out:?}");
+        // The details page has the `[D]` back row; the menu page has the `[F]` row instead.
+        assert!(out.contains(&format!("[D] {}", text.back_word)), "{out:?}");
         assert!(out.contains(text.menu_firmware), "{out:?}");
-        let details_at = out.find(text.details_back).expect("details page");
+        let details_at = out
+            .find(&format!("[D] {}", text.back_word))
+            .expect("details page");
         let menu_after = out[details_at..]
             .find(text.menu_firmware)
             .expect("menu page after the details page");
@@ -701,8 +700,37 @@ mod tests {
             "system\n"
         );
         // The details page opened and closed (its heading is always the status sentence).
-        assert_eq!(out.matches("按 d 返回").count(), 1, "{out:?}");
+        let back = format!("[D] {}", present::text().back_word);
+        assert_eq!(out.matches(back.as_str()).count(), 1, "{out:?}");
         assert_eq!(out.matches("SV Power Utility").count(), 4, "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r58: the details page is rebuilt on the timer too (no snapshot, no
+    /// `数据:` line), at the same fixed height.
+    #[test]
+    fn a_timeout_rebuilds_the_details_page() {
+        let (config, dir) = temp_config();
+        let text = present::text();
+        let out = drive_with(
+            &config,
+            vec![Event::Line("d".to_owned()), Event::Timeout, Event::Eof],
+            true,
+        );
+        assert!(!out.contains(text.ago), "no age line: {out:?}");
+        let refresh = out
+            .rfind(present::SAVE_CURSOR)
+            .map(|at| &out[at..])
+            .expect("a refresh");
+        assert!(
+            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, DETAILS_HEIGHT)),
+            "{refresh:?}"
+        );
+        assert_eq!(
+            refresh.matches("\x1b[2K").count(),
+            DETAILS_HEIGHT,
+            "{refresh:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

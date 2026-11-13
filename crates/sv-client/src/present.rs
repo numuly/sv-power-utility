@@ -90,12 +90,28 @@ pub struct Text {
     pub quit_short: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
-    /// `数据` / `Data`: the details page's snapshot-age label (TASKS r50 T35).
-    pub data_label: &'static str,
-    /// `前` / `ago`: `数据: 3 s 前`.
+    /// `前` / `ago`: `文件(2 s 前)`.
     pub ago: &'static str,
-    /// `按 d 返回` / `d: back`: how the details page returns to the menu.
-    pub details_back: &'static str,
+    /// `上限` / `Limit` (the PL pair).
+    pub limit_label: &'static str,
+    /// `系统电源档` / `System profile` (PPD).
+    pub spp_label: &'static str,
+    /// `记录` / `Record`.
+    pub record_label: &'static str,
+    /// `执行器` / `Executor`.
+    pub executor_label: &'static str,
+    /// `正常` / `normal` (the executor is `live`).
+    pub normal: &'static str,
+    /// `影子` / `shadow` (the executor is in shadow mode).
+    pub shadow: &'static str,
+    /// `内存` / `memory` (the EC memory sensor).
+    pub memory_label: &'static str,
+    /// `充电` / `charger`.
+    pub charger_label: &'static str,
+    /// `文件` / `file` (the auto-tier record's source).
+    pub file_word: &'static str,
+    /// `返回` / `Back` (the details page's `[D]` row).
+    pub back_word: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -158,9 +174,17 @@ const EN: Text = Text {
     off_word: "off",
     quit_short: "Quit",
     bad_choice: "unknown key",
-    data_label: "Data",
     ago: "ago",
-    details_back: "d: back",
+    limit_label: "Limit",
+    spp_label: "System profile",
+    record_label: "Record",
+    executor_label: "Executor",
+    normal: "normal",
+    shadow: "shadow",
+    memory_label: "memory",
+    charger_label: "charger",
+    file_word: "file",
+    back_word: "Back",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
 };
@@ -221,9 +245,17 @@ const ZH: Text = Text {
     off_word: "关",
     quit_short: "退出",
     bad_choice: "未知键",
-    data_label: "数据",
     ago: "前",
-    details_back: "按 d 返回",
+    limit_label: "上限",
+    spp_label: "系统电源档",
+    record_label: "记录",
+    executor_label: "执行器",
+    normal: "正常",
+    shadow: "影子",
+    memory_label: "内存",
+    charger_label: "充电",
+    file_word: "文件",
+    back_word: "返回",
     tier_inert: "由固件管理时不生效",
     tier_inert_invalid: "mode 文件无效时不生效",
 };
@@ -433,8 +465,17 @@ pub struct View {
     pub auto_since_elapsed: Option<u64>,
     pub auto_entry_elapsed: Option<u64>,
     pub auto_exit_elapsed: Option<u64>,
-    /// How old the published record is (its own `boottime`), for `记录: file(3 s 前)`.
+    /// How old the published record is (its own `boottime`), for `文件(3 s 前)`.
     pub auto_age: Option<u64>,
+    // ---- r58: the details page's second half (same two reads, no new request) ----
+    /// The PL pair in force (`None` = the firmware table).
+    pub limits: Option<(u8, u8)>,
+    /// The executor's PL regime (`envelope|vendor|none`).
+    pub pl_mode: Option<String>,
+    /// The PPD profile read locally (`balanced`/`performance`/`power-saver`).
+    pub spp: Option<String>,
+    /// The executor mode: `live` or `shadow`.
+    pub exec_mode: String,
 }
 
 impl View {
@@ -456,22 +497,6 @@ impl View {
             self.effective_tier.as_str()
         };
         self.tier_label(name, t)
-    }
-
-    /// The status line (the tray's top row, TASKS r54): the tier only -- `自动 → 平衡`.
-    /// Power and temperature moved into the details on both surfaces.
-    ///
-    /// `●` appears ONLY for the two states that need attention (hot, unreachable), so it
-    /// never doubles.
-    pub fn status_line(&self, t: &Text) -> String {
-        let head = self.status_head(t);
-        if !self.reachable {
-            return format!("● {head}");
-        }
-        if self.hot() {
-            return format!("● {} · {head}", t.hot_word);
-        }
-        head
     }
 
     /// Who controls the machine and at which tier, WITHOUT the numeric suffix. The tooltip
@@ -669,6 +694,79 @@ impl View {
         }
     }
 
+    /// The five EC temperatures grouped for the details page (TASKS r58):
+    /// `皮肤  27.8/27.2 · 供电 30.1 · 内存 28.6 · 充电 26.8 °C`.
+    #[must_use]
+    pub fn temps_row(&self, t: &Text) -> String {
+        if !self.reachable {
+            return format!("{}  -", t.skin);
+        }
+        let value = |key: &str| {
+            self.temps
+                .get(key)
+                .copied()
+                .flatten()
+                .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.1}"))
+        };
+        format!(
+            "{}  {}/{} · {} {} · {} {} · {} {} °C",
+            t.skin,
+            value("skin1"),
+            value("skin2"),
+            t.supply,
+            value("vr"),
+            t.memory_label,
+            value("memory"),
+            t.charger_label,
+            value("charger1")
+        )
+    }
+
+    /// `上限  17/17 W · 系统电源档 平衡` (TASKS r58).
+    #[must_use]
+    pub fn limits_row(&self, t: &Text) -> String {
+        if !self.reachable {
+            return format!("{}  -", t.limit_label);
+        }
+        let limits = self
+            .limits
+            .map_or_else(|| "-".to_owned(), |(pl1, pl2)| format!("{pl1}/{pl2} W"));
+        let spp = self
+            .spp
+            .as_deref()
+            .map(|name| match name {
+                "power-saver" | "balanced" | "performance" => self.tier_label(name, t),
+                other => other.to_owned(),
+            })
+            .unwrap_or_else(|| t.invalid.to_owned());
+        format!("{}  {limits} · {} {spp}", t.limit_label, t.spp_label)
+    }
+
+    /// `记录  文件(2 s 前) · 执行器 正常` (TASKS r58).
+    #[must_use]
+    pub fn record_row(&self, t: &Text) -> String {
+        if !self.reachable {
+            return format!("{}  -", t.record_label);
+        }
+        let record = match self.auto_source {
+            Some(PolicySource::File) => {
+                let age = self.auto_age.map_or_else(
+                    || "-".to_owned(),
+                    |seconds| format!("{seconds} s {}", t.ago),
+                );
+                format!("{}({age})", t.file_word)
+            }
+            Some(PolicySource::Invalid) => t.invalid.to_owned(),
+            _ => "-".to_owned(),
+        };
+        let exec = match self.exec_mode.as_str() {
+            "live" => t.normal,
+            "shadow" => t.shadow,
+            _ => t.invalid,
+        };
+        format!("{}  {record} · {} {exec}", t.record_label, t.executor_label)
+    }
+
     /// `，注意过热`, only when the machine is reachable and hot (TASKS r57).
     fn hot_suffix(&self, t: &Text) -> Option<&'static str> {
         (self.reachable && self.hot()).then(|| t.overheated())
@@ -774,10 +872,15 @@ pub fn tooltip_line(view: &View, t: &Text) -> String {
 }
 
 /// Build the display view from the TWO existing reads (the same `Snapshot` + policy snapshot
-/// the tray already takes). Pure: no clock, no I/O beyond what the caller passed in.
+/// the tray already takes), plus the locally-read PPD profile (the CLI reads it; the tray
+/// passes `None` -- it never shows that row). Pure: no clock, no I/O.
 #[must_use]
-pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot) -> View {
+pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -> View {
     View {
+        limits: snapshot.limits(),
+        pl_mode: snapshot.pl_mode().map(str::to_owned),
+        spp,
+        exec_mode: snapshot.mode().to_owned(),
         claim: snapshot.claim().to_owned(),
         tier: policy.tier_read(),
         effective_tier: snapshot
@@ -1001,6 +1104,43 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     lines
 }
 
+/// The details page's six rows (TASKS r58): the three readings, the temperature detail, the
+/// limits/PPD row, and the record/executor row. Always six; an unreachable executor shows
+/// `-` in each.
+#[must_use]
+pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
+    let mut rows = reading_rows(view, t);
+    rows.push(view.temps_row(t));
+    rows.push(view.limits_row(t));
+    rows.push(view.record_row(t));
+    rows
+}
+
+/// The details page's key row: `[D] 返回` under `[1]`, `[Q] 退出` under `[2]` -- the same
+/// row shape as the menu page (TASKS r58).
+#[must_use]
+pub fn details_menu_row(t: &Text) -> String {
+    let widths = tier_columns(t);
+    let back = format!("[D] {}", t.back_word);
+    let quit = format!("[Q] {}", t.quit_short);
+    let mut row = String::from("  ");
+    row.push_str(&back);
+    row.push_str(&" ".repeat(widths[0].saturating_sub(display_width(&back))));
+    row.push_str(&quit);
+    row.trim_end().to_owned()
+}
+
+/// The four tier columns' widths (the marker slot included; the last has no trailing gap).
+fn tier_columns(t: &Text) -> [usize; 4] {
+    const GAP: usize = 2;
+    let mut widths = [0usize; 4];
+    for (index, label) in t.tier_labels.iter().enumerate() {
+        widths[index] = display_width(&format!("[{}] {label}", index + 1)) + 2 + GAP;
+    }
+    widths[3] = widths[3].saturating_sub(GAP);
+    widths
+}
+
 /// Why the tier is inert, or `None` when `sv` owns the machine and a tier takes effect
 /// (TASKS r51 T37). The menu labels and the `1`-`4` keys both ask this, so they cannot
 /// disagree -- and neither can `sv tier` (which always writes).
@@ -1025,9 +1165,6 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// reserved for every cell, whether or not it holds the mark, so the grid never moves.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
-    /// Spaces between the columns of the first row.
-    const GAP: usize = 2;
-
     // TASKS r51 T37: only a machine that `sv` actually controls has a "current" tier. Under
     // firmware (or an unreadable mode file) all four cells are dim and unmarked, exactly
     // like the tray's disabled radio.
@@ -1039,16 +1176,39 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     };
 
     // One cell per tier: `[n] label` plus a two-cell marker slot (` ●` or two spaces).
-    let cells: Vec<(String, &str, usize)> = t
+    let cells: Vec<(String, &str)> = t
         .tier_labels
         .iter()
         .enumerate()
         .map(|(index, label)| {
             let marker = if current == Some(index) { " ●" } else { "  " };
-            (format!("[{}] {label}", index + 1), marker, index)
+            (format!("[{}] {label}", index + 1), marker)
         })
         .collect();
-    let cell_width = |index: usize| display_width(&cells[index].0) + display_width(cells[index].1);
+
+    let mut widths = tier_columns(t);
+    let first = {
+        let mut line = String::from("  ");
+        for (index, (cell, marker)) in cells.iter().enumerate() {
+            let used = display_width(cell) + display_width(marker);
+            let pad = " ".repeat(widths[index].saturating_sub(used));
+            let selected = current == Some(index);
+            // Paint the label and the mark only: the padding stays plain, so the trailing
+            // spaces can be trimmed and `strip_ansi` equals the uncoloured line.
+            if style.color && selected {
+                line.push_str(&Ink::Accent.paint(cell));
+                line.push_str(&Ink::Accent.paint(marker));
+            } else if style.color && inert.is_some() {
+                line.push_str(&Ink::Dim.paint(cell));
+                line.push_str(marker);
+            } else {
+                line.push_str(cell);
+                line.push_str(marker);
+            }
+            line.push_str(&pad);
+        }
+        line.trim_end().to_owned()
+    };
 
     let firmware_state = if view.control.name() == Some("system") {
         t.on_word
@@ -1058,53 +1218,37 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let firmware = format!("[F] {}{}({firmware_state})", t.menu_firmware, t.paren_gap);
     let details = format!("[D] {}", t.details);
     let quit = format!("[Q] {}", t.quit_short);
-
-    // TASKS r57: the second row is `[D] [F] [Q]`; `[D]` sits under `[1]`, `[F]` under
-    // `[2]` (it spans as far as it needs), and `[Q]` follows it. The first row keeps its
-    // per-column widths.
-    let w1 = cell_width(0) + GAP;
-    let mut w2 = cell_width(1) + GAP;
-    let w3 = cell_width(2) + GAP;
-    let w4 = cell_width(3);
     let firmware_width = display_width(&firmware);
-    if w1 + w2 < firmware_width + GAP {
-        w2 += firmware_width + GAP - (w1 + w2);
+    // `[F]` spans columns 2-3: widen column 2 if it would run into `[Q]`.
+    if widths[0] + widths[1] < firmware_width + 2 {
+        widths[1] += firmware_width + 2 - (widths[0] + widths[1]);
     }
-
-    let widths = [w1, w2, w3, w4];
-    let mut first = String::from("  ");
-    for (index, (cell, marker, _)) in cells.iter().enumerate() {
-        let used = display_width(cell) + display_width(marker);
-        let pad = " ".repeat(widths[index].saturating_sub(used));
-        let selected = current == Some(index);
-        // Paint the label and the mark only: the padding stays plain, so the trailing
-        // spaces can be trimmed and `strip_ansi` equals the uncoloured line.
-        if style.color && selected {
-            first.push_str(&Ink::Accent.paint(cell));
-            first.push_str(&Ink::Accent.paint(marker));
-        } else if style.color && inert.is_some() {
-            first.push_str(&Ink::Dim.paint(cell));
-            first.push_str(marker);
-        } else {
-            first.push_str(cell);
-            first.push_str(marker);
-        }
-        first.push_str(&pad);
-    }
-
     let firmware = if style.color && view.control.name() == Some("system") {
         Ink::Accent.paint(&firmware)
     } else {
         firmware
     };
+
+    // TASKS r58 §19.3: `[D]` under `[1]`, `[F]` under `[2]`, and `[Q]`'s RIGHT edge on the
+    // first row's right edge. If `[F]` is too long, `[Q]` shifts right (one space minimum)
+    // rather than sticking to it.
     let mut second = String::from("  ");
     second.push_str(&details);
-    second.push_str(&" ".repeat(w1.saturating_sub(display_width(&details))));
+    second.push_str(&" ".repeat(widths[0].saturating_sub(display_width(&details))));
     second.push_str(&firmware);
-    second.push_str("   ");
+    // The first row's width, computed WITHOUT the escapes: the last cell's two-space
+    // marker is trimmed, so the row ends after the label.
+    let total = 2 + widths[0] + widths[1] + widths[2] + display_width(&cells[3].0);
+    // `second` may already carry escapes (the painted firmware), so use the known pieces.
+    let used = 2 + widths[0] + firmware_width;
+    let gap = total
+        .saturating_sub(used)
+        .saturating_sub(display_width(&quit))
+        .max(1);
+    second.push_str(&" ".repeat(gap));
     second.push_str(&quit);
 
-    vec![first.trim_end().to_owned(), second.trim_end().to_owned()]
+    vec![first, second.trim_end().to_owned()]
 }
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
@@ -1129,6 +1273,10 @@ mod tests {
             on_ac: Some(true),
             tier: classify_tier(PolicyRead::Missing),
             control: classify_control(PolicyRead::Value("sv".to_owned())),
+            limits: Some((17, 17)),
+            pl_mode: Some("envelope".to_owned()),
+            spp: Some("balanced".to_owned()),
+            exec_mode: "live".to_owned(),
             ..View::default()
         }
     }
@@ -1161,102 +1309,6 @@ mod tests {
         assert_eq!(ZH.details, "详情");
         assert_eq!(EN.skin, "skin");
         assert_eq!(ZH.skin, "皮肤");
-    }
-
-    /// r43.2 / r54: the status line is the tier only; the readings live in the details.
-    /// Six states, one line each, `●` only for hot/unreachable, `intent → effective`.
-    #[test]
-    fn the_status_line_covers_the_six_states() {
-        let t = text();
-        let line = |view: View| view.status_line(&t);
-
-        let auto = line(view_at(true));
-        assert_eq!(auto, format!("{} → {}", t.auto_word, t.tier_labels[2]));
-        assert!(!auto.contains('●'), "a normal state has no marker: {auto}");
-        for banned in [" W", "°C", " %"] {
-            assert!(
-                !auto.contains(banned),
-                "no readings in the status line: {auto}"
-            );
-        }
-
-        let fixed = View {
-            tier: classify_tier(PolicyRead::Value("performance".to_owned())),
-            effective_tier: "performance".to_owned(),
-            ..view_at(true)
-        };
-        assert_eq!(line(fixed), t.tier_labels[3], "a fixed tier has no arrow");
-
-        let battery = View {
-            on_ac: Some(false),
-            ..view_at(true)
-        };
-        assert_eq!(
-            line(battery),
-            format!("{}({})", t.tier_labels[1], t.battery)
-        );
-
-        let firmware = View {
-            control: classify_control(PolicyRead::Value("system".to_owned())),
-            ..view_at(true)
-        };
-        assert_eq!(line(firmware), t.firmware);
-
-        let manual = View {
-            manual: true,
-            claim: "override:45".to_owned(),
-            ..view_at(true)
-        };
-        assert_eq!(line(manual), format!("{} · 45 %", t.manual));
-
-        assert_eq!(
-            line(View {
-                reachable: false,
-                ..view_at(true)
-            }),
-            format!("● {}", t.unreachable_prefix),
-            "unreachable is the only other marker"
-        );
-
-        // A stale auto record is named in place, not shown as a current tier.
-        let stale = View {
-            auto_source: Some(PolicySource::Invalid),
-            ..view_at(true)
-        };
-        assert_eq!(
-            line(stale),
-            format!("{} → {}({})", t.auto_word, t.tier_labels[2], t.record_stale)
-        );
-
-        // Hot: `● 热 · <tier>`, and never a second marker.
-        let hot = View {
-            t_max: Some(44.0),
-            ..view_at(true)
-        };
-        assert_eq!(
-            line(hot),
-            format!("● {} · {} → {}", t.hot_word, t.auto_word, t.tier_labels[2])
-        );
-
-        // `●` is exclusive: an unreachable hot machine shows only the unreachable marker.
-        let dead_hot = View {
-            reachable: false,
-            t_max: Some(44.0),
-            ..view_at(true)
-        };
-        assert_eq!(line(dead_hot), format!("● {}", t.unreachable_prefix));
-
-        // Invalid files keep their own words.
-        assert!(line(View {
-            tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
-            ..view_at(true)
-        })
-        .contains(t.tier_invalid));
-        assert!(line(View {
-            control: classify_control(PolicyRead::Value("s v".to_owned())),
-            ..view_at(true)
-        })
-        .contains(t.mode_invalid));
     }
 
     /// r43.2 (owner's final call): the tooltip is ONE line -- the current tier only.
@@ -1546,20 +1598,26 @@ mod tests {
             auto_error: Some("auto-tier file invalid: stale (90s old)".to_owned()),
             ..view_at(true)
         };
-        assert!(stale.status_line(&t).contains(t.record_stale));
-        let flat = rows(&stale).join("\n");
-        assert!(
-            !flat.contains("stale (90s old)"),
-            "the raw error belongs in `sv policy`: {flat}"
+        // TASKS r58: a stale record is named in the `记录` row, not in a status line.
+        assert_eq!(
+            stale.record_row(&t),
+            format!(
+                "{}  {} · {} {}",
+                t.record_label, t.invalid, t.executor_label, t.normal
+            )
         );
-        // A stale record has no fresh load, so the state row says it is waiting.
-        assert!(rows(&stale)[3].contains(t.waiting), "{:?}", rows(&stale));
+        assert!(!stale.record_row(&t).contains("stale (90s old)"));
+        // A stale record has no fresh load, so the sentence says it is waiting.
+        assert_eq!(stale.status_sentence(&t), t.waiting_sentence());
 
         let missing = View {
             auto_source: Some(PolicySource::Missing),
             ..view_at(true)
         };
-        assert!(!missing.status_line(&t).contains(t.record_stale));
+        assert_eq!(
+            missing.record_row(&t),
+            format!("{}  - · {} {}", t.record_label, t.executor_label, t.normal)
+        );
         assert_eq!(rows(&missing).len(), 4);
     }
 
@@ -1659,7 +1717,7 @@ mod tests {
             },
         ];
         for state in states {
-            check(&state.status_line(&t));
+            check(&state.status_sentence(&t));
             check(&tip(&state));
             for row in rows(&state) {
                 check(&row);
@@ -2138,7 +2196,7 @@ mod tests {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         };
-        assert_eq!(view.status_line(&t), t.firmware);
+        assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
         let rows = details_rows_terminal(&view, &t);
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0], "由固件管理，sv 已休眠");
@@ -2179,10 +2237,7 @@ mod tests {
         };
         assert_eq!(tier_inert(&view, &t), Some(t.tier_inert_invalid));
         assert!(!menu_lines(&view, &t, Style::plain())[1].contains(t.tier_inert_invalid));
-        assert_eq!(
-            view.status_line(&t),
-            format!("{}({})", t.firmware, t.mode_invalid)
-        );
+        assert_eq!(view.status_sentence(&t), "mode 文件无效，需要重新设置");
     }
 
     /// An invalid tier file names the EFFECTIVE tier (`平衡(档位文件无效)`), not `无效`.
@@ -2193,10 +2248,7 @@ mod tests {
             tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
             ..view_at(true)
         };
-        assert_eq!(
-            view.status_line(&t),
-            format!("{}({})", t.tier_labels[2], t.tier_invalid)
-        );
+        assert_eq!(view.status_sentence(&t), "档位文件无效，需要重新选一档");
     }
 
     /// TASKS r51: the title is dim in a terminal; the plain form is unchanged.
@@ -2207,21 +2259,6 @@ mod tests {
         let coloured = title_text("2.0.0", Style::color());
         assert!(coloured.starts_with("\x1b[2m"), "{coloured:?}");
         assert_eq!(strip_ansi(&coloured), plain);
-    }
-
-    /// The label is terminal-only: the tray's line (and the tooltip) never gains it.
-    #[test]
-    fn the_tray_line_has_no_label() {
-        let t = text_for("zh_CN.UTF-8");
-        let view = view_at(true);
-        assert_eq!(
-            view.status_line(&t),
-            format!("{} → {}", t.auto_word, t.tier_labels[2]),
-            "the r54 tray line: the tier only"
-        );
-        assert!(!view.status_line(&t).contains('W'));
-        assert!(!view.status_line(&t).contains("°C"));
-        assert_eq!(tooltip_line(&view, &t), view.status_head(&t));
     }
 
     /// TASKS r57: the menu's second row is `[D] [F] [Q]` -- `[D]` sits under `[1]`,
@@ -2251,11 +2288,48 @@ mod tests {
                 column(&lines[1], "[F]") < column(&lines[1], "[Q]"),
                 "{lang}: the order is D, F, Q: {lines:?}"
             );
+            assert_eq!(
+                display_width(&lines[0]),
+                display_width(&lines[1]),
+                "{lang}: [Q]'s right edge must end on [4]'s: {lines:?}"
+            );
             assert!(
                 lines[1].ends_with(&format!("[Q] {}", t.quit_short)),
                 "{lang}: {:?}",
                 lines[1]
             );
+        }
+    }
+
+    /// TASKS r58: the details page is localized (no English block), fixed at six rows.
+    #[test]
+    fn the_details_page_is_localized() {
+        let zh = text_for("zh_CN.UTF-8");
+        let rows = details_page_rows(&view_at(true), &zh);
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        let page = rows.join("\n");
+        for english in ["executor", "fan src", "ppd", "PL", "live", "shadow", "file"] {
+            assert!(!page.contains(english), "{english} leaked into {page:?}");
+        }
+        assert!(rows[3].starts_with(&format!("{}  ", zh.skin)), "{rows:?}");
+        assert!(rows[4].contains(zh.limit_label), "{rows:?}");
+        assert!(rows[5].contains(zh.executor_label), "{rows:?}");
+
+        let en = text_for("en_US.UTF-8");
+        let rows = details_page_rows(&view_at(true), &en);
+        let page = rows.join("\n");
+        for word in [
+            "Power",
+            "Temp",
+            "Fan",
+            "skin",
+            "Limit",
+            "System profile",
+            "Record",
+            "Executor",
+            "normal",
+        ] {
+            assert!(page.contains(word), "{word} missing in {page:?}");
         }
     }
 

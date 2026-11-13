@@ -172,7 +172,8 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
     // refuses `snapshot-lean` and the client falls back to `snapshot`.
     match sv_client::snapshot::read_lean(&config.socket, timeout) {
         // TASKS r44 T19: the words/layout come from the shared presenter; the tray only reads.
-        Ok(snapshot) => sv_client::present::view(&snapshot, &policy),
+        // The tray never shows the PPD row; it reads no PPD.
+        Ok(snapshot) => sv_client::present::view(&snapshot, &policy, None),
         Err(err) => View {
             tier: policy.tier_read(),
             control: policy.control_read(),
@@ -492,9 +493,9 @@ impl ksni::Tray for Tray {
         } else {
             tier_index(view.tier.name().unwrap_or("balanced"))
         };
+        // TASKS r58 T45: the top gray status row is gone; the menu starts with the radio
+        // group. The tooltip (one tier line) and the details submenu are unchanged.
         vec![
-            info(view.status_line(&t)),
-            MenuItem::Separator,
             RadioGroup {
                 selected,
                 select: Box::new(|tray: &mut Tray, i: usize| {
@@ -1439,21 +1440,21 @@ mod menu_refresh_tests {
     fn the_top_level_menu_has_one_axis_and_at_most_eight_labels() {
         let tray = tray_with(view_at(true), Path::new("/tmp/does-not-matter"));
         let labels = top_labels(&tray);
+        // TASKS r58 T45: no gray status row any more -- the menu starts with the radios.
         assert_eq!(
             labels.len(),
-            8,
-            "1 status + 4 tiers + 1 firmware + 1 details + 1 quit: {labels:?}"
+            7,
+            "4 tiers + 1 firmware + 1 details + 1 quit: {labels:?}"
         );
-        assert!(labels[0].starts_with(text().auto_word), "{labels:?}");
         assert!(
-            labels[1].starts_with(text().tier_labels[0]),
+            labels[0].starts_with(text().tier_labels[0]),
             "the auto tier is the first choice: {labels:?}"
         );
-        assert_eq!(&labels[2..5], &text().tier_labels[1..], "one tier axis");
-        assert!(labels[1].contains(text().recommended), "{labels:?}");
-        assert_eq!(labels[5], text().firmware_toggle);
-        assert_eq!(labels[6], text().details);
-        assert_eq!(labels[7], text().quit);
+        assert_eq!(&labels[1..4], &text().tier_labels[1..], "one tier axis");
+        assert!(labels[0].contains(text().recommended), "{labels:?}");
+        assert_eq!(labels[4], text().firmware_toggle);
+        assert_eq!(labels[5], text().details);
+        assert_eq!(labels[6], text().quit);
         // The menu ITEM count (separators included) also stays inside the design's bound.
         assert!(tray.menu().len() <= 8, "{} items", tray.menu().len());
     }
@@ -1797,10 +1798,7 @@ mod menu_refresh_tests {
             details[0].contains("3.8 W"),
             "the details keep the watts: {details:?}"
         );
-        assert!(
-            !within.status_line(&t).contains(" W"),
-            "the status line has none"
-        );
+
         let mut store = within.clone();
         assert!(
             !replace_if_changed(&mut store, within.clone()),

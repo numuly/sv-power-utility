@@ -1041,7 +1041,12 @@ pub fn format_status(
 pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_client::present::View {
     let policy = sv_client::read_policy_snapshot(config);
     match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
-        Ok(snapshot) => sv_client::present::view(&snapshot, &policy),
+        Ok(snapshot) => {
+            // PPD is read locally (busctl), exactly as `sv status` does; it is not an
+            // executor request.
+            let ppd = sv_client::read_active_profile();
+            sv_client::present::view(&snapshot, &policy, ppd.profile)
+        }
         Err(err) => sv_client::present::View {
             tier: policy.tier_read(),
             control: policy.control_read(),
@@ -1049,38 +1054,6 @@ pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_cli
             ..sv_client::present::View::default()
         },
     }
-}
-
-/// The nine-line `sv status` block, from ONE lean read (TASKS r44 T21: the menu's `d` reuses
-/// this instead of growing a second data path).
-///
-/// # Errors
-/// Unreachable executor, a non-status reply, or a status the formatter cannot render.
-pub fn status_block(config: &GovernorConfig, socket: &std::path::Path) -> Result<String, CliError> {
-    let (reply, state) =
-        match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
-            Ok(snapshot) if matches!(snapshot.status, Reply::Status { .. }) => {
-                (snapshot.status, Some(snapshot.state))
-            }
-            Ok(_) => return Err(CliError::error("executor answered with a non-status reply")),
-            Err(err) => return Err(CliError::unreachable(err)),
-        };
-    let policy = sv_client::read_policy_snapshot(config);
-    let intent = policy.tier_read();
-    let fan_source = policy.fan_source_read();
-    let control = policy.control_read();
-    let ppd_local = sv_client::read_active_profile();
-    format_status(
-        &reply,
-        state.as_ref(),
-        &intent,
-        &fan_source,
-        &control,
-        policy.auto_load,
-        policy.auto_reason.as_deref(),
-        &ppd_local,
-    )
-    .ok_or_else(|| CliError::error("executor answered with a non-status reply"))
 }
 
 /// The five temperatures on one line: `--` where the EC reported the register invalid.
