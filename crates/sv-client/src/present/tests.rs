@@ -233,15 +233,14 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
         auto_source: Some(PolicySource::Invalid),
         ..view_at(true)
     };
-    // TASKS r58: a stale record is named in the `记录` row, not in a status line.
-    assert_eq!(
-        stale.record_row(&t),
-        format!(
-            "{}  {} · {} {}",
-            t.record_label, t.invalid, t.executor_label, t.normal
-        )
+    // TASKS r62: a stale record adds exactly the `记录: 已过期` row to the details page.
+    let stale_rows = details_page_rows(&stale, &t);
+    let want = format!("{}{}{}", t.record_label, t.colon, t.stale_word);
+    assert_eq!(stale_rows.last(), Some(&want));
+    assert!(
+        !stale_rows.join("\n").contains("90s old"),
+        "the raw error stays in `sv policy`"
     );
-    assert!(!stale.record_row(&t).contains("stale (90s old)"));
     // A stale record has no fresh load, so the sentence says it is waiting.
     assert_eq!(stale.status_sentence(&t), t.waiting_sentence());
 
@@ -249,10 +248,7 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
         auto_source: Some(PolicySource::Missing),
         ..view_at(true)
     };
-    assert_eq!(
-        missing.record_row(&t),
-        format!("{}  - · {} {}", t.record_label, t.executor_label, t.normal)
-    );
+    assert_eq!(details_page_rows(&missing, &t).len(), 6, "no stale row");
     assert_eq!(rows(&missing).len(), 4);
 }
 
@@ -923,7 +919,7 @@ fn the_details_page_is_localized() {
     for english in ["executor", "fan src", "ppd", "PL", "live", "shadow", "file"] {
         assert!(!page.contains(english), "{english} leaked into {page:?}");
     }
-    assert!(rows[3].starts_with(&format!("{}  ", zh.skin)), "{rows:?}");
+    assert!(rows[2].starts_with(&format!("{}: ", zh.skin)), "{rows:?}");
     assert!(rows[4].contains(zh.limit_label), "{rows:?}");
     assert!(rows[5].contains(zh.executor_label), "{rows:?}");
 
@@ -937,11 +933,26 @@ fn the_details_page_is_localized() {
         "skin",
         "Limit",
         "System profile",
-        "Record",
         "Executor",
         "normal",
     ] {
         assert!(page.contains(word), "{word} missing in {page:?}");
+    }
+
+    // TASKS r62: the second column starts at one fixed display column in both languages.
+    for lang in [zh, en] {
+        let rows = details_page_rows(&view_at(true), &lang);
+        let column = |row: &str, needle: &str| {
+            let at = row
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {row:?}"));
+            display_width(&row[..at])
+        };
+        let supply = column(&rows[2], lang.supply);
+        let charger = column(&rows[3], lang.charger_label);
+        let spp = column(&rows[4], lang.spp_label);
+        assert_eq!(supply, charger, "{rows:?}");
+        assert_eq!(supply, spp, "{rows:?}");
     }
 }
 

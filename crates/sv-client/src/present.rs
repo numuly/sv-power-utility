@@ -72,8 +72,6 @@ pub struct Text {
     pub quit_short: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
-    /// `前` / `ago`: `文件(2 s 前)`.
-    pub ago: &'static str,
     /// `上限` / `Limit` (the PL pair).
     pub limit_label: &'static str,
     /// `系统电源档` / `System profile` (PPD).
@@ -90,10 +88,18 @@ pub struct Text {
     pub memory_label: &'static str,
     /// `充电` / `charger`.
     pub charger_label: &'static str,
-    /// `文件` / `file` (the auto-tier record's source).
-    pub file_word: &'static str,
     /// `返回` / `Back` (the details page's `[D]` row).
     pub back_word: &'static str,
+    /// `本档可设` / `settable` (the power row's range hint).
+    pub band_hint: &'static str,
+    /// `，` / `, ` between two clauses on one row.
+    pub clause_sep: &'static str,
+    /// `状态未知` / `unknown` (the executor mode is neither live nor shadow).
+    pub exec_unknown: &'static str,
+    /// `已过期` / `expired` (only shown when the auto record is stale).
+    pub stale_word: &'static str,
+    /// `读数暂时不可用` / `readings unavailable` (the only row when unreachable).
+    pub unreachable_readings: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -139,7 +145,6 @@ const EN: Text = Text {
     off_word: "off",
     quit_short: "Quit",
     bad_choice: "unknown key",
-    ago: "ago",
     limit_label: "Limit",
     spp_label: "System profile",
     record_label: "Record",
@@ -148,8 +153,12 @@ const EN: Text = Text {
     shadow: "shadow",
     memory_label: "memory",
     charger_label: "charger",
-    file_word: "file",
     back_word: "Back",
+    band_hint: "settable",
+    clause_sep: ", ",
+    exec_unknown: "unknown",
+    stale_word: "expired",
+    unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
 };
@@ -193,7 +202,6 @@ const ZH: Text = Text {
     off_word: "关",
     quit_short: "退出",
     bad_choice: "未知键",
-    ago: "前",
     limit_label: "上限",
     spp_label: "系统电源档",
     record_label: "记录",
@@ -202,8 +210,12 @@ const ZH: Text = Text {
     shadow: "影子",
     memory_label: "内存",
     charger_label: "充电",
-    file_word: "文件",
     back_word: "返回",
+    band_hint: "本档可设",
+    clause_sep: "，",
+    exec_unknown: "状态未知",
+    stale_word: "已过期",
+    unreachable_readings: "读数暂时不可用",
     tier_inert: "由固件管理时不生效",
     tier_inert_invalid: "mode 文件无效时不生效",
 };
@@ -563,33 +575,81 @@ impl View {
         }
     }
 
-    /// The five EC temperatures grouped for the details page (TASKS r58):
-    /// `皮肤  27.8/27.2 · 供电 30.1 · 内存 28.6 · 充电 26.8 °C`.
+    /// The details page's second column starts here (display cells from the row start).
+    const COLUMN2: usize = 24;
+
+    fn two_columns(left: &str, right: &str) -> String {
+        let pad = Self::COLUMN2.saturating_sub(display_width(left)).max(1);
+        format!("{left}{}{right}", " ".repeat(pad))
+    }
+
+    /// `功率: 1.5 W，本档可设 3-17 W` (no range when no tier is in effect).
     #[must_use]
-    pub fn temps_row(&self, t: &Text) -> String {
-        if !self.reachable {
-            return format!("{}  -", t.skin);
+    pub fn power_row(&self, t: &Text) -> String {
+        let power = self
+            .power_w
+            .map_or_else(|| "-".to_owned(), |watts| format!("{watts:.1} W"));
+        let mut row = format!("{}{}{power}", t.power_label, t.colon);
+        if self.power_w.is_some() {
+            if let Some((low, high)) = self.power_band() {
+                row.push_str(&format!("{}{} {low}-{high} W", t.clause_sep, t.band_hint));
+            }
         }
+        row
+    }
+
+    /// `温度: 31 °C，风扇: EC 曲线(静音)`.
+    #[must_use]
+    pub fn temp_fan_row(&self, t: &Text) -> String {
+        let temp = self
+            .t_max
+            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.0} °C"));
         format!(
-            "{}  {}/{} · {} {} · {} {} · {} {} °C",
-            t.skin,
-            self.temp_or_dash("skin1"),
-            self.temp_or_dash("skin2"),
-            t.supply,
-            self.temp_or_dash("vr"),
-            t.memory_label,
-            self.temp_or_dash("memory"),
-            t.charger_label,
-            self.temp_or_dash("charger1")
+            "{}{}{temp}{}{}{}{}",
+            t.temp_label,
+            t.colon,
+            t.clause_sep,
+            t.fan_label,
+            t.colon,
+            self.fan_summary(t)
         )
     }
 
-    /// `上限  17/17 W · 系统电源档 平衡` (TASKS r58).
+    /// `皮肤: 27.8/27.2 °C      供电: 31.1 °C`.
+    #[must_use]
+    pub fn skin_supply_row(&self, t: &Text) -> String {
+        let left = format!(
+            "{}{}{}/{} °C",
+            t.skin,
+            t.colon,
+            self.temp_or_dash("skin1"),
+            self.temp_or_dash("skin2")
+        );
+        let right = format!("{}{}{} °C", t.supply, t.colon, self.temp_or_dash("vr"));
+        Self::two_columns(&left, &right)
+    }
+
+    /// `内存: 28.6 °C           充电: 28.6 °C`.
+    #[must_use]
+    pub fn memory_charger_row(&self, t: &Text) -> String {
+        let left = format!(
+            "{}{}{} °C",
+            t.memory_label,
+            t.colon,
+            self.temp_or_dash("memory")
+        );
+        let right = format!(
+            "{}{}{} °C",
+            t.charger_label,
+            t.colon,
+            self.temp_or_dash("charger1")
+        );
+        Self::two_columns(&left, &right)
+    }
+
+    /// `上限: 17/17 W           系统电源档: 平衡`.
     #[must_use]
     pub fn limits_row(&self, t: &Text) -> String {
-        if !self.reachable {
-            return format!("{}  -", t.limit_label);
-        }
         let limits = self
             .limits
             .map_or_else(|| "-".to_owned(), |(pl1, pl2)| format!("{pl1}/{pl2} W"));
@@ -601,32 +661,26 @@ impl View {
                 other => other.to_owned(),
             })
             .unwrap_or_else(|| t.invalid.to_owned());
-        format!("{}  {limits} · {} {spp}", t.limit_label, t.spp_label)
+        let left = format!("{}{}{limits}", t.limit_label, t.colon);
+        let right = format!("{}{}{spp}", t.spp_label, t.colon);
+        Self::two_columns(&left, &right)
     }
 
-    /// `记录  文件(2 s 前) · 执行器 正常` (TASKS r58).
+    /// `执行器: 正常` (or `影子` / `状态未知`).
     #[must_use]
-    pub fn record_row(&self, t: &Text) -> String {
-        if !self.reachable {
-            return format!("{}  -", t.record_label);
-        }
-        let record = match self.auto_source {
-            Some(PolicySource::File) => {
-                let age = self.auto_age.map_or_else(
-                    || "-".to_owned(),
-                    |seconds| format!("{seconds} s {}", t.ago),
-                );
-                format!("{}({age})", t.file_word)
-            }
-            Some(PolicySource::Invalid) => t.invalid.to_owned(),
-            _ => "-".to_owned(),
-        };
+    pub fn executor_row(&self, t: &Text) -> String {
         let exec = match self.exec_mode.as_str() {
             "live" => t.normal,
             "shadow" => t.shadow,
-            _ => t.invalid,
+            _ => t.exec_unknown,
         };
-        format!("{}  {record} · {} {exec}", t.record_label, t.executor_label)
+        format!("{}{}{exec}", t.executor_label, t.colon)
+    }
+
+    /// `记录: 已过期` -- only for a stale/invalid auto record.
+    #[must_use]
+    pub fn stale_record_row(&self, t: &Text) -> String {
+        format!("{}{}{}", t.record_label, t.colon, t.stale_word)
     }
 
     /// The plain status text: the sentence plus `，注意过热` when hot (TASKS r57/r59). The
@@ -977,21 +1031,26 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     lines
 }
 
-/// The details page's six rows (TASKS r58): the three readings, the temperature detail, the
-/// limits/PPD row, and the record/executor row. Always six; an unreachable executor shows
-/// `-` in each.
+/// The details page's rows (TASKS r62): a labeled two-column table. Six rows normally, a
+/// seventh (`记录: 已过期`) only when the auto record is stale, and ONE row when the
+/// executor is unreachable (`读数暂时不可用`). The page handles the height change.
 #[must_use]
-pub fn details_page_rows(view: &View, t: &Text) -> [String; 6] {
-    let [power, temp, fan] = readings(view, t);
-    let sep = "  ";
-    [
-        format!("{}{sep}{power}", t.power_label),
-        format!("{}{sep}{temp}", t.temp_label),
-        format!("{}{sep}{fan}", t.fan_label),
-        view.temps_row(t),
+pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
+    if !view.reachable {
+        return vec![t.unreachable_readings.to_owned()];
+    }
+    let mut rows = vec![
+        view.power_row(t),
+        view.temp_fan_row(t),
+        view.skin_supply_row(t),
+        view.memory_charger_row(t),
         view.limits_row(t),
-        view.record_row(t),
-    ]
+        view.executor_row(t),
+    ];
+    if view.auto_source == Some(PolicySource::Invalid) {
+        rows.push(view.stale_record_row(t));
+    }
+    rows
 }
 
 /// The details page's key row: `[D] 返回` under `[1]`, `[Q] 退出` under `[2]` -- the same

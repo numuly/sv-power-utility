@@ -37,8 +37,6 @@ pub const REFRESH_S: u64 = 5;
 /// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
 /// hint/blank, 2 menu rows, blank.
 const MENU_HEIGHT: usize = 11;
-/// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
-const DETAILS_HEIGHT: usize = 15;
 
 /// One thing the loop can wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,9 +130,9 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 height = refresh_or_repaint(out, &body, height, in_place, present::PROMPT)?;
             }
             Event::Line(line) => {
-                // The erase height is the page that is ON SCREEN, not the one we are about
-                // to draw (Menu -> Details would otherwise clear 17 lines instead of 12).
-                let on_screen = page_height(&page);
+                // The erase height is the frame that is ON SCREEN (tracked, because the
+                // details page can grow a `记录: 已过期` row).
+                let on_screen = height;
                 match act(config, &view, &mut page, line.trim(), &text) {
                     Step::Exit => break,
                     Step::Stay(next_note) => note = next_note,
@@ -214,13 +212,6 @@ fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option
     }
 }
 
-fn page_height(page: &Page) -> usize {
-    match page {
-        Page::Menu => MENU_HEIGHT,
-        Page::Details => DETAILS_HEIGHT,
-    }
-}
-
 /// The current page's body, always exactly its fixed height.
 fn page_body(
     page: &Page,
@@ -255,29 +246,23 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
     lines
 }
 
-/// `Details`: 15 lines (TASKS r58): title, blank, the status sentence, blank, the three
-/// readings, blank, the temperature detail, blank, limits, record, blank, the `[D]/[Q]`
-/// row, blank. Every row is rebuilt on each refresh (no `数据: N s 前`, no English block).
+/// `Details` (TASKS r62): title, blank, the status sentence, blank, the labeled rows,
+/// blank, the `[D]/[Q]` row, blank. The row count varies (6 normally, 7 with a stale
+/// record, 1 when unreachable), and the run loop's tracked height handles the erase.
 fn details_page(view: &View, text: &Text, style: Style) -> Vec<String> {
-    let [power, temp, fan, temps, limits, record] = present::details_page_rows(view, text);
+    let rows = present::details_page_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
         indent(&present::status_row(view, text, style)),
         String::new(),
-        indent(&power),
-        indent(&temp),
-        indent(&fan),
-        String::new(),
-        indent(&temps),
-        String::new(),
-        indent(&limits),
-        indent(&record),
     ];
+    for row in &rows {
+        lines.push(indent(row));
+    }
     lines.push(String::new());
     lines.push(present::details_menu_row(text));
     lines.push(String::new());
-    debug_assert_eq!(lines.len(), DETAILS_HEIGHT);
     lines
 }
 
@@ -577,29 +562,18 @@ mod tests {
             ..view.clone()
         };
         assert_eq!(menu_page(&abnormal, &text, style, None).len(), MENU_HEIGHT);
-        // The details page is the same six rows whether or not the executor answered.
-        assert_eq!(details_page(&view, &text, style).len(), DETAILS_HEIGHT);
+        // TASKS r62: the page height follows its row count (the loop tracks it).
+        let rows = present::details_page_rows(&view, &text).len();
+        assert_eq!(details_page(&view, &text, style).len(), 4 + rows + 3);
         let dead = View {
             reachable: false,
             ..view.clone()
         };
-        assert_eq!(details_page(&dead, &text, style).len(), DETAILS_HEIGHT);
-        // TASKS r58: no `数据:` age line, and the six rows are all `-` when unreachable.
-        let page = details_page(&dead, &text, style).join("\n");
-        assert!(!page.contains(text.ago), "{page}");
-        for label in [
-            text.power_label,
-            text.temp_label,
-            text.fan_label,
-            text.skin,
-            text.limit_label,
-            text.record_label,
-        ] {
-            assert!(
-                page.contains(&format!("{label}  -")),
-                "{label} must be `-`: {page}"
-            );
-        }
+        let page = details_page(&dead, &text, style);
+        assert_eq!(page.len(), 4 + 1 + 3);
+        let flat = page.join("\n");
+        assert!(flat.contains(text.unreachable_readings), "{flat}");
+        assert!(!flat.contains(" s 前"), "{flat}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -649,13 +623,19 @@ mod tests {
     fn d_twice_returns_to_the_menu_page() {
         let (config, dir) = temp_config();
         let text = present::text();
+        let details_height = details_page(
+            &cli::present_view(&config, &config.socket),
+            &text,
+            Style::plain(),
+        )
+        .len();
         let out = drive_with(&config, events("d\nd\nq\n"), true);
         assert!(
             out.contains(&format!("\x1b[{}F\x1b[J", MENU_HEIGHT + 1)),
             "{out:?}"
         );
         assert!(
-            out.contains(&format!("\x1b[{}F\x1b[J", DETAILS_HEIGHT + 1)),
+            out.contains(&format!("\x1b[{}F\x1b[J", details_height + 1)),
             "{out:?}"
         );
         // The details page has the `[D]` back row; the menu page has the `[F]` row instead.
@@ -727,7 +707,7 @@ mod tests {
         assert!(page.contains("功率  12.3 W"), "{page}");
         assert!(page.contains("温度  30 °C"), "{page}");
         let details = details_page(&view, &text, Style::plain()).join("\n");
-        assert!(details.contains("功率  12.3 W"), "{details}");
+        assert!(details.contains("功率: 12.3 W"), "{details}");
         assert!(!details.contains("数据"), "{details}");
     }
 
@@ -742,18 +722,24 @@ mod tests {
             vec![Event::Line("d".to_owned()), Event::Timeout, Event::Eof],
             true,
         );
-        assert!(!out.contains(text.ago), "no age line: {out:?}");
+        assert!(!out.contains(" s 前"), "no age line: {out:?}");
+        let details_height = details_page(
+            &cli::present_view(&config, &config.socket),
+            &text,
+            Style::plain(),
+        )
+        .len();
         let refresh = out
             .rfind(present::SAVE_CURSOR)
             .map(|at| &out[at..])
             .expect("a refresh");
         assert!(
-            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, DETAILS_HEIGHT)),
+            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, details_height)),
             "{refresh:?}"
         );
         assert_eq!(
             refresh.matches("\x1b[2K").count(),
-            DETAILS_HEIGHT,
+            details_height,
             "{refresh:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
