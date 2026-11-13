@@ -39,7 +39,7 @@ const STATUS_ROWS: usize = 9;
 
 /// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
 /// hint/blank, 2 menu rows, blank.
-const MENU_HEIGHT: usize = 12;
+const MENU_HEIGHT: usize = 10;
 /// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
 const DETAILS_HEIGHT: usize = 16;
 
@@ -246,21 +246,19 @@ fn page_body(
     }
 }
 
-/// `Menu`: 12 lines. The four detail rows are fixed, so the height never moves; a note (a
-/// key hint or an error) takes the blank line before the menu.
+/// `Menu`: 10 lines (TASKS r55). There is no separate tier line any more: the tier lives
+/// in the `状态:` row. The four rows are fixed, so the height never moves; a note (a key
+/// hint or an error) takes the blank line before the menu.
 fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
-    let rows = present::details_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
-        format!("  {}", view.main_line(text, style)),
-        String::new(),
     ];
-    for row in rows {
+    for row in present::reading_rows(view, text) {
         lines.push(indent(&row));
     }
-    let slot = note.map_or_else(String::new, indent);
-    lines.push(slot);
+    lines.push(indent(&present::status_row(view, text, style)));
+    lines.push(note.map_or_else(String::new, indent));
     lines.extend(present::menu_lines(view, text, style));
     lines.push(String::new());
     debug_assert_eq!(lines.len(), MENU_HEIGHT);
@@ -274,7 +272,7 @@ fn details_page(details: &Details, text: &Text, style: Style) -> Vec<String> {
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
-        format!("  {}", details.view.main_line(text, style)),
+        indent(&present::status_row(&details.view, text, style)),
         String::new(),
     ];
     let rows: Vec<&str> = details.block.lines().collect();
