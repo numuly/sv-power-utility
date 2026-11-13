@@ -247,8 +247,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 sv_client::present::Style::plain()
             } else {
                 sv_client::present::Style::color()
-            }
-            .with_band();
+            };
             // TASKS r49 T33: in-place needs BOTH ends to be a terminal; this branch is
             // only entered when they are, but the flag is explicit (and tested false).
             let in_place = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
@@ -345,8 +344,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     sv_client::present::Style::color()
                 } else {
                     sv_client::present::Style::plain()
-                }
-                .with_band();
+                };
                 follow::run(
                     &config,
                     &socket,
@@ -373,7 +371,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 for line in sv_client::present::overview_lines(
                     &view,
                     &text,
-                    sv_client::present::Style::plain().with_band(),
+                    sv_client::present::Style::plain(),
                 ) {
                     println!("{line}");
                 }

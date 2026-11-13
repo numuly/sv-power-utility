@@ -39,7 +39,7 @@ const STATUS_ROWS: usize = 9;
 
 /// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
 /// hint/blank, 2 menu rows, blank.
-const MENU_HEIGHT: usize = 11;
+const MENU_HEIGHT: usize = 12;
 /// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
 const DETAILS_HEIGHT: usize = 16;
 
@@ -123,6 +123,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     let mut note: Option<String> = None;
 
     let body = page_body(&page, config, socket, &text, style, note.as_deref());
+    let mut height = body.len();
     draw_first(out, &body, present::PROMPT, in_place)?;
 
     loop {
@@ -132,7 +133,9 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // A refresh shows the page without the hint/error note: it has had its few
                 // seconds. The stored note is only ever read while building a key's page.
                 let body = page_body(&page, config, socket, &text, style, None);
-                refresh(out, &body, in_place)?;
+                // TASKS r54: a different height cannot be refreshed in place (it would
+                // overwrite the prompt); repaint the whole page instead.
+                height = refresh_or_repaint(out, &body, height, in_place, present::PROMPT)?;
             }
             Event::Line(line) => {
                 // The erase height is the page that is ON SCREEN, not the one we are about
@@ -144,6 +147,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 }
                 let body = page_body(&page, config, socket, &text, style, note.as_deref());
                 change_page(out, on_screen, &body, present::PROMPT, in_place)?;
+                height = body.len();
             }
         }
     }
@@ -242,19 +246,10 @@ fn page_body(
     }
 }
 
-/// `Menu`: 11 lines. The 4th detail row (an abnormal-policy hint) or a note takes the slot
-/// that is otherwise the blank line before the menu, so the height never moves.
+/// `Menu`: 12 lines. The four detail rows are fixed, so the height never moves; a note (a
+/// key hint or an error) takes the blank line before the menu.
 fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
-    let mut rows = present::details_rows_terminal(view, text);
-    let hint = if rows.len() > 3 {
-        Some(rows.remove(3))
-    } else {
-        None
-    };
-    rows.truncate(3);
-    while rows.len() < 3 {
-        rows.push(String::new());
-    }
+    let rows = present::details_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
@@ -264,10 +259,7 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
     for row in rows {
         lines.push(indent(&row));
     }
-    let slot = note
-        .map(str::to_owned)
-        .or(hint)
-        .map_or_else(String::new, |line| indent(&line));
+    let slot = note.map_or_else(String::new, indent);
     lines.push(slot);
     lines.extend(present::menu_lines(view, text, style));
     lines.push(String::new());
@@ -341,6 +333,24 @@ fn refresh<W: Write>(out: &mut W, body: &[String], in_place: bool) -> std::io::R
     out.flush()
 }
 
+/// Refresh in place only when the height is unchanged; otherwise repaint the whole page
+/// (the prompt included), because a shorter or taller body would leave stale lines or
+/// overwrite the prompt.
+fn refresh_or_repaint<W: Write>(
+    out: &mut W,
+    body: &[String],
+    previous_height: usize,
+    in_place: bool,
+    prompt: &str,
+) -> std::io::Result<usize> {
+    if body.len() == previous_height {
+        refresh(out, body, in_place)?;
+    } else {
+        change_page(out, previous_height, body, prompt, in_place)?;
+    }
+    Ok(body.len())
+}
+
 /// A key redraw: the cursor is on the line below the prompt (Enter was pressed), so clear
 /// from the top of the page that is on screen (`old_height` body lines + the prompt) and
 /// draw the new page with its prompt.
@@ -402,7 +412,7 @@ mod tests {
             config,
             &config.socket,
             &mut out,
-            Style::plain().with_band(),
+            Style::plain(),
             in_place,
             || script.next().unwrap_or(Event::Eof),
         )
@@ -564,7 +574,7 @@ mod tests {
     fn the_two_pages_have_fixed_heights() {
         let (config, dir) = temp_config();
         let text = present::text();
-        let style = Style::plain().with_band();
+        let style = Style::plain();
         let view = cli::present_view(&config, &config.socket);
 
         assert_eq!(menu_page(&view, &text, style, None).len(), MENU_HEIGHT);
@@ -681,6 +691,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r54: a refresh whose body height changed must repaint the page (clearing the
+    /// old height) instead of writing over the prompt.
+    #[test]
+    fn a_height_change_repaints_instead_of_refreshing() {
+        let same = vec!["a".to_owned(), "b".to_owned()];
+        let mut out = Vec::new();
+        let height = refresh_or_repaint(&mut out, &same, 2, true, "> ").expect("same height");
+        assert_eq!(height, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with(present::SAVE_CURSOR), "{text:?}");
+        assert!(text.contains("\x1b[2F"), "{text:?}");
+        assert!(
+            !text.contains('>'),
+            "a refresh never touches the prompt: {text:?}"
+        );
+
+        let taller = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut out = Vec::new();
+        let height = refresh_or_repaint(&mut out, &taller, 2, true, "> ").expect("height change");
+        assert_eq!(height, 3);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with("\x1b[3F\x1b[J"), "{text:?}");
+        assert!(
+            text.ends_with("> "),
+            "the page is repainted with its prompt: {text:?}"
+        );
+        assert!(text.contains("c\n"), "{text:?}");
+
+        // Non-TTY: still no escape byte.
+        let mut out = Vec::new();
+        refresh_or_repaint(&mut out, &taller, 2, false, "> ").expect("pipe");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains('\x1b'), "{text:?}");
+    }
+
     /// Non-TTY: zero escape bytes, and a clean exit on `q`.
     #[test]
     fn a_pipe_session_has_no_escape_bytes() {
@@ -703,7 +748,7 @@ mod tests {
         // The test env has no executor, so `overview_lines` is short (main + one hint);
         // the page pads the detail area to its fixed three rows. Every line it does have
         // must appear verbatim.
-        let lines = present::overview_lines(&page, &text, Style::plain().with_band());
+        let lines = present::overview_lines(&page, &text, Style::plain());
         for line in lines {
             assert!(out.contains(&line), "missing {line:?} in {out:?}");
         }

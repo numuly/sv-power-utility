@@ -1376,12 +1376,18 @@ mod menu_refresh_tests {
             !replace_if_changed(&mut store, within.clone()),
             "A1: an unchanged view must not trigger a handle update"
         );
-        let labels = top_labels(&tray_with(within.clone(), &path));
-        // r43.2 §13 rounds the status-line temperature (`41.5` -> `42 °C`); the exact value
-        // lives in the tooltip/details.
+        // TASKS r54: the readings live in the details rows, not the status line.
+        let details = details_labels(&tray_with(within.clone(), &path));
         assert!(
-            labels.first().is_some_and(|line| line.contains("42 °C")),
-            "the carried temperature must show in the status line: {labels:?}"
+            details
+                .get(1)
+                .is_some_and(|line| line.contains(&format!("{} °C", 42))),
+            "the carried temperature must show in the details: {details:?}"
+        );
+        let labels = top_labels(&tray_with(within.clone(), &path));
+        assert!(
+            labels.first().is_some_and(|line| !line.contains("°C")),
+            "the status line has no temperature: {labels:?}"
         );
 
         // > 30 s: the cache expires; the menu shows `-` instead of an old number.
@@ -1389,14 +1395,12 @@ mod menu_refresh_tests {
         let mut stale = fresh.clone();
         merge_carry(&mut stale, &cached, &stamps, stale_at);
         assert_eq!(stale.t_max, None, "a stale value must be dropped");
-        let labels = top_labels(&tray_with(stale.clone(), &path));
+        let details = details_labels(&tray_with(stale.clone(), &path));
         assert!(
-            labels.first().is_some_and(|line| !line.contains("°C")),
-            "a stale temperature must not be shown as current: {labels:?}"
-        );
-        assert!(
-            !labels.iter().any(|line| line.contains("41.5")),
-            "{labels:?}"
+            details
+                .get(1)
+                .is_some_and(|line| line.contains("-") && !line.contains("41.5")),
+            "a stale temperature must not be shown as current: {details:?}"
         );
 
         // Recovery: a real reading wins immediately, no waiting for more ticks.
@@ -1405,10 +1409,10 @@ mod menu_refresh_tests {
         recovered.t_max = Some(32.0);
         merge_carry(&mut recovered, &cached, &stamps, recovered_at);
         assert_eq!(recovered.t_max, Some(32.0));
-        let labels = top_labels(&tray_with(recovered, &path));
+        let details = details_labels(&tray_with(recovered, &path));
         assert!(
-            labels.first().is_some_and(|line| line.contains("32 °C")),
-            "a real reading wins immediately: {labels:?}"
+            details.get(1).is_some_and(|line| line.contains("32 °C")),
+            "a real reading wins immediately: {details:?}"
         );
 
         server.join().unwrap();
@@ -1605,7 +1609,7 @@ mod menu_refresh_tests {
             Path::new("/tmp/does-not-matter"),
         );
         let rows = details_labels(&tray);
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
 
         // Every child is an informative, non-clickable Standard row.
         let sub = tray
@@ -1626,7 +1630,7 @@ mod menu_refresh_tests {
             "details are read-only (a separator is the only non-row child allowed)"
         );
 
-        // An abnormal policy file adds exactly one row (the fourth).
+        // An abnormal policy file keeps the same four rows: the `状态:` row says why.
         let invalid = tray_with(
             View {
                 tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
@@ -1634,7 +1638,9 @@ mod menu_refresh_tests {
             },
             Path::new("/tmp/x"),
         );
-        assert_eq!(details_labels(&invalid).len(), 4);
+        let rows = details_labels(&invalid);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[3].contains("档位文件无效"), "{rows:?}");
     }
 
     /// r43.4 T12: the MENU labels are half-width too (the presenter's own strings are
@@ -1786,10 +1792,14 @@ mod menu_refresh_tests {
         let mut within = no_power.clone();
         merge_carry(&mut within, &cached_view, &stamps, now);
         assert_eq!(within.power_w, Some(cached));
+        let details = sv_client::present::details_rows(&within, &t);
         assert!(
-            within.status_line(&t).contains("3.8 W"),
-            "the header keeps the watts: {}",
-            within.status_line(&t)
+            details[0].contains("3.8 W"),
+            "the details keep the watts: {details:?}"
+        );
+        assert!(
+            !within.status_line(&t).contains(" W"),
+            "the status line has none"
         );
         let mut store = within.clone();
         assert!(
@@ -1801,10 +1811,10 @@ mod menu_refresh_tests {
         let at = last + POWER_STALE_AFTER + Duration::from_secs(1);
         merge_carry(&mut stale, &cached_view, &stamps, at);
         assert_eq!(stale.power_w, None, "an old value must not be repeated");
+        let details = sv_client::present::details_rows(&stale, &t);
         assert!(
-            !stale.status_line(&t).contains(" W"),
-            "no stale watts: {}",
-            stale.status_line(&t)
+            details[0].ends_with('-') && !details[0].contains("3.8"),
+            "no stale watts: {details:?}"
         );
 
         let mut down = View {
@@ -1814,9 +1824,9 @@ mod menu_refresh_tests {
         merge_carry(&mut down, &cached_view, &stamps, now);
         assert_eq!(down.power_w, None, "an outage never shows old watts");
         assert!(
-            !down.status_line(&t).contains(" W"),
-            "{}",
-            down.status_line(&t)
+            sv_client::present::details_rows(&down, &t)[0].ends_with('-'),
+            "{:?}",
+            sv_client::present::details_rows(&down, &t)
         );
     }
 

@@ -33,14 +33,26 @@ pub struct Text {
     /// `自动`/`Auto`: the status line's intent word (the old `智能` overlapped with the tier).
     pub auto_word: &'static str,
     pub hot_word: &'static str,
-    pub hold: &'static str,
-    pub manual_first: &'static str,
-    pub no_power: &'static str,
-    pub sensor_lost: &'static str,
     pub record_stale: &'static str,
     /// Labels; the separator printed after a label lives in `colon` (`: `).
+    pub power_label: &'static str,
     pub temp_label: &'static str,
     pub fan_label: &'static str,
+    pub status_label: &'static str,
+    /// `，` after a clause (`负载 13.2 W，即将升档`) / `, ` in English.
+    pub comma: &'static str,
+    pub load_label: &'static str,
+    pub idle_hold: &'static str,
+    pub load_up: &'static str,
+    pub load_down: &'static str,
+    pub load_hold: &'static str,
+    pub firmware_sleep: &'static str,
+    pub manual_fan_inert: &'static str,
+    pub manual_paused: &'static str,
+    pub battery_saver: &'static str,
+    pub no_power_hold: &'static str,
+    pub sensor_lost_hold: &'static str,
+    pub waiting: &'static str,
     pub hint: &'static str,
     pub colon: &'static str,
     pub skin: &'static str,
@@ -93,13 +105,24 @@ const EN: Text = Text {
     recommended: "recommended",
     auto_word: "Auto",
     hot_word: "hot",
-    hold: "Hold",
-    manual_first: "manual tier wins",
-    no_power: "no power reading",
-    sensor_lost: "sensor lost",
     record_stale: "record stale",
+    power_label: "Power",
     temp_label: "Temp",
     fan_label: "Fan",
+    status_label: "Status",
+    comma: ", ",
+    load_label: "load",
+    idle_hold: "idle, auto hold",
+    load_up: "stepping up",
+    load_down: "stepping down",
+    load_hold: "auto hold",
+    firmware_sleep: "firmware, sv dormant",
+    manual_fan_inert: "manual fan, tier ignored",
+    manual_paused: "manual tier, auto paused",
+    battery_saver: "battery, saver",
+    no_power_hold: "no power reading, hold",
+    sensor_lost_hold: "sensor lost, hold",
+    waiting: "waiting for a reading",
     hint: "Notice",
     colon: ": ",
     skin: "skin",
@@ -139,13 +162,24 @@ const ZH: Text = Text {
     recommended: "推荐",
     auto_word: "自动",
     hot_word: "热",
-    hold: "保持",
-    manual_first: "手动档优先",
-    no_power: "无功率读数",
-    sensor_lost: "传感器失联",
     record_stale: "记录过期",
+    power_label: "功率",
     temp_label: "温度",
     fan_label: "风扇",
+    status_label: "状态",
+    comma: "，",
+    load_label: "负载",
+    idle_hold: "空闲，自动保持",
+    load_up: "即将升档",
+    load_down: "即将降档",
+    load_hold: "自动保持",
+    firmware_sleep: "固件管理，sv 休眠",
+    manual_fan_inert: "手动风扇，档位不生效",
+    manual_paused: "手动档，自动暂停",
+    battery_saver: "电池供电，省电",
+    no_power_hold: "无功率读数，保持",
+    sensor_lost_hold: "传感器失联，保持",
+    waiting: "等待读数",
     hint: "提示",
     colon: ": ",
     skin: "皮肤",
@@ -249,19 +283,20 @@ impl View {
         self.tier_label(name, t)
     }
 
-    /// The top gray row (r43.2 §13): `intent → effective · W · °C`.
+    /// The status line (the tray's top row, TASKS r54): the tier only -- `自动 → 平衡`.
+    /// Power and temperature moved into the details on both surfaces.
     ///
-    /// `●` appears ONLY for the two states that need attention (hot, unreachable), so it never
-    /// doubles. The temperature is an integer here; the tooltip/details keep one decimal.
+    /// `●` appears ONLY for the two states that need attention (hot, unreachable), so it
+    /// never doubles.
     pub fn status_line(&self, t: &Text) -> String {
-        let base = self.status_base(t);
+        let head = self.status_head(t);
         if !self.reachable {
-            return format!("● {base}");
+            return format!("● {head}");
         }
         if self.hot() {
-            return format!("● {} · {base}", t.hot_word);
+            return format!("● {} · {head}", t.hot_word);
         }
-        base
+        head
     }
 
     /// Who controls the machine and at which tier, WITHOUT the numeric suffix. The tooltip
@@ -307,21 +342,6 @@ impl View {
         self.tier
             .name()
             .map_or_else(|| t.invalid.to_owned(), |n| self.tier_label(n, t))
-    }
-
-    /// The status line: head + the readings. `W`/`°C` appear whenever the executor answered
-    /// and gave a value -- firmware mode included (TASKS r51).
-    pub fn status_base(&self, t: &Text) -> String {
-        let mut parts = vec![self.status_head(t)];
-        if self.reachable {
-            if let Some(watts) = self.power_w {
-                parts.push(format!("{watts:.1} W"));
-            }
-            if let Some(temp) = self.t_max {
-                parts.push(format!("{temp:.0} °C"));
-            }
-        }
-        parts.join(" · ")
     }
 
     /// Whether the machine is hot (skin >= 43 C or VR >= 52 C: the governor's own lines).
@@ -381,157 +401,95 @@ impl View {
         }
     }
 
-    /// The auto word for a paused controller (`保持(原因)`), or `None` when it is scheduling.
-    pub fn auto_paused(&self, t: &Text) -> Option<String> {
-        let reason = self.auto_reason.as_deref().unwrap_or("");
-        if self.tier.name() != Some("auto") {
-            return Some(format!("{}({})", t.hold, t.manual_first));
-        }
-        if reason == "battery" {
-            return Some(format!("{}({})", t.hold, t.battery));
-        }
-        if reason.starts_with("hold (mode=system)") {
-            return Some(format!("{}(mode=system)", t.hold));
-        }
-        if reason.starts_with("hold (sensor") {
-            return Some(format!("{}({})", t.hold, t.sensor_lost));
-        }
-        if reason.starts_with("hold (no power)") {
-            return Some(format!("{}({})", t.hold, t.no_power));
-        }
-        None
-    }
-
-    /// The auto row's rule and target: `("13 W/5 s 后", 性能)`; `None` when the record has
-    /// no clocks. The pause states are handled before this (they carry their own words).
-    fn auto_rule(&self, t: &Text) -> Option<(String, &'static str)> {
-        let reason = self.auto_reason.as_deref().unwrap_or("");
-        let (perf, balanced) = (t.tier_labels[3], t.tier_labels[2]);
-        if reason.starts_with("load (entry") {
-            let rule = self.auto_entry_elapsed.map(|seconds| {
-                format!(
-                    "{} s 后",
-                    sv_core::policy_state::AUTO_ENTRY_S.saturating_sub(seconds)
-                )
-            });
-            Some((rule?, perf))
-        } else if reason.starts_with("idle (exit") {
-            let rule = self.auto_exit_elapsed.map(|seconds| {
-                format!(
-                    "{} s 后",
-                    sv_core::policy_state::AUTO_EXIT_S.saturating_sub(seconds)
-                )
-            });
-            Some((rule?, balanced))
-        } else if self.effective_tier == "performance" {
-            Some((
-                format!(
-                    "<{} W/{} s 后",
-                    sv_core::policy_state::AUTO_EXIT_W,
-                    sv_core::policy_state::AUTO_EXIT_S
-                ),
-                balanced,
-            ))
-        } else {
-            Some((
-                format!(
-                    "{} W/{} s 后",
-                    sv_core::policy_state::AUTO_ENTRY_W,
-                    sv_core::policy_state::AUTO_ENTRY_S
-                ),
-                perf,
-            ))
-        }
-    }
-
-    /// The terminal details' auto row (TASKS r51): the rule and the next step only, because
-    /// the main line already says `自动 → 平衡` -- `13 W/5 s 后 → 性能`, or `--`.
+    /// `状态:` -- one short sentence saying WHY the machine is in this state (TASKS r54).
     ///
-    /// The tray's submenu keeps the named form (see `AutoRow::Named`): the task freezes the
-    /// tray this round, and its row has its own context.
-    pub fn auto_detail(&self, t: &Text) -> String {
-        if let Some(paused) = self.auto_paused(t) {
-            return paused;
+    /// A one-to-one mapping of the fields we already read, priority top to bottom; the UI
+    /// translates, it does not invent thresholds. `entry/exit pending` are the governor's
+    /// own already-computed states.
+    #[must_use]
+    pub fn status_reason(&self, t: &Text) -> String {
+        if !self.reachable {
+            return t.unreachable_prefix.to_owned();
         }
-        match self.auto_rule(t) {
-            Some((rule, target)) => format!("{rule} → {target}"),
-            None => "--".to_owned(),
+        if self.control.source == PolicySource::Invalid {
+            return t.mode_invalid.to_owned();
         }
-    }
-
-    /// The r50 form: `平衡 → 13 W/5 s 后 性能`. Used by the tray's details submenu.
-    pub fn auto_detail_named(&self, t: &Text) -> String {
-        if let Some(paused) = self.auto_paused(t) {
-            return paused;
+        if self.control.name() == Some("system") {
+            return t.firmware_sleep.to_owned();
         }
-        let effective = self.effective_label(t);
-        match self.auto_rule(t) {
-            Some((rule, target)) => format!("{effective} → {rule} {target}"),
-            None => format!("{effective} → --"),
+        if self.manual {
+            return t.manual_fan_inert.to_owned();
         }
-    }
-
-    /// At most ONE abnormal row, in words (`提示: 档位文件无效`); the raw error stays in
-    /// `sv policy`/`sv status`.
-    pub fn abnormal(&self, t: &Text) -> Option<String> {
-        let reason = if self.tier.source == PolicySource::Invalid {
-            Some(t.tier_invalid)
-        } else if self.control.source == PolicySource::Invalid {
-            Some(t.mode_invalid)
-        } else if self.tier.name() == Some("auto")
-            && self.auto_source == Some(PolicySource::Invalid)
-        {
-            Some(t.record_stale)
-        } else {
-            None
-        };
-        reason.map(|reason| format!("{}{}{reason}", t.hint, t.colon))
+        if self.tier.source == PolicySource::Invalid {
+            return t.tier_invalid.to_owned();
+        }
+        if self.on_ac == Some(false) {
+            return t.battery_saver.to_owned();
+        }
+        if self.tier.name() != Some("auto") {
+            return t.manual_paused.to_owned();
+        }
+        let load = self
+            .auto_load
+            .map_or_else(|| "-".to_owned(), |watts| format!("{watts:.1}"));
+        let reason = self.auto_reason.as_deref().unwrap_or("");
+        if reason == "load (entry pending)" {
+            return format!("{} {load} W{}{}", t.load_label, t.comma, t.load_up);
+        }
+        if reason == "idle (exit pending)" {
+            return format!("{} {load} W{}{}", t.load_label, t.comma, t.load_down);
+        }
+        if reason == "load" {
+            return format!("{} {load} W{}{}", t.load_label, t.comma, t.load_hold);
+        }
+        if reason == "idle" {
+            return t.idle_hold.to_owned();
+        }
+        if reason == "hold (no power)" {
+            return t.no_power_hold.to_owned();
+        }
+        if reason == "hold (sensor lost)" {
+            return t.sensor_lost_hold.to_owned();
+        }
+        t.waiting.to_owned()
     }
 }
 
-/// How the details' auto row names its target (TASKS r51).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoRow {
-    /// `平衡 → 13 W/5 s 后 性能` -- the tray's details submenu (frozen this round).
-    Named,
-    /// `13 W/5 s 后 → 性能` -- the terminal page, where the main line names the tier.
-    Terse,
-}
-
-/// The `详情` rows: three in the normal state, plus ONE `提示: …` row for an abnormal policy
-/// file. The tray wraps these as read-only menu items; the CLI prints them under the status
-/// line. No separator is included -- the caller decides its own chrome.
+/// The `详情` rows, ALWAYS four (TASKS r54): power (with the tier's range), the hottest
+/// temperature, the fan, and a one-line `状态:` reason. The height is constant, so an
+/// in-place refresh can never shift; an unreachable executor keeps the four rows with `-`.
+///
+/// The tray wraps them as read-only menu items; the CLI prints them under the status line.
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
-    details_rows_with(view, t, AutoRow::Named)
-}
-
-/// The terminal page's rows: the same three, with the tier-free auto row (TASKS r51).
-#[must_use]
-pub fn details_rows_terminal(view: &View, t: &Text) -> Vec<String> {
-    details_rows_with(view, t, AutoRow::Terse)
-}
-
-/// The one row builder; `row` picks only the auto sentence's shape.
-#[must_use]
-pub fn details_rows_with(view: &View, t: &Text, row: AutoRow) -> Vec<String> {
-    if !view.reachable {
-        // The status line already says `● 执行器不可达`; the raw error stays in `sv status`.
-        return vec![format!("{}{}{}", t.hint, t.colon, t.unreachable_prefix)];
-    }
-    let auto = match row {
-        AutoRow::Named => view.auto_detail_named(t),
-        AutoRow::Terse => view.auto_detail(t),
+    let power = if view.reachable {
+        view.power_w.map_or_else(
+            || "-".to_owned(),
+            |watts| match view.power_band() {
+                Some((low, high)) => format!("{watts:.1} W ({low}-{high} W)"),
+                None => format!("{watts:.1} W"),
+            },
+        )
+    } else {
+        "-".to_owned()
     };
-    let mut rows = vec![
-        format!("{}{}{}", t.temp_label, t.colon, view.temps_line(t)),
-        format!("{}{}{}", t.fan_label, t.colon, view.fan_summary(t)),
-        format!("{}{}{}", t.auto_word, t.colon, auto),
-    ];
-    if let Some(row) = view.abnormal(t) {
-        rows.push(row);
-    }
-    rows
+    let temp = if view.reachable {
+        view.t_max
+            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.0} °C"))
+    } else {
+        "-".to_owned()
+    };
+    let fan = if view.reachable {
+        view.fan_summary(t)
+    } else {
+        "-".to_owned()
+    };
+    vec![
+        format!("{}{}{power}", t.power_label, t.colon),
+        format!("{}{}{temp}", t.temp_label, t.colon),
+        format!("{}{}{fan}", t.fan_label, t.colon),
+        format!("{}{}{}", t.status_label, t.colon, view.status_reason(t)),
+    ]
 }
 
 /// The one-line tooltip: the current tier only (`自动 → 平衡`).
@@ -618,34 +576,19 @@ pub const RESTORE_AND_CLEAR: &str = "\x1b8\x1b[J";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub color: bool,
-    /// Append the tier's adjustable power-limit range to the main line, `1.6 W (3-17 W)`.
-    /// CLI-only (TASKS r48 T31): the tray refreshes every 5 s, where the range adds nothing.
-    pub band: bool,
 }
 
 impl Style {
     /// Pipes, files, `--json`, `NO_COLOR`, the tray.
     #[must_use]
     pub const fn plain() -> Self {
-        Self {
-            color: false,
-            band: false,
-        }
+        Self { color: false }
     }
 
     /// An interactive terminal whose caller has already honoured `NO_COLOR`.
     #[must_use]
     pub const fn color() -> Self {
-        Self {
-            color: true,
-            band: false,
-        }
-    }
-
-    /// The CLI page: keep the colour decision, add the power band (TASKS r48 T31).
-    #[must_use]
-    pub const fn with_band(self) -> Self {
-        Self { band: true, ..self }
+        Self { color: true }
     }
 }
 
@@ -735,23 +678,10 @@ pub fn strip_ansi(text: &str) -> String {
 /// one column, so the numbers line up across states.
 /// The `档位` label column, in display cells (`档位` is exactly 4).
 const LABEL_WIDTH: usize = 4;
-/// The head column after the label: the numbers start at (page indent) + 4 + 2 + 18.
-const HEAD_FIELD: usize = 18;
-/// Without a label the head itself gets the label's cells too, so the numbers still start
-/// in the same column across states.
-const HEAD_FIELD_NO_LABEL: usize = HEAD_FIELD + LABEL_WIDTH + 2;
-/// The widest numbers line we lay out for: `12.3 W (3-17 W) · 29 °C` is 24 cells. The
-/// numbers are right-aligned in this field, so the `°C` column never moves.
-const NUMBERS_WIDTH: usize = 24;
 
 fn pad_to(text: &str, width: usize) -> String {
     let used = display_width(text);
     format!("{text}{}", " ".repeat(width.saturating_sub(used)))
-}
-
-fn right_aligned(text: &str, width: usize) -> String {
-    let used = display_width(text);
-    format!("{}{text}", " ".repeat(width.saturating_sub(used)))
 }
 
 impl View {
@@ -795,75 +725,48 @@ impl View {
         Some((sv_core::PowerLimits::MIN_WATTS, tier.pl_envelope_w()))
     }
 
-    /// The head exactly as the status line shows it, marker included.
-    fn main_head(&self, t: &Text) -> String {
-        let head = self.status_head(t);
-        if !self.reachable {
-            return format!("● {head}");
-        }
-        if self.hot() {
-            return format!("● {} · {head}", t.hot_word);
-        }
-        head
-    }
-
-    /// The terminal's main line (TASKS r51): `当前档位  <head>  <numbers>`.
+    /// The terminal's main line (TASKS r54): the tier and its value, nothing else.
     ///
-    /// The label is a fixed 8-cell column in the dim ink, the head carries the state's ink,
-    /// and the numbers (power, band, temperature) are right-aligned in a fixed field so the
-    /// `°C` column never moves between `1.9 W` and `12.3 W`. Plain text when `style` is
-    /// plain -- and then byte-identical to the first line `sv overview` prints.
-    ///
-    /// The label exists only here: the tray's `status_line` is unchanged.
+    /// `档位  自动 → 平衡`; a hot machine prefixes `● 热 · `, an unreachable one is just
+    /// `● 执行器不可达` (no label -- there is no tier to name). The label exists only here:
+    /// the tray's `status_line` never carries it.
     #[must_use]
     pub fn main_line(&self, t: &Text, style: Style) -> String {
-        let head = self.main_head(t);
-        // TASKS r51: only a tier gets the label. `固件管理` and `手动 · 45 %` are not
-        // tiers, and labelling them would be odd; their head starts where the label would.
-        let has_tier = self.reachable && self.control.name() == Some("sv") && !self.manual;
-        let label = if has_tier {
-            format!("{}  ", pad_to(t.current_tier, LABEL_WIDTH))
-        } else {
-            String::new()
-        };
-        let mut numbers = Vec::new();
-        if self.reachable {
-            if let Some(watts) = self.power_w {
-                // The band is part of the power number (`1.6 W (3-17 W)`), so it inherits
-                // the dim ink and cannot move the head's column.
-                match self.power_band().filter(|_| style.band) {
-                    Some((low, high)) => numbers.push(format!("{watts:.1} W ({low}-{high} W)")),
-                    None => numbers.push(format!("{watts:.1} W")),
-                }
-            }
-            if let Some(celsius) = self.t_max {
-                numbers.push(format!("{celsius:.0} °C"));
-            }
-        }
-        let numbers = numbers.join(" · ");
-        if numbers.is_empty() {
+        let head = self.status_head(t);
+        if !self.reachable {
+            let line = format!("● {head}");
             return if style.color {
-                format!("{}{}", Ink::Dim.paint(&label), self.ink().paint(&head))
+                Ink::Danger.paint(&line)
             } else {
-                format!("{label}{head}")
+                line
             };
         }
-        let field = if has_tier {
-            HEAD_FIELD
+        let has_tier = self.control.name() == Some("sv") && !self.manual;
+        let body = if !style.color {
+            if has_tier {
+                format!("{}  {head}", pad_to(t.current_tier, LABEL_WIDTH))
+            } else {
+                head
+            }
+        } else if has_tier {
+            format!(
+                "{}  {}",
+                Ink::Dim.paint(&pad_to(t.current_tier, LABEL_WIDTH)),
+                self.ink().paint(&head)
+            )
         } else {
-            HEAD_FIELD_NO_LABEL
+            self.ink().paint(&head)
         };
-        let gap = " ".repeat(field.saturating_sub(display_width(&head)).max(2));
-        let numbers = right_aligned(&numbers, NUMBERS_WIDTH);
-        if !style.color {
-            return format!("{label}{head}{gap}{numbers}");
+        if !self.hot() {
+            return body;
         }
-        format!(
-            "{}{}{gap}{}",
-            Ink::Dim.paint(&label),
-            self.ink().paint(&head),
-            Ink::Dim.paint(&numbers)
-        )
+        let marker = format!("● {}", t.hot_word);
+        let marker = if style.color {
+            Ink::Danger.paint(&marker)
+        } else {
+            marker
+        };
+        format!("{marker} · {body}")
     }
 }
 
@@ -874,19 +777,16 @@ impl View {
 /// `--json` exposes the same line. The tray never calls this.
 #[must_use]
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
-    (
-        view.main_line(t, Style::plain().with_band()),
-        details_rows_terminal(view, t),
-    )
+    (view.main_line(t, Style::plain()), details_rows(view, t))
 }
 
-/// The four lines `sv overview` prints: main line + three details, two-space indent, no
+/// The five lines `sv overview` prints: main line + four details, two-space indent, no
 /// title, no menu, no decorative blank lines.
 #[must_use]
 pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let mut lines = vec![format!("  {}", view.main_line(t, style))];
     lines.extend(
-        details_rows_terminal(view, t)
+        details_rows(view, t)
             .into_iter()
             .map(|row| format!("  {row}")),
     );
@@ -1054,57 +954,51 @@ mod tests {
         assert_eq!(ZH.skin, "皮肤");
     }
 
-    /// r43.2 §13: six states, one integer-°C line each, `●` only for hot/unreachable, and
-    /// `intent → effective` with an arrow (no two equal "tiers" side by side).
+    /// r43.2 / r54: the status line is the tier only; the readings live in the details.
+    /// Six states, one line each, `●` only for hot/unreachable, `intent → effective`.
     #[test]
     fn the_status_line_covers_the_six_states() {
         let t = text();
         let line = |view: View| view.status_line(&t);
 
         let auto = line(view_at(true));
-        assert_eq!(
-            auto,
-            format!("{} → {} · 3.0 W · 27 °C", t.auto_word, t.tier_labels[2])
-        );
+        assert_eq!(auto, format!("{} → {}", t.auto_word, t.tier_labels[2]));
         assert!(!auto.contains('●'), "a normal state has no marker: {auto}");
+        for banned in [" W", "°C", " %"] {
+            assert!(
+                !auto.contains(banned),
+                "no readings in the status line: {auto}"
+            );
+        }
 
         let fixed = View {
             tier: classify_tier(PolicyRead::Value("performance".to_owned())),
             effective_tier: "performance".to_owned(),
             ..view_at(true)
         };
-        assert_eq!(
-            line(fixed),
-            format!("{} · 3.0 W · 27 °C", t.tier_labels[3]),
-            "a fixed tier has no arrow"
-        );
+        assert_eq!(line(fixed), t.tier_labels[3], "a fixed tier has no arrow");
 
         let battery = View {
             on_ac: Some(false),
             ..view_at(true)
         };
-        let battery_line = line(battery);
-        assert!(
-            battery_line.starts_with(&format!(
-                "{}({}) · 3.0 W · 27 °C",
-                t.tier_labels[1], t.battery
-            )),
-            "{battery_line}"
+        assert_eq!(
+            line(battery),
+            format!("{}({})", t.tier_labels[1], t.battery)
         );
 
         let firmware = View {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         };
-        // TASKS r51: the readings are facts about the machine, firmware or not.
-        assert_eq!(line(firmware), format!("{} · 3.0 W · 27 °C", t.firmware));
+        assert_eq!(line(firmware), t.firmware);
 
         let manual = View {
             manual: true,
             claim: "override:45".to_owned(),
             ..view_at(true)
         };
-        assert_eq!(line(manual), format!("{} · 45 % · 3.0 W · 27 °C", t.manual));
+        assert_eq!(line(manual), format!("{} · 45 %", t.manual));
 
         assert_eq!(
             line(View {
@@ -1120,24 +1014,19 @@ mod tests {
             auto_source: Some(PolicySource::Invalid),
             ..view_at(true)
         };
-        let stale_line = line(stale);
-        assert!(
-            stale_line.starts_with(&format!(
-                "{} → {}({})",
-                t.auto_word, t.tier_labels[2], t.record_stale
-            )),
-            "{stale_line}"
+        assert_eq!(
+            line(stale),
+            format!("{} → {}({})", t.auto_word, t.tier_labels[2], t.record_stale)
         );
 
-        // Hot: `● 热`, and never a second marker.
+        // Hot: `● 热 · <tier>`, and never a second marker.
         let hot = View {
             t_max: Some(44.0),
             ..view_at(true)
         };
-        let hot_line = line(hot);
-        assert!(
-            hot_line.starts_with(&format!("● {} · ", t.hot_word)),
-            "{hot_line}"
+        assert_eq!(
+            line(hot),
+            format!("● {} · {} → {}", t.hot_word, t.auto_word, t.tier_labels[2])
         );
 
         // `●` is exclusive: an unreachable hot machine shows only the unreachable marker.
@@ -1226,10 +1115,10 @@ mod tests {
         }
     }
 
-    /// r43.2 §12: three labelled rows in user words; power is in the header, the rule is here,
-    /// the next step is in the tooltip. One abnormal row at most.
+    /// TASKS r54: exactly four rows -- power (with the range), hottest temperature, fan,
+    /// and the one-line state.
     #[test]
-    fn the_details_rows_are_three_in_user_words() {
+    fn the_details_rows_are_four_and_in_user_words() {
         let t = text();
         let view = View {
             temps: [
@@ -1244,29 +1133,26 @@ mod tests {
             ..view_at(true)
         };
         let details = rows(&view);
-        assert_eq!(details.len(), 3, "{details:?}");
+        assert_eq!(details.len(), 4, "{details:?}");
         assert_eq!(
             details[0],
-            format!(
-                "{}{}{} {}/{} · {} {} °C",
-                t.temp_label, t.colon, t.skin, "33.0", "31.1", t.supply, "38.6"
-            )
+            format!("{}{}3.0 W (3-17 W)", t.power_label, t.colon)
         );
         assert_eq!(
             details[1],
-            format!("{}{}{}({})", t.fan_label, t.colon, t.fan_ec, t.quiet),
-            "the EC curve owns the released fan: {details:?}"
+            format!("{}{}27 °C", t.temp_label, t.colon),
+            "the hottest sensor, one number"
         );
-        assert!(
-            details[2].starts_with(&format!("{}{}", t.auto_word, t.colon)),
-            "{details:?}"
+        assert_eq!(
+            details[2],
+            format!("{}{}{}({})", t.fan_label, t.colon, t.fan_ec, t.quiet)
         );
-        assert!(
-            details[2].contains('→'),
-            "the rule is in the details: {details:?}"
+        assert_eq!(
+            details[3],
+            format!("{}{}{}", t.status_label, t.colon, t.idle_hold)
         );
 
-        // No technical words or removed diagnostics leak into the three rows.
+        // No technical words or removed diagnostics leak into the four rows.
         let flat = details.join("\n");
         for gone in [
             "VR",
@@ -1281,7 +1167,6 @@ mod tests {
             "驻留",
             "实际",
             "记录",
-            "自动调度",
         ] {
             assert!(
                 !flat.contains(gone),
@@ -1289,111 +1174,116 @@ mod tests {
             );
         }
 
-        // An abnormal policy file adds exactly ONE row (the fourth), in words.
-        let invalid = View {
-            tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
+        // An unreachable executor keeps the four rows with `-`.
+        let dead = View {
+            reachable: false,
             ..view_at(true)
         };
-        let details = rows(&invalid);
-        assert_eq!(details.len(), 4, "{details:?}");
-        assert!(
-            details[3].starts_with(&format!("{}{}", t.hint, t.colon)),
-            "the abnormal row is a hint: {details:?}"
+        assert_eq!(
+            rows(&dead),
+            vec![
+                format!("{}{}-", t.power_label, t.colon),
+                format!("{}{}-", t.temp_label, t.colon),
+                format!("{}{}-", t.fan_label, t.colon),
+                format!("{}{}{}", t.status_label, t.colon, t.unreachable_prefix),
+            ]
         );
-        assert!(details[3].contains(t.tier_invalid), "{details:?}");
     }
 
-    /// r43.2 / r51: `13 W/5 s 后 → 性能` (the tier is on the main line now); entry/exit
-    /// pending become `2 s 后 → …` / `15 s 后 → …`; an old record says `--`; paused states
-    /// say why.
+    /// TASKS r54: `状态:` is a one-to-one mapping of the fields we read, priority order.
     #[test]
-    fn the_auto_row_counts_the_dwell_and_the_next_step() {
+    fn the_status_row_maps_every_state() {
         let t = text();
-        // The terminal page: tier-free auto rows.
-        let flat = |view: &View| details_rows_terminal(view, &t).join("\n");
-
-        let entry = View {
-            auto_load: Some(13.2),
-            auto_reason: Some("load (entry pending)".to_owned()),
-            auto_entry_elapsed: Some(3),
+        let status = |view: &View| {
+            let details = rows(view);
+            assert_eq!(details.len(), 4, "{details:?}");
+            details[3]
+                .strip_prefix(&format!("{}{}", t.status_label, t.colon))
+                .unwrap_or_else(|| panic!("no status row: {details:?}"))
+                .to_owned()
+        };
+        let auto = |reason: &str, load: Option<f64>| View {
+            auto_reason: Some(reason.to_owned()),
+            auto_load: load,
             ..view_at(true)
         };
-        assert!(
-            flat(&entry).contains(&format!("2 s 后 → {}", t.tier_labels[3])),
-            "{}",
-            flat(&entry)
+
+        assert_eq!(
+            status(&View {
+                reachable: false,
+                ..view_at(true)
+            }),
+            t.unreachable_prefix
         );
         assert_eq!(
-            tip(&entry),
-            format!("{} → {}", t.auto_word, t.tier_labels[2]),
-            "the tooltip is the tier only, even while a dwell is pending"
+            status(&View {
+                control: classify_control(PolicyRead::Value("s v".to_owned())),
+                ..view_at(true)
+            }),
+            t.mode_invalid
         );
-        // The tray's row is frozen this round: it keeps the named form.
-        assert!(
-            details_rows(&entry, &t).join("\n").contains(&format!(
-                "{} → 2 s 后 {}",
-                t.tier_labels[2], t.tier_labels[3]
-            )),
-            "{:?}",
-            details_rows(&entry, &t)
+        assert_eq!(
+            status(&View {
+                control: classify_control(PolicyRead::Value("system".to_owned())),
+                ..view_at(true)
+            }),
+            t.firmware_sleep
         );
-
-        let exit = View {
-            auto_load: Some(6.5),
-            auto_reason: Some("idle (exit pending)".to_owned()),
-            effective_tier: "performance".to_owned(),
-            auto_exit_elapsed: Some(45),
-            ..view_at(true)
-        };
+        assert_eq!(
+            status(&View {
+                manual: true,
+                claim: "override:45".to_owned(),
+                ..view_at(true)
+            }),
+            t.manual_fan_inert
+        );
+        assert_eq!(
+            status(&View {
+                tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
+                ..view_at(true)
+            }),
+            t.tier_invalid
+        );
+        assert_eq!(
+            status(&View {
+                on_ac: Some(false),
+                ..view_at(true)
+            }),
+            t.battery_saver
+        );
+        assert_eq!(
+            status(&View {
+                tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+                ..view_at(true)
+            }),
+            t.manual_paused
+        );
+        // The governor's own pending states carry the measured load.
+        assert_eq!(
+            status(&auto("load (entry pending)", Some(13.2))),
+            format!("{} 13.2 W{}{}", t.load_label, t.comma, t.load_up)
+        );
+        assert_eq!(
+            status(&auto("idle (exit pending)", Some(6.4))),
+            format!("{} 6.4 W{}{}", t.load_label, t.comma, t.load_down)
+        );
+        assert_eq!(
+            status(&auto("load", Some(13.2))),
+            format!("{} 13.2 W{}{}", t.load_label, t.comma, t.load_hold)
+        );
+        assert_eq!(status(&auto("idle", Some(1.2))), t.idle_hold);
+        assert_eq!(status(&auto("hold (no power)", None)), t.no_power_hold);
+        assert_eq!(
+            status(&auto("hold (sensor lost)", None)),
+            t.sensor_lost_hold
+        );
+        assert_eq!(status(&auto("something else", None)), t.waiting);
+        // A missing load is written `-`, never a guess.
         assert!(
-            flat(&exit).contains(&format!("15 s 后 → {}", t.tier_labels[2])),
+            status(&auto("load (entry pending)", None)).contains("- W"),
             "{}",
-            flat(&exit)
+            status(&auto("load (entry pending)", None))
         );
-
-        // An old auto-tier file: valid record, unknown clocks -> just `--` (the main line
-        // already carries the tier).
-        let old = View {
-            auto_load: Some(13.2),
-            auto_reason: Some("load (entry pending)".to_owned()),
-            auto_source: Some(PolicySource::File),
-            ..view_at(true)
-        };
-        assert!(
-            flat(&old).contains(&format!("{}: --", t.auto_word)),
-            "{}",
-            flat(&old)
-        );
-
-        // Paused states name the reason instead of a countdown.
-        for (view, needle) in [
-            (
-                View {
-                    auto_reason: Some("battery".to_owned()),
-                    on_ac: Some(false),
-                    ..view_at(true)
-                },
-                t.battery.to_owned(),
-            ),
-            (
-                View {
-                    auto_reason: Some("hold (mode=system)".to_owned()),
-                    ..view_at(true)
-                },
-                "mode=system".to_owned(),
-            ),
-            (
-                View {
-                    tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
-                    ..view_at(true)
-                },
-                t.manual_first.to_owned(),
-            ),
-        ] {
-            let flat = flat(&view);
-            assert!(flat.contains(&needle), "{needle} missing: {flat}");
-            assert!(flat.contains(t.hold), "{flat}");
-        }
     }
 
     /// r43.4 T14: a missing/stale/invalid fan-source record is `未知`, never "the EC curve".
@@ -1450,26 +1340,26 @@ mod tests {
         assert!(stale.status_line(&t).contains(t.record_stale));
         let flat = rows(&stale).join("\n");
         assert!(
-            flat.contains(&format!("{}{}{}", t.hint, t.colon, t.record_stale)),
-            "{flat}"
-        );
-        assert!(
             !flat.contains("stale (90s old)"),
             "the raw error belongs in `sv policy`: {flat}"
         );
+        // A stale record has no fresh load, so the state row says it is waiting.
+        assert!(rows(&stale)[3].contains(t.waiting), "{:?}", rows(&stale));
 
         let missing = View {
             auto_source: Some(PolicySource::Missing),
             ..view_at(true)
         };
         assert!(!missing.status_line(&t).contains(t.record_stale));
-        assert_eq!(rows(&missing).len(), 3);
+        assert_eq!(rows(&missing).len(), 4);
     }
 
     /// r43.4 T12: the visible text is half-width punctuation only; `·`, `→` and `●` stay.
     #[test]
     fn the_text_uses_half_width_punctuation() {
-        const BANNED: [char; 5] = ['（', '）', '：', '，', '；'];
+        // `，` is deliberate in the r54 state sentences (`空闲，自动保持`); the rest of the
+        // copy still uses half-width punctuation.
+        const BANNED: [char; 4] = ['（', '）', '：', '；'];
         let check = |text: &str| {
             assert!(
                 !text.chars().any(|c| BANNED.contains(&c)),
@@ -1491,13 +1381,23 @@ mod tests {
             t.recommended,
             t.auto_word,
             t.hot_word,
-            t.hold,
-            t.manual_first,
-            t.no_power,
-            t.sensor_lost,
             t.record_stale,
+            t.power_label,
             t.temp_label,
             t.fan_label,
+            t.status_label,
+            t.load_label,
+            t.idle_hold,
+            t.load_up,
+            t.load_down,
+            t.load_hold,
+            t.firmware_sleep,
+            t.manual_fan_inert,
+            t.manual_paused,
+            t.battery_saver,
+            t.no_power_hold,
+            t.sensor_lost_hold,
+            t.waiting,
             t.hint,
             t.colon,
             t.skin,
@@ -1558,113 +1458,81 @@ mod tests {
         }
     }
 
-    /// The display width is CJK-aware, and the main line's numbers start in one column for
-    /// every state that shows them (design §8.1: head left, power/temperature right).
+    /// TASKS r54: the main line is the tier only -- `档位  自动 → 平衡`; no W/°C, and the
+    /// label appears only when a tier is in effect.
     #[test]
-    fn the_main_line_has_a_label_and_a_fixed_c_column() {
-        assert_eq!(display_width("自动"), 4);
-        assert_eq!(display_width("ab"), 2);
-        assert_eq!(display_width("自动 → 平衡"), 11);
+    fn the_main_line_is_the_tier_only() {
         assert_eq!(display_width("档位"), 4);
-
         let t = text_for("zh_CN.UTF-8");
         let line = |view: &View| view.main_line(&t, Style::plain());
-        // The label appears only when a tier is in effect (auto/fixed/battery).
-        assert!(
-            line(&view_at(true)).starts_with("档位  "),
-            "{:?}",
-            line(&view_at(true))
+
+        assert_eq!(
+            line(&view_at(true)),
+            format!("{}  {} → {}", t.current_tier, t.auto_word, t.tier_labels[2])
         );
+        for banned in [" W", "°C", "%"] {
+            assert!(
+                !line(&view_at(true)).contains(banned),
+                "{}",
+                line(&view_at(true))
+            );
+        }
+
+        // A fixed tier has the label too.
+        let fixed = View {
+            tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+            ..view_at(true)
+        };
+        assert_eq!(
+            line(&fixed),
+            format!("{}  {}", t.current_tier, t.tier_labels[2])
+        );
+        // Battery keeps it (it is a tier).
         let battery = View {
             on_ac: Some(false),
             ..view_at(true)
         };
-        assert!(line(&battery).starts_with("档位  "), "{:?}", line(&battery));
-        // Firmware, a manual fan and an unreachable executor have no tier to name.
-        for (name, view) in [
-            (
-                "firmware",
-                View {
-                    control: classify_control(PolicyRead::Value("system".to_owned())),
-                    ..view_at(true)
-                },
-            ),
-            (
-                "manual",
-                View {
-                    manual: true,
-                    claim: "override:45".to_owned(),
-                    ..view_at(true)
-                },
-            ),
-            (
-                "dead",
-                View {
-                    reachable: false,
-                    ..view_at(true)
-                },
-            ),
-        ] {
-            assert!(
-                !line(&view).contains(t.current_tier),
-                "{name} must not carry the label: {:?}",
-                line(&view)
-            );
-        }
-        assert!(line(&View {
-            control: classify_control(PolicyRead::Value("system".to_owned())),
-            ..view_at(true)
-        })
-        .starts_with(t.firmware));
+        assert!(line(&battery).starts_with(t.current_tier));
 
-        // Right-aligned: the `°C` ends in one column for 1.9 W and 12.3 W.
-        let c_column = |watts: f64| {
-            let view = View {
-                power_w: Some(watts),
-                ..view_at(true)
-            };
-            let text = line(&view);
-            let at = text.rfind("°C").expect("a temperature");
-            display_width(&text[..at + "°C".len()])
-        };
-        assert_eq!(c_column(1.9), c_column(12.3));
-        // `main_line` has no page indent; the caller adds two spaces. Labelled and
-        // unlabelled lines end their numbers in the same column.
-        assert_eq!(c_column(1.9), LABEL_WIDTH + 2 + HEAD_FIELD + NUMBERS_WIDTH);
+        // Firmware, manual and unreachable have no tier to name.
         let firmware = View {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         };
-        let at = line(&firmware).rfind("°C").expect("temperature");
-        assert_eq!(
-            display_width(&line(&firmware)[..at + "°C".len()]),
-            LABEL_WIDTH + 2 + HEAD_FIELD + NUMBERS_WIDTH
-        );
-
-        // A long head still keeps at least two spaces before the numbers.
-        let stale = View {
-            auto_source: Some(PolicySource::Invalid),
+        assert_eq!(line(&firmware), t.firmware);
+        assert!(!line(&firmware).contains(t.current_tier));
+        let manual = View {
+            manual: true,
+            claim: "override:45".to_owned(),
             ..view_at(true)
         };
-        let stale_line = line(&stale);
-        assert!(
-            stale_line.contains(&format!("({})", t.record_stale)),
-            "{stale_line}"
-        );
-        let at = stale_line.find("3.0 W").expect("power");
-        let spaces = stale_line[..at]
-            .chars()
-            .rev()
-            .take_while(|c| *c == ' ')
-            .count();
-        assert!(spaces >= 2, "{stale_line:?}");
-
-        // No readings -> no trailing blanks.
+        assert_eq!(line(&manual), format!("{} · 45 %", t.manual));
         let dead = View {
             reachable: false,
             ..view_at(true)
         };
-        assert!(!line(&dead).ends_with(' '), "{:?}", line(&dead));
+        assert_eq!(line(&dead), format!("● {}", t.unreachable_prefix));
+        assert!(!line(&dead).contains(t.current_tier));
+
+        // Hot: the marker first, then the label and the value.
+        let hot = View {
+            t_max: Some(44.0),
+            ..view_at(true)
+        };
+        assert_eq!(
+            line(&hot),
+            format!(
+                "● {} · {}  {} → {}",
+                t.hot_word, t.current_tier, t.auto_word, t.tier_labels[2]
+            )
+        );
+
+        // A stale auto record is still named.
+        let stale = View {
+            auto_source: Some(PolicySource::Invalid),
+            ..view_at(true)
+        };
+        assert!(line(&stale).contains(t.record_stale));
     }
 
     /// §8.3: styling adds no words. `strip_ansi(styled)` is the plain line, byte for byte.
@@ -1715,25 +1583,26 @@ mod tests {
         let t = text();
         let view = view_at(true);
         let (line, details) = overview(&view, &t);
-        assert_eq!(line, view.main_line(&t, Style::plain().with_band()));
-        assert_eq!(details, details_rows_terminal(&view, &t));
+        assert_eq!(line, view.main_line(&t, Style::plain()));
+        assert_eq!(details, details_rows(&view, &t));
+        assert_eq!(details.len(), 4);
         assert_eq!(
-            overview_lines(&view, &t, Style::plain().with_band()),
+            overview_lines(&view, &t, Style::plain()),
             std::iter::once(format!("  {line}"))
                 .chain(details.iter().map(|row| format!("  {row}")))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(overview_lines(&view, &t, Style::plain()).len(), 4);
+        assert_eq!(overview_lines(&view, &t, Style::plain()).len(), 5);
         for line in overview_lines(&view, &t, Style::plain()) {
             assert!(line.starts_with("  "), "{line:?}");
         }
-        // Unreachable still says what it is, in the same four-line shape.
+        // Unreachable keeps the same five-line shape (four `-`/state rows).
         let dead = View {
             reachable: false,
             ..view_at(true)
         };
         let lines = overview_lines(&dead, &t, Style::plain());
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
     }
 
     /// §8.1: the menu is generated from `tier_labels` (the tray radio's own copy) plus the
@@ -1946,11 +1815,12 @@ mod tests {
         }
     }
 
-    /// TASKS r48 T31: the terminal main line carries the tier's SETTABLE power range.
+    /// TASKS r54: the tier's settable range rides on the details' power row.
     #[test]
-    fn the_power_band_is_the_tiers_settable_range() {
+    fn the_power_row_carries_the_tiers_range() {
         let t = text_for("zh_CN.UTF-8");
-        let line = |view: &View| view.main_line(&t, Style::plain().with_band());
+        let power = |view: &View| rows(view)[0].clone();
+
         for (tier, range) in [
             ("power-saver", "3-10"),
             ("balanced", "3-17"),
@@ -1962,44 +1832,36 @@ mod tests {
                 ..view_at(true)
             };
             assert!(
-                line(&view).contains(&format!("3.0 W ({range} W)")),
+                power(&view).contains(&format!("3.0 W ({range} W)")),
                 "{tier}: {:?}",
-                line(&view)
+                power(&view)
             );
-            assert!(
-                line(&view).contains("27 °C"),
-                "the temperature stays: {:?}",
-                line(&view)
-            );
-            // Without the switch nothing changes: this is the tray's form. Both forms are
-            // right-aligned, so they end in the same column; only the band differs.
-            let plain = view.main_line(&t, Style::plain());
-            assert!(!plain.contains("(3-"), "{tier}: {plain:?}");
-            assert_eq!(display_width(&line(&view)), display_width(&plain), "{tier}");
-            assert!(plain.contains("3.0 W · 27 °C"), "{tier}: {plain:?}");
         }
 
-        // `auto` follows the effective tier, not the recorded `auto`.
+        // `auto` follows the effective tier.
         let auto_perf = View {
             effective_tier: "performance".to_owned(),
             ..view_at(true)
         };
         assert!(
-            line(&auto_perf).contains("(3-20 W)"),
+            power(&auto_perf).contains("(3-20 W)"),
             "{:?}",
-            line(&auto_perf)
+            power(&auto_perf)
         );
 
-        // Battery is `省电(电池)` in the head, so the band is the saver's -- even if the
-        // reported effective tier lags.
+        // Battery is `省电(电池)` in the head, so the band is the saver's.
         let battery = View {
             on_ac: Some(false),
             effective_tier: "balanced".to_owned(),
             ..view_at(true)
         };
-        assert!(line(&battery).contains("(3-10 W)"), "{:?}", line(&battery));
+        assert!(
+            power(&battery).contains("(3-10 W)"),
+            "{:?}",
+            power(&battery)
+        );
 
-        // No tier owns the machine -> no band.
+        // No tier owns the machine -> no band (and no reading when unreachable).
         for (name, view) in [
             (
                 "firmware",
@@ -2017,13 +1879,6 @@ mod tests {
                 },
             ),
             (
-                "unreachable",
-                View {
-                    reachable: false,
-                    ..view_at(true)
-                },
-            ),
-            (
                 "invalid tier",
                 View {
                     tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
@@ -2031,34 +1886,20 @@ mod tests {
                 },
             ),
         ] {
-            assert_eq!(view.power_band(), None, "{name}");
             assert!(
-                !line(&view).contains("(3-"),
+                !power(&view).contains("(3-"),
                 "{name} must not carry a band: {:?}",
-                line(&view)
+                power(&view)
             );
         }
-
-        // The numbers are right-aligned: the `°C` column is the same at 1.6 W and 12.3 W.
-        let c_column = |watts: f64| {
-            let view = View {
-                power_w: Some(watts),
-                ..view_at(true)
-            };
-            let text = line(&view);
-            let at = text.rfind("°C").expect("temperature");
-            display_width(&text[..at + "°C".len()])
+        let dead = View {
+            reachable: false,
+            ..view_at(true)
         };
-        assert_eq!(c_column(1.6), c_column(12.3));
+        assert_eq!(power(&dead), format!("{}{}-", t.power_label, t.colon));
 
-        // Styling still only adds escapes; the band is dim like the rest of the number.
-        let view = view_at(true);
-        assert_eq!(
-            strip_ansi(&view.main_line(&t, Style::color().with_band())),
-            view.main_line(&t, Style::plain().with_band())
-        );
-        // And `sv overview`'s line (the JSON payload) carries it.
-        assert!(overview(&view, &t).0.contains("(3-17 W)"));
+        // `sv overview` carries the same row (the JSON `details`).
+        assert!(overview(&view_at(true), &t).1[0].contains("(3-17 W)"));
     }
 
     /// TASKS r51 T37: firmware mode still has power and temperature; the tier is inert
@@ -2070,14 +1911,16 @@ mod tests {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         };
+        assert_eq!(view.status_line(&t), t.firmware);
+        assert_eq!(view.main_line(&t, Style::plain()), t.firmware);
+        // The readings did not disappear: they live in the details now.
+        let details = rows(&view);
+        assert_eq!(details.len(), 4);
+        assert_eq!(details[0], format!("{}{}3.0 W", t.power_label, t.colon));
+        assert_eq!(details[1], format!("{}{}27 °C", t.temp_label, t.colon));
         assert_eq!(
-            view.status_line(&t),
-            format!("{} · 3.0 W · 27 °C", t.firmware)
-        );
-        assert_eq!(
-            view.main_line(&t, Style::plain().with_band()),
-            view.main_line(&t, Style::plain()),
-            "no band: there is no effective tier"
+            details[3],
+            format!("{}{}{}", t.status_label, t.colon, t.firmware_sleep)
         );
         assert_eq!(view.power_band(), None);
         assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
@@ -2118,7 +1961,7 @@ mod tests {
         assert!(!menu_lines(&view, &t, Style::plain())[1].contains(t.tier_inert_invalid));
         assert_eq!(
             view.status_line(&t),
-            format!("{}({}) · 3.0 W · 27 °C", t.firmware, t.mode_invalid)
+            format!("{}({})", t.firmware, t.mode_invalid)
         );
     }
 
@@ -2132,7 +1975,7 @@ mod tests {
         };
         assert_eq!(
             view.status_line(&t),
-            format!("{}({}) · 3.0 W · 27 °C", t.tier_labels[2], t.tier_invalid)
+            format!("{}({})", t.tier_labels[2], t.tier_invalid)
         );
     }
 
@@ -2153,9 +1996,11 @@ mod tests {
         let view = view_at(true);
         assert_eq!(
             view.status_line(&t),
-            format!("{} → {} · 3.0 W · 27 °C", t.auto_word, t.tier_labels[2]),
-            "the r50 tray line, byte for byte"
+            format!("{} → {}", t.auto_word, t.tier_labels[2]),
+            "the r54 tray line: the tier only"
         );
+        assert!(!view.status_line(&t).contains('W'));
+        assert!(!view.status_line(&t).contains("°C"));
         assert!(!view.status_line(&t).contains(t.current_tier));
         assert!(!view.status_head(&t).contains(t.current_tier));
     }
@@ -2191,23 +2036,6 @@ mod tests {
                 lines[1]
             );
         }
-    }
-
-    /// TASKS r51 T37: the details' auto row no longer repeats the tier (the main line has
-    /// it): `13 W/5 s 后 → 性能`, not `平衡 → 13 W/5 s 后 性能`.
-    #[test]
-    fn the_auto_row_does_not_repeat_the_tier() {
-        let t = text();
-        let rows = details_rows_terminal(&view_at(true), &t);
-        let auto = rows
-            .iter()
-            .find(|row| row.starts_with(t.auto_word))
-            .unwrap_or_else(|| panic!("no auto row: {rows:?}"));
-        assert!(auto.contains("→"), "{auto}");
-        assert!(
-            !auto.contains(&format!("{} →", t.tier_labels[2])),
-            "the effective tier is repeated: {auto}"
-        );
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.
