@@ -193,7 +193,7 @@ const ZH: Text = Text {
     temp_label: "温度",
     fan_label: "风扇",
     hint: "提示",
-    colon: ":",
+    colon: ": ",
     skin: "皮肤",
     supply: "供电",
     fan_sv: "sv 自动",
@@ -461,7 +461,7 @@ impl View {
     /// The fan in user words: `21 %（sv 自动）`, or `EC 曲线（静音）` when the EC owns it.
     fn fan_summary(&self, t: &Text) -> String {
         if let Some(duty) = self.claim.strip_prefix("override:") {
-            return format!("{duty} %({})", self.source_word(t));
+            return format!("{duty} % · {}", self.source_word(t));
         }
         if let Some(curve) = self.claim.strip_prefix("auto:") {
             let curve = if curve == "quiet" { t.quiet } else { t.cool };
@@ -699,7 +699,7 @@ fn merge_carry(fresh: &mut View, cached: &View, stamps: &CarryStamps, now: Insta
     }
 }
 
-/// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal./// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal.
+/// Store `fresh` only when it differs, returning the A1 "should update the SNI" signal.
 ///
 /// [`View`] deliberately carries no timestamp (round 18 S1), so a carried temperature is
 /// identical on the next tick and this returns `false`: the "no change, no update" property
@@ -2587,7 +2587,7 @@ mod menu_refresh_tests {
             };
             let flat = rows(view);
             assert!(
-                flat.contains(&format!("45 %({})", t.unknown)),
+                flat.contains(&format!("45 % · {}", t.unknown)),
                 "unknown must be named: {flat}"
             );
             assert!(!flat.contains(t.fan_ec), "{flat}");
@@ -2605,7 +2605,7 @@ mod menu_refresh_tests {
                 ..view_at(true)
             };
             let flat = rows(view);
-            assert!(flat.contains(&format!("45 %({word})")), "{flat}");
+            assert!(flat.contains(&format!("45 % · {word}")), "{flat}");
         }
     }
 
