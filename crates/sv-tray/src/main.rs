@@ -1129,6 +1129,9 @@ fn main() {
             match show_action(user_unit_path().is_file(), running) {
                 ShowAction::Already => println!("already running"),
                 ShowAction::Service => {
+                    // Asking to show it means "not hidden any more": the unit starts with
+                    // `--at-login`, which would otherwise honour a `--hide` and exit.
+                    persist(false);
                     if systemctl_user(&["start", "sv-tray"]).is_none() {
                         eprintln!("sv-tray: systemctl --user start sv-tray failed");
                         std::process::exit(1);
