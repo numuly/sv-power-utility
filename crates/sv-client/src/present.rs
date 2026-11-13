@@ -543,41 +543,35 @@ impl Style {
     }
 }
 
-/// One ink per state (design §8.2). `Dim` belongs to the numbers, so the tier stays the
-/// thing the eye lands on.
+/// The three inks (TASKS r46 T26): the current state in ONE accent, danger for the two
+/// states that need attention, and dim for numbers. Colouring each tier differently was too
+/// busy; the tier is already named in words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ink {
-    Normal,
-    Blue,
-    Green,
-    Orange,
-    Purple,
-    Cyan,
+    /// The current state: the tier, the selected menu cell, the firmware switch when on.
+    Accent,
+    /// Hot or unreachable -- nothing else.
+    Danger,
+    /// Numbers, so the accent stays the thing the eye lands on.
     Dim,
-    Red,
 }
 
 impl Ink {
     fn code(self) -> &'static str {
         match self {
-            Ink::Normal => "",
-            Ink::Blue => "34",
-            Ink::Green => "32",
-            Ink::Orange => "33",
-            Ink::Purple => "35",
-            Ink::Cyan => "36",
+            // Cyan + bold (TASKS r46).
+            Ink::Accent => "36;1",
+            // Red + bold, the only two states that need attention.
+            Ink::Danger => "31;1",
             Ink::Dim => "2",
-            // Hot and unreachable: red AND bold, the only two states that need attention.
-            Ink::Red => "1;31",
         }
     }
 
     fn paint(self, text: &str) -> String {
-        let code = self.code();
-        if code.is_empty() || text.is_empty() {
-            text.to_owned()
+        if text.is_empty() {
+            String::new()
         } else {
-            format!("\x1b[{code}m{text}\x1b[0m")
+            format!("\x1b[{}m{text}\x1b[0m", self.code())
         }
     }
 }
@@ -635,42 +629,14 @@ pub fn strip_ansi(text: &str) -> String {
 /// one column, so the numbers line up across states.
 const HEAD_WIDTH: usize = 22;
 
-fn tier_ink(name: &str) -> Ink {
-    match name {
-        "power-saver" => Ink::Blue,
-        "performance" => Ink::Orange,
-        "balanced" => Ink::Green,
-        _ => Ink::Normal,
-    }
-}
-
 impl View {
-    /// The ink of the WHOLE head, from the state the status line is in.
+    /// The ink of the WHOLE head: danger for hot/unreachable, the accent otherwise
+    /// (TASKS r46: the tier is not colour-coded; it is named).
     fn ink(&self) -> Ink {
-        if !self.reachable
-            || self.hot()
-            || self.tier.source == PolicySource::Invalid
-            || self.control.source == PolicySource::Invalid
-        {
-            return Ink::Red;
-        }
-        if self.control.name() == Some("system") {
-            return Ink::Purple;
-        }
-        if self.manual {
-            return Ink::Cyan;
-        }
-        if self.on_ac == Some(false) {
-            return Ink::Blue;
-        }
-        match self.tier.name() {
-            Some("auto") => tier_ink(if self.effective_tier.is_empty() {
-                "balanced"
-            } else {
-                &self.effective_tier
-            }),
-            Some(name) => tier_ink(name),
-            None => Ink::Normal,
+        if !self.reachable || self.hot() {
+            Ink::Danger
+        } else {
+            Ink::Accent
         }
     }
 
@@ -746,10 +712,10 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
 ///
-/// TASKS r45 T24: both rows carry the same two-space indent as the main line and the detail
-/// rows, and the current tier gets a `●` in a one-cell slot of its own -- so a monochrome
-/// terminal (`NO_COLOR=1`, `TERM=dumb`) still shows the selection. The slot is reserved for
-/// every cell, whether or not it holds the mark, so the grid never moves.
+/// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
+/// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
+/// monochrome terminal (`NO_COLOR=1`, `TERM=dumb`) still shows the selection. The slot is
+/// reserved for every cell, whether or not it holds the mark, so the grid never moves.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     let cells: Vec<String> = t
@@ -764,29 +730,20 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let current = view.tier.name().map(tier_index);
-    let current_ink = match view.tier.name() {
-        Some("auto") => tier_ink(if view.effective_tier.is_empty() {
-            "balanced"
-        } else {
-            view.effective_tier.as_str()
-        }),
-        Some(name) => tier_ink(name),
-        None => Ink::Normal,
-    };
     let mut tiers = String::from("  ");
     for (index, cell) in cells.iter().enumerate() {
         let pad = " ".repeat(cell_width - display_width(cell));
         let selected = current == Some(index);
-        let marker = if selected { "●" } else { " " };
+        // TASKS r46 T26: the marker slot is TWO cells -- a space and the dot -- so the mark
+        // never touches the label and every cell reserves the same width.
+        let marker = if selected { " ●" } else { "  " };
         // One span per cell: the (invisible) padding rides along, so the escapes stay tidy.
         let slot = format!("{cell}{pad}{marker}");
         if style.color && selected {
-            tiers.push_str(&current_ink.paint(&slot));
+            tiers.push_str(&Ink::Accent.paint(&slot));
         } else {
             tiers.push_str(&slot);
         }
-        // The marker slot + two spaces: an unselected cell shows the same three-space gap
-        // as before, a selected one gives two of them to the dot.
         tiers.push_str("  ");
     }
 
@@ -800,7 +757,7 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         t.menu_firmware, t.paren_gap, t.now
     );
     let firmware = if style.color && view.control.name() == Some("system") {
-        Ink::Purple.paint(&firmware)
+        Ink::Accent.paint(&firmware)
     } else {
         firmware
     };
@@ -1502,7 +1459,7 @@ mod tests {
         assert_eq!(
             lines[0],
             format!(
-                "  [1] {}●  [2] {}   [3] {}   [4] {}",
+                "  [1] {} ●  [2] {}    [3] {}    [4] {}",
                 zh.tier_labels[0], zh.tier_labels[1], zh.tier_labels[2], zh.tier_labels[3]
             )
         );
@@ -1541,8 +1498,9 @@ mod tests {
         assert!(bad_choice("x", &zh).contains("未知键"));
     }
 
-    /// TASKS r45 T24: the menu lines are indented like the rest of the page, and the current
-    /// tier is marked with `●` in a reserved cell -- visible without any colour.
+    /// TASKS r45 T24 / r46 T26: the menu lines are indented like the rest of the page, and
+    /// the current tier is marked with ` ●` in a reserved two-cell slot -- visible without
+    /// any colour.
     #[test]
     fn the_menu_indents_and_marks_the_current_tier_without_colour() {
         let t = text_for("zh_CN.UTF-8");
@@ -1563,7 +1521,7 @@ mod tests {
             }
             // Exactly one marker, in the selected cell's reserved slot.
             assert_eq!(lines[0].matches('●').count(), 1, "{tier}: {:?}", lines[0]);
-            let marked_cell = format!("{}●", t.tier_labels[marked]);
+            let marked_cell = format!("{} ●", t.tier_labels[marked]);
             assert!(lines[0].contains(&marked_cell), "{tier}: {:?}", lines[0]);
             // The `[n]` cells advance by identical widths, marker or not (no jitter).
             let columns: Vec<usize> = (1..=4)
@@ -1598,6 +1556,101 @@ mod tests {
             menu_lines(&view, &t, Style::plain())
         );
         assert!(menu_lines(&view, &t, Style::color())[0].contains("\x1b["));
+    }
+
+    /// TASKS r46 T26: one accent (current state), one danger (hot/unreachable), dim numbers.
+    /// The tier's NAME carries which tier it is; colour no longer does.
+    #[test]
+    fn only_the_accent_danger_and_dim_sgr_codes_are_used() {
+        let t = text_for("zh_CN.UTF-8");
+        let codes = |text: &str| {
+            let mut found = Vec::new();
+            let mut rest = text;
+            while let Some(at) = rest.find("\x1b[") {
+                let tail = &rest[at + 2..];
+                if let Some(end) = tail.find('m') {
+                    let code = &tail[..end];
+                    if code != "0" {
+                        found.push(code.to_owned());
+                    }
+                }
+                rest = &rest[at + 2..];
+            }
+            found
+        };
+        for (name, view) in [
+            ("auto", view_at(true)),
+            (
+                "saver",
+                View {
+                    tier: classify_tier(PolicyRead::Value("power-saver".to_owned())),
+                    effective_tier: "power-saver".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "performance",
+                View {
+                    tier: classify_tier(PolicyRead::Value("performance".to_owned())),
+                    effective_tier: "performance".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "firmware",
+                View {
+                    control: classify_control(PolicyRead::Value("system".to_owned())),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "manual",
+                View {
+                    manual: true,
+                    claim: "override:45".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "hot",
+                View {
+                    t_max: Some(44.0),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "dead",
+                View {
+                    reachable: false,
+                    ..view_at(true)
+                },
+            ),
+        ] {
+            let line = view.main_line(&t, Style::color());
+            let menu = menu_lines(&view, &t, Style::color()).join("\n");
+            let found = codes(&line);
+            assert!(!found.is_empty(), "{name}: no colour at all");
+            for code in &found {
+                assert!(
+                    ["36;1", "31;1", "2"].contains(&code.as_str()),
+                    "{name}: unexpected SGR {code:?} in {line:?}"
+                );
+            }
+            // The head is exactly one accent, and only hot/dead use danger.
+            let head_code = found.first().map(String::as_str).unwrap_or("");
+            let danger = matches!(name, "hot" | "dead");
+            assert_eq!(
+                head_code,
+                if danger { "31;1" } else { "36;1" },
+                "{name}: {line:?}"
+            );
+            for code in codes(&menu) {
+                assert!(
+                    ["36;1", "31;1", "2"].contains(&code.as_str()),
+                    "{name}: unexpected menu SGR {code:?}"
+                );
+            }
+        }
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.
