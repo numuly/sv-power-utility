@@ -271,9 +271,30 @@ fn replace_if_changed(cached: &mut View, fresh: View) -> bool {
 ///
 /// `Quit` is the only signal (2026-11-07): a tray that is not showing the icon has no reason
 /// to exist, so "hide" is "remember hidden, then quit" rather than a resident hidden state.
+///
+/// TASKS r59: the source is carried so a normal exit leaves a trace (`quit (menu|ipc)`) --
+/// the tray used to vanish without a single log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
-    Quit,
+    Quit(QuitSource),
+}
+
+/// Who asked the tray to quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitSource {
+    /// The menu's last item.
+    Menu,
+    /// `sv-tray --quit` / `--hide` over the single-instance socket.
+    Ipc,
+}
+
+impl QuitSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            QuitSource::Menu => "menu",
+            QuitSource::Ipc => "ipc",
+        }
+    }
 }
 
 struct Tray {
@@ -521,7 +542,9 @@ impl ksni::Tray for Tray {
             check(t.firmware_toggle, firmware),
             MenuItem::Separator,
             submenu(t.details, details(&view, &t)),
-            item(t.quit, true, |tray| tray.signal(Signal::Quit)),
+            item(t.quit, true, |tray| {
+                tray.signal(Signal::Quit(QuitSource::Menu))
+            }),
         ]
     }
 }
@@ -575,20 +598,101 @@ fn read_hidden(path: &Path) -> bool {
 /// a second implementation of the same thing, and it would follow a symlink planted at the
 /// state path (the file lives under the user's own config dir, which other local processes
 /// can write).
-fn write_hidden(path: &Path, hidden: bool) -> std::io::Result<()> {
-    sv_client::policy::write_user_file(path, &format!("hidden={}\n", u8::from(hidden)))
+/// `hidden=<0|1>` plus, only right after a quit, `quit=<menu|ipc>` and
+/// `quit_at=<BOOTTIME seconds>` (TASKS r59). Writing the state without those two keys is how
+/// a start clears the previous exit record.
+fn write_state(path: &Path, hidden: bool, quit: Option<(QuitSource, u64)>) -> std::io::Result<()> {
+    let mut body = format!("hidden={}\n", u8::from(hidden));
+    if let Some((source, at)) = quit {
+        body.push_str(&format!("quit={}\nquit_at={at}\n", source.as_str()));
+    }
+    sv_client::policy::write_user_file(path, &body)
+}
+
+/// The last clean exit, when the state file still has it (cleared on the next start).
+fn read_quit(path: &Path) -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut source = None;
+    let mut at = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("quit=") {
+            if !value.is_empty() {
+                source = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("quit_at=") {
+            at = value.parse::<u64>().ok();
+        }
+    }
+    Some((source?, at?))
 }
 
 fn persist(hidden: bool) {
     persist_at(&state_path(), hidden);
 }
 
+/// Start/manual runs clear a previous quit record: the tray is coming back.
 fn persist_at(path: &Path, hidden: bool) {
-    if let Err(err) = write_hidden(path, hidden) {
+    if let Err(err) = write_state(path, hidden, None) {
         eprintln!(
             "sv-tray: cannot record the hidden state at {}: {err}",
             path.display()
         );
+    }
+}
+
+/// Leave a trace before exiting (TASKS r59): one journal line plus the reason/time in the
+/// state file, so `--status` can say why the icon went away.
+fn record_quit(source: QuitSource) {
+    println!("sv-tray: quit ({})", source.as_str());
+    let path = state_path();
+    let hidden = read_hidden(&path);
+    let at = sv_client::state::uptime_seconds().unwrap_or(0);
+    if let Err(err) = write_state(&path, hidden, Some((source, at))) {
+        eprintln!(
+            "sv-tray: cannot record the quit at {}: {err}",
+            path.display()
+        );
+    }
+}
+
+/// `HH:MM` for a BOOTTIME instant, in the machine's local time. `date` is the only
+/// timezone-aware formatter available without a dependency; if it fails the age is shown.
+fn wall_clock(boot_at: u64) -> String {
+    let now_boot = sv_client::state::uptime_seconds().unwrap_or(0);
+    let age = now_boot.saturating_sub(boot_at);
+    let wall = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(age))
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs());
+    let Some(epoch) = wall else {
+        return format!("{age} s ago");
+    };
+    let output = std::process::Command::new("date")
+        .arg("-d")
+        .arg(format!("@{epoch}"))
+        .arg("+%H:%M")
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        _ => format!("{age} s ago"),
+    }
+}
+
+/// The three `--status` forms (TASKS r59): running, a remembered quit, or never run.
+fn status_line(running: bool, hidden: bool, quit: Option<(&str, &str)>) -> String {
+    if running {
+        return "running".to_owned();
+    }
+    if let Some((source, at)) = quit {
+        return format!("not running (quit: {source} at {at})");
+    }
+    if hidden {
+        "not running (hidden at next login)".to_owned()
+    } else {
+        "not running (visible at next login)".to_owned()
     }
 }
 
@@ -668,11 +772,11 @@ fn serve(token_listener: UnixListener, signals: Sender<Signal>, hidden_state: Pa
         let reply = match line.trim() {
             "hide" => {
                 persist_at(&hidden_state, true);
-                let _ = signals.send(Signal::Quit);
+                let _ = signals.send(Signal::Quit(QuitSource::Ipc));
                 "ok"
             }
             "quit" => {
-                let _ = signals.send(Signal::Quit);
+                let _ = signals.send(Signal::Quit(QuitSource::Ipc));
                 "ok"
             }
             "status" => "running",
@@ -692,6 +796,43 @@ fn autostart_path() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config").join("autostart/sv-tray.desktop")
 }
 
+/// The persistent per-user unit (TASKS r59): a user unit is what makes the tray come back
+/// after a crash, without reviving a normal quit.
+fn user_unit_path() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("systemd/user/sv-tray.service")
+}
+
+/// `Restart=on-failure`, never `always`: a clean quit (the menu item) must stay quit.
+fn unit_body() -> String {
+    format!(
+        "[Unit]\n\
+         Description=SV Power Utility tray\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={DEPLOYED_BIN} --at-login\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// Run `systemctl --user …`; returns its stdout when it succeeded (used by `is-enabled`/
+/// `is-active` too).
+fn systemctl_user(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// The application menu is DATA, not CONFIG: `$XDG_DATA_HOME/applications`, never
 /// `$XDG_CONFIG_HOME/applications`.
 fn app_menu_path() -> PathBuf {
@@ -702,18 +843,6 @@ fn app_menu_path() -> PathBuf {
 /// launcher would keep its busy cursor spinning forever. Both entries declare that they do
 /// not participate in startup notification; KDE reads the `X-KDE-` variant.
 const NO_STARTUP_NOTIFY: &str = "StartupNotify=false\nX-KDE-StartupNotify=false\n";
-
-fn login_entry() -> String {
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=SV Tray\n\
-         Comment=SV Power Utility tray (starts hidden if it was hidden before)\n\
-         Exec={DEPLOYED_BIN} --at-login\n\
-         X-KDE-autostart-after=panel\n\
-         {NO_STARTUP_NOTIFY}"
-    )
-}
 
 fn app_entry() -> String {
     format!(
@@ -732,49 +861,144 @@ fn app_entry() -> String {
 ///
 /// `off` removes only the login entry; the app-menu entry stays, because starting the tray by
 /// hand is exactly how a hidden icon comes back.
-fn autostart(verb: Option<&str>) -> Result<(), String> {
-    let verb = verb.unwrap_or("status");
+/// The three per-user entry points the autostart verbs own.
+struct AutostartPaths {
+    unit: PathBuf,
+    login: PathBuf,
+    app: PathBuf,
+}
+
+impl AutostartPaths {
+    fn production() -> Self {
+        Self {
+            unit: user_unit_path(),
+            login: autostart_path(),
+            app: app_menu_path(),
+        }
+    }
+}
+
+/// `sv-tray autostart on|off|status`: the persistent user unit (TASKS r59), plus the app-menu
+/// entry. The login `.desktop` is removed on `on` so the tray cannot start twice.
+///
+/// `run` is the `systemctl --user` runner (injected in tests); it returns stdout on success.
+fn autostart_with(
+    paths: &AutostartPaths,
+    verb: &str,
+    run: &mut dyn FnMut(&[&str]) -> Option<String>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     match verb {
         "status" => {
-            let login = if autostart_path().is_file() {
-                "enabled"
-            } else {
-                "disabled"
-            };
-            println!("login entry: {login} ({})", autostart_path().display());
-            println!(
-                "app entry:   {} ({})",
-                if app_menu_path().is_file() {
+            let enabled = run(&["is-enabled", "sv-tray"]).unwrap_or_else(|| "not-installed".into());
+            let active = run(&["is-active", "sv-tray"]).unwrap_or_else(|| "inactive".into());
+            writeln!(
+                out,
+                "unit:        {enabled} / {active} ({})",
+                paths.unit.display()
+            )
+            .map_err(|err| err.to_string())?;
+            writeln!(
+                out,
+                "login entry: {} ({})",
+                if paths.login.is_file() {
                     "present"
                 } else {
                     "missing"
                 },
-                app_menu_path().display()
-            );
+                paths.login.display()
+            )
+            .map_err(|err| err.to_string())?;
+            writeln!(
+                out,
+                "app entry:   {} ({})",
+                if paths.app.is_file() {
+                    "present"
+                } else {
+                    "missing"
+                },
+                paths.app.display()
+            )
+            .map_err(|err| err.to_string())?;
             Ok(())
         }
         "on" => {
-            sv_client::policy::write_user_file(&autostart_path(), &login_entry())
-                .and_then(|()| sv_client::policy::write_user_file(&app_menu_path(), &app_entry()))
+            sv_client::policy::write_user_file(&paths.unit, &unit_body())
+                .and_then(|()| sv_client::policy::write_user_file(&paths.app, &app_entry()))
                 .map_err(|err| format!("cannot write the autostart entries: {err}"))?;
-            println!("autostart enabled ({})", autostart_path().display());
+            // One entry only: the unit owns the login start now.
+            let _ = std::fs::remove_file(&paths.login);
+            if run(&["daemon-reload"]).is_none() {
+                return Err("systemctl --user daemon-reload failed".to_owned());
+            }
+            if run(&["enable", "--now", "sv-tray"]).is_none() {
+                return Err("systemctl --user enable --now sv-tray failed".to_owned());
+            }
+            writeln!(out, "autostart enabled (unit: {})", paths.unit.display())
+                .map_err(|err| err.to_string())?;
             Ok(())
         }
-        "off" => match std::fs::remove_file(autostart_path()) {
-            Ok(()) => {
-                println!("autostart disabled ({})", autostart_path().display());
-                Ok(())
+        "off" => {
+            let _ = run(&["disable", "--now", "sv-tray"]);
+            match std::fs::remove_file(&paths.unit) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("cannot remove {}: {err}", paths.unit.display())),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                println!("autostart already disabled");
-                Ok(())
-            }
-            Err(err) => Err(format!(
-                "cannot remove {}: {err}",
-                autostart_path().display()
-            )),
-        },
+            let _ = std::fs::remove_file(&paths.login);
+            let _ = run(&["daemon-reload"]);
+            // The app-menu entry stays: starting the tray by hand is how a hidden icon returns.
+            writeln!(out, "autostart disabled (unit: {})", paths.unit.display())
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        }
         other => Err(format!("autostart takes on|off|status, got {other:?}")),
+    }
+}
+
+fn autostart(verb: Option<&str>) -> Result<(), String> {
+    let mut out = std::io::stdout();
+    autostart_with(
+        &AutostartPaths::production(),
+        verb.unwrap_or("status"),
+        &mut systemctl_user,
+        &mut out,
+    )
+}
+
+/// What `--show` should do (TASKS r59): the unit owns the start when it is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowAction {
+    Already,
+    Service,
+    Direct,
+}
+
+fn show_action(unit_installed: bool, running: bool) -> ShowAction {
+    if running {
+        ShowAction::Already
+    } else if unit_installed {
+        ShowAction::Service
+    } else {
+        ShowAction::Direct
+    }
+}
+
+/// What `--quit` should do: a unit means `systemctl --user stop`, else the socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitAction {
+    Service,
+    Ipc,
+    Nothing,
+}
+
+fn quit_action(unit_installed: bool, running: bool) -> QuitAction {
+    if unit_installed {
+        QuitAction::Service
+    } else if running {
+        QuitAction::Ipc
+    } else {
+        QuitAction::Nothing
     }
 }
 
@@ -812,9 +1036,10 @@ USAGE
     sv-tray --show          start and show the icon (no-op if already running)
     sv-tray --hide          remember hidden and stop the tray
     sv-tray --quit          stop the tray (remembered state unchanged)
-    sv-tray --status        report running / not running (hidden|visible at next login)
+    sv-tray --status        running / why it is not (quit source+time, or login state)
     sv-tray autostart [on|off|status]
-                            manage the per-user login and app-menu entries
+                            manage the per-user systemd unit (Restart=on-failure) and the
+                            app-menu entry; `on` removes the old login .desktop
     sv-tray help            this text
     sv-tray --version       print the version
 ";
@@ -891,19 +1116,25 @@ fn main() {
             }
         }
         Invocation::Status => {
-            if send_command(&token, "status").is_some() {
-                println!("running");
-            } else if read_hidden(&state_path()) {
-                println!("not running (hidden at next login)");
-            } else {
-                println!("not running (visible at next login)");
-            }
+            let running = send_command(&token, "status").is_some();
+            let path = state_path();
+            let quit = read_quit(&path).map(|(source, at)| (source, wall_clock(at)));
+            let quit = quit
+                .as_ref()
+                .map(|(source, at)| (source.as_str(), at.as_str()));
+            println!("{}", status_line(running, read_hidden(&path), quit));
         }
         Invocation::Show => {
-            if send_command(&token, "status").is_some() {
-                println!("already running");
-            } else {
-                run(Launch::Manual, &token);
+            let running = send_command(&token, "status").is_some();
+            match show_action(user_unit_path().is_file(), running) {
+                ShowAction::Already => println!("already running"),
+                ShowAction::Service => {
+                    if systemctl_user(&["start", "sv-tray"]).is_none() {
+                        eprintln!("sv-tray: systemctl --user start sv-tray failed");
+                        std::process::exit(1);
+                    }
+                }
+                ShowAction::Direct => run(Launch::Manual, &token),
             }
         }
         Invocation::Hide => {
@@ -916,7 +1147,16 @@ fn main() {
             }
         }
         Invocation::Quit => {
-            let _ = send_command(&token, "quit");
+            let running = send_command(&token, "status").is_some();
+            match quit_action(user_unit_path().is_file(), running) {
+                QuitAction::Service => {
+                    let _ = systemctl_user(&["stop", "sv-tray"]);
+                }
+                QuitAction::Ipc => {
+                    let _ = send_command(&token, "quit");
+                }
+                QuitAction::Nothing => {}
+            }
         }
         Invocation::Run(launch) => run(launch, &token),
     }
@@ -997,7 +1237,11 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         // act on the one signal that exists. A disconnected channel means the sender (and
         // therefore the tray) is gone, so quit too.
         match requests.recv_timeout(REFRESH) {
-            Ok(Signal::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Signal::Quit(source)) => {
+                record_quit(source);
+                break;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 let mut fresh = read_view(&config);
@@ -1091,11 +1335,134 @@ mod invocation_tests {
         let dir = std::env::temp_dir().join(format!("sv-tray-state-{}", std::process::id()));
         let path = dir.join("tray.state");
         assert!(!read_hidden(&path), "missing state means visible");
-        write_hidden(&path, true).unwrap();
+        write_state(&path, true, None).unwrap();
         assert!(read_hidden(&path));
-        write_hidden(&path, false).unwrap();
+        write_state(&path, false, None).unwrap();
         assert!(!read_hidden(&path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r59: the quit source/time are additive keys, and a start clears them.
+    #[test]
+    fn the_quit_record_round_trips_and_a_start_clears_it() {
+        let dir = scratch_dir("quit-state");
+        let path = dir.join("tray.state");
+        assert_eq!(read_quit(&path), None);
+        write_state(&path, false, Some((QuitSource::Menu, 1234))).unwrap();
+        assert_eq!(read_quit(&path), Some(("menu".to_owned(), 1234)));
+        assert!(!read_hidden(&path), "hidden= is unchanged");
+        write_state(&path, true, Some((QuitSource::Ipc, 9))).unwrap();
+        assert_eq!(read_quit(&path), Some(("ipc".to_owned(), 9)));
+        assert!(read_hidden(&path));
+        write_state(&path, false, None).unwrap();
+        assert_eq!(read_quit(&path), None, "a start clears the record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r59: `--status` has three not-running forms.
+    #[test]
+    fn status_has_three_forms() {
+        assert_eq!(status_line(true, false, None), "running");
+        assert_eq!(
+            status_line(false, false, Some(("menu", "21:13"))),
+            "not running (quit: menu at 21:13)"
+        );
+        assert_eq!(
+            status_line(false, true, None),
+            "not running (hidden at next login)"
+        );
+        assert_eq!(
+            status_line(false, false, None),
+            "not running (visible at next login)"
+        );
+    }
+
+    /// TASKS r59: the persistent unit restarts a crash but NOT a clean quit.
+    #[test]
+    fn the_unit_restarts_only_failures() {
+        let unit = unit_body();
+        assert!(unit.contains("Restart=on-failure"), "{unit}");
+        assert!(!unit.contains("Restart=always"), "{unit}");
+        assert!(unit.contains("RestartSec=5"), "{unit}");
+        assert!(unit.contains("WantedBy=default.target"), "{unit}");
+        assert!(
+            unit.contains(&format!("ExecStart={DEPLOYED_BIN} --at-login")),
+            "{unit}"
+        );
+    }
+
+    /// `autostart on` writes the unit, removes the login desktop, and enables it.
+    #[test]
+    fn autostart_on_installs_the_unit_and_drops_the_login_desktop() {
+        let dir = scratch_dir("autostart-on");
+        let paths = AutostartPaths {
+            unit: dir.join("systemd/user/sv-tray.service"),
+            login: dir.join("autostart/sv-tray.desktop"),
+            app: dir.join("applications/sv-tray.desktop"),
+        };
+        std::fs::create_dir_all(paths.login.parent().unwrap()).unwrap();
+        std::fs::write(&paths.login, "old login entry").unwrap();
+        let mut calls = Vec::new();
+        let mut run = |args: &[&str]| {
+            calls.push(args.join(" "));
+            Some(String::new())
+        };
+        let mut out = Vec::new();
+        autostart_with(&paths, "on", &mut run, &mut out).unwrap();
+        assert!(paths.unit.is_file(), "the unit is written");
+        assert!(paths.app.is_file(), "the app entry is written");
+        assert!(!paths.login.exists(), "the login desktop is removed");
+        assert!(
+            calls.iter().any(|call| call == "daemon-reload"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call == "enable --now sv-tray"),
+            "{calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `autostart off` disables and removes the unit (the app entry stays usable).
+    #[test]
+    fn autostart_off_removes_the_unit() {
+        let dir = scratch_dir("autostart-off");
+        let paths = AutostartPaths {
+            unit: dir.join("sv-tray.service"),
+            login: dir.join("sv-tray.desktop"),
+            app: dir.join("app.desktop"),
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&paths.unit, "unit").unwrap();
+        std::fs::write(&paths.login, "login").unwrap();
+        std::fs::write(&paths.app, "app").unwrap();
+        let mut calls = Vec::new();
+        let mut run = |args: &[&str]| {
+            calls.push(args.join(" "));
+            Some(String::new())
+        };
+        let mut out = Vec::new();
+        autostart_with(&paths, "off", &mut run, &mut out).unwrap();
+        assert!(!paths.unit.exists());
+        assert!(!paths.login.exists());
+        assert!(paths.app.exists(), "the app entry keeps working");
+        assert!(
+            calls.iter().any(|call| call == "disable --now sv-tray"),
+            "{calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r59: `--show`/`--quit` route through the unit when it is installed.
+    #[test]
+    fn show_and_quit_prefer_the_unit() {
+        assert_eq!(show_action(true, true), ShowAction::Already);
+        assert_eq!(show_action(true, false), ShowAction::Service);
+        assert_eq!(show_action(false, false), ShowAction::Direct);
+        assert_eq!(quit_action(true, false), QuitAction::Service);
+        assert_eq!(quit_action(true, true), QuitAction::Service);
+        assert_eq!(quit_action(false, true), QuitAction::Ipc);
+        assert_eq!(quit_action(false, false), QuitAction::Nothing);
     }
 
     #[test]
@@ -1107,25 +1474,21 @@ mod invocation_tests {
     }
 
     #[test]
-    fn the_login_entry_starts_the_deployed_binary() {
-        let login = login_entry();
-        assert!(login.contains(DEPLOYED_BIN));
-        assert!(login.contains("--at-login"));
-        assert!(!login.contains("panafanpwr"));
+    fn the_app_entry_starts_the_deployed_binary() {
         let app = app_entry();
         assert!(app.contains(DEPLOYED_BIN));
         assert!(!app.contains("--at-login"), "the app entry always shows");
+        assert!(!app.contains("panafanpwr"));
     }
 
     /// The launcher must not wait for a startup handshake this program never sends: a tray
     /// has no window, so without these two keys KDE spins its busy cursor forever.
     #[test]
-    fn both_entries_declare_no_startup_notification() {
-        for entry in [login_entry(), app_entry()] {
-            let lines: Vec<&str> = entry.lines().collect();
-            assert!(lines.contains(&"StartupNotify=false"), "{entry}");
-            assert!(lines.contains(&"X-KDE-StartupNotify=false"), "{entry}");
-        }
+    fn the_app_entry_declares_no_startup_notification() {
+        let entry = app_entry();
+        let lines: Vec<&str> = entry.lines().collect();
+        assert!(lines.contains(&"StartupNotify=false"), "{entry}");
+        assert!(lines.contains(&"X-KDE-StartupNotify=false"), "{entry}");
     }
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -1145,7 +1508,7 @@ mod invocation_tests {
         let dir = scratch_dir("serve");
         let token = dir.join("tray.lock");
         let state = dir.join("tray.state");
-        write_hidden(&state, false).unwrap();
+        write_state(&state, false, None).unwrap();
 
         let listener = UnixListener::bind(&token).unwrap();
         let (sender, signals) = mpsc::channel();
@@ -1161,7 +1524,7 @@ mod invocation_tests {
         assert!(
             matches!(
                 signals.recv_timeout(Duration::from_secs(2)),
-                Ok(Signal::Quit)
+                Ok(Signal::Quit(QuitSource::Ipc))
             ),
             "quit must ask the loop to stop"
         );
@@ -1171,7 +1534,7 @@ mod invocation_tests {
         assert!(
             matches!(
                 signals.recv_timeout(Duration::from_secs(2)),
-                Ok(Signal::Quit)
+                Ok(Signal::Quit(QuitSource::Ipc))
             ),
             "hide must also ask the loop to stop"
         );
@@ -1184,7 +1547,7 @@ mod invocation_tests {
         let dir = scratch_dir("login-hidden");
         let token = dir.join("tray.lock");
         let state = dir.join("tray.state");
-        write_hidden(&state, true).unwrap();
+        write_state(&state, true, None).unwrap();
 
         run_at(Launch::Login, &token, &state);
 
@@ -1873,7 +2236,7 @@ mod menu_refresh_tests {
         std::os::unix::fs::symlink(&target, &path).expect("symlink");
 
         assert!(
-            write_hidden(&path, true).is_err(),
+            write_state(&path, true, None).is_err(),
             "must refuse the symlink"
         );
         assert_eq!(
@@ -1883,10 +2246,10 @@ mod menu_refresh_tests {
         );
 
         std::fs::remove_file(&path).expect("unlink");
-        write_hidden(&path, true).expect("a plain file is written");
+        write_state(&path, true, None).expect("a plain file is written");
         assert_eq!(std::fs::read_to_string(&path).expect("state"), "hidden=1\n");
         assert!(read_hidden(&path));
-        write_hidden(&path, false).expect("update");
+        write_state(&path, false, None).expect("update");
         assert!(!read_hidden(&path));
 
         std::fs::remove_dir_all(&dir).ok();

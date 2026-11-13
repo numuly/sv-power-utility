@@ -767,6 +767,17 @@ impl View {
         format!("{}  {record} · {} {exec}", t.record_label, t.executor_label)
     }
 
+    /// The plain status text: the sentence plus `，注意过热` when hot (TASKS r57/r59). The
+    /// tooltip and the plain terminal row both use this, so they can never disagree.
+    #[must_use]
+    pub fn status_text(&self, t: &Text) -> String {
+        let mut text = self.status_sentence(t);
+        if let Some(suffix) = self.hot_suffix(t) {
+            text.push_str(suffix);
+        }
+        text
+    }
+
     /// `，注意过热`, only when the machine is reachable and hot (TASKS r57).
     fn hot_suffix(&self, t: &Text) -> Option<&'static str> {
         (self.reachable && self.hot()).then(|| t.overheated())
@@ -842,7 +853,7 @@ pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
 /// readings. Plain text; [`status_row`] paints the status.
 #[must_use]
 pub fn details_rows_terminal(view: &View, t: &Text) -> Vec<String> {
-    let mut rows = vec![status_row(view, t, Style::plain())];
+    let mut rows = vec![view.status_text(t)];
     rows.extend(reading_rows(view, t));
     rows
 }
@@ -851,24 +862,24 @@ pub fn details_rows_terminal(view: &View, t: &Text) -> Vec<String> {
 /// `，注意过热` tail (TASKS r57). `strip_ansi(styled)` is the plain sentence.
 #[must_use]
 pub fn status_row(view: &View, t: &Text, style: Style) -> String {
-    let value = view.status_sentence(t);
-    let suffix = view.hot_suffix(t);
     if !style.color {
-        return format!("{value}{}", suffix.unwrap_or_default());
+        return view.status_text(t);
     }
+    let value = view.status_sentence(t);
     if !view.reachable {
         return Ink::Danger.paint(&value);
     }
-    match suffix {
+    match view.hot_suffix(t) {
         Some(suffix) => format!("{value}{}", Ink::Danger.paint(suffix)),
         None => value,
     }
 }
 
-/// The one-line tooltip: the current tier only (`自动 → 平衡`).
+/// The tooltip: the SAME plain sentence the terminal's status row shows (TASKS r59),
+/// including `，注意过热`; the tooltip cannot carry colour, so this is always plain.
 #[must_use]
 pub fn tooltip_line(view: &View, t: &Text) -> String {
-    view.status_head(t)
+    view.status_text(t)
 }
 
 /// Build the display view from the TWO existing reads (the same `Snapshot` + policy snapshot
@@ -1311,69 +1322,63 @@ mod tests {
         assert_eq!(ZH.skin, "皮肤");
     }
 
-    /// r43.2 (owner's final call): the tooltip is ONE line -- the current tier only.
+    /// TASKS r59: the tooltip is the SAME plain sentence the terminal row shows, hot tail
+    /// included; it can never carry ANSI.
     #[test]
-    fn the_tooltip_is_one_line_with_the_tier_only() {
+    fn the_tooltip_is_the_status_sentence() {
         let t = text();
-        let auto = tip(&view_at(true));
-        assert_eq!(auto, format!("{} → {}", t.auto_word, t.tier_labels[2]));
-        assert!(
-            !auto.contains('●')
-                && !auto.contains(" W")
-                && !auto.contains("°C")
-                && !auto.contains('%'),
-            "{auto}"
-        );
+        let tip = |view: &View| tooltip_line(view, &t);
 
-        let variants = [
-            (
-                View {
-                    reachable: false,
-                    ..view_at(true)
-                },
-                t.unreachable_prefix.to_owned(),
-            ),
-            (
-                View {
-                    control: classify_control(PolicyRead::Value("system".to_owned())),
-                    ..view_at(true)
-                },
-                t.firmware.to_owned(),
-            ),
-            (
-                View {
-                    manual: true,
-                    claim: "override:45".to_owned(),
-                    ..view_at(true)
-                },
-                format!("{} · 45 %", t.manual),
-            ),
-            (
-                View {
-                    on_ac: Some(false),
-                    ..view_at(true)
-                },
-                format!("{}({})", t.tier_labels[1], t.battery),
-            ),
-            (
-                View {
-                    tier: classify_tier(PolicyRead::Value("performance".to_owned())),
-                    effective_tier: "performance".to_owned(),
-                    ..view_at(true)
-                },
-                t.tier_labels[3].to_owned(),
-            ),
-            (
-                View {
-                    auto_source: Some(PolicySource::Invalid),
-                    ..view_at(true)
-                },
-                format!("{} → {}({})", t.auto_word, t.tier_labels[2], t.record_stale),
-            ),
-        ];
-        for (view, want) in variants {
-            assert_eq!(tip(&view), want);
+        let auto = tip(&view_at(true));
+        assert_eq!(auto, view_at(true).status_text(&t));
+        assert!(!auto.contains('\x1b'), "{auto:?}");
+
+        for view in [
+            View {
+                reachable: false,
+                ..view_at(true)
+            },
+            View {
+                control: classify_control(PolicyRead::Value("system".to_owned())),
+                ..view_at(true)
+            },
+            View {
+                manual: true,
+                claim: "override:45".to_owned(),
+                ..view_at(true)
+            },
+            View {
+                tier: classify_tier(PolicyRead::Value("performance".to_owned())),
+                effective_tier: "performance".to_owned(),
+                ..view_at(true)
+            },
+            View {
+                on_ac: Some(false),
+                ..view_at(true)
+            },
+            View {
+                t_max: Some(44.0),
+                ..view_at(true)
+            },
+        ] {
+            assert_eq!(
+                strip_ansi(&status_row(&view, &t, Style::color())),
+                tip(&view)
+            );
+            assert!(!tip(&view).contains('\x1b'));
         }
+        assert_eq!(
+            tip(&View {
+                reachable: false,
+                ..view_at(true)
+            }),
+            t.executor_silent()
+        );
+        assert!(tip(&View {
+            t_max: Some(44.0),
+            ..view_at(true)
+        })
+        .ends_with(t.overheated()));
     }
 
     /// TASKS r54: exactly four rows -- power (with the range), hottest temperature, fan,
