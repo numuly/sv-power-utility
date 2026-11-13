@@ -180,7 +180,7 @@ pub enum Action {
     /// The sentinel's minimal liveness probe: default one `status` (no EC read), no policy,
     /// no output; `--ec` keeps the lean snapshot for manual diagnosis.
     Probe,
-    /// `sv doctor`: eight read-only consistency checks, one line each.
+    /// `sv doctor`: read-only consistency checks, one line each.
     Doctor,
     /// `sv policy`: the one read-only view of the policy files (TASKS C1).
     Policy,
@@ -224,12 +224,12 @@ pub const COMMANDS: &[Command] = &[
         name: "overview",
         args: "[--follow [--interval N]]",
         summary: "one glance: the tray's status line and three details",
-        notes: "The SAME words and layout as the tray, from the same presenter: the main \
-                line (tier left, power/temperature right) and the three detail rows \
-                (temperature, fan, auto rule). This is the non-interactive form; a bare \
+        notes: "The SAME words and layout as the tray, from the same presenter: the status \
+                sentence, then the three readings (power, temperature, fan). This is the \
+                non-interactive form; a bare \
                 `sv` in a terminal prints this plus the menu. `--json` prints exactly \
                 {\"line\":..., \"details\":[...]} -- the tier and control are not duplicated, \
-                read them from `sv policy --json`. The nine-line executor view is \
+                read them from `sv policy --json`. The executor view is \
                 `sv status`. When the executor is unreachable the block still prints (the \
                 main line says so) and the exit code is 3. The interactive page is line \
                 input only: no TUI, no raw mode, arrow keys do not work. `--follow` \
@@ -258,7 +258,7 @@ pub const COMMANDS: &[Command] = &[
                 needs the executor's `state` answer; when it does not come, that one line says \
                 `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
                 view, not this summary. `power unavailable` right after a governor restart is \
-                normal: the RAPL rate needs two samples >= 0.5 s apart (TASKS S15), and the \
+                normal: the RAPL rate needs two samples >= 0.5 s apart, and the \
                 governor never repeats a stale value.",
         action: Action::Status,
         group: Group::Telemetry,
@@ -279,11 +279,11 @@ pub const COMMANDS: &[Command] = &[
         name: "doctor",
         args: "",
         summary: "check the stack end to end (read-only)",
-        notes: "Eleven checks, one line each: executor, single EC writer, units, socket \
+        notes: "One line per check: executor, single EC writer, units, socket \
                 permissions, heartbeat age, policy files, the OS lever, executor privileges, \
                 the deployed hashes, version drift and configuration. By default only the \
                 problems (warn/fail) are printed, plus the summary; `--all` lists every \
-                check, and `--json` always carries all eleven. Exit code 1 when any check \
+                check, and `--json` always carries all of them. Exit code 1 when any check \
                 fails; warnings do not change it. The `deploy` check compares the installed \
                 binaries with /usr/local/lib/sv/manifest.sha256 (written by deploy.sh) and, \
                 for root/dev, with the checkout's target/release; set SV_BUILD_DIR=<checkout> \
@@ -319,8 +319,8 @@ pub const COMMANDS: &[Command] = &[
                 or `firmware default`. `<pl1>` alone sets both limits to that value; \
                 `pl <pl1> <pl2>` sets them separately -- PL1 is the sustained limit (0xCA), \
                 PL2 the short-term one (0xCB), both 3-20 W. The governor's own envelope is \
-                15/20 W on AC performance, so the `15/20 W` it reports can be set back by \
-                hand. `--reset` re-applies the system power profile, so the firmware \
+                the tier's envelope on AC performance, so what `sv status` reports can be \
+                set back by hand. `--reset` re-applies the system power profile, so the firmware \
                 re-derives its own limits -- it does NOT drop a custom cap (a re-assert \
                 follows the derive). `--clear` is the undo: it hands `0xCA/0xCB` back to \
                 the firmware and leaves the loop running. BOTH hand-backs release the fan \
@@ -377,7 +377,7 @@ pub const COMMANDS: &[Command] = &[
         name: "tier",
         args: "[auto|power-saver|balanced|performance]",
         summary: "read or set the tier (the tray's radio)",
-        notes: "The primary name for the user tier (TASKS r44). With no argument it prints \
+        notes: "The primary name for the user tier. With no argument it prints \
                 what is recorded (a missing file is `auto`). `auto` lets the governor pick \
                 between balanced and performance from the AC load. Writes the same intent \
                 file (the old `sv intent`, same file); it never touches hardware. An empty/unreadable/bad \
@@ -393,7 +393,7 @@ pub const COMMANDS: &[Command] = &[
         summary: "hand the machine to the firmware (the tray's \"firmware control\" toggle)",
         notes: "`on` = the firmware controls it = `mode system` (the tray's 由固件管理); `off` = \
                 the closed loop = `mode sv`; no argument or `status` reads it back as \
-                `on`/`off`. The primary name for the mode file (TASKS r44); \
+                `on`/`off`. The primary name for the mode file; \
                 `sv mode system|sv` stays as a hidden alias. Writes only the policy file -- \
                 it never sends the executor a command.",
         action: Action::Firmware,
@@ -404,7 +404,7 @@ pub const COMMANDS: &[Command] = &[
         name: "intent",
         args: "[auto|power-saver|balanced|performance]",
         summary: "old name for `tier` (still works)",
-        notes: "Hidden compatibility alias of `sv tier` (TASKS r44): same action layer, same \
+        notes: "Hidden compatibility alias of `sv tier`: same action layer, same \
                 file, same exit codes. New scripts should use `sv tier`.",
         action: Action::Intent,
         group: Group::Governor,
@@ -414,7 +414,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mode",
         args: "[system|sv]",
         summary: "old name for `firmware` (still works)",
-        notes: "Hidden compatibility alias of `sv firmware` (TASKS r44): `system` = on, \
+        notes: "Hidden compatibility alias of `sv firmware`: `system` = on, \
                 `sv` = off; same action layer, same file, same exit codes. The tray calls this \
                 switch \"由固件管理\".",
         action: Action::Mode,
@@ -441,7 +441,7 @@ pub const COMMANDS: &[Command] = &[
         summary: "answer-only executor liveness probe (exit 0/3, no output)",
         notes: "Sends ONE `status` to the configured socket and exits 0 when the executor \
                 answered with a status; exit 3 when it did not. It reads no policy file, \
-                spawns no `busctl` and performs no EC read (TASKS r42 S7: the EC read path is \
+                spawns no `busctl` and performs no EC read (the EC read path is \
                 covered by the governor's telemetry every 5 s), so it is cheap enough for the \
                 sentinel to run every 20 s under a 3 s timeout. `--ec` keeps the lean \
                 snapshot (`SnapshotLean`, 7 EC reads) for manual end-to-end diagnosis. \
@@ -477,10 +477,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "autostart",
         args: "[on|off|status]",
-        summary: "manage the boot-time autostart set (all six units)",
+        summary: "manage the boot-time autostart set",
         notes: "`status` (the default) prints enabled/disabled for every unit, plus whether \
                 the tray's desktop login entry is present. `on`/`off` enable or disable only \
-                the five system units, and always together: half a set is worse than none. \
+                the system units, and always together: half a set is worse than none. \
                 The tray's own login entry is separate (`sv-tray autostart`) and is never \
                 changed here. `--json` prints {\"ok\":true,\"units\":{...}}.",
         action: Action::Autostart,
@@ -606,9 +606,10 @@ const GLOSSARY: &str =
     mode               system|sv: who owns the fan, PL and EPP.
     tier / intent      auto|power-saver|balanced|performance: the user's policy preset.
     PL                 package power limit (0xCA/0xCB), in watts.
-    power band         3-17 W: the range of power LIMITS that can be set for the tier
-                       (3 W is the lowest settable cap), not the power draw -- an idle
-                       machine can read 1.6 W. What is in force: `sv status` (`PL`).
+    power band         the range of power LIMITS that can be set for the tier
+                       (power-saver/balanced/performance); 3 W is the lowest settable
+                       cap, not the power draw -- an idle machine can read 1.6 W.
+                       What is in force: `sv status` (`PL`).
     EPP / PPD          the OS energy-performance lever and power-profiles-daemon.";
 
 const EXAMPLES: &str = "    sv status                     what the executor reports
@@ -634,7 +635,9 @@ const JSON_SHAPES: &str =
       {\"firmware\":\"on\"}                      sv --json firmware
       {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}   off/on/restore
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
-      {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
+      {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero
+    The `sv --json tier` key is `intent` (the old file name), kept for existing
+    scripts; `--json firmware` prints `firmware`.";
 
 /// Five things people actually type, shown on the long page (`--all`) under COMMON TASKS.
 /// The short page does not repeat them: the command table's second column already carries
@@ -660,7 +663,7 @@ fn example_args(name: &str) -> &'static str {
         "tier" => "auto",
         "firmware" => "on",
         "policy" => "[--kv|--json]",
-        "overview" => "--follow",
+        "overview" => "[--follow]",
         "autostart" => "on",
         "help" => "pl",
         _ => "",
@@ -749,7 +752,7 @@ fn command_rows(syntax: bool) -> String {
     out.push_str(&format!(
         "    {:<width$}{}\n",
         "sv-tray",
-        "the tray process: --status|--show|--quit",
+        "tray process: --status|--show|--hide|--quit|autostart",
         width = width
     ));
     out
@@ -839,7 +842,7 @@ fn full_help_all() -> String {
 const EXTRA_SWITCHES: &str = "\nTHE FOUR \"OFF\" SWITCHES
     sv off              stop the governor + executor for this boot (processes)
     sv firmware on      governor stays up but hands fan/PL/EPP back (dormant)
-    sv autostart off    do not start the five system units at the next boot
+    sv autostart off    do not start the system units at the next boot
     systemctl stop ...  low-level unit stop; same effect as sv off, one unit at a time
 
 TIER NAMES
@@ -1938,6 +1941,25 @@ mod tests {
         }
     }
 
+    /// TASKS r65 T68: the help is for users, so no internal task number may leak into it.
+    #[test]
+    fn the_help_carries_no_internal_task_numbers() {
+        for page in [full_help(), full_help_all()] {
+            assert!(
+                !page.contains("TASKS "),
+                "an internal task id leaked: {page}"
+            );
+        }
+        for command in COMMANDS {
+            let help = command_help(command);
+            assert!(
+                !help.contains("TASKS "),
+                "{} carries an internal task id",
+                command.name
+            );
+        }
+    }
+
     /// `sv doctor` is implemented now, so the help must list it (inverted from the round
     /// where it was still a plan: a help that hid a real command would be the same lie).
     /// TASKS r44 T22: the three new visible names, `sensors` back in TELEMETRY, the tray
@@ -1953,7 +1975,7 @@ mod tests {
             "overview",
             "tier [auto",
             "firmware [on",
-            "--status|--show|--quit",
+            "--status|--show|--hide|--quit|autostart",
         ] {
             assert!(long.contains(needle), "--all lost {needle:?}");
         }
@@ -2453,8 +2475,8 @@ mod tests {
         );
     }
 
-    /// The governor's own AC performance envelope is 15/20 W; the CLI must be able to set it
-    /// back, and a single value must stay the symmetric shorthand.
+    /// The governor's AC performance envelope depends on the tier; the CLI must be able to
+    /// set it back, and a single value must stay the symmetric shorthand.
     #[test]
     fn pl_accepts_an_asymmetric_pair_and_names_the_bad_value() {
         assert_eq!(
@@ -2482,7 +2504,7 @@ mod tests {
     #[test]
     fn pl_help_explains_the_two_limits_and_the_governor_envelope() {
         let help = command_help(find("pl").expect("pl row"));
-        for needle in ["PL1", "PL2", "--clear", "15/20"] {
+        for needle in ["PL1", "PL2", "--clear", "envelope", "sv status"] {
             assert!(help.contains(needle), "pl help lost {needle:?}");
         }
     }
