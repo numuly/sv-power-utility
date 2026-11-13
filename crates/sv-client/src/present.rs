@@ -7,11 +7,9 @@
 //! The tray keeps its timing (5 s tick, carry stamps), menu structure, icon and D-Bus; the CLI
 //! keeps its dispatch and writers. Only "what to say" lives here.
 
-use sv_core::{
-    ControlRead, PolicySnapshot, PolicySource, TierRead,
-};
 use crate::paths::tier_index;
 use crate::Snapshot;
+use sv_core::{ControlRead, PolicySnapshot, PolicySource, TierRead};
 
 /// UI strings, chosen from the environment so the tray follows the system language (the
 /// retired panel did the same; HISTORY gui commits). English is the fallback.
@@ -54,6 +52,19 @@ pub struct Text {
     pub unknown: &'static str,
     pub quiet: &'static str,
     pub cool: &'static str,
+    // ---- r44 T21: the terminal menu (the tray's own labels are unchanged) ----
+    /// `由固件管理` / `Firmware control`: the menu's `[f]` row.
+    pub menu_firmware: &'static str,
+    /// `现在是` / `now`, between the label and the on/off word.
+    pub now: &'static str,
+    /// Empty in Chinese (`由固件管理(现在是 关)`), a space in English (`control (now off)`).
+    pub paren_gap: &'static str,
+    pub on_word: &'static str,
+    pub off_word: &'static str,
+    /// The terminal menu's `[q]`: just quit `sv`, not the tray.
+    pub quit_short: &'static str,
+    /// The one-line hint for a key the menu does not know.
+    pub bad_choice: &'static str,
 }
 
 const EN: Text = Text {
@@ -88,6 +99,13 @@ const EN: Text = Text {
     unknown: "unknown",
     quiet: "quiet",
     cool: "cool",
+    menu_firmware: "Firmware control",
+    now: "now",
+    paren_gap: " ",
+    on_word: "on",
+    off_word: "off",
+    quit_short: "Quit",
+    bad_choice: "unknown key",
 };
 
 const ZH: Text = Text {
@@ -122,6 +140,13 @@ const ZH: Text = Text {
     unknown: "未知",
     quiet: "静音",
     cool: "散热",
+    menu_firmware: "由固件管理",
+    now: "现在是",
+    paren_gap: "",
+    on_word: "开",
+    off_word: "关",
+    quit_short: "退出",
+    bad_choice: "未知键",
 };
 
 pub fn text_for(lang: &str) -> Text {
@@ -482,6 +507,303 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot) -> View {
     }
 }
 
+// ---------------------------------------------------------------------------
+// r44 T21: the terminal page (design §8). No box-drawing characters: the hierarchy is
+// blank lines and a two-space indent. The tray never calls any of this.
+// ---------------------------------------------------------------------------
+
+/// `SV Power Utility · 2.0.0` -- the terminal title. The tray's tooltip title stays the bare
+/// product name, so this is CLI-only words.
+#[must_use]
+pub fn title_line(version: &str) -> String {
+    format!("SV Power Utility · {version}")
+}
+
+/// The menu prompt. Plain `> `: line input only, no raw mode (TASKS r44 T21).
+pub const PROMPT: &str = "> ";
+
+/// ANSI styling is the caller's decision (TASKS r44 §8.2): the tray, `--json`, a pipe and
+/// `NO_COLOR` are always [`Style::plain`]. The rendering below stays a pure function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub color: bool,
+}
+
+impl Style {
+    /// Pipes, files, `--json`, `NO_COLOR`, the tray.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self { color: false }
+    }
+
+    /// An interactive terminal whose caller has already honoured `NO_COLOR`.
+    #[must_use]
+    pub const fn color() -> Self {
+        Self { color: true }
+    }
+}
+
+/// One ink per state (design §8.2). `Dim` belongs to the numbers, so the tier stays the
+/// thing the eye lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink {
+    Normal,
+    Blue,
+    Green,
+    Orange,
+    Purple,
+    Cyan,
+    Dim,
+    Red,
+}
+
+impl Ink {
+    fn code(self) -> &'static str {
+        match self {
+            Ink::Normal => "",
+            Ink::Blue => "34",
+            Ink::Green => "32",
+            Ink::Orange => "33",
+            Ink::Purple => "35",
+            Ink::Cyan => "36",
+            Ink::Dim => "2",
+            // Hot and unreachable: red AND bold, the only two states that need attention.
+            Ink::Red => "1;31",
+        }
+    }
+
+    fn paint(self, text: &str) -> String {
+        let code = self.code();
+        if code.is_empty() || text.is_empty() {
+            text.to_owned()
+        } else {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        }
+    }
+}
+
+/// Wide (CJK/full-width) characters take two cells; everything else one. Deliberately a
+/// small approximate table: it only aligns the main line, and a width crate is out of scope.
+#[must_use]
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
+}
+
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD)
+}
+
+/// Remove SGR escapes (`\x1b[…m`). The tests use it to promise that styling adds no words
+/// (`strip_ansi(styled) == plain`); a caller may also want the bare text.
+#[must_use]
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        // Only SGR is produced here; anything else after ESC is dropped with it.
+        if chars.next() != Some('[') {
+            continue;
+        }
+        for c in chars.by_ref() {
+            if c == 'm' {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The head column: the design's minimum is 12 cells; 22 keeps the common Chinese heads in
+/// one column, so the numbers line up across states.
+const HEAD_WIDTH: usize = 22;
+
+fn tier_ink(name: &str) -> Ink {
+    match name {
+        "power-saver" => Ink::Blue,
+        "performance" => Ink::Orange,
+        "balanced" => Ink::Green,
+        _ => Ink::Normal,
+    }
+}
+
+impl View {
+    /// The ink of the WHOLE head, from the state the status line is in.
+    fn ink(&self) -> Ink {
+        if !self.reachable
+            || self.hot()
+            || self.tier.source == PolicySource::Invalid
+            || self.control.source == PolicySource::Invalid
+        {
+            return Ink::Red;
+        }
+        if self.control.name() == Some("system") {
+            return Ink::Purple;
+        }
+        if self.manual {
+            return Ink::Cyan;
+        }
+        if self.on_ac == Some(false) {
+            return Ink::Blue;
+        }
+        match self.tier.name() {
+            Some("auto") => tier_ink(if self.effective_tier.is_empty() {
+                "balanced"
+            } else {
+                &self.effective_tier
+            }),
+            Some(name) => tier_ink(name),
+            None => Ink::Normal,
+        }
+    }
+
+    /// The head exactly as the status line shows it, marker included.
+    fn main_head(&self, t: &Text) -> String {
+        let (head, _, _) = self.status_parts(t);
+        if !self.reachable {
+            return format!("● {head}");
+        }
+        if self.hot() {
+            return format!("● {} · {head}", t.hot_word);
+        }
+        head
+    }
+
+    /// The terminal's main line: the head (in the state's ink, padded to [`HEAD_WIDTH`]) and
+    /// the numbers (dim). Plain text when `style` is plain -- and then byte-identical to the
+    /// first line `sv overview` prints.
+    #[must_use]
+    pub fn main_line(&self, t: &Text, style: Style) -> String {
+        let head = self.main_head(t);
+        let (_, show_power, show_temperature) = self.status_parts(t);
+        let mut numbers = Vec::new();
+        if show_power {
+            if let Some(watts) = self.power_w {
+                numbers.push(format!("{watts:.1} W"));
+            }
+        }
+        if show_temperature {
+            if let Some(celsius) = self.t_max {
+                numbers.push(format!("{celsius:.0} °C"));
+            }
+        }
+        let numbers = numbers.join(" · ");
+        let gap = if numbers.is_empty() {
+            0
+        } else {
+            HEAD_WIDTH.saturating_sub(display_width(&head)).max(2)
+        };
+        let gap = " ".repeat(gap);
+        if !style.color {
+            return format!("{head}{gap}{numbers}");
+        }
+        let numbers = if numbers.is_empty() {
+            String::new()
+        } else {
+            Ink::Dim.paint(&numbers)
+        };
+        format!("{}{gap}{numbers}", self.ink().paint(&head))
+    }
+}
+
+/// `sv overview`'s payload: the plain main line plus the detail rows, un-indented. The CLI
+/// adds the indent (or the JSON envelope); nothing else should print these directly.
+#[must_use]
+pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
+    (view.main_line(t, Style::plain()), details_rows(view, t))
+}
+
+/// The four lines `sv overview` prints: main line + three details, two-space indent, no
+/// title, no menu, no decorative blank lines.
+#[must_use]
+pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
+    let mut lines = vec![format!("  {}", view.main_line(t, style))];
+    lines.extend(
+        details_rows(view, t)
+            .into_iter()
+            .map(|row| format!("  {row}")),
+    );
+    lines
+}
+
+/// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
+/// §7: no second copy of `1 自动` / `2 省电` anywhere).
+#[must_use]
+pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
+    let cells: Vec<String> = t
+        .tier_labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| format!("[{}] {label}", index + 1))
+        .collect();
+    let width = cells
+        .iter()
+        .map(|cell| display_width(cell))
+        .max()
+        .unwrap_or(0)
+        + 3;
+    let current = view.tier.name().map(tier_index);
+    let current_ink = match view.tier.name() {
+        Some("auto") => tier_ink(if view.effective_tier.is_empty() {
+            "balanced"
+        } else {
+            &view.effective_tier
+        }),
+        Some(name) => tier_ink(name),
+        None => Ink::Normal,
+    };
+    let mut tiers = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        let painted = if style.color && current == Some(index) {
+            current_ink.paint(cell)
+        } else {
+            cell.clone()
+        };
+        tiers.push_str(&painted);
+        tiers.push_str(&" ".repeat(width - display_width(cell)));
+    }
+
+    let firmware_state = if view.control.name() == Some("system") {
+        t.on_word
+    } else {
+        t.off_word
+    };
+    let firmware = format!(
+        "[f] {}{}({} {firmware_state})",
+        t.menu_firmware, t.paren_gap, t.now
+    );
+    let firmware = if style.color && view.control.name() == Some("system") {
+        Ink::Purple.paint(&firmware)
+    } else {
+        firmware
+    };
+    let second = format!("{firmware}   [d] {}   [q] {}", t.details, t.quit_short);
+    vec![tiers.trim_end().to_owned(), second]
+}
+
+/// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
+#[must_use]
+pub fn bad_choice(key: &str, t: &Text) -> String {
+    format!("{} {key:?} · 1-4 / f / d / q", t.bad_choice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,10 +1068,24 @@ mod tests {
         // No technical words or removed diagnostics leak into the three rows.
         let flat = details.join("\n");
         for gone in [
-            "VR", "PL", "PPD", "override:", "内存", "充电", "执行器", "AC", "规则", "驻留",
-            "实际", "记录", "自动调度",
+            "VR",
+            "PL",
+            "PPD",
+            "override:",
+            "内存",
+            "充电",
+            "执行器",
+            "AC",
+            "规则",
+            "驻留",
+            "实际",
+            "记录",
+            "自动调度",
         ] {
-            assert!(!flat.contains(gone), "{gone} must not be in the details: {flat}");
+            assert!(
+                !flat.contains(gone),
+                "{gone} must not be in the details: {flat}"
+            );
         }
 
         // An abnormal policy file adds exactly ONE row (the fourth), in words.
@@ -849,7 +1185,11 @@ mod tests {
         let t = text();
         let flat = |view: &View| rows(view).join("\n");
 
-        for source in [None, Some(PolicySource::Missing), Some(PolicySource::Invalid)] {
+        for source in [
+            None,
+            Some(PolicySource::Missing),
+            Some(PolicySource::Invalid),
+        ] {
             let view = View {
                 claim: "override:45".to_owned(),
                 fan_source: None,
@@ -999,5 +1339,202 @@ mod tests {
                 check(&row);
             }
         }
+    }
+
+    /// The display width is CJK-aware, and the main line's numbers start in one column for
+    /// every state that shows them (design §8.1: head left, power/temperature right).
+    #[test]
+    fn the_main_line_puts_the_numbers_in_one_column() {
+        assert_eq!(display_width("自动"), 4);
+        assert_eq!(display_width("ab"), 2);
+        assert_eq!(display_width("自动 → 平衡"), 11);
+
+        let t = text();
+        let column = |name: &str, view: &View| {
+            let line = view.main_line(&t, Style::plain());
+            let at = line
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} missing: {line}"));
+            display_width(&line[..at])
+        };
+        let base = view_at(true);
+        let balanced = column("3.0 W", &base);
+        assert!(
+            balanced >= 2 + 12,
+            "the head field is at least 12 cells: {balanced}"
+        );
+        for (name, view) in [
+            (
+                "省电",
+                View {
+                    tier: classify_tier(PolicyRead::Value("power-saver".to_owned())),
+                    effective_tier: "power-saver".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "性能",
+                View {
+                    tier: classify_tier(PolicyRead::Value("performance".to_owned())),
+                    effective_tier: "performance".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "电池",
+                View {
+                    on_ac: Some(false),
+                    ..view_at(true)
+                },
+            ),
+        ] {
+            assert_eq!(column("3.0 W", &view), balanced, "{name} moved the numbers");
+        }
+        // Long heads do not collide: at least two spaces stay between head and numbers.
+        let stale = View {
+            auto_source: Some(PolicySource::Invalid),
+            ..view_at(true)
+        };
+        let line = stale.main_line(&t, Style::plain());
+        assert!(
+            line.contains(&format!("{})  3.0 W", t.record_stale)),
+            "{line}"
+        );
+        // No numbers -> no trailing blanks.
+        let manual = View {
+            manual: true,
+            claim: "override:45".to_owned(),
+            ..view_at(true)
+        };
+        assert_eq!(
+            manual.main_line(&t, Style::plain()),
+            format!("{} · 45 %", t.manual)
+        );
+    }
+
+    /// §8.3: styling adds no words. `strip_ansi(styled)` is the plain line, byte for byte.
+    #[test]
+    fn styling_only_adds_escape_codes() {
+        let view = view_at(true);
+        let plain = view.main_line(&text(), Style::plain());
+        let styled = view.main_line(&text(), Style::color());
+        assert_ne!(plain, styled);
+        assert_eq!(strip_ansi(&styled), plain);
+        assert!(styled.contains("\x1b["), "no ANSI: {styled:?}");
+
+        let hot = View {
+            t_max: Some(44.0),
+            ..view_at(true)
+        };
+        assert_eq!(
+            strip_ansi(&hot.main_line(&text(), Style::color())),
+            hot.main_line(&text(), Style::plain())
+        );
+        // Plain style never emits an escape byte.
+        for state in [
+            &view,
+            &hot,
+            &View {
+                reachable: false,
+                ..view_at(true)
+            },
+        ] {
+            assert!(!state.main_line(&text(), Style::plain()).contains('\x1b'));
+        }
+
+        let menu_plain = menu_lines(&view, &text(), Style::plain());
+        let menu_styled = menu_lines(&view, &text(), Style::color());
+        assert_eq!(
+            menu_styled
+                .iter()
+                .map(|line| strip_ansi(line))
+                .collect::<Vec<_>>(),
+            menu_plain
+        );
+    }
+
+    /// §8.1: `sv overview` is the main line plus the three detail rows, two-space indent,
+    /// no title and no decoration. The interactive page's upper block is these exact bytes.
+    #[test]
+    fn overview_is_the_main_line_plus_the_details() {
+        let t = text();
+        let view = view_at(true);
+        let (line, details) = overview(&view, &t);
+        assert_eq!(line, view.main_line(&t, Style::plain()));
+        assert_eq!(details, rows(&view));
+        assert_eq!(
+            overview_lines(&view, &t, Style::plain()),
+            std::iter::once(format!("  {line}"))
+                .chain(details.iter().map(|row| format!("  {row}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(overview_lines(&view, &t, Style::plain()).len(), 4);
+        for line in overview_lines(&view, &t, Style::plain()) {
+            assert!(line.starts_with("  "), "{line:?}");
+        }
+        // Unreachable still says what it is, in the same four-line shape.
+        let dead = View {
+            reachable: false,
+            ..view_at(true)
+        };
+        let lines = overview_lines(&dead, &t, Style::plain());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    /// §8.1: the menu is generated from `tier_labels` (the tray radio's own copy) plus the
+    /// firmware state; the labels change with the language, the shape does not.
+    #[test]
+    fn the_menu_is_generated_from_the_shared_tier_labels() {
+        let zh = text_for("zh_CN.UTF-8");
+        let view = view_at(true);
+        let lines = menu_lines(&view, &zh, Style::plain());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            format!(
+                "[1] {}   [2] {}   [3] {}   [4] {}",
+                zh.tier_labels[0], zh.tier_labels[1], zh.tier_labels[2], zh.tier_labels[3]
+            )
+        );
+        assert!(
+            lines[1].contains(&format!(
+                "[f] {}{}({} {})",
+                zh.menu_firmware, zh.paren_gap, zh.now, zh.off_word
+            )),
+            "{:?}",
+            lines[1]
+        );
+        assert!(lines[1].contains(&format!("[d] {}", zh.details)));
+        assert!(lines[1].ends_with(&format!("[q] {}", zh.quit_short)));
+
+        let firmware = View {
+            control: classify_control(PolicyRead::Value("system".to_owned())),
+            ..view_at(true)
+        };
+        assert!(
+            menu_lines(&firmware, &zh, Style::plain())[1]
+                .contains(&format!("({} {})", zh.now, zh.on_word)),
+            "{:?}",
+            menu_lines(&firmware, &zh, Style::plain())
+        );
+
+        // English follows the same template, and an unknown key gets a hint, not an exit.
+        let en = text_for("en_US.UTF-8");
+        let lines = menu_lines(&view, &en, Style::plain());
+        assert!(lines[0].starts_with(&format!("[1] {}", en.tier_labels[0])));
+        assert!(
+            lines[1].starts_with("[f] Firmware control (now off)"),
+            "{:?}",
+            lines[1]
+        );
+        assert!(bad_choice("x", &en).contains("unknown key"));
+        assert!(bad_choice("x", &zh).contains("未知键"));
+    }
+
+    /// The title names the product and the version; the tray's tooltip is untouched.
+    #[test]
+    fn the_title_is_the_product_plus_the_version() {
+        assert_eq!(title_line("2.0.0"), "SV Power Utility · 2.0.0");
+        assert_eq!(PROMPT, "> ");
     }
 }

@@ -25,9 +25,9 @@
 
 pub mod config;
 pub mod paths;
-pub mod present;
 pub mod policy;
 pub mod ppd;
+pub mod present;
 pub mod render;
 pub mod rpc;
 pub mod snapshot;
@@ -35,9 +35,9 @@ pub mod state;
 
 pub use config::{governor_config, load_ini};
 pub use paths::{mode_index, tier_index, TIERS};
-pub use present::{details_rows, tooltip_line, view as present_view, Text, View as PresentView};
 pub use policy::{unique_suffix, write_policy_file};
 pub use ppd::{read_active_profile, PpdRead};
+pub use present::{details_rows, tooltip_line, view as present_view, Text, View as PresentView};
 pub use rpc::{unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport};
 pub use snapshot::Snapshot;
 pub use state::read_policy_snapshot;

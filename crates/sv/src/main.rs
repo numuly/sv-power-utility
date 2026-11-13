@@ -16,6 +16,7 @@
 //! dispatch, so the two cannot drift apart. This file only parses the global options, boots
 //! the daemon when asked, and turns [`CliError`] into the documented exit code.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,6 +25,7 @@ use sv::client::unix_client;
 use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
 use sv::doctor;
+use sv::menu;
 use sv::service;
 use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
 use sv_ipc::typed::{Reply, Request};
@@ -40,6 +42,16 @@ fn main() -> ExitCode {
             ExitCode::from(err.code())
         }
     }
+}
+
+/// Whether a bare `sv` is the interactive page (TASKS r44 T21).
+///
+/// Both ends must be a terminal -- a menu whose input or output is a pipe is not a menu,
+/// and `sv | cat` keeps the daemon semantics -- and an explicit daemon option (`--once`,
+/// `--heartbeat`, `--max-ticks`) always means "be the governor". `stdin`/`stdout` are
+/// injected so the decision is testable without a terminal.
+fn interactive(stdin: bool, stdout: bool, daemon_option: bool) -> bool {
+    stdin && stdout && !daemon_option
 }
 
 fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
@@ -220,6 +232,30 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     };
 
     let Some(command) = command else {
+        // TASKS r44 T21: a bare `sv` at a terminal is the overview + menu; everything else
+        // (a pipe, systemd's /dev/null, or an explicit daemon option) keeps the governor
+        // semantics. `sv | cat` must NOT show a menu.
+        let daemon_option = once || heartbeat.is_some() || config.max_ticks.is_some();
+        if interactive(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            daemon_option,
+        ) {
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            let style = if json || std::env::var_os("NO_COLOR").is_some() {
+                sv_client::present::Style::plain()
+            } else {
+                sv_client::present::Style::color()
+            };
+            return menu::run(
+                &config,
+                &socket,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+                style,
+            )
+            .map(|()| ExitCode::from(EXIT_OK));
+        }
         return run_daemon(config, socket_override, heartbeat, once);
     };
 
@@ -280,6 +316,39 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             };
             let _ = writeln!(out, "{text}");
             Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Overview => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("overview takes no arguments"));
+            }
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            // The SAME presenter the tray uses: one lean read, the policy snapshot, no new
+            // data source (TASKS r44 T21).
+            let view = cli::present_view(&config, &socket);
+            let text = sv_client::present::text();
+            if json {
+                // Only these two fields: `tier`/`control` live in `sv policy --json`.
+                let (line, details) = sv_client::present::overview(&view, &text);
+                println!(
+                    "{}",
+                    serde_json::json!({ "line": line, "details": details })
+                );
+            } else {
+                // Never styled: overview is the form a pipe gets (design §8.3).
+                for line in sv_client::present::overview_lines(
+                    &view,
+                    &text,
+                    sv_client::present::Style::plain(),
+                ) {
+                    println!("{line}");
+                }
+            }
+            // The block still prints; the exit code is the contract for scripts.
+            Ok(ExitCode::from(if view.reachable {
+                EXIT_OK
+            } else {
+                cli::EXIT_UNREACHABLE
+            }))
         }
         Action::Status => {
             if !extra.is_empty() {
@@ -480,6 +549,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         }
         Action::Intent => {
             println!("{}", cli::intent(&config, &extra, json)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Tier => {
+            println!("{}", cli::tier(&config, &extra, json)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Firmware => {
+            println!("{}", cli::firmware(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Mode => {
@@ -845,6 +922,23 @@ fn print_report(report: service::Report) {
 mod tests {
     use super::*;
     use sv::cli::{EXIT_OK, EXIT_REFUSED};
+
+    /// TASKS r44 T21: the menu needs BOTH ends on a terminal, and a daemon option always
+    /// wins. `sv | cat` (stdout piped) must stay the governor -- no menu, no output.
+    #[test]
+    fn only_a_full_terminal_without_daemon_options_gets_the_menu() {
+        assert!(interactive(true, true, false));
+        assert!(
+            !interactive(true, false, false),
+            "sv | cat must stay the governor"
+        );
+        assert!(
+            !interactive(false, true, false),
+            "a piped stdin is not a menu"
+        );
+        // Any explicit daemon option wins over the terminal.
+        assert!(!interactive(true, true, true));
+    }
 
     #[test]
     fn a_refusal_is_not_a_success_exit() {

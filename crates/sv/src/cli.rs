@@ -167,6 +167,8 @@ pub enum Action {
     Daemon,
     /// Send one typed request to the executor.
     Request(fn(&[String]) -> Result<Request, CliError>),
+    /// `overview`: the tray's one-line status plus the three detail rows, from one read.
+    Overview,
     /// `status`: the executor's view, rendered for people (two round trips).
     Status,
     /// `pl`: no argument reads the limits in force; otherwise a request.
@@ -184,6 +186,10 @@ pub enum Action {
     Policy,
     /// Read or write the user tier (policy intent, not a hardware write).
     Intent,
+    /// Read or write the user tier -- the primary name (TASKS r44 T20).
+    Tier,
+    /// Read or write the "firmware controls it" switch -- the primary name (TASKS r44 T20).
+    Firmware,
     /// Read or write the control mode (policy intent, not a hardware write).
     Mode,
     /// Stop the governor and the executor for this boot.
@@ -215,11 +221,28 @@ pub struct Command {
 /// The single source of truth for the CLI surface.
 pub const COMMANDS: &[Command] = &[
     Command {
+        name: "overview",
+        args: "",
+        summary: "one glance: the tray's status line and three details",
+        notes: "The SAME words and layout as the tray, from the same presenter: the main \
+                line (tier left, power/temperature right) and the three detail rows \
+                (temperature, fan, auto rule). This is the non-interactive form; a bare \
+                `sv` in a terminal prints this plus the menu. `--json` prints exactly \
+                {\"line\":..., \"details\":[...]} -- the tier and control are not duplicated, \
+                read them from `sv policy --json`. The nine-line executor view is \
+                `sv status`. When the executor is unreachable the block still prints (the \
+                main line says so) and the exit code is 3. The interactive page is line \
+                input only: no TUI, no raw mode, arrow keys do not work.",
+        action: Action::Overview,
+        group: Group::Telemetry,
+        hidden: false,
+    },
+    Command {
         name: "status",
         args: "",
         summary: "show the executor's status (control, fan, limits, power)",
         notes: "This is the executor's view, rendered for people: control mode (`system|sv`, \
-                the same axis as `sv mode`), executor mode, the fan claim, PL, power, PPD, tier \
+                the same axis as `sv firmware`), executor mode, the fan claim, PL, power, PPD, tier \
                 and the skin/VR/memory/charger temperatures. `--json` prints the complete reply \
                 envelope plus additive read-only fields: `control`, `control_source`, \
                 `control_error`, `intent`, `intent_source`, `intent_error`, `fan_source`, \
@@ -247,7 +270,7 @@ pub const COMMANDS: &[Command] = &[
                 The output is already JSON.",
         action: Action::Sensors,
         group: Group::Telemetry,
-        hidden: true,
+        hidden: false,
     },
     Command {
         name: "doctor",
@@ -342,36 +365,58 @@ pub const COMMANDS: &[Command] = &[
         notes: "Five idempotent steps: release the fan override, clear the custom PL, select \
                 the cool curve, write mode=system and write tier=auto. It does NOT stop \
                 the services (use `sv off` for that) and does NOT change autostart (use \
-                `sv autostart off`). To come back to the closed loop, run `sv mode sv`.",
+                `sv autostart off`). To come back to the closed loop, run `sv firmware off`.",
         action: Action::Restore,
         group: Group::Control,
         hidden: false,
     },
     Command {
-        name: "intent",
-        args: "[power-saver|balanced|performance]",
-        summary: "read or set the user tier (policy preset)",
-        notes: "Writes the intent file the governor reads; it never writes hardware. With no \
-                argument it prints what is recorded (a missing file is the default \
-                `balanced`). An empty/unreadable/bad file prints `unknown` and exits 1, with \
-                the reason on stderr; `--json` prints the value object, or \
+        name: "tier",
+        args: "[auto|power-saver|balanced|performance]",
+        summary: "read or set the tier (the tray's radio)",
+        notes: "The primary name for the user tier (TASKS r44). With no argument it prints \
+                what is recorded (a missing file is `auto`). `auto` lets the governor pick \
+                between balanced and performance from the AC load. Writes the same intent \
+                file (the old `sv intent`, same file); it never touches hardware. An empty/unreadable/bad \
+                file prints `unknown` and exits 1; `--json` prints the value object, or \
                 {\"intent\":null,\"source\":\"invalid\",\"error\":...}.",
-        action: Action::Intent,
+        action: Action::Tier,
         group: Group::Governor,
         hidden: false,
     },
     Command {
-        name: "mode",
-        args: "[system|sv]",
-        summary: "read or set the control mode (firmware or closed loop)",
-        notes: "`system` hands the fan, PL and EPP back to the firmware / PPD; `sv` runs the \
-                closed loop. With no argument it prints what is recorded (a missing file is \
-                the default `system`). An empty/unreadable/bad file prints `unknown` and exits \
-                1, with the reason on stderr; `--json` prints the value object, or \
-                {\"mode\":null,\"source\":\"invalid\",\"error\":...}.",
-        action: Action::Mode,
+        name: "firmware",
+        args: "[on|off|status]",
+        summary: "hand the machine to the firmware (the tray's \"firmware control\" toggle)",
+        notes: "`on` = the firmware controls it = `mode system` (the tray's 由固件管理); `off` = \
+                the closed loop = `mode sv`; no argument or `status` reads it back as \
+                `on`/`off`. The primary name for the mode file (TASKS r44); \
+                `sv mode system|sv` stays as a hidden alias. Writes only the policy file -- \
+                it never sends the executor a command.",
+        action: Action::Firmware,
         group: Group::Governor,
         hidden: false,
+    },
+    Command {
+        name: "intent",
+        args: "[auto|power-saver|balanced|performance]",
+        summary: "old name for `tier` (still works)",
+        notes: "Hidden compatibility alias of `sv tier` (TASKS r44): same action layer, same \
+                file, same exit codes. New scripts should use `sv tier`.",
+        action: Action::Intent,
+        group: Group::Governor,
+        hidden: true,
+    },
+    Command {
+        name: "mode",
+        args: "[system|sv]",
+        summary: "old name for `firmware` (still works)",
+        notes: "Hidden compatibility alias of `sv firmware` (TASKS r44): `system` = on, \
+                `sv` = off; same action layer, same file, same exit codes. The tray calls this \
+                switch \"由固件管理\".",
+        action: Action::Mode,
+        group: Group::Governor,
+        hidden: true,
     },
     // The foreground daemon. `sv` with no command does the same; the explicit verb exists
     // because the unit file and the docs spell it out.
@@ -540,7 +585,11 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        print writes, never perform them (policy files too)
     --once           run a single tick then exit
-    --max-ticks N    stop after N ticks";
+    --max-ticks N    stop after N ticks
+
+    no COMMAND       in a terminal: overview + the [1-4]/f/d/q menu. Line input only, no
+                     TUI, no raw mode, arrow keys do not work. Piped, redirected, or under
+                     systemd (stdin/stdout on /dev/null): the governor, as before.";
 
 /// The glossary is part of the contract, not decoration: `fan-profile` shows a claim, and
 /// the sentence saying so must survive every future edit (guarded by a test).
@@ -552,7 +601,7 @@ const GLOSSARY: &str =
                        is write-only, so `fan-profile` shows the executor's CLAIM, not an
                        EC read-back.
     mode               system|sv: who owns the fan, PL and EPP.
-    intent / tier      power-saver|balanced|performance: the user's policy preset.
+    tier / intent      auto|power-saver|balanced|performance: the user's policy preset.
     PL                 package power limit (0xCA/0xCB), in watts.
     EPP / PPD          the OS energy-performance lever and power-profiles-daemon.";
 
@@ -561,7 +610,7 @@ const EXAMPLES: &str = "    sv status                     what the executor repo
     sv pl                         the limits in force (read-only)
     sv pl 10                      set PL1=PL2=10 W
     sv fan-profile                the executor's fan claim (not an EC read-back)
-    sv --json intent              {\"intent\":\"balanced\"}
+    sv --json tier                {\"intent\":\"balanced\"}
     sv restore                    hand every knob back to the firmware (idempotent)
     sudo sv off                   stop the stack for this boot";
 
@@ -575,8 +624,8 @@ const JSON_SHAPES: &str =
       {\"pl1\":10,\"pl2\":10}                    sv --json pl
       {\"pl1\":null,\"pl2\":null}                sv --json pl (firmware default)
       {\"fan\":\"auto:quiet\"}                   sv --json fan-profile
-      {\"intent\":\"balanced\"}                  sv --json intent
-      {\"mode\":\"sv\"}                          sv --json mode
+      {\"intent\":\"balanced\"}                  sv --json tier
+      {\"firmware\":\"on\"}                      sv --json firmware
       {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}   off/on/restore
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero";
@@ -587,7 +636,7 @@ const JSON_SHAPES: &str =
 const QUICK_EXAMPLES: &str = "    sv status                what the executor reports right now
     sv pl 12                 cap both power limits at 12 W
     sv fan-profile quiet     pick the quiet fan curve
-    sv intent balanced       set the power tier
+    sv tier balanced         set the power tier
     sudo sv off              stop the whole stack for this boot";
 
 /// The one-line exit-code contract; `--all` spells out the same codes.
@@ -602,7 +651,9 @@ fn example_args(name: &str) -> &'static str {
         "fan-speed" => "40",
         "intent" => "balanced",
         "mode" => "sv",
-        "policy" => "--kv",
+        "tier" => "auto",
+        "firmware" => "on",
+        "policy" => "[--kv|--json]",
         "autostart" => "on",
         "help" => "pl",
         _ => "",
@@ -630,7 +681,12 @@ fn short_summary(command: &Command) -> &'static str {
     match command.name {
         "pl" => "read or set the power limits (watts)",
         "fan-profile" => "read the claim, or pick quiet/cool",
+        "tier" => "read or set the tier (auto = let sv choose)",
+        "firmware" => "let the firmware control it, or take it back",
+        "overview" => "one glance: the tray's status line and details",
         "off" => "stop the governor and executor (root)",
+        "on" => "start the governor and executor again (root)",
+        "status" => "show the executor's status (fan, limits, power)",
         "restore" => "hand every knob back to the firmware",
         _ => command.summary,
     }
@@ -638,16 +694,21 @@ fn short_summary(command: &Command) -> &'static str {
 
 /// Every command row, grouped. The short page never wraps a row (one command, one line); the
 /// long page may put a long syntax on its own line so the summary stays readable.
-fn command_rows(syntax: bool) -> String {
-    let mut out = String::new();
-    let width = COMMANDS
+/// The summary column of the table: the widest visible invocation, capped, plus a gap.
+fn table_width(syntax: bool) -> usize {
+    COMMANDS
         .iter()
         .filter(|command| !command.hidden)
         .map(|command| invocation(command, syntax).len())
         .max()
         .unwrap_or(0)
         .min(28)
-        + 2;
+        + 2
+}
+
+fn command_rows(syntax: bool) -> String {
+    let mut out = String::new();
+    let width = table_width(syntax);
     for group in Group::ALL {
         let rows: Vec<&Command> = COMMANDS
             .iter()
@@ -676,6 +737,14 @@ fn command_rows(syntax: bool) -> String {
             }
         }
     }
+    // TASKS r44 T22: the tray is a SEPARATE binary, so it cannot be a `COMMANDS` row (the
+    // table drives dispatch). META still names it: a reader looking for "tray" finds it.
+    out.push_str(&format!(
+        "    {:<width$}{}\n",
+        "sv-tray",
+        "the tray process: --status|--show|--quit",
+        width = width
+    ));
     out
 }
 
@@ -712,7 +781,8 @@ fn full_help() -> String {
         "sv {} — temperature-driven fan quiet/cool governor (CF-SV1)\n",
         env!("CARGO_PKG_VERSION")
     ));
-    out.push_str("Usage  sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
+    out.push_str("Usage  sv            terminal: overview + menu; otherwise: the governor\n");
+    out.push_str("       sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
     out.push_str(&command_rows(false));
     out.push('\n');
     out.push_str(EXIT_SUMMARY);
@@ -730,6 +800,9 @@ fn full_help_all() -> String {
     ));
     out.push_str("\nUSAGE\n");
     out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
+    out.push_str(
+        "    sv                  in a terminal: overview + menu (line input; no TUI, no raw mode)\n",
+    );
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");
@@ -758,22 +831,24 @@ fn full_help_all() -> String {
 /// B3). Kept verbatim (not wrapped) so the small table stays aligned.
 const EXTRA_SWITCHES: &str = "\nTHE FOUR \"OFF\" SWITCHES
     sv off              stop the governor + executor for this boot (processes)
-    sv mode system      governor stays up but hands fan/PL/EPP back (dormant)
+    sv firmware on      governor stays up but hands fan/PL/EPP back (dormant)
     sv autostart off    do not start the five system units at the next boot
     systemctl stop ...  low-level unit stop; same effect as sv off, one unit at a time
 
 TIER NAMES
-    intent / tier / 档位 are the same axis: the user's power preset
-    (power-saver | balanced | performance). `intent` is the CLI, `tier` is the file/status.
+    tier / intent / 档位 are the same axis: the user's power preset
+    (auto | power-saver | balanced | performance). `tier` is the name; `intent` is the
+    old alias. Both write the same file, /var/lib/sv/tier.
 
 MODE IS EXACT
-    `sv mode` accepts only `system` or `sv`; `sv mode sys` is a usage error on purpose
-    (the exact spelling is a safety switch, not a convenience alias).
+    `sv firmware` accepts only `on|off|status` (`on` = firmware = `mode system`);
+    the old `sv mode` takes only `system` or `sv`, and `sv mode sys` is a usage error on
+    purpose (the exact spelling is a safety switch, not a convenience alias).
 ";
 
 fn command_extra(name: &str) -> &'static str {
     match name {
-        "off" | "mode" => EXTRA_SWITCHES,
+        "off" | "mode" | "firmware" => EXTRA_SWITCHES,
         _ => "",
     }
 }
@@ -950,6 +1025,55 @@ pub fn format_status(
     lines.push(format!("{:<8}{tier_text}", "tier"));
     lines.push(format!("{:<8}{}", "temps", temps_line(state)));
     Some(lines.join("\n"))
+}
+
+/// The presented view for `sv overview` and the terminal menu (TASKS r44 T21): ONE lean
+/// snapshot plus the policy snapshot, through the shared presenter. A failed read is the
+/// unreachable view (the page still renders, and says why); it never aborts the menu.
+#[must_use]
+pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_client::present::View {
+    let policy = sv_client::read_policy_snapshot(config);
+    match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
+        Ok(snapshot) => sv_client::present::view(&snapshot, &policy),
+        Err(err) => sv_client::present::View {
+            tier: policy.tier_read(),
+            control: policy.control_read(),
+            error: err,
+            ..sv_client::present::View::default()
+        },
+    }
+}
+
+/// The nine-line `sv status` block, from ONE lean read (TASKS r44 T21: the menu's `d` reuses
+/// this instead of growing a second data path).
+///
+/// # Errors
+/// Unreachable executor, a non-status reply, or a status the formatter cannot render.
+pub fn status_block(config: &GovernorConfig, socket: &std::path::Path) -> Result<String, CliError> {
+    let (reply, state) =
+        match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
+            Ok(snapshot) if matches!(snapshot.status, Reply::Status { .. }) => {
+                (snapshot.status, Some(snapshot.state))
+            }
+            Ok(_) => return Err(CliError::error("executor answered with a non-status reply")),
+            Err(err) => return Err(CliError::unreachable(err)),
+        };
+    let policy = sv_client::read_policy_snapshot(config);
+    let intent = policy.tier_read();
+    let fan_source = policy.fan_source_read();
+    let control = policy.control_read();
+    let ppd_local = sv_client::read_active_profile();
+    format_status(
+        &reply,
+        state.as_ref(),
+        &intent,
+        &fan_source,
+        &control,
+        policy.auto_load,
+        policy.auto_reason.as_deref(),
+        &ppd_local,
+    )
+    .ok_or_else(|| CliError::error("executor answered with a non-status reply"))
 }
 
 /// The five temperatures on one line: `--` where the EC reported the register invalid.
@@ -1324,15 +1448,10 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
         [name] => {
             let mode = ControlMode::parse(name)
                 .ok_or_else(|| CliError::usage(format!("mode must be system|sv, got {name:?}")))?;
+            let mode = set_firmware(config, mode == ControlMode::System)?;
             if config.dry_run {
                 return Ok(format_policy_dry_run(&config.mode_file, mode.name(), json));
             }
-            write_policy_file(&config.mode_file, mode.name()).map_err(|err| {
-                CliError::error(format!(
-                    "writing the mode file {}: {err}",
-                    config.mode_file.display()
-                ))
-            })?;
             mode
         }
         _ => return Err(CliError::usage("mode takes at most one value: system|sv")),
@@ -1344,7 +1463,131 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
     }
 }
 
-/// Read or set the user's tier (TASKS T3).
+/// The ONE tier write (TASKS r44 T20): `sv tier`, the hidden `sv intent` and the interactive
+/// menu all call this. A dry run writes nothing (the caller prints the would-be content).
+///
+/// # Errors
+/// Usage error for a bad tier; I/O error when the intent file cannot be written.
+pub fn set_tier(config: &GovernorConfig, name: &str) -> Result<Intent, CliError> {
+    let parsed = Intent::parse(name).map_err(CliError::usage)?;
+    if !config.dry_run {
+        write_policy_file(&config.intent_file, parsed.name()).map_err(|err| {
+            CliError::error(format!(
+                "writing the intent file {}: {err}",
+                config.intent_file.display()
+            ))
+        })?;
+    }
+    Ok(parsed)
+}
+
+/// The ONE "firmware controls it" switch (TASKS r44 T20): `on` = `mode system`, `off` =
+/// `mode sv`. `sv firmware`, the hidden `sv mode` and the menu all call this.
+///
+/// # Errors
+/// I/O error when the mode file cannot be written.
+pub fn set_firmware(config: &GovernorConfig, on: bool) -> Result<ControlMode, CliError> {
+    let mode = if on {
+        ControlMode::System
+    } else {
+        ControlMode::Sv
+    };
+    if !config.dry_run {
+        write_policy_file(&config.mode_file, mode.name()).map_err(|err| {
+            CliError::error(format!(
+                "writing the mode file {}: {err}",
+                config.mode_file.display()
+            ))
+        })?;
+    }
+    Ok(mode)
+}
+
+/// `sv tier [auto|power-saver|balanced|performance]` -- the primary name (TASKS r44 T20).
+///
+/// # Errors
+/// Usage error for a bad value; I/O error when the intent file cannot be written.
+pub fn tier(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
+    match args {
+        [] => intent(config, &[], json),
+        [name] => {
+            let parsed = set_tier(config, name)?;
+            if config.dry_run {
+                return Ok(format_policy_dry_run(
+                    &config.intent_file,
+                    parsed.name(),
+                    json,
+                ));
+            }
+            if json {
+                Ok(serde_json::json!({ "tier": parsed.name() }).to_string())
+            } else {
+                Ok(parsed.name().to_owned())
+            }
+        }
+        _ => Err(CliError::usage(
+            "tier takes at most one value: auto|power-saver|balanced|performance",
+        )),
+    }
+}
+
+/// `sv firmware [on|off|status]` -- the primary name for the mode file (TASKS r44 T20).
+///
+/// `on` = the firmware controls it (`mode system`), `off` = the closed loop (`mode sv`).
+/// With no argument (or `status`) it prints `on`/`off`.
+///
+/// # Errors
+/// Usage error for a bad value; I/O error when the mode file cannot be written/read.
+pub fn firmware(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
+    let want = match args {
+        [] => None,
+        [one] if one == "status" => None,
+        [one] if one == "on" => Some(true),
+        [one] if one == "off" => Some(false),
+        _ => return Err(CliError::usage("firmware takes on|off|status")),
+    };
+    let mode = match want {
+        Some(on) => {
+            let mode = set_firmware(config, on)?;
+            if config.dry_run {
+                return Ok(format_policy_dry_run(&config.mode_file, mode.name(), json));
+            }
+            mode
+        }
+        None => {
+            let read = classify_control(sv_client::paths::read_policy_state(&config.mode_file));
+            match read.source {
+                PolicySource::Missing => ControlMode::System,
+                PolicySource::File => read.effective(),
+                PolicySource::Invalid => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "firmware": null,
+                                "source": "invalid",
+                                "error": read.error,
+                            })
+                        );
+                    } else {
+                        println!("unknown");
+                    }
+                    return Err(CliError::error(
+                        read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
+                    ));
+                }
+            }
+        }
+    };
+    let on = mode == ControlMode::System;
+    if json {
+        Ok(serde_json::json!({ "firmware": if on { "on" } else { "off" } }).to_string())
+    } else {
+        Ok(if on { "on" } else { "off" }.to_owned())
+    }
+}
+
+/// Read or set the user's tier (TASKS T3; the hidden alias of `sv tier` since r44).
 ///
 /// # Errors
 /// Usage error for a bad tier; I/O error when the intent file cannot be written.
@@ -1376,7 +1619,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
             }
         }
         [tier] => {
-            let parsed = Intent::parse(tier).map_err(CliError::usage)?;
+            let parsed = set_tier(config, tier)?;
             if config.dry_run {
                 return Ok(format_policy_dry_run(
                     &config.intent_file,
@@ -1384,12 +1627,6 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
                     json,
                 ));
             }
-            write_policy_file(&config.intent_file, parsed.name()).map_err(|err| {
-                CliError::error(format!(
-                    "writing the intent file {}: {err}",
-                    config.intent_file.display()
-                ))
-            })?;
             parsed
         }
         _ => {
@@ -1651,7 +1888,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no row", command.name));
             assert_eq!(
                 row.find(short_summary(command)),
-                Some(23),
+                Some(4 + table_width(false)),
                 "{}: {row:?}",
                 command.name
             );
@@ -1685,7 +1922,7 @@ mod tests {
         for needle in [
             "sv pl 10",
             "EPP / PPD",
-            r#"{"mode":"sv"}"#,
+            r#"{"firmware":"on"}"#,
             "3 executor unreachable",
             "not an EC read-back",
         ] {
@@ -1707,7 +1944,7 @@ mod tests {
         let allowed: HashSet<&str> = COMMANDS
             .iter()
             .map(|command| command.name)
-            .chain(["sv", "sudo", "Usage", "exit", "more:"])
+            .chain(["sv", "sv-tray", "sudo", "Usage", "exit", "more:"])
             .collect();
         for line in help.lines() {
             if !line.starts_with("    ") {
@@ -1723,6 +1960,47 @@ mod tests {
 
     /// `sv doctor` is implemented now, so the help must list it (inverted from the round
     /// where it was still a plan: a help that hid a real command would be the same lie).
+    /// TASKS r44 T22: the three new visible names, `sensors` back in TELEMETRY, the tray
+    /// hint in META, and `intent`/`mode` only in the HIDDEN block.
+    #[test]
+    fn the_r44_help_lists_the_new_names() {
+        let short = full_help();
+        for needle in ["overview", "tier auto", "firmware on", "sensors", "sv-tray"] {
+            assert!(short.contains(needle), "short help lost {needle:?}");
+        }
+        let long = full_help_all();
+        for needle in [
+            "overview",
+            "tier [auto",
+            "firmware [on",
+            "--status|--show|--quit",
+        ] {
+            assert!(long.contains(needle), "--all lost {needle:?}");
+        }
+        assert!(matches!(
+            find("overview").expect("overview row").action,
+            Action::Overview
+        ));
+        assert!(help_for(Some("overview"), false)
+            .expect("overview help")
+            .contains("arrow keys do not work"));
+        assert!(help_for(Some("firmware"), false)
+            .expect("firmware help")
+            .contains("由固件管理"));
+        for alias in ["intent", "mode"] {
+            assert!(
+                !short
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(alias)),
+                "{alias} is a hidden alias"
+            );
+            assert!(
+                help_for(Some(alias), false).is_ok(),
+                "{alias} must still run"
+            );
+        }
+    }
+
     #[test]
     fn the_help_lists_doctor() {
         let help = full_help();
@@ -1767,6 +2045,7 @@ mod tests {
         }
         assert!(has(|action| matches!(action, Action::Daemon)));
         assert!(has(|action| matches!(action, Action::Request(_))));
+        assert!(has(|action| matches!(action, Action::Overview)));
         assert!(has(|action| matches!(action, Action::Status)));
         assert!(has(|action| matches!(action, Action::Pl)));
         assert!(has(|action| matches!(action, Action::FanProfile)));
@@ -1813,8 +2092,9 @@ mod tests {
         assert!(flat.contains("the executor's CLAIM, not an EC read-back"));
     }
 
-    /// The 2026-11-07 subtraction plus the r41 probe: three hidden verbs remain, and the deleted
-    /// aliases are really gone (the protocol request types stay in `sv-ipc`/`sv-hw`).
+    /// The 2026-11-07 subtraction, the r41 probe and r44: `intent`/`mode` are now hidden
+    /// aliases (the tray's words are the primary names), `sensors` is documented again, and
+    /// the deleted aliases are really gone.
     #[test]
     fn only_sensors_daemon_and_probe_are_hidden_and_the_old_aliases_are_gone() {
         let hidden: Vec<&str> = COMMANDS
@@ -1822,17 +2102,19 @@ mod tests {
             .filter(|command| command.hidden)
             .map(|command| command.name)
             .collect();
-        assert_eq!(hidden, ["sensors", "daemon", "probe"]);
+        assert_eq!(hidden, ["intent", "mode", "daemon", "probe"]);
         assert_eq!(
             COMMANDS.iter().filter(|command| !command.hidden).count(),
-            13,
-            "the short help still has 13 commands"
+            15,
+            "the short help has 15 visible commands (13 + tier/firmware/overview - sensors is back)"
         );
         let all = full_help_all();
         assert!(all.contains("HIDDEN (still runnable)"), "{all}");
-        for name in ["sensors", "daemon", "probe"] {
+        for name in ["intent", "mode", "daemon", "probe"] {
             assert!(all.contains(name), "sv help --all must list {name}");
         }
+        assert!(!full_help().contains("intent"), "intent is a hidden alias");
+        assert!(!full_help().contains("mode"), "mode is a hidden alias");
         for name in [
             "defaults",
             "power-modes",

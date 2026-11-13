@@ -1597,9 +1597,7 @@ mod menu_refresh_tests {
     fn the_details_are_read_only_and_bounded() {
         let tray = tray_with(
             View {
-                temps: [("skin1".to_owned(), Some(33.0))]
-                    .into_iter()
-                    .collect(),
+                temps: [("skin1".to_owned(), Some(33.0))].into_iter().collect(),
                 auto_load: Some(3.5),
                 auto_reason: Some("idle".to_owned()),
                 ..view_at(true)
