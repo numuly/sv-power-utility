@@ -606,6 +606,9 @@ const GLOSSARY: &str =
     mode               system|sv: who owns the fan, PL and EPP.
     tier / intent      auto|power-saver|balanced|performance: the user's policy preset.
     PL                 package power limit (0xCA/0xCB), in watts.
+    power band         3-17 W: the range of power LIMITS that can be set for the tier
+                       (3 W is the lowest settable cap), not the power draw -- an idle
+                       machine can read 1.6 W. What is in force: `sv status` (`PL`).
     EPP / PPD          the OS energy-performance lever and power-profiles-daemon.";
 
 const EXAMPLES: &str = "    sv status                     what the executor reports

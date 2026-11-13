@@ -141,7 +141,15 @@ mod tests {
     fn drive(config: &GovernorConfig, keys: &str) -> String {
         let mut input = keys.as_bytes();
         let mut out = Vec::new();
-        run(config, &config.socket, &mut input, &mut out, Style::plain()).expect("menu runs");
+        // The real page carries the power band; the tests use the same style.
+        run(
+            config,
+            &config.socket,
+            &mut input,
+            &mut out,
+            Style::plain().with_band(),
+        )
+        .expect("menu runs");
         String::from_utf8(out).expect("utf8")
     }
 
@@ -264,7 +272,7 @@ mod tests {
         let overview = present::overview_lines(
             &cli::present_view(&config, &config.socket),
             &present::text(),
-            Style::plain(),
+            Style::plain().with_band(),
         );
         assert_eq!(&lines[2..2 + overview.len()], overview.as_slice());
         let _ = std::fs::remove_dir_all(&dir);

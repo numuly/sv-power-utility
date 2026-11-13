@@ -531,19 +531,34 @@ pub const PROMPT: &str = "> ";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub color: bool,
+    /// Append the tier's adjustable power-limit range to the main line, `1.6 W (3-17 W)`.
+    /// CLI-only (TASKS r48 T31): the tray refreshes every 5 s, where the range adds nothing.
+    pub band: bool,
 }
 
 impl Style {
     /// Pipes, files, `--json`, `NO_COLOR`, the tray.
     #[must_use]
     pub const fn plain() -> Self {
-        Self { color: false }
+        Self {
+            color: false,
+            band: false,
+        }
     }
 
     /// An interactive terminal whose caller has already honoured `NO_COLOR`.
     #[must_use]
     pub const fn color() -> Self {
-        Self { color: true }
+        Self {
+            color: true,
+            band: false,
+        }
+    }
+
+    /// The CLI page: keep the colour decision, add the power band (TASKS r48 T31).
+    #[must_use]
+    pub const fn with_band(self) -> Self {
+        Self { band: true, ..self }
     }
 }
 
@@ -644,6 +659,36 @@ impl View {
         }
     }
 
+    /// The power-limit range the tier can be set to, `3 .. 17 W` (TASKS r48 T31).
+    ///
+    /// This is the ADJUSTABLE range, not the draw: `3 W` is the lowest settable cap
+    /// (`PowerLimits::MIN_WATTS`), and an idle machine is free to read 1.6 W. `None` when
+    /// no tier owns the machine (firmware, manual fan, unreachable, invalid tier file).
+    #[must_use]
+    pub fn power_band(&self) -> Option<(u8, u8)> {
+        if !self.reachable || self.manual || self.control.name() != Some("sv") {
+            return None;
+        }
+        if self.tier.source == PolicySource::Invalid {
+            return None;
+        }
+        // The head says `省电(电池)` on battery and `自动 → <effective>` for auto; the band
+        // follows the same choice so the two never disagree.
+        let tier = if self.on_ac == Some(false) {
+            sv_core::Spp::PowerSaver
+        } else if self.tier.name() == Some("auto") {
+            let name = if self.effective_tier.is_empty() {
+                "balanced"
+            } else {
+                self.effective_tier.as_str()
+            };
+            sv_core::Spp::parse(name).ok()?
+        } else {
+            sv_core::Spp::parse(self.tier.name()?).ok()?
+        };
+        Some((sv_core::PowerLimits::MIN_WATTS, tier.pl_envelope_w()))
+    }
+
     /// The head exactly as the status line shows it, marker included.
     fn main_head(&self, t: &Text) -> String {
         let (head, _, _) = self.status_parts(t);
@@ -666,7 +711,12 @@ impl View {
         let mut numbers = Vec::new();
         if show_power {
             if let Some(watts) = self.power_w {
-                numbers.push(format!("{watts:.1} W"));
+                // The band is part of the power number (`1.6 W (3-17 W)`), so it inherits
+                // the dim ink and cannot move the head's column.
+                match self.power_band().filter(|_| style.band) {
+                    Some((low, high)) => numbers.push(format!("{watts:.1} W ({low}-{high} W)")),
+                    None => numbers.push(format!("{watts:.1} W")),
+                }
             }
         }
         if show_temperature {
@@ -695,9 +745,15 @@ impl View {
 
 /// `sv overview`'s payload: the plain main line plus the detail rows, un-indented. The CLI
 /// adds the indent (or the JSON envelope); nothing else should print these directly.
+///
+/// The line carries the power band (TASKS r48 T31): `sv overview` is the CLI surface, and
+/// `--json` exposes the same line. The tray never calls this.
 #[must_use]
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
-    (view.main_line(t, Style::plain()), details_rows(view, t))
+    (
+        view.main_line(t, Style::plain().with_band()),
+        details_rows(view, t),
+    )
 }
 
 /// The four lines `sv overview` prints: main line + three details, two-space indent, no
@@ -1431,10 +1487,10 @@ mod tests {
         let t = text();
         let view = view_at(true);
         let (line, details) = overview(&view, &t);
-        assert_eq!(line, view.main_line(&t, Style::plain()));
+        assert_eq!(line, view.main_line(&t, Style::plain().with_band()));
         assert_eq!(details, rows(&view));
         assert_eq!(
-            overview_lines(&view, &t, Style::plain()),
+            overview_lines(&view, &t, Style::plain().with_band()),
             std::iter::once(format!("  {line}"))
                 .chain(details.iter().map(|row| format!("  {row}")))
                 .collect::<Vec<_>>()
@@ -1655,6 +1711,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// TASKS r48 T31: the terminal main line carries the tier's SETTABLE power range.
+    #[test]
+    fn the_power_band_is_the_tiers_settable_range() {
+        let t = text_for("zh_CN.UTF-8");
+        let line = |view: &View| view.main_line(&t, Style::plain().with_band());
+        for (tier, range) in [
+            ("power-saver", "3-10"),
+            ("balanced", "3-17"),
+            ("performance", "3-20"),
+        ] {
+            let view = View {
+                tier: classify_tier(PolicyRead::Value(tier.to_owned())),
+                effective_tier: tier.to_owned(),
+                ..view_at(true)
+            };
+            assert!(
+                line(&view).contains(&format!("3.0 W ({range} W)")),
+                "{tier}: {:?}",
+                line(&view)
+            );
+            assert!(
+                line(&view).contains("27 °C"),
+                "the temperature stays: {:?}",
+                line(&view)
+            );
+            // Without the switch nothing changes: this is the tray's form.
+            let plain = view.main_line(&t, Style::plain());
+            assert!(!plain.contains("(3-"), "{tier}: {plain:?}");
+            assert_eq!(line(&view).replace(&format!(" ({range} W)"), ""), plain);
+        }
+
+        // `auto` follows the effective tier, not the recorded `auto`.
+        let auto_perf = View {
+            effective_tier: "performance".to_owned(),
+            ..view_at(true)
+        };
+        assert!(
+            line(&auto_perf).contains("(3-20 W)"),
+            "{:?}",
+            line(&auto_perf)
+        );
+
+        // Battery is `省电(电池)` in the head, so the band is the saver's -- even if the
+        // reported effective tier lags.
+        let battery = View {
+            on_ac: Some(false),
+            effective_tier: "balanced".to_owned(),
+            ..view_at(true)
+        };
+        assert!(line(&battery).contains("(3-10 W)"), "{:?}", line(&battery));
+
+        // No tier owns the machine -> no band.
+        for (name, view) in [
+            (
+                "firmware",
+                View {
+                    control: classify_control(PolicyRead::Value("system".to_owned())),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "manual",
+                View {
+                    manual: true,
+                    claim: "override:45".to_owned(),
+                    ..view_at(true)
+                },
+            ),
+            (
+                "unreachable",
+                View {
+                    reachable: false,
+                    ..view_at(true)
+                },
+            ),
+            (
+                "invalid tier",
+                View {
+                    tier: classify_tier(PolicyRead::Value("turbo".to_owned())),
+                    ..view_at(true)
+                },
+            ),
+        ] {
+            assert_eq!(view.power_band(), None, "{name}");
+            assert!(
+                !line(&view).contains("(3-"),
+                "{name} must not carry a band: {:?}",
+                line(&view)
+            );
+        }
+
+        // The power number still starts in the same column at 1.6 W and 12.3 W.
+        let column = |watts: f64| {
+            let view = View {
+                power_w: Some(watts),
+                ..view_at(true)
+            };
+            let text = line(&view);
+            let at = text.find(&format!("{watts:.1} W")).expect("power");
+            display_width(&text[..at])
+        };
+        assert_eq!(column(1.6), column(12.3));
+        assert_eq!(column(1.6), HEAD_WIDTH);
+
+        // Styling still only adds escapes; the band is dim like the rest of the number.
+        let view = view_at(true);
+        assert_eq!(
+            strip_ansi(&view.main_line(&t, Style::color().with_band())),
+            view.main_line(&t, Style::plain().with_band())
+        );
+        // And `sv overview`'s line (the JSON payload) carries it.
+        assert!(overview(&view, &t).0.contains("(3-17 W)"));
     }
 
     /// The title names the product and the version; the tray's tooltip is untouched.

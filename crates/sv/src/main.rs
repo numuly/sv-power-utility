@@ -247,7 +247,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 sv_client::present::Style::plain()
             } else {
                 sv_client::present::Style::color()
-            };
+            }
+            .with_band();
             return menu::run(
                 &config,
                 &socket,
@@ -334,7 +335,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     sv_client::present::Style::color()
                 } else {
                     sv_client::present::Style::plain()
-                };
+                }
+                .with_band();
                 follow::run(
                     &config,
                     &socket,
@@ -361,7 +363,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 for line in sv_client::present::overview_lines(
                     &view,
                     &text,
-                    sv_client::present::Style::plain(),
+                    sv_client::present::Style::plain().with_band(),
                 ) {
                     println!("{line}");
                 }
