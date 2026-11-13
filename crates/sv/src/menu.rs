@@ -1,17 +1,29 @@
-//! The interactive menu behind a bare `sv` in a terminal (TASKS r44 T21).
+//! The interactive menu behind a bare `sv` in a terminal (TASKS r44 T21, r50 T35).
 //!
-//! Line input only: no raw mode, no termios, no new dependency. The words and the layout are
-//! the shared presenter's (`sv_client::present`), the writes go through the CLI's one action
-//! layer (`cli::set_tier`/`cli::set_firmware`), so this file owns nothing but the loop.
+//! Line input only: no raw mode, no termios, no new dependency. Input arrives on its own
+//! thread (std's blocking `stdin` cannot be cancelled) and the main loop waits on a channel
+//! with a 5 s timeout, so the power/temperature line refreshes on its own -- no keypress.
 //!
-//! Systemd runs bare `sv` with stdin/stdout on `/dev/null`, so it never gets here: the
-//! caller decides with [`std::io::IsTerminal`] and a plain `[1-4]/f/d/q` menu is only for a
-//! human at a terminal.
+//! Two pages, each with a FIXED height (`Menu`, `Details`); only a key switches them, a
+//! refresh never does, so the erase height is constant:
+//!
+//! * refresh: `ESC 7`, `ESC [nF` up to the page top, every line rewritten as
+//!   `ESC [2K` + text, `ESC 8` back to where the cursor was. The prompt line is never
+//!   touched, so a half-typed line survives.
+//! * key: `ESC [n+1F ESC [J` (the cursor is one line below the prompt after Enter), then the
+//!   new page and the prompt.
+//!
+//! Non-TTY (`in_place=false`) writes no escape byte at all. A terminal that ignores `ESC 8`
+//! degrades to "the cursor stays at the start of the prompt line"; the typed text is still
+//! there and Enter still works.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use sv_client::present::{self, Style, Text};
+use sv_client::present::{self, Style, Text, View};
 use sv_core::GovernorConfig;
 
 use crate::cli::{self, CliError};
@@ -19,181 +31,327 @@ use crate::cli::{self, CliError};
 /// The menu's `1`-`4`, in the same order as the presenter's `tier_labels`.
 const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance"];
 
-/// One extra line below the menu: a hint, a write error, or the `d` details block.
-enum Note {
-    /// A single line, no indent (`未知键 ...`, a write error).
+/// Refresh period: the governor's own tick, like the tray.
+pub const REFRESH_S: u64 = 5;
+
+/// `sv status` is nine lines by contract; the details page always reserves nine.
+const STATUS_ROWS: usize = 9;
+
+/// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
+/// hint/blank, 2 menu rows, blank.
+const MENU_HEIGHT: usize = 11;
+/// Title, blank, main, blank, 9 status rows, blank, `数据: N s 前`, back hint.
+const DETAILS_HEIGHT: usize = 16;
+
+/// One thing the loop can wait for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A complete line from the user (without its newline).
     Line(String),
-    /// The `sv status` block, indented two spaces (the `d` key).
-    Block(String),
+    /// The refresh period passed with no input.
+    Timeout,
+    /// stdin closed (EOF) or the reader is gone.
+    Eof,
 }
 
-/// The interactive loop. `input`/`output` are injected so the tests never need a terminal.
-///
-/// * `1`-`4` call [`cli::set_tier`], `f` toggles [`cli::set_firmware`], `d` shows the
-///   existing `sv status` block (no new data source), an empty line re-reads and redraws,
-///   `q`/EOF leave.
-/// * A write failure is shown on the next line and the loop continues (TASKS r44 §7.2: the
-///   exit-code contract does not change because a menu key failed).
-/// * When `in_place` (both ends are a terminal) the page is redrawn where it was: DECSC
-///   before the first block, DECRC + erase-to-end-of-screen before every later one (TASKS
-///   r49 T33). No line counting, so a wrapped or resized line cannot desync it, and the
-///   `d` block or a hint is wiped by the next redraw. With a pipe/redirect it writes no
-///   escape at all and simply appends.
+/// Read stdin on a thread and deliver complete lines. Dropping the sender (EOF) closes the
+/// channel, which the loop reads as [`Event::Eof`].
+#[must_use]
+pub fn spawn_stdin() -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    receiver
+}
+
+/// Wait up to `tick` for a line. Split out so the loop can be driven by injected events in
+/// the tests (no real clock).
+#[must_use]
+pub fn wait_event(receiver: &Receiver<String>, tick: Duration) -> Event {
+    match receiver.recv_timeout(tick) {
+        Ok(line) => Event::Line(line),
+        Err(RecvTimeoutError::Timeout) => Event::Timeout,
+        Err(RecvTimeoutError::Disconnected) => Event::Eof,
+    }
+}
+
+/// The details page is a SNAPSHOT: taken when `d` is pressed, and only its age line moves.
+struct Details {
+    view: View,
+    block: String,
+    at: Instant,
+}
+
+/// Which page is on screen. Only a key changes it; a refresh redraws the same one.
+enum Page {
+    Menu,
+    /// Boxed: the snapshot carries a whole `View`, and a menu page is nothing.
+    Details(Box<Details>),
+}
+
+/// What a key did.
+enum Step {
+    Exit,
+    Stay(Option<String>),
+}
+
+/// The loop. `next()` is the event source: production uses [`wait_event`]; tests hand in a
+/// script, so no test waits on a real clock or a real terminal.
 ///
 /// # Errors
-/// Only I/O on the terminal itself (a closed pipe): a policy write error is shown, not fatal.
-pub fn run<R: BufRead, W: Write>(
+/// Only I/O on the terminal itself (a closed pipe): a policy write error is a note line.
+pub fn run<W: Write, F: FnMut() -> Event>(
     config: &GovernorConfig,
     socket: &Path,
-    input: &mut R,
     out: &mut W,
     style: Style,
     in_place: bool,
+    mut next: F,
 ) -> Result<(), CliError> {
     let text = present::text();
-    draw(
-        config,
-        socket,
-        out,
-        Frame {
-            text: &text,
-            style,
-            in_place,
-            first: true,
-            note: None,
-        },
-    )?;
-    let mut line = String::new();
+    let mut page = Page::Menu;
+    let mut note: Option<String> = None;
+
+    let body = page_body(&page, config, socket, &text, style, note.as_deref());
+    draw_first(out, &body, present::PROMPT, in_place)?;
+
     loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            break;
-        }
-        let choice = line.trim();
-        if choice.is_empty() {
-            // TASKS r47 T29: an empty line re-reads and redraws once (it never changes a
-            // setting and never exits). `q`/EOF leave; no timed redraw -- it would eat the
-            // half-typed line.
-            draw(
-                config,
-                socket,
-                out,
-                Frame {
-                    text: &text,
-                    style,
-                    in_place,
-                    first: false,
-                    note: None,
-                },
-            )?;
-            continue;
-        }
-        let mut note = None;
-        match choice {
-            "1" | "2" | "3" | "4" => {
-                let index = choice.parse::<usize>().unwrap_or(1).saturating_sub(1);
-                if let Some(tier) = TIER_CHOICES.get(index) {
-                    if let Err(err) = cli::set_tier(config, tier) {
-                        note = Some(Note::Line(err.to_string()));
-                    }
+        match next() {
+            Event::Eof => break,
+            Event::Timeout => {
+                // A refresh shows the page without the hint/error note: it has had its few
+                // seconds. The stored note is only ever read while building a key's page.
+                let body = page_body(&page, config, socket, &text, style, None);
+                refresh(out, &body, in_place)?;
+            }
+            Event::Line(line) => {
+                // The erase height is the page that is ON SCREEN, not the one we are about
+                // to draw (Menu -> Details would otherwise clear 17 lines instead of 12).
+                let on_screen = page_height(&page);
+                match act(config, socket, &mut page, line.trim(), &text) {
+                    Step::Exit => break,
+                    Step::Stay(next_note) => note = next_note,
                 }
+                let body = page_body(&page, config, socket, &text, style, note.as_deref());
+                change_page(out, on_screen, &body, present::PROMPT, in_place)?;
             }
-            "f" => {
-                // Read the CURRENT switch from the same policy snapshot the page shows; a
-                // missing file is the documented default (`system`), so `f` turns it off.
-                let view = cli::present_view(config, socket);
-                let on = view.control.name() == Some("system");
-                if let Err(err) = cli::set_firmware(config, !on) {
-                    note = Some(Note::Line(err.to_string()));
-                }
-            }
-            "d" => {
-                note = Some(match cli::status_block(config, socket) {
-                    Ok(block) => Note::Block(block),
-                    Err(err) => Note::Line(err.to_string()),
-                });
-            }
-            "q" | "Q" => break,
-            other => note = Some(Note::Line(present::bad_choice(other, &text))),
         }
-        draw(
-            config,
-            socket,
-            out,
-            Frame {
-                text: &text,
-                style,
-                in_place,
-                first: false,
-                note: note.as_ref(),
-            },
-        )?;
     }
     // Leave the cursor on a fresh line after the prompt, like any line-oriented tool.
     writeln!(out)?;
     Ok(())
 }
 
-/// One page's options. `first` distinguishes the single DECSC from every later DECRC: the
-/// saved position is the page's top-left corner, so there is nothing to remember ourselves.
-struct Frame<'a> {
-    text: &'a Text,
-    style: Style,
-    in_place: bool,
-    first: bool,
-    note: Option<&'a Note>,
-}
-
-/// The page: title, blank, main line + details, blank, menu, blank, [note,] prompt.
-fn draw<W: Write>(
-    config: &GovernorConfig,
-    socket: &Path,
-    out: &mut W,
-    frame: Frame<'_>,
-) -> Result<(), CliError> {
-    let Frame {
-        text,
-        style,
-        in_place,
-        first,
-        note,
-    } = frame;
-    if in_place {
-        write!(
-            out,
-            "{}",
-            if first {
-                present::SAVE_CURSOR
-            } else {
-                present::RESTORE_AND_CLEAR
+/// Apply one key and switch the page when needed.
+fn act(config: &GovernorConfig, socket: &Path, page: &mut Page, key: &str, text: &Text) -> Step {
+    if key.eq_ignore_ascii_case("q") {
+        return Step::Exit;
+    }
+    if key.is_empty() {
+        // TASKS r50 T35: an empty line is a no-op (the timer refreshes now); it still
+        // redraws once, so the user sees the page react.
+        return Step::Stay(None);
+    }
+    match page {
+        Page::Menu => {
+            if key.eq_ignore_ascii_case("d") {
+                // Snapshot: one `sv status` read, the view as it is now, and the clock.
+                let block = cli::status_block(config, socket).unwrap_or_else(|err| err.to_string());
+                *page = Page::Details(Box::new(Details {
+                    view: cli::present_view(config, socket),
+                    block,
+                    at: Instant::now(),
+                }));
+                return Step::Stay(None);
             }
-        )?;
-    }
-    let view = cli::present_view(config, socket);
-    writeln!(out, "{}", present::title_line(env!("CARGO_PKG_VERSION")))?;
-    writeln!(out)?;
-    for line in present::overview_lines(&view, text, style) {
-        writeln!(out, "{line}")?;
-    }
-    writeln!(out)?;
-    for line in present::menu_lines(&view, text, style) {
-        writeln!(out, "{line}")?;
-    }
-    writeln!(out)?;
-    if let Some(note) = note {
-        match note {
-            Note::Line(line) => writeln!(out, "{line}")?,
-            Note::Block(block) => {
-                for row in block.lines() {
-                    writeln!(out, "  {row}")?;
-                }
-                writeln!(out)?;
+            Step::Stay(apply(config, socket, key, text))
+        }
+        Page::Details(_) => {
+            if key.eq_ignore_ascii_case("d") {
+                *page = Page::Menu;
+                return Step::Stay(None);
             }
+            // Any other key leaves the snapshot (it is stale the moment something changes):
+            // apply the action first, so `2` still does what it says, then go back.
+            let note = apply(config, socket, key, text);
+            *page = Page::Menu;
+            Step::Stay(note)
         }
     }
-    write!(out, "{}  {}", text.enter_refresh, present::PROMPT)?;
-    out.flush()?;
-    Ok(())
+}
+
+/// The one action layer: the same functions the subcommands use.
+fn apply(config: &GovernorConfig, socket: &Path, key: &str, text: &Text) -> Option<String> {
+    match key {
+        "1" | "2" | "3" | "4" => {
+            let index = key.parse::<usize>().unwrap_or(1).saturating_sub(1);
+            TIER_CHOICES
+                .get(index)
+                .and_then(|tier| cli::set_tier(config, tier).err())
+                .map(|err| err.to_string())
+        }
+        "f" => {
+            // Read the CURRENT switch from the same policy snapshot the page shows; a
+            // missing file is the documented default (`system`), so `f` turns it off.
+            let view = cli::present_view(config, socket);
+            let on = view.control.name() == Some("system");
+            cli::set_firmware(config, !on)
+                .err()
+                .map(|err| err.to_string())
+        }
+        other => Some(present::bad_choice(other, text)),
+    }
+}
+
+fn page_height(page: &Page) -> usize {
+    match page {
+        Page::Menu => MENU_HEIGHT,
+        Page::Details(_) => DETAILS_HEIGHT,
+    }
+}
+
+/// The current page's body, always exactly its fixed height.
+fn page_body(
+    page: &Page,
+    config: &GovernorConfig,
+    socket: &Path,
+    text: &Text,
+    style: Style,
+    note: Option<&str>,
+) -> Vec<String> {
+    match page {
+        Page::Menu => menu_page(&cli::present_view(config, socket), text, style, note),
+        Page::Details(details) => details_page(details, text, style),
+    }
+}
+
+/// `Menu`: 11 lines. The 4th detail row (an abnormal-policy hint) or a note takes the slot
+/// that is otherwise the blank line before the menu, so the height never moves.
+fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
+    let mut rows = present::details_rows(view, text);
+    let hint = if rows.len() > 3 {
+        Some(rows.remove(3))
+    } else {
+        None
+    };
+    rows.truncate(3);
+    while rows.len() < 3 {
+        rows.push(String::new());
+    }
+    let mut lines = vec![
+        present::title_line(env!("CARGO_PKG_VERSION")),
+        String::new(),
+        format!("  {}", view.main_line(text, style)),
+        String::new(),
+    ];
+    for row in rows {
+        lines.push(indent(&row));
+    }
+    let slot = note
+        .map(str::to_owned)
+        .or(hint)
+        .map_or_else(String::new, |line| indent(&line));
+    lines.push(slot);
+    lines.extend(present::menu_lines(view, text, style));
+    lines.push(String::new());
+    debug_assert_eq!(lines.len(), MENU_HEIGHT);
+    lines
+}
+
+/// `Details`: 16 lines, a snapshot plus its age. The status area is padded to nine rows so
+/// an unreachable executor (an error line) still keeps the page height.
+fn details_page(details: &Details, text: &Text, style: Style) -> Vec<String> {
+    let age = details.at.elapsed().as_secs();
+    let mut lines = vec![
+        present::title_line(env!("CARGO_PKG_VERSION")),
+        String::new(),
+        format!("  {}", details.view.main_line(text, style)),
+        String::new(),
+    ];
+    let rows: Vec<&str> = details.block.lines().collect();
+    for index in 0..STATUS_ROWS {
+        lines.push(indent(rows.get(index).copied().unwrap_or("")));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "  {}{}{} s {}",
+        text.data_label, text.colon, age, text.ago
+    ));
+    lines.push(format!("  {}", text.details_back));
+    debug_assert_eq!(lines.len(), DETAILS_HEIGHT);
+    lines
+}
+
+fn indent(line: &str) -> String {
+    if line.is_empty() {
+        String::new()
+    } else {
+        format!("  {line}")
+    }
+}
+
+/// The first page: one DECSC, the body, then the prompt.
+fn draw_first<W: Write>(
+    out: &mut W,
+    body: &[String],
+    prompt: &str,
+    in_place: bool,
+) -> std::io::Result<()> {
+    if in_place {
+        write!(out, "{}", present::SAVE_CURSOR)?;
+    }
+    for line in body {
+        writeln!(out, "{line}")?;
+    }
+    write!(out, "{prompt}")?;
+    out.flush()
+}
+
+/// Refresh in place: save the cursor (it may be mid-typing), go to the page top, rewrite
+/// every body line with a line clear, then restore. The prompt line is not touched.
+fn refresh<W: Write>(out: &mut W, body: &[String], in_place: bool) -> std::io::Result<()> {
+    if !in_place {
+        // No cursor control: appending the page again would only spam. The timer is a
+        // no-op for a pipe (which never gets here in production).
+        return Ok(());
+    }
+    write!(out, "{}", present::SAVE_CURSOR)?;
+    write!(out, "\x1b[{}F", body.len())?;
+    for line in body {
+        writeln!(out, "\x1b[2K{line}")?;
+    }
+    write!(out, "{}", present::RESTORE_CURSOR)?;
+    out.flush()
+}
+
+/// A key redraw: the cursor is on the line below the prompt (Enter was pressed), so clear
+/// from the top of the page that is on screen (`old_height` body lines + the prompt) and
+/// draw the new page with its prompt.
+fn change_page<W: Write>(
+    out: &mut W,
+    old_height: usize,
+    body: &[String],
+    prompt: &str,
+    in_place: bool,
+) -> std::io::Result<()> {
+    if in_place {
+        write!(out, "\x1b[{}F\x1b[J", old_height + 1)?;
+    }
+    for line in body {
+        writeln!(out, "{line}")?;
+    }
+    write!(out, "{prompt}")?;
+    out.flush()
 }
 
 #[cfg(test)]
@@ -219,25 +377,31 @@ mod tests {
         (config, dir)
     }
 
-    fn drive(config: &GovernorConfig, keys: &str) -> String {
-        drive_with(config, keys, true)
+    /// The keys of a scripted session, one complete line each, then EOF.
+    fn events(keys: &str) -> Vec<Event> {
+        keys.lines()
+            .map(|line| Event::Line(line.to_owned()))
+            .chain(std::iter::once(Event::Eof))
+            .collect()
     }
 
-    /// `in_place=false` is the pipe/redirect shape: the page is appended, no escape byte.
-    fn drive_with(config: &GovernorConfig, keys: &str, in_place: bool) -> String {
-        let mut input = keys.as_bytes();
+    fn drive_with(config: &GovernorConfig, script: Vec<Event>, in_place: bool) -> String {
         let mut out = Vec::new();
-        // The real page carries the power band; the tests use the same style.
+        let mut script = script.into_iter();
         run(
             config,
             &config.socket,
-            &mut input,
             &mut out,
             Style::plain().with_band(),
             in_place,
+            || script.next().unwrap_or(Event::Eof),
         )
         .expect("menu runs");
         String::from_utf8(out).expect("utf8")
+    }
+
+    fn drive(config: &GovernorConfig, keys: &str) -> String {
+        drive_with(config, events(keys), true)
     }
 
     #[test]
@@ -248,71 +412,25 @@ mod tests {
             std::fs::read_to_string(&config.intent_file).expect("tier file"),
             "power-saver\n"
         );
-        assert!(
-            std::fs::read_to_string(&config.mode_file).is_err(),
-            "the tier key must not touch the mode file"
-        );
-        // Two pages: the first, then the redraw with the new tier.
+        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        // Initial page + one page change after the key.
         assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
-        assert!(
-            text.contains("省电") || text.contains("Power saver"),
-            "{text}"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_firmware_key_toggles_the_mode_file() {
         let (config, dir) = temp_config();
-        // Missing mode = the documented default `system`, so `f` turns the firmware off.
         drive(&config, "f\nq\n");
         assert_eq!(
             std::fs::read_to_string(&config.mode_file).expect("mode file"),
             "sv\n"
         );
-        // And back on.
         drive(&config, "f\nq\n");
         assert_eq!(
             std::fs::read_to_string(&config.mode_file).expect("mode file"),
             "system\n"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn eof_exits_after_one_page() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "");
-        assert_eq!(text.matches("SV Power Utility").count(), 1, "{text}");
-        assert!(std::fs::read_to_string(&config.intent_file).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TASKS r47 T29: an empty line is a refresh, not an exit, and it writes nothing.
-    #[test]
-    fn an_empty_line_refreshes_once_without_writing() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "\n\nq\n");
-        assert_eq!(text.matches("SV Power Utility").count(), 3, "{text}");
-        assert!(std::fs::read_to_string(&config.intent_file).is_err());
-        assert!(std::fs::read_to_string(&config.mode_file).is_err());
-        assert!(
-            text.contains("回车=刷新") || text.contains("Enter=refresh"),
-            "{text}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_unknown_key_hints_and_keeps_going() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "x\nq\n");
-        assert!(
-            text.contains("未知键") || text.contains("unknown key"),
-            "{text}"
-        );
-        assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
-        assert!(std::fs::read_to_string(&config.intent_file).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -329,7 +447,44 @@ mod tests {
         }
     }
 
-    /// `--dry-run` must not write: the menu uses the same action layer, so it inherits that.
+    #[test]
+    fn eof_exits_after_one_page() {
+        let (config, dir) = temp_config();
+        let text = drive_with(&config, vec![Event::Eof], true);
+        assert_eq!(text.matches("SV Power Utility").count(), 1, "{text}");
+        assert!(std::fs::read_to_string(&config.intent_file).is_err());
+        assert!(
+            text.ends_with('\n'),
+            "a clean exit leaves a newline: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r50 T35: an empty line is a no-op; it must not reach the policy writers.
+    #[test]
+    fn an_empty_line_does_not_write_anything() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "\n\nq\n");
+        assert!(std::fs::read_to_string(&config.intent_file).is_err());
+        assert!(std::fs::read_to_string(&config.mode_file).is_err());
+        // Each empty line still redraws the same page (initial + 2).
+        assert_eq!(text.matches("SV Power Utility").count(), 3, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_key_hints_and_keeps_going() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "x\nq\n");
+        assert!(
+            text.contains("未知键") || text.contains("unknown key"),
+            "{text}"
+        );
+        assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--dry-run` must not write: the menu uses the same action layer, so it inherits it.
     #[test]
     fn a_dry_run_menu_writes_nothing() {
         let (mut config, dir) = temp_config();
@@ -340,158 +495,164 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `d` reuses `sv status`; with no executor it reports that and keeps the menu alive.
+    /// Both pages have a fixed height (the erase sequence depends on it).
     #[test]
-    fn the_details_key_does_not_abort_when_the_executor_is_absent() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "d\nq\n");
-        assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
-        assert_eq!(text.matches(present::PROMPT).count(), 2, "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TASKS r49 T33: one DECSC before the first page, one DECRC+erase per redraw, and the
-    /// redrawn frame still has exactly one title.
-    #[test]
-    fn a_redraw_saves_once_and_restores_once() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "2\nq\n");
-        assert_eq!(text.matches(present::SAVE_CURSOR).count(), 1, "{text:?}");
-        assert_eq!(
-            text.matches(present::RESTORE_AND_CLEAR).count(),
-            1,
-            "{text:?}"
-        );
-        let after = text
-            .split_once(present::RESTORE_AND_CLEAR)
-            .expect("a redraw")
-            .1;
-        assert_eq!(
-            after.matches("SV Power Utility").count(),
-            1,
-            "the redrawn frame has one title: {after:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A pipe/redirect must never see an escape byte (TASKS r49 T33).
-    #[test]
-    fn a_pipe_page_has_no_escape_bytes() {
-        let (config, dir) = temp_config();
-        let text = drive_with(&config, "2\nd\n\nq\n", false);
-        assert!(!text.contains('\x1b'), "{text:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The `d` block is part of its own frame (visible), and the NEXT redraw starts with
-    /// DECRC+erase and carries no note -- so the expansion is wiped (TASKS r49 T33).
-    #[test]
-    fn the_details_block_lives_in_its_frame_and_is_wiped_by_the_next_redraw() {
+    fn the_two_pages_have_fixed_heights() {
         let (config, dir) = temp_config();
         let text = present::text();
         let style = Style::plain().with_band();
+        let view = cli::present_view(&config, &config.socket);
 
-        let mut first = Vec::new();
-        draw(
-            &config,
-            &config.socket,
-            &mut first,
-            Frame {
-                text: &text,
-                style,
-                in_place: true,
-                first: true,
-                note: None,
-            },
-        )
-        .expect("first page");
-        let first = String::from_utf8(first).expect("utf8");
-        assert!(first.starts_with(present::SAVE_CURSOR), "{first:?}");
-
-        let mut details = Vec::new();
-        let note = Note::Block("executor live\ncontrol sv".to_owned());
-        draw(
-            &config,
-            &config.socket,
-            &mut details,
-            Frame {
-                text: &text,
-                style,
-                in_place: true,
-                first: false,
-                note: Some(&note),
-            },
-        )
-        .expect("details frame");
-        let details = String::from_utf8(details).expect("utf8");
-        assert!(
-            details.starts_with(present::RESTORE_AND_CLEAR),
-            "{details:?}"
-        );
-        assert!(
-            details.contains("  executor live\n  control sv\n"),
-            "the block is indented under the menu: {details:?}"
-        );
-        assert!(
-            details.trim_end().ends_with(present::PROMPT.trim_end()),
-            "the prompt is still the last line: {details:?}"
-        );
-
-        // The next redraw: same command, no note -> the rows are gone.
-        let mut next = Vec::new();
-        draw(
-            &config,
-            &config.socket,
-            &mut next,
-            Frame {
-                text: &text,
-                style,
-                in_place: true,
-                first: false,
-                note: None,
-            },
-        )
-        .expect("next page");
-        let next = String::from_utf8(next).expect("utf8");
-        assert!(next.starts_with(present::RESTORE_AND_CLEAR), "{next:?}");
-        assert!(!next.contains("executor live"), "{next:?}");
-
-        // End to end through the loop: `d` then `q` is exactly one save + one redraw.
-        let text = drive(&config, "d\nq\n");
-        assert_eq!(text.matches(present::SAVE_CURSOR).count(), 1, "{text:?}");
+        assert_eq!(menu_page(&view, &text, style, None).len(), MENU_HEIGHT);
         assert_eq!(
-            text.matches(present::RESTORE_AND_CLEAR).count(),
-            1,
+            menu_page(&view, &text, style, Some("提示: 档位文件无效")).len(),
+            MENU_HEIGHT
+        );
+        // An abnormal tier adds a 4th detail row: it takes the slot, not a new line.
+        let abnormal = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
+            ..view.clone()
+        };
+        assert_eq!(menu_page(&abnormal, &text, style, None).len(), MENU_HEIGHT);
+
+        for block in ["a\nb", "一\n二\n三\n四\n五\n六\n七\n八\n九\n十"] {
+            let details = Details {
+                view: view.clone(),
+                block: block.to_owned(),
+                at: Instant::now(),
+            };
+            let lines = details_page(&details, &text, style);
+            assert_eq!(lines.len(), DETAILS_HEIGHT, "{block:?}");
+            for (index, row) in block.lines().take(STATUS_ROWS).enumerate() {
+                assert_eq!(lines[4 + index], format!("  {row}"), "{block:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r50 T35: a timeout rewrites the page body and nothing else -- the prompt (and
+    /// anything typed on it) is not touched.
+    #[test]
+    fn a_timeout_refreshes_the_page_without_the_prompt() {
+        let (config, dir) = temp_config();
+        let text = drive_with(&config, vec![Event::Timeout, Event::Eof], true);
+        let refresh = text
+            .rfind(present::SAVE_CURSOR)
+            .map(|at| text[at..].trim_end_matches('\n'))
+            .expect("a refresh started with DECSC");
+        assert!(
+            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, MENU_HEIGHT)),
+            "{refresh:?}"
+        );
+        assert_eq!(
+            refresh.matches("\x1b[2K").count(),
+            MENU_HEIGHT,
+            "{refresh:?}"
+        );
+        assert!(refresh.ends_with(present::RESTORE_CURSOR), "{refresh:?}");
+        assert!(
+            !refresh.contains(present::PROMPT),
+            "prompt redrawn: {refresh:?}"
+        );
+        assert!(!refresh.contains('>'), "prompt redrawn: {refresh:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key clears from above the prompt and draws the new page in full.
+    #[test]
+    fn a_key_clears_the_page_from_above_the_prompt() {
+        let (config, dir) = temp_config();
+        let text = drive_with(&config, events("d\nq\n"), true);
+        assert!(
+            text.contains(&format!("\x1b[{}F\x1b[J", MENU_HEIGHT + 1)),
             "{text:?}"
         );
+        assert_eq!(text.matches("SV Power Utility").count(), 2, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A hint (unknown key) follows the same rule: in its frame, gone on the next redraw.
+    /// `d` twice: details, then back to the menu, each as a clean page change.
     #[test]
-    fn a_hint_is_wiped_by_the_next_redraw() {
+    fn d_twice_returns_to_the_menu_page() {
         let (config, dir) = temp_config();
-        let text = drive(&config, "x\n\nq\n");
-        let frames: Vec<&str> = text.split(present::RESTORE_AND_CLEAR).collect();
-        assert_eq!(frames.len(), 3, "{text:?}");
-        assert!(frames[1].contains("未知键"), "{:?}", frames[1]);
-        assert!(!frames[2].contains("未知键"), "{:?}", frames[2]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The page's upper block is `sv overview`, byte for byte (TASKS r44 T21 acceptance).
-    #[test]
-    fn the_page_upper_block_is_the_overview() {
-        let (config, dir) = temp_config();
-        // The pipe shape: no DECSC prefix, so the lines are exactly the printed block.
-        let text = drive_with(&config, "q\n", false);
-        let lines: Vec<&str> = text.lines().collect();
-        let overview = present::overview_lines(
-            &cli::present_view(&config, &config.socket),
-            &present::text(),
-            Style::plain().with_band(),
+        let text = present::text();
+        let out = drive_with(&config, events("d\nd\nq\n"), true);
+        assert!(
+            out.contains(&format!("\x1b[{}F\x1b[J", MENU_HEIGHT + 1)),
+            "{out:?}"
         );
-        assert_eq!(&lines[2..2 + overview.len()], overview.as_slice());
+        assert!(
+            out.contains(&format!("\x1b[{}F\x1b[J", DETAILS_HEIGHT + 1)),
+            "{out:?}"
+        );
+        // The details page names the snapshot and the way back; the menu page has the
+        // `[f]` row instead.
+        assert!(out.contains(text.details_back), "{out:?}");
+        assert!(out.contains(text.menu_firmware), "{out:?}");
+        let details_at = out.find(text.details_back).expect("details page");
+        let menu_after = out[details_at..]
+            .find(text.menu_firmware)
+            .expect("menu page after the details page");
+        assert!(menu_after > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hint is shown once, and the next refresh (which clears notes) drops it.
+    #[test]
+    fn a_hint_is_shown_once_and_the_refresh_clears_it() {
+        let (config, dir) = temp_config();
+        let text = present::text();
+        let out = drive_with(
+            &config,
+            vec![Event::Line("x".to_owned()), Event::Timeout, Event::Eof],
+            true,
+        );
+        let needle = present::bad_choice("x", &text);
+        assert_eq!(out.matches(&needle).count(), 1, "{out:?}");
+        let refresh = out
+            .rfind(present::SAVE_CURSOR)
+            .map(|at| &out[at..])
+            .expect("refresh");
+        assert!(!refresh.contains(&needle), "the refresh must not repeat it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-TTY: zero escape bytes, and a clean exit on `q`.
+    #[test]
+    fn a_pipe_session_has_no_escape_bytes() {
+        let (config, dir) = temp_config();
+        let out = drive_with(&config, events("1\nd\nd\n\nx\nq\n"), false);
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.ends_with('\n'), "{out:?}");
+        // The pipe form still redraws (appends) the pages it is asked for.
+        assert_eq!(out.matches("SV Power Utility").count(), 6, "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The menu page's upper block is the same four lines `sv overview` prints.
+    #[test]
+    fn the_menu_page_carries_the_overview_line() {
+        let (config, dir) = temp_config();
+        let out = drive_with(&config, events("q\n"), false);
+        let page = cli::present_view(&config, &config.socket);
+        let text = present::text();
+        // The test env has no executor, so `overview_lines` is short (main + one hint);
+        // the page pads the detail area to its fixed three rows. Every line it does have
+        // must appear verbatim.
+        let lines = present::overview_lines(&page, &text, Style::plain().with_band());
+        for line in lines {
+            assert!(out.contains(&line), "missing {line:?} in {out:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `d` on the details page then `q` exits immediately (no extra page change).
+    #[test]
+    fn q_from_the_details_page_exits() {
+        let (config, dir) = temp_config();
+        let out = drive_with(&config, events("d\nq\n"), true);
+        assert_eq!(out.matches("SV Power Utility").count(), 2, "{out:?}");
+        assert!(out.ends_with('\n'), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

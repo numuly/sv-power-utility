@@ -252,13 +252,18 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // TASKS r49 T33: in-place needs BOTH ends to be a terminal; this branch is
             // only entered when they are, but the flag is explicit (and tested false).
             let in_place = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+            // TASKS r50 T35: stdin blocks, so it gets its own thread; the loop below waits
+            // on the channel with a 5 s timeout and refreshes the page when it expires.
+            let events = menu::spawn_stdin();
+            let mut next =
+                || menu::wait_event(&events, std::time::Duration::from_secs(menu::REFRESH_S));
             return menu::run(
                 &config,
                 &socket,
-                &mut std::io::stdin().lock(),
                 &mut std::io::stdout().lock(),
                 style,
                 in_place,
+                &mut next,
             )
             .map(|()| ExitCode::from(EXIT_OK));
         }

@@ -65,8 +65,12 @@ pub struct Text {
     pub quit_short: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
-    /// `回车=刷新` / `Enter=refresh`: what an empty line does in the menu (TASKS r47 T29).
-    pub enter_refresh: &'static str,
+    /// `数据` / `Data`: the details page's snapshot-age label (TASKS r50 T35).
+    pub data_label: &'static str,
+    /// `前` / `ago`: `数据: 3 s 前`.
+    pub ago: &'static str,
+    /// `按 d 返回` / `d: back`: how the details page returns to the menu.
+    pub details_back: &'static str,
 }
 
 const EN: Text = Text {
@@ -108,7 +112,9 @@ const EN: Text = Text {
     off_word: "off",
     quit_short: "Quit",
     bad_choice: "unknown key",
-    enter_refresh: "Enter=refresh",
+    data_label: "Data",
+    ago: "ago",
+    details_back: "d: back",
 };
 
 const ZH: Text = Text {
@@ -150,7 +156,9 @@ const ZH: Text = Text {
     off_word: "关",
     quit_short: "退出",
     bad_choice: "未知键",
-    enter_refresh: "回车=刷新",
+    data_label: "数据",
+    ago: "前",
+    details_back: "按 d 返回",
 };
 
 pub fn text_for(lang: &str) -> Text {
@@ -532,8 +540,12 @@ pub const PROMPT: &str = "> ";
 /// DECRC simply appends, which is exactly the old behaviour -- no worse.
 pub const SAVE_CURSOR: &str = "\x1b7";
 
-/// Restore the cursor (DECRC) and erase from there to the end of the screen (`\x1b[J`).
-/// Five bytes per redraw, no line counter, so a wrapped line or a resized window cannot
+/// Restore the cursor (DECRC). The menu's refresh uses this alone, so the prompt line
+/// (where the user may be typing) is left exactly as it is -- TASKS r50 T35.
+pub const RESTORE_CURSOR: &str = "\x1b8";
+
+/// Restore the cursor and erase from there to the end of the screen (`\x1b[J`).
+/// Five bytes per page change, no line counter, so a wrapped line or a resized window cannot
 /// leave stale rows or drift downward.
 pub const RESTORE_AND_CLEAR: &str = "\x1b8\x1b[J";
 
