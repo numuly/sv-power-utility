@@ -249,12 +249,16 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 sv_client::present::Style::color()
             }
             .with_band();
+            // TASKS r49 T33: in-place needs BOTH ends to be a terminal; this branch is
+            // only entered when they are, but the flag is explicit (and tested false).
+            let in_place = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
             return menu::run(
                 &config,
                 &socket,
                 &mut std::io::stdin().lock(),
                 &mut std::io::stdout().lock(),
                 style,
+                in_place,
             )
             .map(|()| ExitCode::from(EXIT_OK));
         }
@@ -328,10 +332,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             if let follow::Mode::Follow { interval_s } = mode {
-                // TASKS r47 T29: a terminal redraws in place (colour, unless NO_COLOR); a
-                // pipe appends plain blocks, so `| tee` never captures an escape byte.
-                let tty = std::io::stdout().is_terminal();
-                let style = if tty && std::env::var_os("NO_COLOR").is_none() {
+                // TASKS r47 T29 / r49 T33: both ends must be a terminal to redraw in
+                // place (DECSC/DECRC); otherwise the blocks are appended with no escape
+                // byte, so `| tee` is clean. No TTY, no colour either.
+                let in_place = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+                let style = if in_place && std::env::var_os("NO_COLOR").is_none() {
                     sv_client::present::Style::color()
                 } else {
                     sv_client::present::Style::plain()
@@ -341,7 +346,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     &config,
                     &socket,
                     interval_s,
-                    tty,
+                    in_place,
                     style,
                     &mut std::io::stdout().lock(),
                 );

@@ -95,30 +95,33 @@ fn parse_interval(raw: &str) -> Result<u64, CliError> {
     Ok(seconds)
 }
 
-/// Draw one frame. A terminal steps back over the previous block and clears each line; a
-/// pipe just appends, so a redirected stream never carries an escape byte.
-///
-/// Returns the block's height, which is what the next frame must step back over (an
-/// unreachable executor prints two lines, not four).
+/// Draw one frame. In place (both ends a terminal), the first frame saves the cursor and
+/// every later one restores it and erases to the end of the screen; with a pipe or a
+/// redirect nothing but the four lines is written (TASKS r49 T33).
 ///
 /// # Errors
 /// Returns the writer's error; the caller treats a closed pipe as a normal stop.
 pub fn frame<W: Write>(
     out: &mut W,
     lines: &[String],
-    tty: bool,
-    previous_height: usize,
-) -> std::io::Result<usize> {
-    if tty && previous_height > 0 {
-        for _ in 0..previous_height {
-            write!(out, "\x1b[1A\x1b[2K")?;
-        }
+    in_place: bool,
+    first: bool,
+) -> std::io::Result<()> {
+    if in_place {
+        write!(
+            out,
+            "{}",
+            if first {
+                present::SAVE_CURSOR
+            } else {
+                present::RESTORE_AND_CLEAR
+            }
+        )?;
     }
     for line in lines {
         writeln!(out, "{line}")?;
     }
-    out.flush()?;
-    Ok(lines.len())
+    out.flush()
 }
 
 /// The `--follow` loop. Runs until the reader closes the pipe (then returns quietly) or the
@@ -127,20 +130,20 @@ pub fn run<W: Write>(
     config: &GovernorConfig,
     socket: &Path,
     interval_s: u64,
-    tty: bool,
+    in_place: bool,
     style: Style,
     out: &mut W,
 ) {
     let text = present::text();
-    let mut height = 0;
+    let mut first = true;
     loop {
         let view = cli::present_view(config, socket);
         let lines = present::overview_lines(&view, &text, style);
-        match frame(out, &lines, tty, height) {
-            Ok(printed) => height = printed,
+        if frame(out, &lines, in_place, first).is_err() {
             // `| head` closed the pipe: that is the normal end of a watch-style stream.
-            Err(_) => return,
+            return;
         }
+        first = false;
         std::thread::sleep(Duration::from_secs(interval_s));
     }
 }
@@ -196,8 +199,8 @@ mod tests {
         }
     }
 
-    /// §T29: a terminal gets cursor-up + clear-line; a pipe gets the plain block, never an
-    /// escape byte, and no blank separators are invented.
+    /// §T29/§T33: a terminal gets DECSC/DECRC + erase-to-end; a pipe gets the plain block
+    /// and never an escape byte, and each redraw costs at most 8 bytes of control codes.
     #[test]
     fn a_terminal_redraws_in_place_and_a_pipe_just_appends() {
         let lines: Vec<String> = ["  line one", "  line two"]
@@ -206,37 +209,39 @@ mod tests {
             .collect();
 
         let mut tty = Vec::new();
-        let height = frame(&mut tty, &lines, true, 0).expect("first frame");
-        assert_eq!(height, 2);
-        assert_eq!(
-            String::from_utf8(tty.clone()).expect("utf8"),
-            "  line one\n  line two\n"
-        );
+        frame(&mut tty, &lines, true, true).expect("first frame");
+        let first = String::from_utf8(tty).expect("utf8");
+        assert!(first.starts_with("\x1b7"), "{first:?}");
+        assert_eq!(first, "\x1b7  line one\n  line two\n");
+        assert!(!first.contains("\x1b[1A"), "no line counting any more");
 
         let mut tty = Vec::new();
-        frame(&mut tty, &lines, true, 2).expect("second frame");
-        let text = String::from_utf8(tty).expect("utf8");
-        assert_eq!(text.matches("\x1b[1A\x1b[2K").count(), 2, "{text:?}");
-        assert!(text.ends_with("  line two\n"), "{text:?}");
+        frame(&mut tty, &lines, true, false).expect("redraw");
+        let again = String::from_utf8(tty).expect("utf8");
+        assert!(again.starts_with("\x1b8\x1b[J"), "{again:?}");
+        assert!(again.len() - again.trim_start_matches('\x1b').len() <= 8);
+        assert_eq!(
+            again, "\x1b8\x1b[J  line one\n  line two\n",
+            "one 5-byte prefix, no per-line clears"
+        );
 
         let mut pipe = Vec::new();
-        frame(&mut pipe, &lines, false, 2).expect("pipe frame");
+        frame(&mut pipe, &lines, false, false).expect("pipe frame");
         let text = String::from_utf8(pipe).expect("utf8");
         assert!(!text.contains('\x1b'), "a pipe must stay plain: {text:?}");
         assert_eq!(text, "  line one\n  line two\n");
     }
 
-    /// The redraw height is the PREVIOUS block's, so an unreachable two-line frame does not
-    /// leave stale lines behind.
+    /// A short (unreachable) frame needs no special height: the DECRC + erase-to-end wipes
+    /// whatever the previous, taller block left behind (TASKS r49 T33).
     #[test]
-    fn the_redraw_height_follows_the_printed_block() {
+    fn a_short_frame_erases_a_taller_one() {
         let short = vec!["  ● 执行器不可达".to_owned()];
         let mut out = Vec::new();
-        let height = frame(&mut out, &short, true, 4).expect("frame");
-        assert_eq!(height, 1);
+        frame(&mut out, &short, true, false).expect("frame");
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
-            format!("{}  ● 执行器不可达\n", "\x1b[1A\x1b[2K".repeat(4))
+            "\x1b8\x1b[J  ● 执行器不可达\n"
         );
     }
 }

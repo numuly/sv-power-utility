@@ -526,6 +526,17 @@ pub fn title_line(version: &str) -> String {
 /// The menu prompt. Plain `> `: line input only, no raw mode (TASKS r44 T21).
 pub const PROMPT: &str = "> ";
 
+/// Save the cursor (DECSC) before a block that will be redrawn in place.
+///
+/// TASKS r49 T33: the pair is deliberately tiny and counts nothing. A terminal that ignores
+/// DECRC simply appends, which is exactly the old behaviour -- no worse.
+pub const SAVE_CURSOR: &str = "\x1b7";
+
+/// Restore the cursor (DECRC) and erase from there to the end of the screen (`\x1b[J`).
+/// Five bytes per redraw, no line counter, so a wrapped line or a resized window cannot
+/// leave stale rows or drift downward.
+pub const RESTORE_AND_CLEAR: &str = "\x1b8\x1b[J";
+
 /// ANSI styling is the caller's decision (TASKS r44 §8.2): the tray, `--json`, a pipe and
 /// `NO_COLOR` are always [`Style::plain`]. The rendering below stays a pure function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -19,14 +19,26 @@ use crate::cli::{self, CliError};
 /// The menu's `1`-`4`, in the same order as the presenter's `tier_labels`.
 const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance"];
 
+/// One extra line below the menu: a hint, a write error, or the `d` details block.
+enum Note {
+    /// A single line, no indent (`未知键 ...`, a write error).
+    Line(String),
+    /// The `sv status` block, indented two spaces (the `d` key).
+    Block(String),
+}
+
 /// The interactive loop. `input`/`output` are injected so the tests never need a terminal.
 ///
-/// * `1`-`4` call [`cli::set_tier`], `f` toggles [`cli::set_firmware`], `d` prints the
+/// * `1`-`4` call [`cli::set_tier`], `f` toggles [`cli::set_firmware`], `d` shows the
 ///   existing `sv status` block (no new data source), an empty line re-reads and redraws,
 ///   `q`/EOF leave.
-/// * A write failure is printed on the next line and the loop continues (TASKS r44 §7.2: the
+/// * A write failure is shown on the next line and the loop continues (TASKS r44 §7.2: the
 ///   exit-code contract does not change because a menu key failed).
-/// * The whole block is reprinted after every action: no clear, no cursor movement.
+/// * When `in_place` (both ends are a terminal) the page is redrawn where it was: DECSC
+///   before the first block, DECRC + erase-to-end-of-screen before every later one (TASKS
+///   r49 T33). No line counting, so a wrapped or resized line cannot desync it, and the
+///   `d` block or a hint is wiped by the next redraw. With a pipe/redirect it writes no
+///   escape at all and simply appends.
 ///
 /// # Errors
 /// Only I/O on the terminal itself (a closed pipe): a policy write error is shown, not fatal.
@@ -36,9 +48,21 @@ pub fn run<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
     style: Style,
+    in_place: bool,
 ) -> Result<(), CliError> {
     let text = present::text();
-    render(config, socket, &text, out, style)?;
+    draw(
+        config,
+        socket,
+        out,
+        Frame {
+            text: &text,
+            style,
+            in_place,
+            first: true,
+            note: None,
+        },
+    )?;
     let mut line = String::new();
     loop {
         line.clear();
@@ -50,15 +74,27 @@ pub fn run<R: BufRead, W: Write>(
             // TASKS r47 T29: an empty line re-reads and redraws once (it never changes a
             // setting and never exits). `q`/EOF leave; no timed redraw -- it would eat the
             // half-typed line.
-            render(config, socket, &text, out, style)?;
+            draw(
+                config,
+                socket,
+                out,
+                Frame {
+                    text: &text,
+                    style,
+                    in_place,
+                    first: false,
+                    note: None,
+                },
+            )?;
             continue;
         }
+        let mut note = None;
         match choice {
             "1" | "2" | "3" | "4" => {
                 let index = choice.parse::<usize>().unwrap_or(1).saturating_sub(1);
                 if let Some(tier) = TIER_CHOICES.get(index) {
                     if let Err(err) = cli::set_tier(config, tier) {
-                        writeln!(out, "{err}")?;
+                        note = Some(Note::Line(err.to_string()));
                     }
                 }
             }
@@ -68,37 +104,71 @@ pub fn run<R: BufRead, W: Write>(
                 let view = cli::present_view(config, socket);
                 let on = view.control.name() == Some("system");
                 if let Err(err) = cli::set_firmware(config, !on) {
-                    writeln!(out, "{err}")?;
+                    note = Some(Note::Line(err.to_string()));
                 }
             }
-            "d" => match cli::status_block(config, socket) {
-                Ok(block) => {
-                    writeln!(out)?;
-                    for row in block.lines() {
-                        writeln!(out, "  {row}")?;
-                    }
-                    writeln!(out)?;
-                }
-                Err(err) => writeln!(out, "{err}")?,
-            },
+            "d" => {
+                note = Some(match cli::status_block(config, socket) {
+                    Ok(block) => Note::Block(block),
+                    Err(err) => Note::Line(err.to_string()),
+                });
+            }
             "q" | "Q" => break,
-            other => writeln!(out, "{}", present::bad_choice(other, &text))?,
+            other => note = Some(Note::Line(present::bad_choice(other, &text))),
         }
-        render(config, socket, &text, out, style)?;
+        draw(
+            config,
+            socket,
+            out,
+            Frame {
+                text: &text,
+                style,
+                in_place,
+                first: false,
+                note: note.as_ref(),
+            },
+        )?;
     }
     // Leave the cursor on a fresh line after the prompt, like any line-oriented tool.
     writeln!(out)?;
     Ok(())
 }
 
-/// The page: title, blank, main line + details, blank, menu, blank, prompt.
-fn render<W: Write>(
+/// One page's options. `first` distinguishes the single DECSC from every later DECRC: the
+/// saved position is the page's top-left corner, so there is nothing to remember ourselves.
+struct Frame<'a> {
+    text: &'a Text,
+    style: Style,
+    in_place: bool,
+    first: bool,
+    note: Option<&'a Note>,
+}
+
+/// The page: title, blank, main line + details, blank, menu, blank, [note,] prompt.
+fn draw<W: Write>(
     config: &GovernorConfig,
     socket: &Path,
-    text: &Text,
     out: &mut W,
-    style: Style,
+    frame: Frame<'_>,
 ) -> Result<(), CliError> {
+    let Frame {
+        text,
+        style,
+        in_place,
+        first,
+        note,
+    } = frame;
+    if in_place {
+        write!(
+            out,
+            "{}",
+            if first {
+                present::SAVE_CURSOR
+            } else {
+                present::RESTORE_AND_CLEAR
+            }
+        )?;
+    }
     let view = cli::present_view(config, socket);
     writeln!(out, "{}", present::title_line(env!("CARGO_PKG_VERSION")))?;
     writeln!(out)?;
@@ -110,6 +180,17 @@ fn render<W: Write>(
         writeln!(out, "{line}")?;
     }
     writeln!(out)?;
+    if let Some(note) = note {
+        match note {
+            Note::Line(line) => writeln!(out, "{line}")?,
+            Note::Block(block) => {
+                for row in block.lines() {
+                    writeln!(out, "  {row}")?;
+                }
+                writeln!(out)?;
+            }
+        }
+    }
     write!(out, "{}  {}", text.enter_refresh, present::PROMPT)?;
     out.flush()?;
     Ok(())
@@ -139,6 +220,11 @@ mod tests {
     }
 
     fn drive(config: &GovernorConfig, keys: &str) -> String {
+        drive_with(config, keys, true)
+    }
+
+    /// `in_place=false` is the pipe/redirect shape: the page is appended, no escape byte.
+    fn drive_with(config: &GovernorConfig, keys: &str, in_place: bool) -> String {
         let mut input = keys.as_bytes();
         let mut out = Vec::new();
         // The real page carries the power band; the tests use the same style.
@@ -148,6 +234,7 @@ mod tests {
             &mut input,
             &mut out,
             Style::plain().with_band(),
+            in_place,
         )
         .expect("menu runs");
         String::from_utf8(out).expect("utf8")
@@ -263,11 +350,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r49 T33: one DECSC before the first page, one DECRC+erase per redraw, and the
+    /// redrawn frame still has exactly one title.
+    #[test]
+    fn a_redraw_saves_once_and_restores_once() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "2\nq\n");
+        assert_eq!(text.matches(present::SAVE_CURSOR).count(), 1, "{text:?}");
+        assert_eq!(
+            text.matches(present::RESTORE_AND_CLEAR).count(),
+            1,
+            "{text:?}"
+        );
+        let after = text
+            .split_once(present::RESTORE_AND_CLEAR)
+            .expect("a redraw")
+            .1;
+        assert_eq!(
+            after.matches("SV Power Utility").count(),
+            1,
+            "the redrawn frame has one title: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pipe/redirect must never see an escape byte (TASKS r49 T33).
+    #[test]
+    fn a_pipe_page_has_no_escape_bytes() {
+        let (config, dir) = temp_config();
+        let text = drive_with(&config, "2\nd\n\nq\n", false);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `d` block is part of its own frame (visible), and the NEXT redraw starts with
+    /// DECRC+erase and carries no note -- so the expansion is wiped (TASKS r49 T33).
+    #[test]
+    fn the_details_block_lives_in_its_frame_and_is_wiped_by_the_next_redraw() {
+        let (config, dir) = temp_config();
+        let text = present::text();
+        let style = Style::plain().with_band();
+
+        let mut first = Vec::new();
+        draw(
+            &config,
+            &config.socket,
+            &mut first,
+            Frame {
+                text: &text,
+                style,
+                in_place: true,
+                first: true,
+                note: None,
+            },
+        )
+        .expect("first page");
+        let first = String::from_utf8(first).expect("utf8");
+        assert!(first.starts_with(present::SAVE_CURSOR), "{first:?}");
+
+        let mut details = Vec::new();
+        let note = Note::Block("executor live\ncontrol sv".to_owned());
+        draw(
+            &config,
+            &config.socket,
+            &mut details,
+            Frame {
+                text: &text,
+                style,
+                in_place: true,
+                first: false,
+                note: Some(&note),
+            },
+        )
+        .expect("details frame");
+        let details = String::from_utf8(details).expect("utf8");
+        assert!(
+            details.starts_with(present::RESTORE_AND_CLEAR),
+            "{details:?}"
+        );
+        assert!(
+            details.contains("  executor live\n  control sv\n"),
+            "the block is indented under the menu: {details:?}"
+        );
+        assert!(
+            details.trim_end().ends_with(present::PROMPT.trim_end()),
+            "the prompt is still the last line: {details:?}"
+        );
+
+        // The next redraw: same command, no note -> the rows are gone.
+        let mut next = Vec::new();
+        draw(
+            &config,
+            &config.socket,
+            &mut next,
+            Frame {
+                text: &text,
+                style,
+                in_place: true,
+                first: false,
+                note: None,
+            },
+        )
+        .expect("next page");
+        let next = String::from_utf8(next).expect("utf8");
+        assert!(next.starts_with(present::RESTORE_AND_CLEAR), "{next:?}");
+        assert!(!next.contains("executor live"), "{next:?}");
+
+        // End to end through the loop: `d` then `q` is exactly one save + one redraw.
+        let text = drive(&config, "d\nq\n");
+        assert_eq!(text.matches(present::SAVE_CURSOR).count(), 1, "{text:?}");
+        assert_eq!(
+            text.matches(present::RESTORE_AND_CLEAR).count(),
+            1,
+            "{text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hint (unknown key) follows the same rule: in its frame, gone on the next redraw.
+    #[test]
+    fn a_hint_is_wiped_by_the_next_redraw() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "x\n\nq\n");
+        let frames: Vec<&str> = text.split(present::RESTORE_AND_CLEAR).collect();
+        assert_eq!(frames.len(), 3, "{text:?}");
+        assert!(frames[1].contains("未知键"), "{:?}", frames[1]);
+        assert!(!frames[2].contains("未知键"), "{:?}", frames[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The page's upper block is `sv overview`, byte for byte (TASKS r44 T21 acceptance).
     #[test]
     fn the_page_upper_block_is_the_overview() {
         let (config, dir) = temp_config();
-        let text = drive(&config, "q\n");
+        // The pipe shape: no DECSC prefix, so the lines are exactly the printed block.
+        let text = drive_with(&config, "q\n", false);
         let lines: Vec<&str> = text.lines().collect();
         let overview = present::overview_lines(
             &cli::present_view(&config, &config.socket),
