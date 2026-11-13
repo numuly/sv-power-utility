@@ -120,7 +120,7 @@ struct Text {
     no_power: &'static str,
     sensor_lost: &'static str,
     record_stale: &'static str,
-    /// Labels (the full-width `：`/`: ` goes in `colon`).
+    /// Labels; the separator printed after a label lives in `colon` (`: `).
     temp_label: &'static str,
     fan_label: &'static str,
     hint: &'static str,
@@ -317,7 +317,7 @@ struct View {
     auto_since_elapsed: Option<u64>,
     auto_entry_elapsed: Option<u64>,
     auto_exit_elapsed: Option<u64>,
-    /// How old the published record is (its own `boottime`), for `记录: file（3 s 前）`.
+    /// How old the published record is (its own `boottime`), for `记录: file(3 s 前)`.
     auto_age: Option<u64>,
 }
 
@@ -458,7 +458,7 @@ impl View {
         )
     }
 
-    /// The fan in user words: `21 %（sv 自动）`, or `EC 曲线（静音）` when the EC owns it.
+    /// The fan in user words: `21 % · sv 自动`, or `EC 曲线(静音)` when the EC owns it.
     fn fan_summary(&self, t: &Text) -> String {
         if let Some(duty) = self.claim.strip_prefix("override:") {
             return format!("{duty} % · {}", self.source_word(t));
@@ -485,7 +485,7 @@ impl View {
         }
     }
 
-    /// The auto word for a paused controller (`保持（原因）`), or `None` when it is scheduling.
+    /// The auto word for a paused controller (`保持(原因)`), or `None` when it is scheduling.
     fn auto_paused(&self, t: &Text) -> Option<String> {
         let reason = self.auto_reason.as_deref().unwrap_or("");
         if self.tier.name() != Some("auto") {
@@ -546,7 +546,7 @@ impl View {
         format!("{} → {next}", self.effective_label(t))
     }
 
-    /// At most ONE abnormal row, in words (`提示：档位文件无效`); the raw error stays in
+    /// At most ONE abnormal row, in words (`提示: 档位文件无效`); the raw error stays in
     /// `sv policy`/`sv status`.
     fn abnormal(&self, t: &Text) -> Option<String> {
         let reason = if self.tier.source == PolicySource::Invalid {
@@ -929,7 +929,7 @@ impl ksni::Tray for Tray {
     /// Three lines at most: the state line, the fan claim, the PL/PPD line (r43 §3). The claim
     /// is a CLAIM (0x79 is write-only) and the tooltip never presents it as a read-back.
     /// ONE line (r43.2, owner's final call): the current tier only (`自动 → 平衡`, `性能`,
-    /// `省电（电池）`, `固件管理`, `手动 · 45 %`, `执行器不可达`, `自动 → 平衡（记录过期）`).
+    /// `省电(电池)`, `固件管理`, `手动 · 45 %`, `执行器不可达`, `自动 → 平衡(记录过期)`).
     /// Power/temperature/fan/PL/PPD/rules/next live in the header, the details or the CLI.
     fn tool_tip(&self) -> ksni::ToolTip {
         let view = self.snapshot();
