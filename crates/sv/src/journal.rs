@@ -127,7 +127,7 @@ impl Subscriber for StderrSubscriber {
         let mut msg = String::new();
         event.record(&mut MessageVisitor(&mut msg));
         let prefix = level_prefix(*event.metadata().level(), self.journal_stream);
-        eprintln!("{prefix}{msg}");
+        say_err!("{prefix}{msg}");
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}

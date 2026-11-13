@@ -16,6 +16,37 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+// TASKS r56: the CLI's terminal output is best-effort. `println!`/`eprintln!` PANIC when the
+// write fails (a terminal that went away gives `EIO`), and this binary is built with
+// `panic = "abort"` -- so closing the terminal window used to core-dump `sv`. These write
+// and ignore the error: if the terminal is gone, so is the reader.
+//
+// They live in the LIB (not `main.rs`) because `cli`/`journal` are library modules; the
+// binary imports them as `sv::say!`.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! say_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! say_raw {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 pub mod cli;
 pub mod client;
 pub mod clock;

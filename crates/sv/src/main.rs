@@ -29,6 +29,7 @@ use sv::follow;
 use sv::menu;
 use sv::service;
 use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
+use sv::{say, say_err, say_raw};
 use sv_ipc::typed::{Reply, Request};
 
 fn main() -> ExitCode {
@@ -36,9 +37,9 @@ fn main() -> ExitCode {
     match dispatch(&args) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("sv: {err}");
+            say_err!("sv: {err}");
             if err.code() == cli::EXIT_USAGE {
-                eprintln!("sv: try `sv help` or `sv help <command>`");
+                say_err!("sv: try `sv help` or `sv help <command>`");
             }
             ExitCode::from(err.code())
         }
@@ -219,11 +220,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
 
     if want_help {
         let text = cli::help_for(command_name.as_deref(), false)?;
-        print!("{text}");
+        say_raw!("{text}");
         return Ok(ExitCode::from(EXIT_OK));
     }
     if want_version {
-        println!("sv {}", env!("CARGO_PKG_VERSION"));
+        say!("sv {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::from(EXIT_OK));
     }
 
@@ -278,9 +279,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         }
         Action::Help => {
             match extra.as_slice() {
-                [] => print!("{}", cli::help_for(None, false)?),
-                [flag] if flag == "--all" => print!("{}", cli::help_for(None, true)?),
-                [name] => print!("{}", cli::help_for(Some(name), false)?),
+                [] => say_raw!("{}", cli::help_for(None, false)?),
+                [flag] if flag == "--all" => say_raw!("{}", cli::help_for(None, true)?),
+                [name] => say_raw!("{}", cli::help_for(Some(name), false)?),
                 _ => return Err(CliError::usage("help takes one command name, or --all")),
             }
             Ok(ExitCode::from(EXIT_OK))
@@ -362,7 +363,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if json {
                 // Only these two fields: `tier`/`control` live in `sv policy --json`.
                 let (line, details) = sv_client::present::overview(&view, &text);
-                println!(
+                say!(
                     "{}",
                     serde_json::json!({ "line": line, "details": details })
                 );
@@ -373,7 +374,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     &text,
                     sv_client::present::Style::plain(),
                 ) {
-                    println!("{line}");
+                    say!("{line}");
                 }
             }
             // The block still prints; the exit code is the contract for scripts.
@@ -427,7 +428,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     object.insert("ppd_local".to_owned(), text(ppd.profile.as_deref()));
                     object.insert("ppd_local_error".to_owned(), text(ppd.error.as_deref()));
                 }
-                println!("{value}");
+                say!("{value}");
                 reply_outcome(&reply)?;
                 return Ok(ExitCode::from(EXIT_OK));
             }
@@ -468,7 +469,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 policy.auto_reason.as_deref(),
                 &ppd_local,
             ) {
-                println!("{text}");
+                say!("{text}");
             }
             reply_outcome(&reply)?;
             Ok(ExitCode::from(EXIT_OK))
@@ -497,9 +498,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 };
                 let limits = limits.map(|l| (l.pl1, l.pl2));
                 if json {
-                    println!("{}", cli::format_pl_json(limits, limits_known));
+                    say!("{}", cli::format_pl_json(limits, limits_known));
                 } else {
-                    println!("{}", cli::format_pl(limits, limits_known));
+                    say!("{}", cli::format_pl(limits, limits_known));
                 }
                 Ok(ExitCode::from(EXIT_OK))
             } else {
@@ -521,9 +522,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         return Err(CliError::error("executor answered with a non-status reply"));
                     };
                     if json {
-                        println!("{}", cli::format_fan_json(&fan));
+                        say!("{}", cli::format_fan_json(&fan));
                     } else {
-                        println!("{}", cli::format_fan_claim(&fan));
+                        say!("{}", cli::format_fan_claim(&fan));
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
@@ -552,9 +553,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             let snapshot = doctor::collect(&config, &config_path, &socket);
             let checks = doctor::diagnose(&snapshot);
             if json {
-                println!("{}", doctor::render_json(&checks));
+                say!("{}", doctor::render_json(&checks));
             } else {
-                print!("{}", doctor::render(&checks, all));
+                say_raw!("{}", doctor::render(&checks, all));
             }
             let failed = checks
                 .iter()
@@ -581,19 +582,19 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             )
         }
         Action::Intent => {
-            println!("{}", cli::intent(&config, &extra, json)?);
+            say!("{}", cli::intent(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Tier => {
-            println!("{}", cli::tier(&config, &extra, json)?);
+            say!("{}", cli::tier(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Firmware => {
-            println!("{}", cli::firmware(&config, &extra, json)?);
+            say!("{}", cli::firmware(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Mode => {
-            println!("{}", cli::mode(&config, &extra, json)?);
+            say!("{}", cli::mode(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Stop => {
@@ -604,14 +605,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             match service::stop(&config, &socket, config.dry_run) {
                 Ok(report) => {
                     if json {
-                        println!("{}", service_json(&report, config.dry_run));
+                        say!("{}", service_json(&report, config.dry_run));
                     } else {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
                 Err(err) if json => {
-                    println!("{}", json_error(&err));
+                    say!("{}", json_error(&err));
                     Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
@@ -624,14 +625,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             match service::start(config.dry_run) {
                 Ok(report) => {
                     if json {
-                        println!("{}", service_json(&report, config.dry_run));
+                        say!("{}", service_json(&report, config.dry_run));
                     } else {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
                 Err(err) if json => {
-                    println!("{}", json_error(&err));
+                    say!("{}", json_error(&err));
                     Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
@@ -644,14 +645,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             match service::autostart(extra.first().map(String::as_str), config.dry_run) {
                 Ok(report) => {
                     if json {
-                        println!("{}", service_json(&report, config.dry_run));
+                        say!("{}", service_json(&report, config.dry_run));
                     } else {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
                 Err(err) if json => {
-                    println!("{}", json_error(&err));
+                    say!("{}", json_error(&err));
                     Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
@@ -665,14 +666,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             match service::restore(&config, &socket, config.dry_run) {
                 Ok(report) => {
                     if json {
-                        println!("{}", service_json(&report, config.dry_run));
+                        say!("{}", service_json(&report, config.dry_run));
                     } else {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
                 Err(err) if json => {
-                    println!("{}", json_error(&err));
+                    say!("{}", json_error(&err));
                     Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
@@ -725,9 +726,9 @@ fn run_daemon(
 /// `--dry-run` on a write command: announce exactly what would be sent, send nothing.
 fn dry_run_request(name: &str, args: &[String], json: bool) -> Result<ExitCode, CliError> {
     if json {
-        println!("{}", cli::format_dry_run_json(name, args));
+        say!("{}", cli::format_dry_run_json(name, args));
     } else {
-        println!("{}", cli::format_dry_run(name, args));
+        say!("{}", cli::format_dry_run(name, args));
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -772,7 +773,7 @@ fn apply_manual_marker(config: &GovernorConfig, marker: Option<ManualMarker>, re
     match marker {
         Some(ManualMarker::Speed(pct)) => {
             if let Err(err) = cli::write_manual_fan(&config.manual_fan_file, pct) {
-                eprintln!(
+                say_err!(
                     "sv: warning: fan {pct}% applied, but the manual marker {} could not be \
                      written: {err}",
                     config.manual_fan_file.display()
@@ -781,7 +782,7 @@ fn apply_manual_marker(config: &GovernorConfig, marker: Option<ManualMarker>, re
         }
         Some(ManualMarker::Clear) => {
             if let Err(err) = cli::clear_manual_fan(&config.manual_fan_file) {
-                eprintln!(
+                say_err!(
                     "sv: warning: cannot clear the manual marker {}: {err}",
                     config.manual_fan_file.display()
                 );
@@ -826,7 +827,7 @@ fn send_request_reply(request: Request, socket: &Path, json: bool) -> Result<Rep
         ))
     })?;
     if let Some(text) = cli::render_reply(&reply, json)? {
-        println!("{text}");
+        say!("{text}");
     }
     reply_outcome(&reply)?;
     Ok(reply)
@@ -856,7 +857,7 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
     let client = unix_client(&socket);
     match client.state() {
         Some(state) => {
-            println!("{}", serde_json::to_string_pretty(&state)?);
+            say!("{}", serde_json::to_string_pretty(&state)?);
             Ok(ExitCode::from(EXIT_OK))
         }
         None => Err(CliError::unreachable(format!(
@@ -944,10 +945,10 @@ fn json_error(err: &CliError) -> String {
 
 fn print_report(report: service::Report) {
     for line in report.lines {
-        println!("{line}");
+        say!("{line}");
     }
     for warning in report.warnings {
-        eprintln!("sv: warning: {warning}");
+        say_err!("sv: warning: {warning}");
     }
 }
 

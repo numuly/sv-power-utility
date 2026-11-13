@@ -1435,7 +1435,7 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
                     if json {
-                        println!(
+                        say!(
                             "{}",
                             serde_json::json!({
                                 "mode": null,
@@ -1444,7 +1444,7 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
                             })
                         );
                     } else {
-                        println!("unknown");
+                        say!("unknown");
                     }
                     return Err(CliError::error(
                         read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
@@ -1568,7 +1568,7 @@ pub fn firmware(config: &GovernorConfig, args: &[String], json: bool) -> Result<
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
                     if json {
-                        println!(
+                        say!(
                             "{}",
                             serde_json::json!({
                                 "firmware": null,
@@ -1577,7 +1577,7 @@ pub fn firmware(config: &GovernorConfig, args: &[String], json: bool) -> Result<
                             })
                         );
                     } else {
-                        println!("unknown");
+                        say!("unknown");
                     }
                     return Err(CliError::error(
                         read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
@@ -1607,7 +1607,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
                     if json {
-                        println!(
+                        say!(
                             "{}",
                             serde_json::json!({
                                 "intent": null,
@@ -1616,7 +1616,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
                             })
                         );
                     } else {
-                        println!("unknown");
+                        say!("unknown");
                     }
                     return Err(CliError::error(
                         read.error
