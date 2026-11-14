@@ -289,10 +289,11 @@ mod tests {
         std::fs::write(dir.join("mode"), "sv\n").unwrap();
         std::fs::write(dir.join("tier"), "auto\n").unwrap();
         let now = uptime_seconds().expect("uptime");
+        let boot = boot_id().expect("boot id");
         std::fs::write(
             dir.join("auto-tier"),
             format!(
-                "tier=performance\nload=14.00\nreason=load\nboottime={}\nsince={}\nentry_since={}\nexit_since=\n",
+                "tier=performance\nload=14.00\nreason=load\nboot_id={boot}\nboottime={}\nsince={}\nentry_since={}\nexit_since=\n",
                 now.saturating_sub(2),
                 now.saturating_sub(10),
                 now.saturating_sub(8)
@@ -325,14 +326,16 @@ mod tests {
             snap.auto_age
         );
 
-        // An old record (no clock keys) is valid, but its clocks are unknown -- not 0.
+        // TASKS r66 T76: a record with no boot identity is not "an old writer's record" --
+        // it cannot be shown to be from THIS boot, so it drives nothing and the clocks are
+        // unknown (not 0).
         std::fs::write(
             dir.join("auto-tier"),
             "tier=balanced\nload=3.00\nreason=idle\n",
         )
         .unwrap();
         let snap = read_policy_snapshot(&cfg);
-        assert_eq!(snap.auto_source, sv_core::PolicySource::File);
+        assert_eq!(snap.auto_source, sv_core::PolicySource::Invalid);
         assert_eq!(
             (
                 snap.auto_since,
@@ -378,9 +381,14 @@ mod tests {
         let _ac = pin_ac(&dir);
         std::fs::write(dir.join("mode"), "sv\n").unwrap();
         std::fs::write(dir.join("tier"), "auto\n").unwrap();
+        let now = uptime_seconds().expect("uptime");
         std::fs::write(
             dir.join("auto-tier"),
-            "tier=performance\nload=14.00\nreason=load\n",
+            format!(
+                "tier=performance\nload=14.00\nreason=load\nboot_id={}\nboottime={}\n",
+                boot_id().expect("boot id"),
+                now.saturating_sub(2)
+            ),
         )
         .unwrap();
         let snap = read_policy_snapshot(&cfg);

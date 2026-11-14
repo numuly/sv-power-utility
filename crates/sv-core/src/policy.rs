@@ -308,14 +308,32 @@ pub fn classify_auto_tier(
             let Some(tier) = tier else {
                 return invalid("missing or unknown tier".to_owned());
             };
-            if let (Some(want), Some(have)) = (boot, boot_id.as_deref()) {
-                if want != have {
+            // TASKS r66 T76: a "current" record needs BOTH boot keys. The old code only
+            // checked them `if let (Some, Some)`, so a truncated/hand-edited file carrying
+            // just `tier=performance` was accepted as today's pick -- and then drove the tray
+            // and `sv-epp`. Same rules as `classify_fan_source_read`: no key = invalid, an
+            // empty `boot_id` counts as absent.
+            let Some(boot_id) = boot_id.filter(|id| !id.is_empty()) else {
+                return invalid("no boot_id".to_owned());
+            };
+            let Some(boottime) = boottime else {
+                return invalid("no boottime".to_owned());
+            };
+            if let Some(now) = now {
+                // A stamp in the future cannot be from this boot: reject it rather than let
+                // `now - then` saturate to 0 and look perfectly fresh.
+                if boottime > now.saturating_add(2) {
+                    return invalid(format!("boottime {boottime} is in the future (now {now})"));
+                }
+            }
+            if let Some(want) = boot {
+                if want != boot_id {
                     return invalid("different boot".to_owned());
                 }
             }
-            if let (Some(now), Some(then), Some(max_age)) = (now, boottime, max_age) {
-                if now.saturating_sub(then) > max_age {
-                    return invalid(format!("stale ({}s old)", now.saturating_sub(then)));
+            if let (Some(now), Some(max_age)) = (now, max_age) {
+                if now.saturating_sub(boottime) > max_age {
+                    return invalid(format!("stale ({}s old)", now.saturating_sub(boottime)));
                 }
             }
             AutoTierRead {
@@ -327,10 +345,7 @@ pub fn classify_auto_tier(
                 since,
                 entry_since,
                 exit_since,
-                age: match (now, boottime) {
-                    (Some(now), Some(published)) => Some(now.saturating_sub(published)),
-                    _ => None,
-                },
+                age: now.map(|now| now.saturating_sub(boottime)),
             }
         }
     }
@@ -976,6 +991,53 @@ mod tests {
         ))));
         assert_eq!(unreadable.source, PolicySource::Invalid);
         assert!(unreadable.error.unwrap().contains("is a directory"));
+    }
+
+    /// TASKS r66 T76: the auto-tier record is only "current" when it NAMES this boot and
+    /// carries a plausible clock. The old `if let (Some, Some)` checks accepted a file with
+    /// just `tier=performance` -- which then drove the tray and `sv-epp`.
+    #[test]
+    fn auto_tier_needs_both_boot_keys_and_a_sane_clock() {
+        let read = |text: &str| {
+            classify_auto_tier(
+                PolicyRead::from_text(text),
+                Some("boot-a"),
+                Some(1000),
+                Some(AUTO_TIER_MAX_AGE_S),
+            )
+        };
+
+        // The normal record, plus the "legacy but explainable" shape: no scheduler clocks.
+        let good = read("tier=performance\nboot_id=boot-a\nboottime=950\nload=20.0\n");
+        assert_eq!(good.tier, Some(Spp::Performance));
+        assert_eq!(good.source, PolicySource::File);
+        assert_eq!(good.age, Some(50));
+        assert_eq!(good.since, None, "an old writer has no scheduler clock");
+        assert!(good.error.is_none());
+
+        for (text, needle) in [
+            ("tier=performance\nboottime=950\n", "boot_id"),
+            ("tier=performance\nboot_id=   \nboottime=950\n", "boot_id"),
+            ("tier=performance\nboot_id=boot-a\n", "boottime"),
+            // Future stamps used to look perfectly fresh (`now - then` saturates to 0).
+            (
+                "tier=performance\nboot_id=boot-a\nboottime=5000\n",
+                "future",
+            ),
+            // ...and the two rules that already existed must not regress.
+            (
+                "tier=performance\nboot_id=boot-b\nboottime=950\n",
+                "different boot",
+            ),
+            ("tier=performance\nboot_id=boot-a\nboottime=100\n", "stale"),
+        ] {
+            let got = read(text);
+            assert_eq!(got.tier, None, "{text:?} must not drive anything");
+            assert_eq!(got.source, PolicySource::Invalid, "{text:?}");
+            let error = got.error.unwrap_or_default();
+            assert!(error.contains(needle), "{text:?} said {error:?}");
+            assert_eq!(got.age, None);
+        }
     }
 
     #[test]
