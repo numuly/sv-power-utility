@@ -25,6 +25,20 @@ pub struct ProfileFanConfig {
     pub fan_profile: Option<String>,
 }
 
+/// The executor's PL regime, as `status` reports it (TASKS r67 T84).
+///
+/// `mode` is the executor's own record of what it last WROTE (`envelope` / `vendor` /
+/// `none`), and `known` is whether it can name the EC state at all. A governor that restarts
+/// while the executor is still alive can rebuild its own regime from this: the writer
+/// outlives the decider, so this is evidence, not a claim.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlStateView {
+    /// `vendor` (firmware 0xFF), `envelope` (a custom cap) or `none` (cleared).
+    pub mode: Option<String>,
+    /// Whether the executor has confirmed a write since it started.
+    pub known: bool,
+}
+
 /// The part of an executor's `status` the governor actually consumes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusView {
@@ -33,6 +47,10 @@ pub struct StatusView {
     pub fan: String,
     /// Every configured system power profile and the fan profile it pins.
     pub profile_config: BTreeMap<String, ProfileFanConfig>,
+    /// The executor's PL regime (TASKS r67 T84). `None` = the client does not model it (an
+    /// old reply, or a test double), which must stay INERT: a default must never make every
+    /// test start writing power limits.
+    pub pl: Option<PlStateView>,
 }
 
 impl StatusView {
@@ -41,6 +59,16 @@ impl StatusView {
         Self {
             fan: fan.into(),
             profile_config,
+            pl: None,
+        }
+    }
+
+    /// Attach the executor's PL regime (TASKS r67 T84).
+    #[must_use]
+    pub fn with_pl(self, mode: Option<String>, known: bool) -> Self {
+        Self {
+            pl: Some(PlStateView { mode, known }),
+            ..self
         }
     }
 }

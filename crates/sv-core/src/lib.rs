@@ -68,7 +68,7 @@ pub use model::{
 };
 pub use observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
-    ProfileFanConfig, StatusView,
+    PlStateView, ProfileFanConfig, StatusView,
 };
 pub use policy::{
     classify_auto_tier, classify_control, classify_fan_source_read, classify_manual_fan,

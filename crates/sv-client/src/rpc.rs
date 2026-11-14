@@ -104,11 +104,15 @@ impl<T: Transport> Client<T> {
     #[must_use]
     pub fn status(&self) -> Option<StatusView> {
         match self.send(Request::Status)? {
+            // TASKS r67 T84: the PL regime travels with the status (the wire already had
+            // `pl_mode`/`limits_known`), so a restarted governor can rebuild its own state.
             Reply::Status {
                 fan,
                 profile_config,
+                pl_mode,
+                limits_known,
                 ..
-            } => Some(StatusView::new(fan, profile_config)),
+            } => Some(StatusView::new(fan, profile_config).with_pl(pl_mode, limits_known)),
             _ => None,
         }
     }
@@ -329,6 +333,8 @@ pub fn telemetry_from(status: Reply, state: EcState) -> Option<Telemetry> {
         fan,
         profile_config,
         power_watts,
+        pl_mode,
+        limits_known,
         ..
     } = status
     else {
@@ -339,7 +345,7 @@ pub fn telemetry_from(status: Reply, state: EcState) -> Option<Telemetry> {
     let get_raw = |key: &str| temps.get(key).copied().flatten().map(|c| c as f32);
     let skin_raw_c = sv_core::hottest(get_raw("skin1"), get_raw("skin2"));
     Some(Telemetry {
-        status: StatusView::new(fan, profile_config),
+        status: StatusView::new(fan, profile_config).with_pl(pl_mode, limits_known),
         power_watts,
         skin1: get("skin1"),
         skin2: get("skin2"),

@@ -100,6 +100,30 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let pl_current = config
             .pl_watts
             .and_then(|watts| PowerLimits::new(watts, watts).ok());
+        // TASKS r67 T84: the WRITER outlives the decider. Rebuild the PL regime from the
+        // executor's own status instead of assuming `TierEnvelope`:
+        //   * `vendor` -> we restarted inside a 0xFF episode: start there, and let `want`
+        //                 decide whether to stay (write nothing) or leave (a real hand-back);
+        //                 a silent envelope assert under SEPL(0) may not even take effect.
+        //   * unknown  -> the EC may still hold 0xFF (a refused/partial exit before the
+        //                 restart), so owe ONE hand-back before the envelope writes.
+        // `None` (old reply, or a test double that does not model PL) stays INERT: the
+        // default must never turn every test into an EC writer.
+        let mut pl = crate::pl::PlController::new(pl_current);
+        if let Some(state) = value.as_ref().and_then(|view| view.pl.as_ref()) {
+            if state.mode.as_deref() == Some("vendor") {
+                pl.set_mode(crate::pl::PlMode::VendorPerf);
+                journal.event("pl: rebuilt from executor status (vendor)");
+            } else if !state.known {
+                pl.owe_exit();
+                journal.event("pl: state unknown; owing one hand-back");
+            } else {
+                // Envelope/none: nothing to rebuild, but say so -- an operator restarting the
+                // governor wants to see that the executor's state was READ, not assumed.
+                let label = state.mode.as_deref().unwrap_or("unknown");
+                journal.event(&format!("pl: rebuilt from executor status ({label})"));
+            }
+        }
         Self {
             clock,
             temps,
@@ -113,7 +137,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             config,
             loop_state: crate::sensor_runtime::LoopState::default(),
             sensor: crate::sensor_runtime::SensorRuntime::default(),
-            pl: crate::pl::PlController::new(pl_current),
+            pl,
             fan: crate::fan::FanController::default(),
             policy: crate::policy_state::PolicyState::default(),
             handback: crate::sensor_runtime::HandbackState::default(),
@@ -330,6 +354,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // TASKS S2 (F3): the restarted executor does not know what cap the EC still
             // holds, so re-send ours on this very tick rather than at the next heartbeat.
             self.pl.on_reconnect();
+            // TASKS r67 T84: the same rebuild as at startup, for the reconnect case. A
+            // `vendor` regime means the EC is at 0xFF (our envelope assert may not land);
+            // an unknown one means it may still be there after a partial exit -- owe the
+            // hand-back now rather than write over a state nobody named.
+            if let Some(state) = telemetry.status.pl.as_ref() {
+                if state.mode.as_deref() == Some("vendor") {
+                    self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+                    self.journal
+                        .event("pl: rebuilt from executor status after reconnect (vendor)");
+                } else if !state.known {
+                    self.pl.owe_exit();
+                    self.journal
+                        .event("pl: state unknown after reconnect; owing one hand-back");
+                } else {
+                    let label = state.mode.as_deref().unwrap_or("unknown");
+                    self.journal.event(&format!(
+                        "pl: rebuilt from executor status after reconnect ({label})"
+                    ));
+                }
+            }
             self.curve.require_self_check(); // re-run self-check after reconnect
                                              // Erratum B6: a reconnect means the executor (and thus the EC
                                              // lifecycle) restarted, so rebind the cold-boot schedule.
@@ -1359,11 +1403,31 @@ mod tests {
         /// TASKS r66 T70: make the FIRST `clear_power_limits` refuse, then accept -- the
         /// executor that hiccups once and then answers.
         clear_fail_first: AtomicBool,
+        /// TASKS r67 T84: the PL regime this executor reports (a real executor always does).
+        status_pl: std::sync::Mutex<Option<crate::PlStateView>>,
+        /// TASKS r67 T84: the per-tick snapshot, for reconnect tests. `None` = the mock does
+        /// not model telemetry (the default, which keeps the loop inert).
+        telemetry: std::sync::Mutex<Option<crate::Telemetry>>,
+        /// Force `telemetry()` to answer `None` (an unreachable executor).
+        telemetry_down: AtomicBool,
     }
 
     impl HwClient for TestHw {
         fn status(&self) -> Option<crate::StatusView> {
-            Some(crate::StatusView::new("override:60", BTreeMap::new()))
+            let view = crate::StatusView::new("override:60", BTreeMap::new());
+            match self.inner.status_pl.lock().expect("status lock").clone() {
+                Some(pl) => Some(crate::StatusView {
+                    pl: Some(pl),
+                    ..view
+                }),
+                None => Some(view),
+            }
+        }
+        fn telemetry(&self) -> Option<crate::Telemetry> {
+            if self.inner.telemetry_down.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.inner.telemetry.lock().expect("telemetry lock").clone()
         }
         fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
             ApplyOutcome::default()
@@ -1779,6 +1843,187 @@ mod tests {
         assert_eq!(fan_duty_for_vote(true, 50), Some(50.0));
         assert_eq!(fan_duty_for_vote(false, 0), None);
         assert_eq!(fan_duty_for_vote(false, 50), None);
+    }
+
+    /// TASKS r67 T84: the executor's reported PL regime seeds the controller.
+    fn t84_daemon(
+        pl: crate::PlStateView,
+        clear_ok: bool,
+    ) -> (
+        Daemon<TestClock, TestTemps, TestHw, TestJournal, TestHost>,
+        TestHw,
+    ) {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(clear_ok, Ordering::SeqCst);
+        *hw.inner.status_pl.lock().expect("status lock") = Some(pl);
+        let daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig::default(),
+        );
+        (daemon, hw)
+    }
+
+    /// Unknown PL at startup -> one hand-back owed, taken on the FIRST tick (not after a
+    /// 60 s backoff), and a successful clear ends the episode.
+    #[test]
+    fn vendor_exit_pending_restart_unknown_owes_one_hand_back() {
+        let (mut daemon, hw) = t84_daemon(
+            crate::PlStateView {
+                mode: None,
+                known: false,
+            },
+            true,
+        );
+        assert!(
+            daemon.pl.exit_pending(),
+            "an executor that cannot name the EC state means the hand-back is owed"
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(!daemon.pl.exit_pending());
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+    }
+
+    /// The same, with the first clear refused: still owed, not retried inside the bound,
+    /// retried after it.
+    #[test]
+    fn vendor_exit_pending_restart_refused_is_retried_on_the_bound() {
+        let (mut daemon, hw) = t84_daemon(
+            crate::PlStateView {
+                mode: None,
+                known: false,
+            },
+            false,
+        );
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(daemon.pl.exit_pending());
+        // Inside the 60 s bound nothing is re-sent (5 s ticks).
+        for at in [105, 115, 155] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        // The retry lands once the bound has passed.
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        ctx.now = crate::BootTime(160);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 2);
+        assert!(!daemon.pl.exit_pending());
+    }
+
+    /// A restart INSIDE a healthy vendor episode starts in `VendorPerf`: with the wants
+    /// withdrawn it leaves by a real hand-back (one clear, no envelope write); with the want
+    /// still there it writes NOTHING (a silent envelope assert would be a lie under SEPL(0)).
+    #[test]
+    fn vendor_exit_pending_restart_vendor_is_rebuilt_from_the_status() {
+        let (mut daemon, hw) = t84_daemon(
+            crate::PlStateView {
+                mode: Some("vendor".to_owned()),
+                known: true,
+            },
+            true,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(!daemon.pl.exit_pending());
+        // The governor is in control (`mode=sv`), intent is balanced and `vendor_perf` is
+        // false: `want` is false -> leave.
+        daemon.policy.mode = crate::ControlMode::Sv;
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hw.inner.pl_calls.load(Ordering::SeqCst),
+            0,
+            "leaving vendor must not assert the envelope in the same tick"
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+
+        // The same rebuild with the want still present: nothing is written at all.
+        let (mut daemon, hw) = t84_daemon(
+            crate::PlStateView {
+                mode: Some("vendor".to_owned()),
+                known: true,
+            },
+            true,
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.loop_state.battery_now = Some(false);
+        daemon.config.vendor_perf = true;
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A known envelope at startup is the normal restart: no debt, no write.
+    #[test]
+    fn vendor_exit_pending_restart_known_envelope_stays_inert() {
+        let (mut daemon, hw) = t84_daemon(
+            crate::PlStateView {
+                mode: Some("envelope".to_owned()),
+                known: true,
+            },
+            true,
+        );
+        assert!(!daemon.pl.exit_pending());
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The reconnect half: after `daemon unreachable`, a status that cannot name the PL state
+    /// owes one hand-back -- the executor may have just restarted with the EC still at 0xFF.
+    #[test]
+    fn vendor_exit_pending_restart_on_reconnect_owes_one_hand_back() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.telemetry_down.store(true, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig::default(),
+        );
+        // Startup saw a status with no PL model: inert.
+        assert!(!daemon.pl.exit_pending());
+        assert!(daemon.telemetry_step(crate::BootTime(100)).is_none());
+        assert!(!daemon.pl.exit_pending(), "unreachable owes nothing yet");
+
+        // The executor answers again, but cannot name what the EC holds.
+        hw.inner.telemetry_down.store(false, Ordering::SeqCst);
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(crate::Telemetry {
+            status: crate::StatusView::new("auto:cool", BTreeMap::new()).with_pl(None, false),
+            power_watts: None,
+            skin1: None,
+            skin2: None,
+            skin_raw_c: None,
+            vr_c: None,
+            aml: None,
+        });
+        assert!(daemon.telemetry_step(crate::BootTime(105)).is_some());
+        assert!(
+            daemon.pl.exit_pending(),
+            "a reconnect with an unknown PL state owes a hand-back"
+        );
+        let mut ctx = vendor_ctx(110);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(!daemon.pl.exit_pending());
     }
 
     #[test]

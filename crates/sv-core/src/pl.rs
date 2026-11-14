@@ -268,6 +268,15 @@ impl PlController {
         self.exit_pending
     }
 
+    /// TASKS r67 T84: a hand-back is OWED but was never attempted by this process (the
+    /// governor restarted after a refused exit, or started while the executor cannot name
+    /// the EC state). Deliberately does NOT record an attempt: the next tick must try
+    /// immediately instead of waiting out `RETRY_BACKOFF_S`.
+    pub fn owe_exit(&mut self) {
+        self.exit_pending = true;
+        self.last_exit_attempt = None;
+    }
+
     /// TASKS r66 T70: record a hand-back ATTEMPT. Only success leaves the episode, so a
     /// refusing executor keeps the state (and is never reported as "released").
     pub fn note_exit_pending(&mut self, now: BootTime) {
