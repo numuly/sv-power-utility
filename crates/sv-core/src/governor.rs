@@ -790,6 +790,21 @@ pub const fn effective_tier(tier: Spp, on_battery: bool, control: crate::Control
     }
 }
 
+/// The control path's reading of the three-state AC signal (TASKS r66 T73).
+///
+/// `Some(true)` = on battery, `Some(false)` = on AC, `None` = UNKNOWN (sysfs unreadable).
+/// Unknown is treated as BATTERY: a failed read must fail towards cooler (10 W cap,
+/// power-saver lever, no vendor 0xFF), never towards performance. The display keeps showing
+/// the real three-state (`on_ac`), so this is a control decision, not a claim about the
+/// machine.
+#[must_use]
+pub const fn battery_failsafe(battery: Option<bool>) -> bool {
+    match battery {
+        Some(on_battery) => on_battery,
+        None => true,
+    }
+}
+
 /// The ISO 13732-1 long-contact (8 h, metal) hard line for a surface (SKIN-THERMAL §12.1-2), in
 /// °C. Lowered 46 -> 43 on 2026-10-12 (§7.3): under a saturated fan the skin still reached 47,
 /// so the only remaining lever is to stop pulling power earlier (see the per-tier targets).

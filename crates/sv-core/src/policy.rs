@@ -552,7 +552,9 @@ pub struct PolicySnapshot {
     pub fan_source: Option<FanSource>,
     pub fan_source_source: PolicySource,
     pub fan_source_error: Option<String>,
-    /// `None` = unknown. Callers treat it as AC (no battery cap), but they no longer guess.
+    /// `None` = unknown. TASKS r66 T73: the CONTROL path treats unknown as battery (10 W,
+    /// power-saver, no vendor 0xFF) and the lever falls to the battery one; the field itself
+    /// stays `None` so the display never claims the machine is on battery.
     pub on_ac: Option<bool>,
     /// The applier's own read-back (round 26 S7, extended round 27 S2). `None` = never
     /// written; `Error` = it ran and the nodes did not take the value.
@@ -654,10 +656,14 @@ impl PolicySnapshot {
         // Round 33 S3: the lever follows the EFFECTIVE tier, not the raw intent. With
         // `intent=auto` the governor may have selected `performance` from the load; writing
         // balanced's EPP there would be a lie (and would fight the PL it just applied).
+        // TASKS r66 T73: an unknown AC state must not produce the performance lever
+        // (`no_turbo=1`, `epp=performance`). It falls to the battery lever -- the neutral,
+        // cooler one -- and the display still reports `on_ac=\"\"` (unknown), so nothing
+        // claims the machine is on battery.
         epp_for(
             self.control,
             self.effective_tier,
-            self.on_ac.unwrap_or(true),
+            self.on_ac.unwrap_or(false),
         )
     }
 
@@ -1201,6 +1207,61 @@ mod tests {
         assert_eq!(value["socket"], "/run/sv/control.sock");
         assert_eq!(value["heartbeat_stale"], 150);
         assert_eq!(value["grace"], 90);
+    }
+
+    /// A snapshot with every field present, for tests that only vary a couple of them.
+    fn bare_snapshot() -> PolicySnapshot {
+        PolicySnapshot {
+            control: ControlMode::Sv,
+            control_source: PolicySource::File,
+            control_error: None,
+            intent: Intent::Manual(Spp::Performance),
+            intent_source: PolicySource::File,
+            intent_error: None,
+            effective_tier: Spp::Performance,
+            auto_load: None,
+            auto_reason: None,
+            auto_source: PolicySource::Missing,
+            auto_error: None,
+            auto_since: None,
+            auto_entry_since: None,
+            auto_exit_since: None,
+            auto_since_elapsed: None,
+            auto_entry_elapsed: None,
+            auto_exit_elapsed: None,
+            auto_age: None,
+            manual_fan: ManualFanState::Inactive,
+            fan_source: Some(FanSource::Released),
+            fan_source_source: PolicySource::File,
+            fan_source_error: None,
+            on_ac: None,
+            epp_applied: None,
+            epp_actual_no_turbo: None,
+            epp_actual_epp: None,
+            socket: PathBuf::from("/run/sv/control.sock"),
+        }
+    }
+
+    /// TASKS r66 T73: an unknown AC state must not produce the performance lever
+    /// (`no_turbo=0` + `epp=performance`) just because `None` used to read as AC. The control
+    /// path is conservative; the field itself still reports unknown.
+    #[test]
+    fn an_unknown_ac_state_never_yields_the_performance_lever() {
+        let mut snapshot = bare_snapshot();
+        assert_eq!(snapshot.on_ac, None, "the display keeps the three-state");
+        assert_eq!(
+            snapshot.lever(),
+            (1, "power"),
+            "unknown -> the battery lever"
+        );
+        snapshot.on_ac = Some(true);
+        assert_eq!(
+            snapshot.lever(),
+            (0, "performance"),
+            "a known AC still works"
+        );
+        snapshot.on_ac = Some(false);
+        assert_eq!(snapshot.lever(), (1, "power"));
     }
 
     #[test]

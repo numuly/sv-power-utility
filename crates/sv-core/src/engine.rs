@@ -903,10 +903,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
 
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
     ///
-    /// Best-effort: unreadable sysfs is treated as AC so the cap is not applied on unknown
-    /// state (the safe default is the firmware's own limit, which is what we started from).
+    /// TASKS r66 T73: the old "unreadable sysfs is treated as AC" was the unsafe default (it
+    /// allowed the 0xFF performance path and skipped the 10 W battery cap). Unknown now goes
+    /// through [`crate::battery_failsafe`], i.e. towards cooler.
     fn on_battery(&self) -> bool {
-        self.loop_state.battery_now.unwrap_or(false)
+        // Every control path (vendor gate, battery cap, envelope) reads this ONE answer, so
+        // it must be the fail-safe one.
+        crate::battery_failsafe(self.loop_state.battery_now)
     }
 
     /// Publish the fan source for `sv status` / the soak sampler (2026-11-07 R2).
@@ -1661,6 +1664,8 @@ mod tests {
         );
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
         daemon.policy.mode = crate::ControlMode::Sv;
+        // On AC: the vendor gate reads the shared per-tick reading (TASKS r66 T73).
+        daemon.loop_state.battery_now = Some(false);
         daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
 
         let mut ctx = vendor_ctx(100);
@@ -1690,6 +1695,69 @@ mod tests {
         ctx.now = crate::BootTime(175);
         daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+    }
+
+    /// TASKS r66 T73: an UNREADABLE AC state is not "on AC". With `intent=performance` and
+    /// `vendor_perf=true` the old `unwrap_or(false)` could take the 0xFF path and skip the
+    /// 10 W battery cap on nothing more than a failed sysfs read. Unknown must fail cool.
+    #[test]
+    fn battery_unknown_never_enters_vendor_perf_and_keeps_the_battery_cap() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                pl_per_tier: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        // The sysfs read failed: three-state unknown.
+        daemon.loop_state.battery_now = None;
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert!(
+            daemon.on_battery(),
+            "unknown must read as battery on the control path"
+        );
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF must never be entered on an unknown power source"
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(
+            daemon.policy.effective_tier(None),
+            crate::Spp::PowerSaver,
+            "no performance claim without a reading"
+        );
+        let limits = daemon.pl_limits().expect("pl_per_tier yields a cap");
+        assert!(
+            limits.pl1() <= crate::BATTERY_PL_CAP_W,
+            "the 10 W battery cap still applies: {limits:?}"
+        );
+
+        // The same inputs on a READABLE AC state keep the old behaviour: the gate opens.
+        daemon.loop_state.battery_now = Some(false);
+        assert!(!daemon.on_battery());
+        assert_eq!(
+            daemon.policy.effective_tier(Some(false)),
+            crate::Spp::Performance
+        );
+        assert!(crate::wants_vendor_perf(
+            true,
+            crate::Spp::Performance,
+            daemon.on_battery()
+        ));
     }
 
     /// Round 31 S5: the public paths moved to the crate root but stay reachable through

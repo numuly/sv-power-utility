@@ -822,7 +822,8 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         Some(
             sv_core::effective_tier(
                 tier,
-                on_battery(&paths.power_supply_dir).unwrap_or(false),
+                // TASKS r66 T73: unknown is not AC (no performance claim, no 20 W story).
+                sv_core::battery_failsafe(on_battery(&paths.power_supply_dir)),
                 control.effective(),
             )
             .name()

@@ -348,9 +348,12 @@ impl PolicyState {
     }
 
     /// The effective tier for PL/EPP: battery forces power-saver, `system` folds to balanced.
+    ///
+    /// TASKS r66 T73: an UNKNOWN AC state is not AC. It is fed through
+    /// [`crate::battery_failsafe`], i.e. treated as battery -- the fail-safe direction.
     #[must_use]
     pub fn effective_tier(&self, battery: Option<bool>) -> Spp {
-        crate::effective_tier(self.ac_tier(), battery.unwrap_or(false), self.mode)
+        crate::effective_tier(self.ac_tier(), crate::battery_failsafe(battery), self.mode)
     }
 
     /// Run the auto controller for this tick and journal the tier decision once per change.
@@ -369,7 +372,9 @@ impl PolicyState {
             now,
             power,
             manual,
-            battery.unwrap_or(false),
+            // TASKS r66 T73: unknown AC state -> the battery branch (no upgrade to
+            // performance); the auto controller must never trade a missing reading for watts.
+            crate::battery_failsafe(battery),
             self.mode,
             sensor_down,
         );
@@ -456,11 +461,22 @@ impl PolicyState {
     /// force. On AC it is the user's tier; on battery the lever is forced to power-saver.
     /// Journalled on transitions only.
     pub fn note_effective_tier<J: Journal>(&mut self, battery: Option<bool>, journal: &mut J) {
+        // TASKS r66 T73: once per EDGE, and the safe way round. The old line assumed AC,
+        // which is exactly the case that may apply 0xFF or skip the 10 W cap.
         if battery.is_none() && !self.battery_unknown {
             self.battery_unknown = true;
             journal.warn(
-                "power-supply state unreadable; assuming AC (the battery cap is NOT applied)",
+                "power-supply state unreadable; failing SAFE as if on battery (10 W cap, \
+                 power-saver lever, no vendor 0xFF) -- NOT assuming AC",
             );
+        } else if battery.is_some() && self.battery_unknown {
+            self.battery_unknown = false;
+            let state = if battery == Some(true) {
+                "battery"
+            } else {
+                "AC"
+            };
+            journal.event(&format!("power-supply state readable again: {state}"));
         }
         let effective = self.effective_tier(battery);
         if self.last_effective == Some(effective) {
@@ -502,6 +518,14 @@ impl PolicyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The journal is not what this module's tests assert; swallow it.
+    struct SilentJournal;
+    impl Journal for SilentJournal {
+        fn event(&self, _msg: &str) {}
+        fn warn(&self, _msg: &str) {}
+        fn fatal(&self, _msg: &str) {}
+    }
 
     fn at(seconds: u64) -> BootTime {
         BootTime(1000 + seconds)
@@ -690,6 +714,33 @@ mod tests {
         );
         assert_eq!(out.tier, Spp::PowerSaver);
         assert_eq!(out.reason, "manual");
+    }
+
+    /// TASKS r66 T73: the three-state AC signal is folded the SAFE way at its two entry
+    /// points -- an unknown reading must not become AC (performance tier, no battery cap).
+    #[test]
+    fn an_unknown_power_source_reads_as_battery_not_as_ac() {
+        let mut state = PolicyState {
+            intent: Intent::Manual(Spp::Performance),
+            mode: ControlMode::Sv,
+            ..PolicyState::default()
+        };
+        assert_eq!(
+            state.effective_tier(None),
+            Spp::PowerSaver,
+            "unknown is not AC: no performance tier without a reading"
+        );
+        assert_eq!(state.effective_tier(Some(false)), Spp::Performance);
+        assert_eq!(state.effective_tier(Some(true)), Spp::PowerSaver);
+
+        // `step_auto` sees the same folded answer: the auto controller holds the AC tier and
+        // never upgrades while the power source is unreadable.
+        state.intent = Intent::Auto;
+        let mut journal = SilentJournal;
+        let out = state.step_auto(at(0), Some(20.0), None, false, &mut journal);
+        assert!(!out.changed);
+        assert_eq!(out.reason, "battery");
+        assert_eq!(out.tier, Spp::Balanced);
     }
 
     #[test]
