@@ -27,6 +27,11 @@
 #  18. executor wedged (active/running, `sv probe` times out) -> ONE bounded restart after 3 probes
 #  19. a successful probe      -> clears the counter, no restart
 #  20. still failing after the restart -> no storm (cooldown), no trip
+#  21. custom governor config -> the policy read passes `--config` (TASKS r66 T75)
+#
+# The number of cases is COUNTED as they run (TASKS r66 T77: the banner used to say 25 while
+# the drill executed 23 -- a number nobody checked). `run-all-tests.sh` cross-checks the
+# printed count against the number of "== case:"/"== tick:" headers, so it cannot drift.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +41,10 @@ BIN="$SB/bin"
 mkdir -p "$BIN" "$SB/state"
 
 FAILS=0
+CASES=0
 fail() { printf '   FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
+# Every case goes through this, so the printed count is what actually ran (TASKS r66 T77).
+case_header() { CASES=$((CASES + 1)); printf '== case: %s\n' "$*"; }
 ok() { printf '   ok: %s\n' "$*"; }
 
 # The stub records write requests (the sentinel's fail-safe) but answers `policy` with the
@@ -56,34 +64,47 @@ mode_file = $SB/mode
 intent_file = $SB/tier
 EOF
 printf 'power-saver\n' > "$SB/tier"
-cat > "$BIN/sv" <<EOF
+# TASKS r66 T77: a QUOTED heredoc. Unquoted, the shell ran the backticks in these comments
+# (`status`, `--ec`, ...) while writing the stub -- the drill printed "command not found" and
+# still passed. Nothing here needs generation-time expansion: the stub reads its values from
+# the environment at RUN time, and every drill variable it uses is exported.
+{
+  cat > "$BIN/sv" <<'STUB'
 #!/usr/bin/env bash
-# TASKS r66 T75: the sentinel now calls \`sv --config <file> policy --kv\`, so `policy` is
-# not \$1 any more. Log the call (so the drill can assert --config was passed) and hand the
-# args through unchanged: the point of this stub is to run the REAL classifier.
-for arg in "\$@"; do
-  if [ "\$arg" = "policy" ]; then
-    echo "policy \$*" >> "\${DRILL_POLICY_LOG:-/dev/null}"
-    [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
-    exec "$REAL_SV" "\$@"
+# The sentinel calls `sv --config <file> policy --kv`, so `policy` is not $1. Log the call
+# (the drill asserts --config was passed) and hand the args through unchanged: the point of
+# this stub is to run the REAL classifier.
+for arg in "$@"; do
+  if [ "$arg" = "policy" ]; then
+    echo "policy $*" >> "${DRILL_POLICY_LOG:-/dev/null}"
+    [ -n "${DRILL_SV_FAIL:-}" ] && exit 1
+    exec "$DRILL_REAL_SV" "$@"
   fi
 done
 # TASKS S7/r42 S7: the sentinel probes an ACTIVE/running executor with
-# \`sv --config ... probe\` (default one `status`, no EC read; `--ec` = the lean snapshot,
+# `sv --config ... probe` (default one `status`, no EC read; `--ec` = the lean snapshot,
 # kept for manual diagnosis). The probe is recorded in its OWN log so it cannot disturb an
 # action count, and DRILL_STATUS_FAIL models a wedged executor (the CLI exits non-zero, or
 # times out).
-for arg in "\$@"; do
-  if [ "\$arg" = "probe" ]; then
-    echo "probe \$*" >> "\${DRILL_PROBE_LOG:-/dev/null}"
-    [ -n "\${DRILL_STATUS_FAIL:-}" ] && exit 4
+for arg in "$@"; do
+  if [ "$arg" = "probe" ]; then
+    echo "probe $*" >> "${DRILL_PROBE_LOG:-/dev/null}"
+    [ -n "${DRILL_STATUS_FAIL:-}" ] && exit 4
     exit 0
   fi
 done
-echo "sv \$*" >> "\$DRILL_LOG"
-[ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
+echo "sv $*" >> "$DRILL_LOG"
+[ -n "${DRILL_SV_FAIL:-}" ] && exit 1
 exit 0
-EOF
+STUB
+} 2>"$SB/stub-gen.err"
+# A heredoc that executes something prints to this file; the drill must never be "noisy but
+# green" (TASKS r66 T77).
+if [ -s "$SB/stub-gen.err" ]; then
+  echo "FAIL: writing the sv stub ran commands:" >&2
+  sed 's/^/     /' "$SB/stub-gen.err" >&2
+  FAILS=$((FAILS + 1))
+fi
 # Keep the sentinel's own log() out of the production journal during a drill.
 cat > "$BIN/logger" <<'EOF'
 #!/usr/bin/env bash
@@ -176,8 +197,8 @@ expect_log() {
 
 run_case() {
   local name="$1"; shift
+  case_header "$name"
   reset_case
-  echo "== case: $name"
   if ! env "$@" \
       SV_SENTINEL_STATE="$SB/state" \
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
@@ -192,6 +213,7 @@ run_case() {
 # so the S7 cases must invoke it repeatedly without clearing state.
 run_tick() {
   local name="$1"; shift
+  CASES=$((CASES + 1))
   echo "== tick: $name"
   if ! env "$@" \
       SV_SENTINEL_STATE="$SB/state" \
@@ -248,7 +270,7 @@ if [ "$now_boot" -gt 3600 ]; then stale_hb=$((now_boot - 3600)); else stale_hb=1
 if [ "$now_boot" -gt 600 ]; then old_run=$((now_boot - 600)); else old_run=1; fi
 printf '%s' "$stale_hb" > "$SB/state/heartbeat"
 printf '%s' "$old_run" > "$SB/state/last_run"
-echo "== case: resume-grace (must not trip)"
+case_header "resume-grace (must not trip)"
 : > "$DRILL_LOG"
 if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
@@ -261,7 +283,7 @@ fi
 expect_actions 0 "no action (grace)"
 
 # 7. Cooldown: over-temperature twice in a row without clearing state -> one trip.
-echo "== case: cooldown (second run suppressed)"
+case_header "cooldown (second run suppressed)"
 : > "$DRILL_LOG"
 rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run"
 for _ in 1 2; do
@@ -275,7 +297,7 @@ for _ in 1 2; do
 done
 expect_actions 2 "exactly one trip across two rounds"
 
-echo "== case: executor-dead (must start the executor, not trip)"
+case_header "executor-dead (must start the executor, not trip)"
 reset_case
 printf '%s' "$now_boot" > "$SB/state/heartbeat"
 if ! env SV_SENTINEL_STATE="$SB/state" \
@@ -296,7 +318,7 @@ else
   fail "reset-failed did not come before start"
 fi
 
-echo "== case: executor-dead-cooldown (must not start again)"
+case_header "executor-dead-cooldown (must not start again)"
 : > "$DRILL_LOG"
 if ! env SV_SENTINEL_STATE="$SB/state" \
     SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
@@ -310,7 +332,7 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
 fi
 expect_actions 0 "no second start inside the cooldown"
 
-echo "== case: executor-crash-loop (activating/auto-restart must count as DEAD, 2026-11-04)"
+case_header "executor-crash-loop (activating/auto-restart must count as DEAD, 2026-11-04)"
 reset_case
 printf '%s' "$now_boot" > "$SB/state/heartbeat"
 if ! env SV_SENTINEL_STATE="$SB/state" \
@@ -327,7 +349,7 @@ fi
 expect_actions 2 "reset-failed + start the executor"
 expect_log "activating/auto-restart" "the crash loop is named"
 
-echo "== case: executor-crash-loop + missing /proc/acpi/call (must name the cause)"
+case_header "executor-crash-loop + missing /proc/acpi/call (must name the cause)"
 : > "$DRILL_LOG"
 : > "$DRILL_SENTINEL_LOG"
 rm -f "$SB/state/executor_last_start" "$SB/state/executor_state"
@@ -346,7 +368,7 @@ fi
 expect_actions 2 "reset-failed + start the executor"
 expect_log "acpi_call is not loaded" "the missing module is named"
 
-echo "== case: trip with the executor ALIVE and a refused cool write (no direct _FSL write)"
+case_header "trip with the executor ALIVE and a refused cool write (no direct _FSL write)"
 reset_case
 rm -f "$SB/state/streak"
 if ! env SV_SENTINEL_STATE="$SB/state" \
@@ -370,7 +392,7 @@ else
 fi
 expect_log "still active after the bounded stop" "the second writer is still refused"
 
-echo "== case: torn streak file (a corrupt counter must not abort the watchdog)"
+case_header "torn streak file (a corrupt counter must not abort the watchdog)"
 reset_case
 printf 'garbage' > "$SB/state/streak"
 if env SV_SENTINEL_STATE="$SB/state" \
@@ -385,7 +407,7 @@ else
 fi
 expect_log "hot: .*streak 1/2" "the corrupt counter was reset to 0 and incremented"
 
-echo "== case: planted symlink at a state file (must not write through it, TASKS S2)"
+case_header "planted symlink at a state file (must not write through it, TASKS S2)"
 reset_case
 : > "$SB/outside"
 ln -s "$SB/outside" "$SB/state/streak"
@@ -664,16 +686,6 @@ else
   ok "a probe failure is not a thermal trip"
 fi
 
-# 21. TASKS r66 T75: the policy read carries the sentinel's OWN config path, so a custom
-# `SV_SENTINEL_GOVERNOR_CONF` is what gets classified (not the default /etc/sv.conf).
-run_case "custom-governor-config" SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active
-if grep -q -- "policy --config $DRILL_CONFIG policy --kv" "$DRILL_POLICY_LOG"; then
-  ok "the policy read passes --config"
-else
-  fail "the policy read does not pass --config"
-  sed 's/^/     policy: /' "$DRILL_POLICY_LOG" || true
-fi
-
 # 20. A successful probe clears the count and restarts nothing.
 : > "$DRILL_LOG"
 : > "$DRILL_SENTINEL_LOG"
@@ -687,9 +699,18 @@ else
   fail "the counter did not clear on recovery"
 fi
 
+# TASKS r66 T75: every policy read carried the sentinel's OWN config path (the sentinel used
+# to read /etc/sv.conf no matter what `SV_SENTINEL_GOVERNOR_CONF` said).
+if grep -q -- "policy --config $DRILL_CONFIG policy --kv" "$DRILL_POLICY_LOG"; then
+  ok "the policy read passes --config"
+else
+  fail "the policy read does not pass --config"
+  sed 's/^/     policy: /' "$DRILL_POLICY_LOG" >&2 || true
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "SENTINEL DRILL FAILED ($FAILS failure(s)); sandbox: $SB" >&2
   exit 1
 fi
-echo "SENTINEL DRILL OK (25 cases); sandbox: $SB"
+echo "SENTINEL DRILL OK ($CASES cases); sandbox: $SB"

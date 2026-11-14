@@ -73,10 +73,36 @@ echo "== policy single source (TASKS C3) + self-test (TASKS S4)"
 echo "== sensor loss drill (isolated, TASKS S3a)"
 "$ROOT/scripts/sensor-loss-drill.sh"
 
-# §11.3(a): the sentinel's own regression drill. Isolated (stubbed sv/systemctl), 22 cases, and
-# it now ASSERTS each one -- it used to only print "(expected N)" and always exit 0.
-echo "== sentinel drill (isolated, 22 cases)"
-"$ROOT/sentinel/drill.sh"
+# §11.3(a): the sentinel's own regression drill. Isolated (stubbed sv/systemctl), and it
+# ASSERTS each one -- it used to only print "(expected N)" and always exit 0. The case count
+# is printed by the drill itself; this comment does not repeat it (numbers rot).
+#
+# TASKS r66 T77: the drill generates shell stubs with heredocs. An UNQUOTED heredoc runs the
+# backticks in its own comments, and the drill used to print "status: command not found"
+# while still passing. That class of bug is invisible in an exit code, so the output is
+# checked: a shell error anywhere in the drill is a gate failure.
+echo "== sentinel drill (isolated)"
+drill_out="$(mktemp)"
+if ! "$ROOT/sentinel/drill.sh" 2>&1 | tee "$drill_out"; then
+  echo "FAIL: sentinel drill exited non-zero" >&2
+  rm -f "$drill_out"
+  exit 1
+fi
+if grep -qE 'command not found|未找到命令' "$drill_out"; then
+  echo "FAIL: the sentinel drill ran a command it should not have (see above)" >&2
+  rm -f "$drill_out"
+  exit 1
+fi
+# The drill COUNTED its cases; the banner must equal the number of case headers. A hardcoded
+# number is how "25 cases" survived while only 23 ran (TASKS r66 T77).
+cases_printed="$(sed -n 's/^SENTINEL DRILL OK (\([0-9]*\) cases).*/\1/p' "$drill_out" | tail -1)"
+case_headers="$(grep -cE '^== (case|tick):' "$drill_out" || true)"
+if [ -z "$cases_printed" ] || [ "$cases_printed" -ne "$case_headers" ]; then
+  echo "FAIL: sentinel drill counted ${cases_printed:-?} cases but printed ${case_headers:-?} headers" >&2
+  rm -f "$drill_out"
+  exit 1
+fi
+rm -f "$drill_out"
 
 # §4.5: the acpi_call repair path. Isolated (stubbed rpm/dkms/modprobe, every path in a temp
 # dir); a missing/stale cache must fail loudly, not silently disable the self-heal.
