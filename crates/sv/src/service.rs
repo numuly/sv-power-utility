@@ -310,7 +310,15 @@ fn tray_login_state(xdg_config_home: Option<&Path>) -> (String, String) {
 ///
 /// Five steps, each judged against the executor's own answer: release the fan override,
 /// clear the custom PL, select the `cool` curve, write `mode=system`, write `tier=auto`.
-/// It never stops a unit, never edits `/etc/sv.conf`, and needs no root.
+/// It never stops a unit and never edits `/etc/sv.conf`.
+///
+/// Permissions differ per step: the two policy files and the manual-fan marker need no root,
+/// but the EC hand-back (steps 1-3) is a WRITE and goes through the same gate as every other
+/// write -- root or the `sv` service account (uid 970). A plain `sv-ctl` member gets the
+/// policy half and a `Refused` for the EC half.
+///
+/// TASKS r66 T71: "already released" is only claimed on confirmed evidence
+/// (`limits_known`), never from a bare `auto` claim or an unknown PL state.
 ///
 /// The order matters: under `mode=sv` the governor re-asserts its own PL every step, so
 /// clearing the PL first would simply be overwritten. `mode=system` is written near the end
@@ -334,7 +342,13 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
             "no usable answer from {socket:?} (is sv-hw.service running?)"
         )));
     };
-    let Reply::Status { fan, limits, .. } = reply else {
+    let Reply::Status {
+        fan,
+        limits,
+        limits_known,
+        ..
+    } = reply
+    else {
         return Err(CliError::error("executor answered with a non-status reply"));
     };
 
@@ -343,8 +357,14 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     // 1-2. Fan override + custom PL: ONE hand-back sequence when either half is dirty.
     // `clear_power_limits(Some(Cool))` already releases `_FSL`, re-derives `SEFM`/`SEPL` and
     // re-asserts the cool curve (round 30 S8); the fan half is only sent if it fails.
+    //
+    // TASKS r66 T71: `limits=None` is NOT the same as "no cap". A freshly restarted executor
+    // reports `None` with `limits_known=false` -- it has not written anything yet and cannot
+    // see what the EC holds, so an old cap may still be in force. Only a KNOWN none is
+    // evidence; the unknown case still hand-backs. A bare `auto` fan claim is the last
+    // command's echo (0x79 is write-only), so it cannot prove `_FSL=0` on its own either.
     let fan_auto = fan.starts_with("auto");
-    let already = fan_auto && limits.is_none();
+    let already = fan_auto && limits.is_none() && limits_known;
     let (fan_released, pl_released);
     if already {
         report.lines.push("already no fan override".to_owned());
@@ -355,7 +375,16 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         pl_released = true;
     } else {
         if fan_auto {
-            report.lines.push("already no fan override".to_owned());
+            report.lines.push(
+                "fan claims auto (0x79 is write-only, so that is not a read-back); hand-back attempted"
+                    .to_owned(),
+            );
+        }
+        if limits.is_none() && !limits_known {
+            report.lines.push(
+                "PL state unknown (the executor cannot confirm what the EC holds); hand-back attempted"
+                    .to_owned(),
+            );
         }
         let handed = hand_back(socket, &mut report);
         fan_released = handed.fan_released;

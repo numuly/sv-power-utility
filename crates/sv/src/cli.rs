@@ -367,7 +367,10 @@ pub const COMMANDS: &[Command] = &[
         notes: "Five idempotent steps: release the fan override, clear the custom PL, select \
                 the cool curve, write mode=system and write tier=auto. It does NOT stop \
                 the services (use `sv off` for that) and does NOT change autostart (use \
-                `sv autostart off`). To come back to the closed loop, run `sv firmware off`.",
+                `sv autostart off`). To come back to the closed loop, run `sv firmware off`. \
+                Permissions differ: the EC half (fan/PL/curve) needs root or the `sv` service \
+                account; the policy half (mode/tier) is a plain file write. A bare `auto` fan \
+                claim or an unknown PL state is hand-backed anyway, not reported as \"already\".",
         action: Action::Restore,
         group: Group::Control,
         hidden: false,

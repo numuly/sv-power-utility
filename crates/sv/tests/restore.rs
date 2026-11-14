@@ -63,6 +63,20 @@ fn scratch(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn status(fan: &str) -> Reply {
+    status_with(
+        fan,
+        Some(sv_ipc::typed::LimitsInForce { pl1: 10, pl2: 10 }),
+        false,
+    )
+}
+
+/// A status reply with the PL half spelled out (TASKS r66 T71: `limits=None` alone is not
+/// evidence -- `limits_known` says whether the executor ever confirmed a write).
+fn status_with(
+    fan: &str,
+    limits: Option<sv_ipc::typed::LimitsInForce>,
+    limits_known: bool,
+) -> Reply {
     Reply::Status {
         mode: "live".to_owned(),
         authoritative: true,
@@ -71,13 +85,13 @@ fn status(fan: &str) -> Reply {
         fan: fan.to_owned(),
         profile_config: BTreeMap::new(),
         // A cap in force, so the PL hand-back is exercised too.
-        limits: Some(sv_ipc::typed::LimitsInForce { pl1: 10, pl2: 10 }),
+        limits,
         pl_mode: None,
         power_mode: None,
         power_watts: None,
         effective_tier: None,
         power_window_s: None,
-        limits_known: false,
+        limits_known,
     }
 }
 
@@ -218,6 +232,124 @@ fn a_failed_hand_back_falls_back_to_the_fan_half() {
     assert!(
         !marker(&dir).exists(),
         "the fan half landed, so the marker goes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TASKS r66 T71: `sv restore` is the safety net, so it must not take a `None` cap at face
+/// value. A restarted executor reports `limits=None, limits_known=false` -- it cannot see
+/// what the EC holds, so an old cap or `_FSL` may still be in force. The hand-back is sent,
+/// and neither "already" line is printed.
+#[test]
+fn restore_unknown_sends_the_hand_back_and_claims_nothing() {
+    let (dir, socket) = scratch("unknown");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let server = serve(&socket, move |request| {
+        log.lock().unwrap().push(format!("{request:?}"));
+        match request {
+            Request::Status => status_with("auto", None, false),
+            _ => Reply::Ack,
+        }
+    });
+    let report = service::restore(&config(&dir), &socket, false).expect("restore returns a report");
+    drop(server);
+    let sent = requests.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|line| line.contains("ClearPowerLimits")),
+        "an unknown PL state must still hand back: {sent:?}"
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("hand-back attempted")),
+        "the report says what it did: {:?}",
+        report.lines
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|line| line.contains("already the firmware owns the PL")),
+        "unknown is not evidence: {:?}",
+        report.lines
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|line| line.contains("already no fan override")),
+        "a bare `auto` claim is not a read-back: {:?}",
+        report.lines
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TASKS r66 T71: a bare `auto` claim with no known PL state is not proof that `_FSL=0`;
+/// the release/clear is sent even though the fan looks free.
+#[test]
+fn restore_unknown_with_a_dirty_fan_still_hands_back() {
+    let (dir, socket) = scratch("unknown-dirty");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let server = serve(&socket, move |request| {
+        log.lock().unwrap().push(format!("{request:?}"));
+        match request {
+            Request::Status => status_with("override:60", None, false),
+            _ => Reply::Ack,
+        }
+    });
+    let report = service::restore(&config(&dir), &socket, false).expect("restore returns a report");
+    drop(server);
+    let sent = requests.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|line| line.contains("ClearPowerLimits")),
+        "the hand-back is sent: {sent:?}"
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("PL state unknown")),
+        "{:?}",
+        report.lines
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TASKS r66 T71: only a CONFIRMED empty cap may be reported as "already". Nothing is
+/// written to the EC when the executor says it knows there is no cap.
+#[test]
+fn restore_known_empty_limits_are_the_only_already() {
+    let (dir, socket) = scratch("known-empty");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let server = serve(&socket, move |request| {
+        log.lock().unwrap().push(format!("{request:?}"));
+        match request {
+            Request::Status => status_with("auto:cool", None, true),
+            _ => Reply::Ack,
+        }
+    });
+    let report = service::restore(&config(&dir), &socket, false).expect("restore returns a report");
+    drop(server);
+    let sent = requests.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|line| line.contains("ClearPowerLimits")),
+        "a confirmed empty cap needs no hand-back: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|line| line.contains("SetFanSpeed")),
+        "nothing to release: {sent:?}"
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("already the firmware owns the PL")),
+        "{:?}",
+        report.lines
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
