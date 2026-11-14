@@ -2,6 +2,10 @@
 
 ## 治理器（M1–M3，实际部署）
 
+单元里的 `Documentation=man:sv(1)` 指向 `man sv`（`deploy.sh` 装到
+`/usr/local/share/man/man1/sv.1`）；没有这份手册页时 `systemd-analyze verify` 会报
+“Can't show sv(1)”。
+
 | 文件 | 安装路径 |
 |---|---|
 | `sv.service` | `/etc/systemd/system/sv.service` |

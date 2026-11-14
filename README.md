@@ -57,6 +57,8 @@ cargo build --release --offline --locked -p sv
 
 ## 使用
 
+完整的命令、退出码（0/1/2/3/4）、两个进程与权限边界：`man sv`（`deploy.sh` 会安装）。
+
 ```sh
 # 影子模式（别名 --shadow）：写命令只打印将要发送的内容、不连执行器；
 # 守护进程只决策、不写 EC（前台跑治理器，所以带 --once 才是一次性试跑）。

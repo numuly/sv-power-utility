@@ -84,6 +84,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f /usr/local/lib/sv/sv-epp.sh
   rm -f /usr/local/lib/sv/sv-acpi-guard.sh
   rm -f /usr/local/lib/sv/manifest.sha256
+  rm -f /usr/local/share/man/man1/sv.1
   rm -f /etc/systemd/system/sv-acpi-guard.service
   rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
         /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-epp.path \
@@ -138,6 +139,10 @@ mv -f "$manifest_tmp" /usr/local/lib/sv/manifest.sha256
 # The unit files point at this copy (TASKS D4: no development-machine paths in unit files).
 install -d -m 0755 /usr/local/share/doc/sv
 install -m 0644 "$ROOT/DESIGN.md" "$ROOT/README.md" /usr/local/share/doc/sv/
+# TASKS r66 T80: every unit says `Documentation=man:sv(1)`; without this install,
+# `systemd-analyze verify` fails with "Can't show sv(1)" and `man sv` finds nothing.
+install -d -m 0755 /usr/local/share/man/man1
+install -m 0644 "$ROOT/docs/man/sv.1" /usr/local/share/man/man1/sv.1
 
 # 2) Governor unit + drop-ins.
 save /etc/systemd/system/sv.service
