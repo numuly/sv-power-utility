@@ -115,8 +115,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 pl.set_mode(crate::pl::PlMode::VendorPerf);
                 journal.event("pl: rebuilt from executor status (vendor)");
             } else if !state.known {
-                pl.owe_exit();
-                journal.event("pl: state unknown; owing one hand-back");
+                // TASKS r71 T97: only a governor that MANAGES PL may owe a hand-back. A
+                // config with no `pl_per_tier` and no `pl_watts` means "never touch
+                // 0xCA/0xCB" -- and it cannot have left 0xFF behind either: the only way into
+                // vendor is `vendor_perf`, which `validate()` refuses without `pl_per_tier`.
+                // Clearing here would write SEPL(1) once and nothing would ever lift the
+                // machine off the eco table again.
+                if pl_authority(&config) {
+                    pl.owe_exit();
+                    journal.event("pl: state unknown; owing one hand-back");
+                } else {
+                    journal.event(
+                        "pl: state unknown; not touching it (this config does not manage PL)",
+                    );
+                }
             } else {
                 // Envelope/none: nothing to rebuild, but say so -- an operator restarting the
                 // governor wants to see that the executor's state was READ, not assumed.
@@ -364,9 +376,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.journal
                         .event("pl: rebuilt from executor status after reconnect (vendor)");
                 } else if !state.known {
-                    self.pl.owe_exit();
-                    self.journal
-                        .event("pl: state unknown after reconnect; owing one hand-back");
+                    // TASKS r71 T97: same authority gate as at startup (a PL-less config
+                    // cannot have left 0xFF, and a clear would be the only PL write it ever
+                    // makes).
+                    if self.manages_pl() {
+                        self.pl.owe_exit();
+                        self.journal
+                            .event("pl: state unknown after reconnect; owing one hand-back");
+                    } else {
+                        self.journal.event(
+                            "pl: state unknown after reconnect; not touching it \
+                             (this config does not manage PL)",
+                        );
+                    }
                 } else {
                     let label = state.mode.as_deref().unwrap_or("unknown");
                     self.journal.event(&format!(
@@ -950,6 +972,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// TASKS r66 T73: the old "unreadable sysfs is treated as AC" was the unsafe default (it
     /// allowed the 0xFF performance path and skipped the 10 W battery cap). Unknown now goes
     /// through [`crate::battery_failsafe`], i.e. towards cooler.
+    /// Whether this config makes the governor an authority on `0xCA`/`0xCB` at all
+    /// (TASKS r71 T97).
+    ///
+    /// With neither `pl_per_tier` nor `pl_watts` the governor never writes power limits --
+    /// which also means it can never have left the firmware's 0xFF behind (the only path into
+    /// vendor is `vendor_perf`, and `validate()` refuses that without `pl_per_tier`). An
+    /// unknown PL state is then not ours to "fix": a clear would pin the machine at the eco
+    /// table forever, because nothing else in this configuration writes `0xCA`/`0xCB`.
+    fn manages_pl(&self) -> bool {
+        pl_authority(&self.config)
+    }
+
     fn on_battery(&self) -> bool {
         // Every control path (vendor gate, battery cap, envelope) reads this ONE answer, so
         // it must be the fail-safe one.
@@ -1259,6 +1293,11 @@ pub fn run(
     config: GovernorConfig,
 ) -> Result<(), DaemonError> {
     Daemon::new(clock, temps, hw, journal, host, config).run()
+}
+
+/// Whether the config gives the governor any PL authority (TASKS r71 T97).
+fn pl_authority(config: &GovernorConfig) -> bool {
+    config.pl_per_tier || config.pl_watts.is_some()
 }
 
 /// The continuous fan's duty as the trust vote sees it (TASKS r41 S3).
@@ -1862,7 +1901,12 @@ mod tests {
             hw.clone(),
             TestJournal,
             TestHost,
-            GovernorConfig::default(),
+            GovernorConfig {
+                // TASKS r71 T97: owing a hand-back needs PL authority (the default config
+                // has none). Production /etc/sv.conf is `pl_per_tier = true`.
+                pl_per_tier: true,
+                ..GovernorConfig::default()
+            },
         );
         (daemon, hw)
     }
@@ -1984,6 +2028,113 @@ mod tests {
         assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
     }
 
+    /// TASKS r71 T97: a config with NO PL authority must not clear on startup. It cannot have
+    /// left 0xFF behind, and the clear would be the only PL write it ever makes -- pinning the
+    /// machine to the eco table with nothing to lift it back.
+    #[test]
+    fn pl_less_config_unknown_on_start_is_left_alone() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        *hw.inner.status_pl.lock().expect("status lock") = Some(crate::PlStateView {
+            mode: None,
+            known: false,
+        });
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                pl_per_tier: false,
+                pl_watts: None,
+                ..GovernorConfig::default()
+            },
+        );
+        assert!(
+            !daemon.pl.exit_pending(),
+            "no PL authority -> no hand-back owed"
+        );
+        assert_eq!(daemon.pl_limits(), None);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+            0,
+            "a PL-less governor must not write 0xCA/0xCB at all"
+        );
+        assert_eq!(daemon.pl_limits(), None);
+    }
+
+    /// The same gate on the reconnect path.
+    #[test]
+    fn pl_less_config_unknown_on_reconnect_is_left_alone() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.telemetry_down.store(true, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                pl_per_tier: false,
+                pl_watts: None,
+                ..GovernorConfig::default()
+            },
+        );
+        assert!(daemon.telemetry_step(crate::BootTime(100)).is_none());
+        hw.inner.telemetry_down.store(false, Ordering::SeqCst);
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(crate::Telemetry {
+            status: crate::StatusView::new("auto:cool", BTreeMap::new()).with_pl(None, false),
+            power_watts: None,
+            skin1: None,
+            skin2: None,
+            skin_raw_c: None,
+            vr_c: None,
+            aml: None,
+        });
+        assert!(daemon.telemetry_step(crate::BootTime(105)).is_some());
+        assert!(!daemon.pl.exit_pending());
+        let mut ctx = vendor_ctx(110);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A FIXED `pl_watts` is PL authority: the hand-back is owed, and the clear is harmless
+    /// because the fixed cap is re-asserted right after it.
+    #[test]
+    fn pl_less_config_fixed_watts_still_owes() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        *hw.inner.status_pl.lock().expect("status lock") = Some(crate::PlStateView {
+            mode: None,
+            known: false,
+        });
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                pl_per_tier: false,
+                pl_watts: Some(6),
+                ..GovernorConfig::default()
+            },
+        );
+        assert!(daemon.pl.exit_pending(), "a fixed cap is PL authority");
+        assert_eq!(
+            daemon.pl_limits(),
+            Some(crate::PowerLimits::new(6, 6).expect("valid"))
+        );
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(!daemon.pl.exit_pending());
+    }
+
     /// The reconnect half: after `daemon unreachable`, a status that cannot name the PL state
     /// owes one hand-back -- the executor may have just restarted with the EC still at 0xFF.
     #[test]
@@ -1997,7 +2148,11 @@ mod tests {
             hw.clone(),
             TestJournal,
             TestHost,
-            GovernorConfig::default(),
+            GovernorConfig {
+                // TASKS r71 T97: a hand-back needs PL authority (production: pl_per_tier).
+                pl_per_tier: true,
+                ..GovernorConfig::default()
+            },
         );
         // Startup saw a status with no PL model: inert.
         assert!(!daemon.pl.exit_pending());
