@@ -745,11 +745,18 @@ fn run_daemon(
                 )));
             }
             Err(err) => {
-                tracing::error!(target: "sv", "cannot take {}: {err}", path.display());
-                return Err(CliError::error(format!(
-                    "cannot take the governor lock {}: {err}",
+                // Fail OPEN on I/O errors: a missing `/run/sv-sentinel` (a fresh boot where
+                // tmpfiles has not run, or a read-only runtime dir) must not leave the
+                // machine without a thermal governor -- losing control is worse than the
+                // two-governor race this lock prevents. A HELD lock (`WouldBlock`) still
+                // refuses, because there another governor is doing the job.
+                tracing::warn!(
+                    target: "sv",
+                    "cannot take the governor lock {} ({err}); continuing WITHOUT \
+                     single-instance protection",
                     path.display()
-                )));
+                );
+                None
             }
         }
     };
