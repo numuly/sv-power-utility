@@ -375,8 +375,11 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         let outcome = client.apply_profile(Curve::Cool);
         if outcome.ok {
             report.lines.push(
-                "the fan claim says auto; re-sent one release (0x79 is write-only, so the                  claim is not a read-back)"
-                    .to_owned(),
+                concat!(
+                    "the fan claim says auto; re-sent one release ",
+                    "(0x79 is write-only, so the claim is not a read-back)"
+                )
+                .to_owned(),
             );
             fan_released = true;
         } else {
@@ -384,7 +387,10 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
                 &mut report,
                 &mut failures,
                 format!(
-                    "the fan release was refused ({}); 0x79 is write-only, so verify via                      `sv fan-profile`",
+                    concat!(
+                        "the fan release was refused ({}); 0x79 is write-only, so verify ",
+                        "via `sv fan-profile`"
+                    ),
                     outcome.warnings.join("; ")
                 ),
             );
@@ -651,10 +657,12 @@ fn systemctl(args: &[&str], dry_run: bool, report: &mut Report) -> Result<(), Cl
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
+    // The hint is indented to line up under the error. Build that indent instead of baking a
+    // run of spaces into a literal (TASKS r68 T90: the guard greps the file for long runs).
     let hint = if stderr.contains("authentication") || stderr.contains("Access denied") {
-        "\n       (this needs root: run it with sudo)"
+        format!("\n{}(this needs root: run it with sudo)", " ".repeat(7))
     } else {
-        ""
+        String::new()
     };
     Err(CliError::error(format!(
         "{rendered} failed ({}): {stderr}{hint}",

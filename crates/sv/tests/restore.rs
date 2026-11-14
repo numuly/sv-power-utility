@@ -359,14 +359,24 @@ fn restore_known_empty_limits_are_the_only_already() {
         "{:?}",
         report.lines
     );
-    assert!(
-        report
-            .lines
-            .iter()
-            .any(|line| line.contains("re-sent one release")),
+    // TASKS r68 T90: byte-exact, not `contains` -- the sentence is printed to the user and a
+    // run of spaces in the middle of it is a real defect this test used to miss.
+    let release_line = report
+        .lines
+        .iter()
+        .find(|line| line.contains("re-sent one release"))
+        .unwrap_or_else(|| panic!("no release line: {:?}", report.lines));
+    assert_eq!(
+        release_line,
+        "the fan claim says auto; re-sent one release \
+         (0x79 is write-only, so the claim is not a read-back)",
         "{:?}",
         report.lines
     );
+    // No user-visible line may contain a double space (the T90 defect class).
+    for line in &report.lines {
+        assert!(!line.contains("  "), "double space in {line:?}");
+    }
     assert!(
         !report
             .lines
@@ -401,6 +411,12 @@ fn restore_known_empty_with_a_refused_release_is_a_failed_step() {
         .expect_err("a refused release is a failed step, not an 'already'");
     drop(server);
     assert!(err.to_string().contains("fan release was refused"), "{err}");
+    // TASKS r68 T90: the refusal sentence is user-visible too; judge its tail exactly.
+    assert!(
+        err.to_string().ends_with("so verify via `sv fan-profile`"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("  "), "{err}");
     let sent = requests.lock().unwrap().clone();
     assert_eq!(
         sent.iter()
