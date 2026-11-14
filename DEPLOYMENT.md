@@ -9,11 +9,13 @@
 ## 本机启用项（`/etc/sv.conf`，与 `systemd/sv.conf.example` 的差异）
 
 `deploy.sh` 只在 `/etc/sv.conf` **不存在**时安装 example，所以两者的差异是"本机状态"，
-不是"默认值"。当前本机（CF-SV1）与 example 不同的一项：
+不是"默认值"。当前本机（CF-SV1）与 example **一致**：
 
-- `vendor_perf = true` —— performance 档（AC）走固件的 0xFF 策略（需要同时
-  `pl_per_tier = true`；否则 `validate()` 拒绝启动）。example 保持 `false` 是 sv-sim 的
-  characterization 基线，**不要把本机值抄回 example**。
+- `vendor_perf = false` —— **安全临时态（T70a，2026-11-14）**：0xFF 退出的兜底（r67 T84）
+  关闭前不启用。恢复条件：T84 关闭 + owner 拍板 + 最多 8 min 的真机 n=1 证据（记在
+  `ec/evidence/`），三条都满足才改成 `true`；需要同时 `pl_per_tier = true`，否则
+  `validate()` 拒绝启动。example 的 `false` 同时是 sv-sim 的 characterization 基线，
+  **不要为了"本机开过"去改 example**。
 
 ## Phase 0 — 冻结基线
 
