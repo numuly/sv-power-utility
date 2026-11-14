@@ -638,8 +638,9 @@ const JSON_SHAPES: &str =
       {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}   off/on/restore
       {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
       {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero
-    The `sv --json tier` key is `intent` (the old file name), kept for existing
-    scripts; `--json firmware` prints `firmware`.";
+    The two `tier` shapes are deliberate and documented separately: the READ form prints
+    `intent` (the old file name) and the WRITE form answers `tier`. Both are kept for
+    existing scripts; `--json firmware` prints `firmware`.";
 
 /// Five things people actually type, shown on the long page (`--all`) under COMMON TASKS.
 /// The short page does not repeat them: the command table's second column already carries

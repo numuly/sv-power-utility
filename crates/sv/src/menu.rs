@@ -701,11 +701,15 @@ mod tests {
             effective_tier: "balanced".to_owned(),
             control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
             auto_reason: Some("idle".to_owned()),
+            // TASKS r81: an `auto:` claim alone no longer prints as the EC curve.
+            fan_source: Some(sv_core::FanSource::Released),
+            fan_source_source: Some(sv_core::PolicySource::File),
             ..View::default()
         };
         let page = menu_page(&view, &text, Style::plain(), None).join("\n");
-        assert!(page.contains("功率: 12.3 W"), "{page}");
-        assert!(page.contains("温度: 30 °C"), "{page}");
+        assert!(page.contains("功率:     12.3 W"), "{page}");
+        // TASKS r66 T81: the reading is the hottest EC part, and says so.
+        assert!(page.contains("最高部件: 30 °C"), "{page}");
         let details = details_page(&view, &text, Style::plain()).join("\n");
         assert!(details.contains("功率: 12.3 W"), "{details}");
         assert!(!details.contains("数据"), "{details}");

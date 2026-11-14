@@ -37,6 +37,9 @@ pub struct Text {
     /// Labels; the separator printed after a label lives in `colon` (`: `).
     pub power_label: &'static str,
     pub temp_label: &'static str,
+    /// The PL regime words (technical, not translated): the details page's `limit:` cell.
+    pub pl_vendor: &'static str,
+    pub pl_cleared: &'static str,
     pub fan_label: &'static str,
     /// `sv 休眠` / `sv dormant`: the terminal's `固件管理 · sv 休眠`.
     pub sv_dormant: &'static str,
@@ -121,7 +124,9 @@ const EN: Text = Text {
     hot_word: "hot",
     record_stale: "record stale",
     power_label: "Power",
-    temp_label: "Temp",
+    temp_label: "Hottest",
+    pl_vendor: "vendor (0xFF)",
+    pl_cleared: "firmware table (cleared)",
     fan_label: "Fan",
     sv_dormant: "sv dormant",
     manual_fan: "manual fan",
@@ -178,7 +183,9 @@ const ZH: Text = Text {
     hot_word: "热",
     record_stale: "记录过期",
     power_label: "功率",
-    temp_label: "温度",
+    temp_label: "最高部件",
+    pl_vendor: "vendor (0xFF)",
+    pl_cleared: "固件表(已释放)",
     fan_label: "风扇",
     sv_dormant: "sv 休眠",
     manual_fan: "手动风扇",
@@ -272,6 +279,19 @@ impl Text {
             format!(
                 "load {load} W is low enough, going back to the {}",
                 self.tier_word(target)
+            )
+        }
+    }
+
+    /// TASKS r66 T81: a manual tier on battery is NOT "the auto controller holding
+    /// power-saver"; it is the user's tier running under the battery cap.
+    fn battery_manual(&self, label: &str) -> String {
+        if self.zh {
+            format!("电池供电，手动选的{}受电池上限约束", self.tier_word(label))
+        } else {
+            format!(
+                "on battery, the manually chosen {} runs under the battery cap",
+                self.tier_word(label)
             )
         }
     }
@@ -462,8 +482,12 @@ pub struct View {
     /// How old the published record is (its own `boottime`), for `文件(3 s 前)`.
     pub auto_age: Option<u64>,
     // ---- r58: the details page's second half (same two reads, no new request) ----
-    /// The PL pair in force (`None` = the firmware table).
+    /// The PL pair in force (`None` = no confirmed cap).
     pub limits: Option<(u8, u8)>,
+    /// The PL REGIME the executor reported: `vendor` (firmware 0xFF), `envelope` (a custom
+    /// cap), `none` (handed back / firmware table). `None` = nothing decided yet (TASKS r66
+    /// T81: without this the details page showed `上限: -` for both vendor and cleared).
+    pub pl_mode: Option<String>,
     /// The PPD profile read locally (`balanced`/`performance`/`power-saver`).
     pub spp: Option<String>,
     /// The executor mode: `live` or `shadow`.
@@ -530,7 +554,19 @@ impl View {
         }
         if let Some(curve) = self.claim.strip_prefix("auto:") {
             let curve = if curve == "quiet" { t.quiet } else { t.cool };
-            return format!("{}({curve})", t.fan_ec);
+            // TASKS r66 T81: `auto:<curve>` is the executor's claim that the EC owns the
+            // curve. It is not evidence: a missing/stale source, a manual marker or the
+            // governor's own continuous drive all mean something else, and printing
+            // "EC 曲线" for those was the same "default pretending to be a fact" bug the
+            // source words already fixed for `override:` claims.
+            return match (self.fan_source_source, self.fan_source) {
+                (Some(PolicySource::File), Some(sv_core::FanSource::Manual)) => t.manual.to_owned(),
+                (Some(PolicySource::File), Some(sv_core::FanSource::Continuous)) => {
+                    t.fan_sv.to_owned()
+                }
+                (Some(PolicySource::File), _) => format!("{}({curve})", t.fan_ec),
+                _ => t.unknown.to_owned(),
+            };
         }
         t.fan_ec.to_owned()
     }
@@ -574,7 +610,13 @@ impl View {
             return State::TierInvalid;
         }
         if self.on_ac == Some(false) {
-            return State::Battery;
+            // TASKS r66 T81: a MANUAL tier on battery used to print "auto-holding the
+            // power-saver" -- the auto controller is not holding anything there, the battery
+            // cap is. Keep the two sentences apart.
+            return match self.tier.name() {
+                Some("auto") | None => State::Battery,
+                Some(name) => State::BatteryManual(name.to_owned()),
+            };
         }
         if self.tier.name() != Some("auto") {
             return State::Fixed(self.tier.name().unwrap_or_default().to_owned());
@@ -596,6 +638,7 @@ impl View {
             State::ManualFan(duty) => t.manual_fan(duty),
             State::TierInvalid => t.tier_invalid_sentence().to_owned(),
             State::Battery => t.battery_hold(t.tier_labels[1]),
+            State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),
             State::Fixed(name) => t.fixed_manual(&self.tier_label(&name, t)),
             State::Auto { reason, load } => {
                 let label = self.effective_label(t);
@@ -688,9 +731,14 @@ impl View {
     /// `上限: 17/17 W           系统电源档: 平衡`.
     #[must_use]
     pub fn limits_row(&self, t: &Text) -> String {
-        let limits = self
-            .limits
-            .map_or_else(|| "-".to_owned(), |(pl1, pl2)| format!("{pl1}/{pl2} W"));
+        // TASKS r66 T81: the regime is part of the fact. `-` for a vendor 0xFF or a confirmed
+        // hand-back reads like "no information", when it is actually a decision.
+        let limits = match (self.pl_mode.as_deref(), self.limits) {
+            (Some("vendor"), _) => t.pl_vendor.to_owned(),
+            (Some("none"), None) => t.pl_cleared.to_owned(),
+            (_, Some((pl1, pl2))) => format!("{pl1}/{pl2} W"),
+            (_, None) => "-".to_owned(),
+        };
         let spp = self
             .spp
             .as_deref()
@@ -746,8 +794,13 @@ enum State {
     ManualFan(u8),
     TierInvalid,
     Battery,
+    /// On battery with a MANUAL tier: the tier still applies, under the battery cap.
+    BatteryManual(String),
     Fixed(String),
-    Auto { reason: String, load: Option<f64> },
+    Auto {
+        reason: String,
+        load: Option<f64>,
+    },
 }
 
 /// The three reading VALUES (power, temperature, fan). `-` when the executor is unreachable
@@ -841,6 +894,7 @@ pub fn tooltip_line(view: &View, t: &Text) -> String {
 pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -> View {
     View {
         limits: snapshot.limits(),
+        pl_mode: snapshot.pl_mode().map(str::to_owned),
         spp,
         exec_mode: snapshot.mode().to_owned(),
         claim: snapshot.claim().to_owned(),

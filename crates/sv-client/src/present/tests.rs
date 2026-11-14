@@ -18,6 +18,10 @@ fn view_at(reachable: bool) -> View {
         limits: Some((17, 17)),
         spp: Some("balanced".to_owned()),
         exec_mode: "live".to_owned(),
+        // TASKS r66 T81: an `auto:<curve>` claim only names the EC curve when the fan source
+        // says the EC owns it; the view must carry that provenance to be honest.
+        fan_source: Some(sv_core::FanSource::Released),
+        fan_source_source: Some(PolicySource::File),
         ..View::default()
     }
 }
@@ -131,9 +135,11 @@ fn the_details_rows_are_four_and_in_user_words() {
     let details = rows(&view);
     assert_eq!(details.len(), 4, "{details:?}");
     assert_eq!(details[0], view.status_text(&t), "the sentence comes first");
+    // The label column is as wide as the longest of power/temp/fan (TASKS r66 T81 made the
+    // temp label `最高部件`), so the shorter labels are padded.
     assert_eq!(
         details[1],
-        format!("{}{}3.0 W (3-17 W)", t.power_label, t.colon)
+        format!("{}{}    3.0 W (3-17 W)", t.power_label, t.colon)
     );
     assert_eq!(
         details[2],
@@ -142,7 +148,7 @@ fn the_details_rows_are_four_and_in_user_words() {
     );
     assert_eq!(
         details[3],
-        format!("{}{}{}({})", t.fan_label, t.colon, t.fan_ec, t.quiet)
+        format!("{}{}    {}({})", t.fan_label, t.colon, t.fan_ec, t.quiet)
     );
 
     // No technical words or removed diagnostics leak into the four rows.
@@ -176,9 +182,9 @@ fn the_details_rows_are_four_and_in_user_words() {
         rows(&dead),
         vec![
             t.executor_silent().to_owned(),
-            format!("{}{}-", t.power_label, t.colon),
+            format!("{}{}    -", t.power_label, t.colon),
             format!("{}{}-", t.temp_label, t.colon),
-            format!("{}{}-", t.fan_label, t.colon),
+            format!("{}{}    -", t.fan_label, t.colon),
         ]
     );
 }
@@ -790,7 +796,7 @@ fn the_power_row_carries_the_tiers_range() {
         reachable: false,
         ..view_at(true)
     };
-    assert_eq!(power(&dead), format!("{}{}-", t.power_label, t.colon));
+    assert_eq!(power(&dead), format!("{}{}    -", t.power_label, t.colon));
 
     // `sv overview` carries the same row (the JSON `details`).
     assert!(overview(&view_at(true), &t).1[0].contains("(3-17 W)"));
@@ -808,8 +814,8 @@ fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
     assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
     let rows = readings_rows(&view, &t);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], "功率: 3.0 W");
-    assert_eq!(rows[1], "温度: 27 °C");
+    assert_eq!(rows[0], "功率:     3.0 W");
+    assert_eq!(rows[1], "最高部件: 27 °C");
     assert_eq!(view.power_band(), None);
     assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
 
@@ -928,7 +934,7 @@ fn the_details_page_is_localized() {
     let page = rows.join("\n");
     for word in [
         "Power",
-        "Temp",
+        "Hottest",
         "Fan",
         "Skin",
         "Limit",
@@ -962,9 +968,11 @@ fn the_details_page_is_localized() {
 fn the_reading_rows_use_colons_and_align_the_values() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = readings_rows(&view_at(true), &zh);
-    assert_eq!(rows[0], "功率: 3.0 W (3-17 W)");
-    assert_eq!(rows[1], "温度: 27 °C");
-    assert_eq!(rows[2], "风扇: EC 曲线(静音)");
+    // TASKS r66 T81: `温度` was the MAX of every EC sensor and read like the skin value; the
+    // label now says what the number is. The label column is padded to the longest one.
+    assert_eq!(rows[0], "功率:     3.0 W (3-17 W)");
+    assert_eq!(rows[1], "最高部件: 27 °C");
+    assert_eq!(rows[2], "风扇:     EC 曲线(静音)");
 
     let en = text_for("en_US.UTF-8");
     let rows = readings_rows(&view_at(true), &en);
@@ -1024,4 +1032,116 @@ fn the_language_follows_the_gettext_order() {
 fn the_title_is_the_product_plus_the_version() {
     assert_eq!(title_line("2.0.0"), "SV Power Utility · 2.0.0");
     assert_eq!(PROMPT, "> ");
+}
+
+/// TASKS r66 T81: the four claims the UI must not present as facts.
+mod r66_claims {
+    use super::*;
+
+    /// (a) On battery with a MANUAL tier, the auto controller is not holding anything: the
+    /// sentence must name the manual tier and the battery cap.
+    #[test]
+    fn battery_with_a_manual_tier_is_not_auto_holding() {
+        let zh = text_for("zh_CN.UTF-8");
+        let view = View {
+            on_ac: Some(false),
+            tier: classify_tier(PolicyRead::Value("performance".to_owned())),
+            ..view_at(true)
+        };
+        let sentence = view.status_sentence(&zh);
+        assert!(sentence.contains("手动"), "{sentence}");
+        assert!(
+            !sentence.contains("自动保持"),
+            "the auto controller holds nothing here: {sentence}"
+        );
+
+        // ...while an AUTO intent on battery still gets the auto-holding sentence.
+        let auto = View {
+            on_ac: Some(false),
+            tier: classify_tier(PolicyRead::Value("auto".to_owned())),
+            ..view_at(true)
+        };
+        assert!(auto.status_sentence(&zh).contains("自动保持"));
+    }
+
+    /// (b) An `auto:<curve>` claim is not evidence that the EC owns the curve.
+    #[test]
+    fn an_auto_claim_does_not_hide_a_manual_or_unknown_fan_source() {
+        let t = text_for("zh_CN.UTF-8");
+        let with = |source: Option<sv_core::FanSource>, provenance: Option<PolicySource>| {
+            View {
+                fan_source: source,
+                fan_source_source: provenance,
+                ..view_at(true)
+            }
+            .fan_summary(&t)
+        };
+        // EC-owned: the curve name is the answer.
+        assert!(
+            with(Some(sv_core::FanSource::Released), Some(PolicySource::File)).contains(t.fan_ec)
+        );
+        // A manual marker wins over the claim.
+        assert_eq!(
+            with(Some(sv_core::FanSource::Manual), Some(PolicySource::File)),
+            t.manual
+        );
+        // The governor driving means the claim is stale, not "EC curve".
+        assert_eq!(
+            with(
+                Some(sv_core::FanSource::Continuous),
+                Some(PolicySource::File)
+            ),
+            t.fan_sv
+        );
+        // No usable source file: unknown, never a bare curve claim.
+        assert_eq!(with(None, Some(PolicySource::Missing)), t.unknown);
+        assert_eq!(with(None, None), t.unknown);
+    }
+
+    /// (c) The details page names the PL regime instead of printing `-` for both a vendor
+    /// 0xFF and a confirmed hand-back.
+    #[test]
+    fn the_details_page_names_the_pl_regime() {
+        let zh = text_for("zh_CN.UTF-8");
+        let row = |mode: &str, limits: Option<(u8, u8)>| {
+            let view = View {
+                pl_mode: Some(mode.to_owned()),
+                limits,
+                ..view_at(true)
+            };
+            details_page_rows(&view, &zh)[4].clone()
+        };
+        assert!(row("vendor", None).contains("vendor (0xFF)"));
+        assert!(row("none", None).contains(zh.pl_cleared));
+        assert!(row("envelope", Some((17, 17))).contains("17/17 W"));
+        // Nothing decided yet stays unknown.
+        assert!(row("", None).contains('-'));
+    }
+
+    /// (d) The overview's temperature row says WHAT the number is (the hottest EC part), so
+    /// it cannot be read as the skin temperature.
+    #[test]
+    fn the_temperature_row_names_the_hottest_part() {
+        let zh = text_for("zh_CN.UTF-8");
+        let view = View {
+            t_max: Some(35.0),
+            temps: [
+                ("skin1".to_owned(), Some(30.1)),
+                ("skin2".to_owned(), Some(29.1)),
+                ("vr".to_owned(), Some(34.9)),
+            ]
+            .into_iter()
+            .collect(),
+            ..view_at(true)
+        };
+        let rows = readings_rows(&view, &zh);
+        assert_eq!(rows[1], format!("{}{}35 °C", zh.temp_label, zh.colon));
+        assert_eq!(zh.temp_label, "最高部件", "not the skin, and it says so");
+        // The details page still shows the skin pair, so both numbers are available.
+        let details = details_page_rows(&view, &zh);
+        assert!(
+            details.iter().any(|row| row.contains("30.1/29.1")),
+            "{details:?}"
+        );
+    }
 }
