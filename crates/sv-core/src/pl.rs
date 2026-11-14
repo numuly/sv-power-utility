@@ -92,6 +92,13 @@ pub struct PlController {
     last_caps_attempt: Option<BootTime>,
     /// When VR first went <= 50 in the fallback (the 60 s restore timer).
     vr50_since: Option<BootTime>,
+    /// TASKS r66 T70: the hand-back out of `Staging`/`VendorPerf` was REFUSED. The EC may
+    /// still hold `SEPL(0)` (0xFF), so the episode is not over: the state stays put (no PL
+    /// writes in `VendorPerf`, fan still leaned) until a retry lands.
+    exit_pending: bool,
+    /// TASKS r66 T70: when the hand-back was last ATTEMPTED (bounds the retries at
+    /// [`crate::RETRY_BACKOFF_S`], never per tick).
+    last_exit_attempt: Option<BootTime>,
 }
 
 /// The direction of the last envelope move (TASKS r35 S1).
@@ -121,6 +128,8 @@ impl PlController {
             last_write_attempt: None,
             last_caps_attempt: None,
             vr50_since: None,
+            exit_pending: false,
+            last_exit_attempt: None,
         }
     }
 
@@ -248,7 +257,36 @@ impl PlController {
             self.last_caps_attempt = None;
             self.vr50_since = None;
             self.last_send = None;
+            self.exit_pending = false;
+            self.last_exit_attempt = None;
         }
+    }
+
+    /// TASKS r66 T70: whether a refused hand-back is still owed (the EC may hold 0xFF).
+    #[must_use]
+    pub fn exit_pending(&self) -> bool {
+        self.exit_pending
+    }
+
+    /// TASKS r66 T70: record a hand-back ATTEMPT. Only success leaves the episode, so a
+    /// refusing executor keeps the state (and is never reported as "released").
+    pub fn note_exit_pending(&mut self, now: BootTime) {
+        self.exit_pending = true;
+        self.last_exit_attempt = Some(now);
+    }
+
+    /// TASKS r66 T70: whether the hand-back may be ATTEMPTED this tick. The first attempt is
+    /// immediate; a refusal is retried on [`crate::RETRY_BACKOFF_S`], not every tick.
+    #[must_use]
+    pub fn exit_due(&self, now: BootTime) -> bool {
+        self.last_exit_attempt
+            .is_none_or(|last| now.saturating_since(last) >= crate::RETRY_BACKOFF_S)
+    }
+
+    /// TASKS r66 T70: the hand-back landed, so nothing is owed any more.
+    pub fn clear_exit_pending(&mut self) {
+        self.exit_pending = false;
+        self.last_exit_attempt = None;
     }
 
     /// Whether the fan is "in position" to survive a 0xFF switch (TASKS r39 S1): duty >= 90 %

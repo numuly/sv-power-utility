@@ -553,6 +553,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
+        // TASKS r66 T70: a hand-back that was REFUSED is still owed. The EC may hold
+        // `SEPL(0)` (0xFF), so nothing here may claim the episode is over -- nor start a new
+        // staging episode on top of a state nobody confirmed. The retry is bounded by
+        // `RETRY_BACKOFF_S`; until it lands the mode stays where it was (no PL writes in
+        // `VendorPerf`, fan still leaned).
+        if self.pl.exit_pending() {
+            self.leave_vendor_step(ctx.now);
+            return;
+        }
         // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
         // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
         // and never does.
@@ -625,19 +634,52 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 crate::pl::PlMode::Staging | crate::pl::PlMode::VendorPerf
             )
         {
-            if !self.config.dry_run {
-                let outcome = self.hw.clear_power_limits(Some(Curve::Cool));
-                for warning in &outcome.warnings {
-                    self.journal.warn(warning);
-                }
-            }
-            self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
-            // TASKS r41 S8: name what actually happens. The clear is the fail-safe (SEPL(1)
-            // eco ~10 W + a `_FSL`-free curve), and the next re-assert puts the tier cap back;
-            // "exited -> eco 10 W" read as if eco were the final state.
-            self.journal
-                .event("vendor perf: released to firmware eco; re-asserting the tier cap");
+            self.leave_vendor_step(ctx.now);
         }
+    }
+
+    /// TASKS r66 T70: hand the PL back to the firmware after a `Staging`/`VendorPerf` episode.
+    ///
+    /// The clear IS the fail-safe (SEPL(1) eco ~10 W + a `_FSL`-free curve), so it must not be
+    /// assumed: a refused write used to be followed by `set_mode(TierEnvelope)` and a
+    /// `released to firmware eco` event, which claimed a state the EC never acknowledged. A
+    /// refusal now records `exit pending`, keeps the mode (so the PL loop keeps its hands off
+    /// and the fan stays leaned) and retries on [`crate::RETRY_BACKOFF_S`]. Only an `ok`
+    /// outcome ends the episode.
+    ///
+    /// TASKS r41 S8: the event names what actually happens. The clear leaves ECO in place for
+    /// the moment and the next re-assert puts the tier cap back; "exited -> eco 10 W" read as
+    /// if eco were the final state.
+    ///
+    /// Returns whether the hand-back landed (tests only; the caller ignores it).
+    fn leave_vendor_step(&mut self, now: crate::BootTime) -> bool {
+        if !self.pl.exit_due(now) {
+            return false;
+        }
+        self.pl.note_exit_pending(now);
+        let outcome = if self.config.dry_run {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            self.hw.clear_power_limits(Some(Curve::Cool))
+        };
+        for warning in &outcome.warnings {
+            self.journal.warn(warning);
+        }
+        if !outcome.ok {
+            self.journal.warn(&format!(
+                "vendor perf: exit pending; the hand-back to firmware eco was refused (retrying in {} s)",
+                crate::RETRY_BACKOFF_S
+            ));
+            return false;
+        }
+        self.pl.clear_exit_pending();
+        self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        self.journal
+            .event("vendor perf: released to firmware eco; re-asserting the tier cap");
+        true
     }
 
     /// Write the staging caps once and report whether the episode may advance (TASKS r41 S2).
@@ -1234,6 +1276,30 @@ mod tests {
         fn fatal(&self, _msg: &str) {}
     }
 
+    /// TASKS r66 T70: the journal side matters -- a refusal must not print the `released`
+    /// event, and the `exit pending` line must say what is owed.
+    #[derive(Clone, Default)]
+    struct RecordingJournal(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl RecordingJournal {
+        fn has(&self, needle: &str) -> bool {
+            let lines = self.0.lock().expect("journal lock");
+            lines.iter().any(|line| line.contains(needle))
+        }
+    }
+
+    impl Journal for RecordingJournal {
+        fn event(&self, msg: &str) {
+            self.0.lock().expect("journal lock").push(msg.to_owned());
+        }
+        fn warn(&self, msg: &str) {
+            self.0.lock().expect("journal lock").push(msg.to_owned());
+        }
+        fn fatal(&self, msg: &str) {
+            self.0.lock().expect("journal lock").push(msg.to_owned());
+        }
+    }
+
     struct TestHost;
     impl Host for TestHost {
         fn read_mode(&self) -> PolicyRead {
@@ -1287,6 +1353,9 @@ mod tests {
         clear_ok: AtomicBool,
         pl_ok: AtomicBool,
         vendor_ok: AtomicBool,
+        /// TASKS r66 T70: make the FIRST `clear_power_limits` refuse, then accept -- the
+        /// executor that hiccups once and then answers.
+        clear_fail_first: AtomicBool,
     }
 
     impl HwClient for TestHw {
@@ -1312,8 +1381,9 @@ mod tests {
         }
         fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
             self.inner.clear_calls.fetch_add(1, Ordering::SeqCst);
+            let refused_once = self.inner.clear_fail_first.swap(false, Ordering::SeqCst);
             ApplyOutcome {
-                ok: self.inner.clear_ok.load(Ordering::SeqCst),
+                ok: !refused_once && self.inner.clear_ok.load(Ordering::SeqCst),
                 warnings: Vec::new(),
             }
         }
@@ -1475,6 +1545,150 @@ mod tests {
             0,
             "0xFF must never be entered on unconfirmed staging caps"
         );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+    }
+
+    /// The telemetry a vendor-mode test needs: on AC, cool fan, no trip lines crossed.
+    fn vendor_ctx(now: u64) -> TickContext {
+        TickContext {
+            t: 60,
+            now: crate::BootTime(now),
+            telemetry: crate::Telemetry {
+                status: crate::StatusView::new("auto:cool", BTreeMap::new()),
+                power_watts: Some(17.0),
+                skin1: Some(30),
+                skin2: Some(30),
+                skin_raw_c: Some(30.0),
+                vr_c: Some(40),
+                aml: None,
+            },
+            trusted: true,
+            envelope: false,
+            skin_control: Some(30),
+            skin_for_fan: Some(30.0),
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+            tier_changed: false,
+        }
+    }
+
+    /// TASKS r66 T70: a REFUSED hand-back is not an exit. The EC may still be at `SEPL(0)`
+    /// (0xFF), so the mode stays `VendorPerf` (no PL writes, fan still leaned), no `released`
+    /// event is printed, and the retry is bounded by `RETRY_BACKOFF_S` instead of every tick.
+    #[test]
+    fn a_refused_vendor_exit_stays_pending_until_the_retry_lands() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.clear_fail_first.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::VendorPerf,
+            "a refused hand-back must not be recorded as an exit"
+        );
+        assert!(daemon.pl.exit_pending(), "the exit is still owed");
+        assert!(
+            !journal.has("released to firmware eco"),
+            "the EC never acknowledged the hand-back, so it cannot be reported as released"
+        );
+        assert!(journal.has("exit pending"));
+        assert_eq!(
+            daemon.pl.limits(true, crate::Spp::Performance, false),
+            None,
+            "while 0xFF is unconfirmed the PL loop must not write a cap of its own"
+        );
+
+        // Inside the bound nothing is re-sent (5 s ticks, 60 s bound).
+        for at in [105, 115, 155] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+            1,
+            "a refused exit must not be retried every tick"
+        );
+        assert!(daemon.pl.exit_pending());
+
+        // The retry lands: only now does the episode end.
+        ctx.now = crate::BootTime(161);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(!daemon.pl.exit_pending());
+        assert!(journal.has("released to firmware eco"));
+    }
+
+    /// TASKS r66 T70: a new `performance` request must not overwrite an owed hand-back. The
+    /// old exit completes first; only then may the engine stage again.
+    #[test]
+    fn a_new_performance_request_does_not_drop_the_pending_vendor_exit() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.clear_fail_first.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert!(daemon.pl.exit_pending());
+
+        // The user asks for performance again while the hand-back is still owed.
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        ctx.now = crate::BootTime(105);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF must not be re-entered on top of an unconfirmed hand-back"
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(daemon.pl.exit_pending(), "the new request must not drop it");
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+
+        // The retry lands (mode returns to the tier envelope)...
+        ctx.now = crate::BootTime(170);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(!daemon.pl.exit_pending());
+
+        // ...and the request is still there: the next tick stages again, nothing was lost.
+        ctx.now = crate::BootTime(175);
+        daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
     }
 
