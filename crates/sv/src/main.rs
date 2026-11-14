@@ -267,7 +267,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             )
             .map(|()| ExitCode::from(EXIT_OK));
         }
-        return run_daemon(config, socket_override, heartbeat, once);
+        return run_daemon(config, &config_path, socket_override, heartbeat, once);
     };
 
     match &command.action {
@@ -275,7 +275,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if !extra.is_empty() {
                 return Err(CliError::usage("daemon takes no arguments"));
             }
-            run_daemon(config, socket_override, heartbeat, once)
+            run_daemon(config, &config_path, socket_override, heartbeat, once)
         }
         Action::Help => {
             match extra.as_slice() {
@@ -685,6 +685,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
 /// Boot the governor, mapping its failures onto the documented exit codes.
 fn run_daemon(
     mut config: GovernorConfig,
+    config_path: &std::path::Path,
     socket_override: Option<PathBuf>,
     heartbeat: Option<PathBuf>,
     once: bool,
@@ -708,6 +709,41 @@ fn run_daemon(
             "refusing to start with an invalid [governor] configuration",
         ));
     }
+    // TASKS r67 T88: ONE governor. `sv-hw` already enforces one EC accessor, but two
+    // governors fight over who gets to assert the PL/curve (seen for real in r66: two stale
+    // debug daemons). `--dry-run` and `--once` are exempt on purpose: they write no state
+    // (`publish`/`heartbeat`/`auto-tier` are all behind `dry_run`), so they cannot take
+    // control; and a one-shot run must not be blocked by the deployed governor.
+    let _governor_lock = if config.dry_run || once {
+        None
+    } else {
+        let path = sv::governor_lock::lock_path();
+        match sv::governor_lock::acquire_governor_lock(&path, config_path) {
+            Ok(file) => {
+                tracing::info!(target: "sv", "governor lock held: {}", path.display());
+                Some(file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let holder = sv::governor_lock::describe_holder(&path);
+                tracing::error!(
+                    target: "sv",
+                    "another governor already holds {} ({holder}); refusing to start a second one",
+                    path.display()
+                );
+                return Err(CliError::error(format!(
+                    "another governor holds {} ({holder}) -- stop it, or use --once/--dry-run",
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                tracing::error!(target: "sv", "cannot take {}: {err}", path.display());
+                return Err(CliError::error(format!(
+                    "cannot take the governor lock {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    };
     let client = unix_client(&config.socket);
     let host = sv::FileHost::new(&config);
     match run(
