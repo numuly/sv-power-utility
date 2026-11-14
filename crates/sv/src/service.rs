@@ -367,11 +367,32 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     let already = fan_auto && limits.is_none() && limits_known;
     let (fan_released, pl_released);
     if already {
-        report.lines.push("already no fan override".to_owned());
+        // TASKS r67 T86: "already" is not "do nothing". `auto:*` is the executor's CLAIM
+        // and 0x79 is write-only, so it cannot prove `_FSL=0`; the old branch sent only
+        // `Status` and still reported three "already" lines. Send exactly ONE idempotent
+        // release (`SetFanProfile` starts with `Fsl(0)`) and let the ACK decide. The known
+        // empty PL still needs no clear.
+        let outcome = client.apply_profile(Curve::Cool);
+        if outcome.ok {
+            report.lines.push(
+                "the fan claim says auto; re-sent one release (0x79 is write-only, so the                  claim is not a read-back)"
+                    .to_owned(),
+            );
+            fan_released = true;
+        } else {
+            fail_step(
+                &mut report,
+                &mut failures,
+                format!(
+                    "the fan release was refused ({}); 0x79 is write-only, so verify via                      `sv fan-profile`",
+                    outcome.warnings.join("; ")
+                ),
+            );
+            fan_released = false;
+        }
         report
             .lines
             .push("already the firmware owns the PL".to_owned());
-        fan_released = true;
         pl_released = true;
     } else {
         if fan_auto {
@@ -425,8 +446,13 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     }
 
     // 3. Curve: `auto:cool` is the fail-safe baseline already. A hand-back that ran above
-    // already re-asserted it, so only a still-quiet curve needs an explicit write.
-    if matches!(curve_of(&fan), Some("cool")) {
+    // (or the `already` branch's one release) re-asserted it, so only a still-quiet curve
+    // needs an explicit write.
+    if already {
+        report
+            .lines
+            .push("the release re-asserted the cool curve".to_owned());
+    } else if matches!(curve_of(&fan), Some("cool")) {
         report.lines.push("already the cool curve".to_owned());
     } else if pl_released && !already {
         // The hand-back's `clear_power_limits(Some(Cool))` already re-asserted the curve.

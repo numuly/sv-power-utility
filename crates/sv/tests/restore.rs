@@ -318,8 +318,9 @@ fn restore_unknown_with_a_dirty_fan_still_hands_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TASKS r66 T71: only a CONFIRMED empty cap may be reported as "already". Nothing is
-/// written to the EC when the executor says it knows there is no cap.
+/// TASKS r66 T71 / TASKS r67 T86: only a CONFIRMED empty cap may skip the PL clear. The
+/// FAN half still sends exactly one `SetFanProfile{Cool}`: `auto:*` is a claim, 0x79 is
+/// write-only, and this used to send nothing at all while reporting "already".
 #[test]
 fn restore_known_empty_limits_are_the_only_already() {
     let (dir, socket) = scratch("known-empty");
@@ -337,11 +338,18 @@ fn restore_known_empty_limits_are_the_only_already() {
     let sent = requests.lock().unwrap().clone();
     assert!(
         !sent.iter().any(|line| line.contains("ClearPowerLimits")),
-        "a confirmed empty cap needs no hand-back: {sent:?}"
+        "a confirmed empty cap needs no PL clear: {sent:?}"
     );
     assert!(
         !sent.iter().any(|line| line.contains("SetFanSpeed")),
-        "nothing to release: {sent:?}"
+        "the fan half is the profile release, not a second release: {sent:?}"
+    );
+    assert_eq!(
+        sent.iter()
+            .filter(|line| line.contains("SetFanProfile"))
+            .count(),
+        1,
+        "exactly one release, because the claim is not a read-back: {sent:?}"
     );
     assert!(
         report
@@ -350,6 +358,64 @@ fn restore_known_empty_limits_are_the_only_already() {
             .any(|line| line.contains("already the firmware owns the PL")),
         "{:?}",
         report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("re-sent one release")),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|line| line.contains("already the cool curve")),
+        "the release wrote the curve; do not also claim it was already there: {:?}",
+        report.lines
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TASKS r67 T86 (failure half): the one release in the `already` branch is judged by its
+/// ACK. A refusal is a FAILED step (exit 1), and the manual marker stays because the fan was
+/// never proven free.
+#[test]
+fn restore_known_empty_with_a_refused_release_is_a_failed_step() {
+    let (dir, socket) = scratch("known-empty-refused");
+    write_marker(&dir);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let server = serve(&socket, move |request| {
+        log.lock().unwrap().push(format!("{request:?}"));
+        match request {
+            Request::Status => status_with("auto:cool", None, true),
+            Request::SetFanProfile { .. } => Reply::Refused {
+                note: "write gate (test)".to_owned(),
+            },
+            _ => Reply::Ack,
+        }
+    });
+    let err = service::restore(&config(&dir), &socket, false)
+        .expect_err("a refused release is a failed step, not an 'already'");
+    drop(server);
+    assert!(err.to_string().contains("fan release was refused"), "{err}");
+    let sent = requests.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter()
+            .filter(|line| line.contains("SetFanProfile"))
+            .count(),
+        1,
+        "{sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|line| line.contains("ClearPowerLimits")),
+        "the PL half was confirmed empty: {sent:?}"
+    );
+    assert!(
+        marker(&dir).exists(),
+        "an unproven release must keep the manual marker"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
