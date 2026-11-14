@@ -1,8 +1,9 @@
 # SV 外部写者所有权协议 — 设计判定（2026-10-12）
 
 > **用户拍板 2026-10-12。** 本文件是 `sv` 对外部写者（`platform_profile` / PPD）的**所有权协议设计判定**。
-> 机理（AML 摘录、谁写谁赢）见 [`../ec/reference/firmware-reapply-20261012.md`](../ec/reference/firmware-reapply-20261012.md)；
-> 执行工单见任务书 `/root/.opencode/plan/SV-TASKS-2026-10-10.md` §7。
+> 机理（AML 摘录、谁写谁赢）与原始证据**不在本仓**：它们在归档仓 `mint/sv-legacy`
+> （`ec/reference/`、`ec/evidence/`），本仓不保留 `../ec/` 相对路径（会变成死链）。
+> 执行工单见当轮任务书。
 
 ## 0. 决定（拍板）
 

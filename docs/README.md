@@ -6,10 +6,10 @@
 
 | 文件 | 时效 | 内容 |
 |---|---|---|
-| `GLOSSARY.md` | **当前** | 词汇表：两个 Mode、档位四个名字、三个风扇来源、四个“关”、两个 autostart、两套客户端的决定 |
+| `GLOSSARY.md` | 半当前（r66 核对过一轮，个别条目仍在腐） | 词汇表：两个 Mode、档位四个名字、三个风扇来源、四个“关”、两个 autostart、两套客户端的决定 |
 | `FINDINGS.md` | 半当前 | EC 寄存器/读路径的现场实测与 `iasl` 反编译结论 |
 | `OWNERSHIP.md` | 半当前 | 外部写者（PPD、内核 `platform_profile`）的所有权协议 |
-| `ROADMAP.md` | 当前（旧窗口段落是历史） | 阶段计划、实验记录、窗口叙事；新流程看当前任务书 |
+| `ROADMAP.md` | 历史（阶段计划/实验记录；新流程只看任务书） | 阶段计划、实验记录、窗口叙事；新流程看当前任务书 |
 | `SKIN-THERMAL.md` | 半当前 | 皮肤温度控制、风扇常数标定、硬线依据 |
 | `sv-spec.md` | 历史 | 早期规格草案（部分已被 Rust 实现取代） |
 | `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |

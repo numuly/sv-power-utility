@@ -68,7 +68,7 @@ skin_gate_hyst_c = 3
 # 1-bit quiet/cool hysteresis. They are still parsed so an existing /etc/sv.conf loads, but
 # NOTHING reads them -- the governor warns at startup.
 
-# Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 15 /
+# Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 17 /
 # perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it
 # down by 3 W per step (NOT straight to the 3 W floor), and it returns to the ceiling when
 # VR <= 47 and die <= 85. This is the VR constraint's only actuator (the fan barely moves VR).

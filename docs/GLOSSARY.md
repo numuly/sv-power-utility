@@ -47,7 +47,7 @@
 |---|---|---|
 | `sv off` | 治理器 + 执行器（本次开机） | 进程停；autostart 不变，下次开机照常 |
 | `sv mode system` | 只让治理器休眠，交还风扇/PL/EPP | 治理器进程仍在；下次开机仍按 autostart |
-| `sv autostart off` | 下次开机不启动五个系统单元 | 本次不动；下次开机才生效 |
+| `sv autostart off` | 下次开机不启动六个系统单元 | 本次不动；下次开机才生效 |
 | `systemctl stop ...` | 单个 unit 的底层停止 | 与 `sv off` 类似，但一次只停一个 unit，顺序要自己保证 |
 
 - 日常归位用 `sv off`；只想交还硬件、保留治理器用 `sv mode system`；不想下次开机再起来用 `sv autostart off`。
@@ -56,15 +56,15 @@
 
 | 命令 | 管什么 |
 |---|---|
-| `sv autostart on|off|status` | 五个**系统单元**（`sv-hw`、`sv`、哨兵、epp、soak），整组切换。 |
+| `sv autostart on|off|status` | 六个**系统单元**（`sv-hw`、`sv`、哨兵、`sv-epp.timer`、`sv-epp.path`、soak timer），整组切换。 |
 | `sv-tray autostart on|off|status` | 当前桌面用户的**登录项**（`$XDG_CONFIG_HOME/autostart/sv-tray.desktop`），只管托盘图标。 |
 
 - 两者互不代管：`sv autostart off` 不会删托盘的登录项，`sv-tray autostart off` 也不会停系统单元。
 
 ## 4. 两套客户端（C2 决定）
 
-- 托盘和 CLI 共用执行器协议（`/run/sv/control.sock` 的 `status`/`state`）和策略文件（`/var/lib/sv/{tier,mode}`），但托盘**不依赖 `sv` crate**，自己解析裸 JSON；CLI 用 typed `sv-ipc`。
-- **本轮决定：接受解析层重复**。不做整包 typed 重写，不让托盘 shell out `sv status --json`（多一个子进程/错误路径）。
+- 托盘和 CLI 共用执行器协议（`/run/sv/control.sock` 的 `status`/`state`）和策略文件（`/var/lib/sv/{tier,mode}`）。托盘**不依赖 `sv` crate**（不起子进程），但它和 CLI 一样走 `sv-client` 的 typed 客户端（`sv-tray/src/main.rs` 的 import 就是证据）；裸 JSON 解析是历史做法。
+- **现行做法**：共享 `sv-client` 的 typed 客户端，托盘不 shell out `sv status --json`（避免多一个子进程/错误路径）。
 - 可选 E1（治理器发布完整 `Snapshot`）只在 A 的实测还不够时做；届时托盘改用 `sv-ipc` 的共享类型。
 
 ## 5. 配置面（别当重复删）

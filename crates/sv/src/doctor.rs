@@ -8,11 +8,12 @@
 //!
 //! * [`collect`] does every I/O (one `Status` round trip, one `systemctl show`, a few file
 //!   reads, two `--version` probes);
-//! * [`diagnose`] is pure and turns the [`Snapshot`] into nine [`Check`]s, one per line.
+//! * [`diagnose`] is pure and turns the [`Snapshot`] into one [`Check`] per line (the list
+//!   below is the count; a number written here would rot).
 //!
 //! The whole command is read-only: it never sends a write request, never starts or stops a
 //! unit, and never creates a file. A missing executor is **not** an early exit — that is
-//! exactly when the other eight checks matter.
+//! exactly when the other checks matter.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -225,7 +226,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
     }
 }
 
-/// The eleven checks, in their fixed order.
+/// The checks, in their fixed order (this list IS the count).
 #[must_use]
 pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
     vec![

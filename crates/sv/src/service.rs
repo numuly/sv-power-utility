@@ -96,7 +96,7 @@ pub struct Report {
     /// `autostart status` only: the tray's XDG login entry (`present` / `absent` / `unknown`).
     ///
     /// Read-only and deliberately separate from `units`: the tray is a desktop-session item,
-    /// not one of the five system units `on`/`off` toggle.
+    /// not one of the system units `on`/`off` toggle (see `START_UNITS`).
     pub tray_login: Option<String>,
 }
 

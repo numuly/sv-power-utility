@@ -5,7 +5,8 @@
 **落地范围：完整的两进程系统。** 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）
 驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者，上游 Python `panafanpwrd` 已退役。
 
-> **现状（2026-10-12）：收尾。** 两进程系统在真机运行（连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
+> **现状（2026-11-14）：真机常态运行，收尾/证据化仍在进行（未认证）。** 两进程系统在真机运行
+> （连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
 > 对外部写者（PPD / 内核 `platform_profile`）已有**所有权协议**（`docs/OWNERSHIP.md`）。
 > **与上游 `panafanpwr` 的关系：借鉴其 EC 接口认知、独立实现——不依赖、不反哺。**
 
@@ -44,13 +45,15 @@ sv-v2/
 
 ## 构建
 
-离线、锁定依赖（`rust-toolchain.toml` 固定 1.93.1）：
+离线、锁定依赖（`rust-toolchain.toml` 写的是 1.93.1；本机用发行版 rustc，实际版本以
+`rustc --version` 为准，该文件在非 rustup 环境是惰性的）：
 
 ```sh
 cargo build --release --offline --locked -p sv
 ```
 
-产物：`target/release/sv`（治理器 + CLI 二合一，约 590 KB，无解释器）。
+产物：`target/release/sv`（治理器 + CLI 二合一，无解释器）。体积不写死在这里（会腐），
+要看就 `stat -c %s target/release/sv`。
 
 ## 使用
 
@@ -184,8 +187,8 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 ### 闭环功耗治理
 
 `pl_watts` 给的是**固定上限**（与 `pl_per_tier` 互斥）；生产用的是 `pl_per_tier`：档位的
-包络（10/15/20 W）是**天花板**，VR/结温把它压下、皮肤裕度把它抬起
-（`sv_core::pl_envelope_step` + `pl_skin_step`，纯函数、可离线单测），日志报**实际施加**
+包络（10/17/20 W）是**天花板**，VR/结温把它压下、皮肤裕度把它抬起
+（`sv_core::pl_envelope_step` + `pl_skin_backstop`，纯函数、可离线单测），日志报**实际施加**
 的 PL。旧的封装闭环（`pl_target_c` → `pl_step`）**已删除**（§11 R3）。
 
 ## 语言 / Languages
@@ -267,7 +270,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   **挂起安全**：BOOTTIME 本身**包含**挂起时间，所以哨兵额外用「自己上次运行至今」
   判断是否刚 resume/被饿死（`GRACE_SECS`，默认 90s，须 < `STALE_SECS`），
   命中则本轮跳过心跳检查——否则长挂起唤醒后会误杀治理器。
-  回归守卫见 `sentinel/drill.sh`（**13 例，逐条断言，失败退出非零**：过热 / failed /
+  回归守卫见 `sentinel/drill.sh`（每条用例都断言、失败退出非零；用例数以 drill 自己打印的为准：过热 / failed /
   hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** /
   **拉起冷却** / **执行器 crash loop（`activating/auto-restart` 算死）** /
   **缺 `acpi_call` 时点名原因** / **执行器活着时拒绝直写 `_FSL`** / **streak 损坏不崩**）。

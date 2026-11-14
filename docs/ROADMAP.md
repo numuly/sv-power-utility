@@ -551,7 +551,7 @@ CF-SV1（`i5-1145G7`）上「**可观测 + 闭环 + 真 PL + 连续风扇**」�
 
 ## 档位（EPP 主导）与电源感知
 
-eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performance`+turbo；PL 包络 10/15/20W。
+eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performance`+turbo；PL 包络按档位取天花板（**现值**：省电/平衡/性能 = 10/17/20 W；平衡档 2026-11-11 从 15 上调）。
 电源感知已实现：`sv-epp.sh` 读 `AC/online`（离电强制 eco 性格）+ udev `64-sv-epp-power.rules` 秒切。
 
 ## 诚实判据
