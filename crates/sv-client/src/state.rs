@@ -43,7 +43,9 @@ fn power_supply_dir() -> std::path::PathBuf {
 
 /// Whether the machine is on battery, from `/sys/class/power_supply`.
 ///
-/// `None` = unknown. The caller treats it as AC (no battery cap) but says so.
+/// `None` = unknown. The CONTROL path treats it as battery (`sv_core::battery_failsafe`, the
+/// safe direction: 10 W cap, power-saver, no vendor 0xFF); the DISPLAY keeps the real
+/// three-state (`on_ac=unknown`), so nothing claims the machine is on battery.
 #[must_use]
 pub fn on_battery() -> Option<bool> {
     let entries = std::fs::read_dir(power_supply_dir()).ok()?;
@@ -150,7 +152,13 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         intent: intent_value,
         intent_source: intent.source,
         intent_error: intent.error,
-        effective_tier: sv_core::effective_tier(ac_tier, power == Some(true), control_mode),
+        // TASKS r67 T85: the same fold as the control path (`battery_failsafe`), or the
+        // snapshot would say "performance" while EPP/the cap already behave as battery.
+        effective_tier: sv_core::effective_tier(
+            ac_tier,
+            sv_core::battery_failsafe(power),
+            control_mode,
+        ),
         auto_load: auto.load,
         auto_reason: auto.reason,
         auto_source: auto.source,
@@ -364,6 +372,11 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    /// `SV_POWER_SUPPLY_DIR` is process-global, so any test that points it at a fake node
+    /// must hold this lock; otherwise a parallel test reads the other's directory (r67 T85:
+    /// two tests raced exactly that way -- one saw the other's `online=1`).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn pin_ac(dir: &Path) -> AcOnly {
         let supply = dir.join("power");
         let ac = supply.join("AC");
@@ -376,6 +389,7 @@ mod tests {
 
     #[test]
     fn auto_uses_the_published_tier_for_the_lever() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let dir = scratch("auto");
         let cfg = config(&dir);
         let _ac = pin_ac(&dir);
@@ -413,6 +427,50 @@ mod tests {
         .unwrap();
         let snap = read_policy_snapshot(&cfg);
         assert_eq!(snap.effective_tier.name(), "balanced");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// TASKS r67 T85: an unreadable AC state must not be displayed as the performance tier.
+    /// The fake node has `type=Mains` but no `online` file -- `on_battery()` says unknown, the
+    /// control path already treats that as battery, and the snapshot must agree.
+    #[test]
+    fn battery_unknown_is_not_displayed_as_ac() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = scratch("unknown-ac");
+        let cfg = config(&dir);
+        let supply = dir.join("power");
+        let ac = supply.join("AC");
+        std::fs::create_dir_all(&ac).expect("fake AC node");
+        std::fs::write(ac.join("type"), "Mains\n").expect("type");
+        // No `online` file: the state is unreadable.
+        std::env::set_var("SV_POWER_SUPPLY_DIR", &supply);
+        let _guard = AcOnly(supply);
+        std::fs::write(dir.join("mode"), "sv\n").unwrap();
+        std::fs::write(dir.join("tier"), "performance\n").unwrap();
+
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.on_ac, None, "the display keeps the three-state");
+        assert_eq!(
+            snap.effective_tier.name(),
+            "power-saver",
+            "unknown folds like the control path (battery), not like AC"
+        );
+        let (no_turbo, epp) = snap.lever();
+        assert_eq!((no_turbo, epp), (1, "power"));
+
+        // A readable AC state still reports the user's tier...
+        std::fs::write(ac.join("online"), "1\n").unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.on_ac, Some(true));
+        assert_eq!(snap.effective_tier.name(), "performance");
+        assert_eq!(snap.lever(), (0, "performance"));
+
+        // ...and a real battery still folds to power-saver.
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(snap.on_ac, Some(false));
+        assert_eq!(snap.effective_tier.name(), "power-saver");
 
         std::fs::remove_dir_all(&dir).ok();
     }
