@@ -42,6 +42,21 @@ pub struct VendorSample {
     pub now: BootTime,
 }
 
+/// TASKS r83 T105: staging starts only when the package is near the performance tier's PL2
+/// envelope (20 W). Below that the fan never reaches the 90 % gate, so staging would kick the
+/// fan to 100 % and clear the PL for nothing -- and then sit there forever.
+pub const STAGING_LOAD_GATE_W: f64 = 20.0;
+
+/// Consecutive ticks at/above the gate before staging (2 x 5 s tick = 10 s).
+pub const STAGING_LOAD_TICKS: u32 = 2;
+
+/// A staging episode that cannot get the fan in position gives up after this (T105).
+pub const STAGING_TIMEOUT_S: u64 = 90;
+
+/// ...and no new staging attempt for this long, so a fan that cannot reach 90 % does not get
+/// kicked every 90 s (T105).
+pub const STAGING_RETRY_BLOCK_S: u64 = 300;
+
 /// Which regime the power limits are in (TASKS r38 S1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlMode {
@@ -99,6 +114,16 @@ pub struct PlController {
     /// TASKS r66 T70: when the hand-back was last ATTEMPTED (bounds the retries at
     /// [`crate::RETRY_BACKOFF_S`], never per tick).
     last_exit_attempt: Option<BootTime>,
+    /// TASKS r83 T105: consecutive ticks the load has been at/above [`STAGING_LOAD_GATE_W`].
+    staging_load_ticks: u32,
+    /// TASKS r83 T105: the "staging deferred" line was already journalled for this
+    /// below-gate episode (edge-triggered, never per tick).
+    staging_deferred_logged: bool,
+    /// TASKS r83 T105: when the current staging episode began (the 90 s timeout counts here).
+    staging_since: Option<BootTime>,
+    /// TASKS r83 T105: no new staging before this time (set by a timeout). Survives
+    /// `set_mode`, which is how the timeout returns to the envelope without re-staging.
+    staging_blocked_until: Option<BootTime>,
 }
 
 /// The direction of the last envelope move (TASKS r35 S1).
@@ -130,6 +155,10 @@ impl PlController {
             vr50_since: None,
             exit_pending: false,
             last_exit_attempt: None,
+            staging_load_ticks: 0,
+            staging_deferred_logged: false,
+            staging_since: None,
+            staging_blocked_until: None,
         }
     }
 
@@ -259,7 +288,63 @@ impl PlController {
             self.last_send = None;
             self.exit_pending = false;
             self.last_exit_attempt = None;
+            // TASKS r83 T105: a new regime starts with a fresh load gate and a fresh timeout;
+            // `staging_blocked_until` deliberately survives (the timeout returns to the
+            // envelope through this same `set_mode`).
+            self.staging_load_ticks = 0;
+            self.staging_since = None;
+            self.staging_deferred_logged = false;
         }
+    }
+
+    /// TASKS r83 T105: feed this tick's package load to the staging entry gate. Returns true
+    /// when the load has been at/above [`STAGING_LOAD_GATE_W`] for [`STAGING_LOAD_TICKS`]
+    /// consecutive ticks; a missing or low reading resets the count.
+    pub fn note_load(&mut self, power_watts: Option<f64>) -> bool {
+        if power_watts.is_some_and(|watts| watts >= STAGING_LOAD_GATE_W) {
+            self.staging_load_ticks = self.staging_load_ticks.saturating_add(1);
+        } else {
+            self.staging_load_ticks = 0;
+        }
+        self.staging_load_ticks >= STAGING_LOAD_TICKS
+    }
+
+    /// TASKS r83 T105: whether the deferred line is due -- once per below-gate episode, so a
+    /// lazy 10 W afternoon does not fill the journal.
+    pub fn staging_deferred_due(&mut self) -> bool {
+        if self.staging_deferred_logged {
+            return false;
+        }
+        self.staging_deferred_logged = true;
+        true
+    }
+
+    /// TASKS r83 T105: whether staging is still blocked by a recent timeout.
+    #[must_use]
+    pub fn staging_blocked(&self, now: BootTime) -> bool {
+        self.staging_blocked_until
+            .is_some_and(|until| now.0 < until.0)
+    }
+
+    /// TASKS r83 T105: a staging episode began now.
+    pub fn begin_staging(&mut self, now: BootTime) {
+        self.staging_since = Some(now);
+    }
+
+    /// TASKS r83 T105: whether the current staging episode has spent its 90 s.
+    #[must_use]
+    pub fn staging_expired(&self, now: BootTime) -> bool {
+        self.staging_since
+            .is_some_and(|since| now.saturating_since(since) >= STAGING_TIMEOUT_S)
+    }
+
+    /// TASKS r83 T105: give up on this staging episode and stay off staging for
+    /// [`STAGING_RETRY_BLOCK_S`]. The block is not cleared by `set_mode`.
+    pub fn note_staging_timeout(&mut self, now: BootTime) {
+        self.staging_blocked_until = Some(BootTime(now.0.saturating_add(STAGING_RETRY_BLOCK_S)));
+        self.staging_since = None;
+        self.staging_load_ticks = 0;
+        self.staging_deferred_logged = false;
     }
 
     /// TASKS r66 T70: whether a refused hand-back is still owed (the EC may hold 0xFF).
