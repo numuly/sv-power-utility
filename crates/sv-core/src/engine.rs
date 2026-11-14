@@ -639,53 +639,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
         // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
         // actuator until the fan is in position.
-        //
-        // TASKS r83 T105: staging is EXPENSIVE (clear to eco 10 W, write 17/20, kick the fan
-        // to 100 %). A performance-tier idle/lazy machine (10-15 W) never gets the fan to
-        // 90 %, so it would pay that price and then sit in `Staging` forever. So: only stage
-        // when the package is near the performance PL2 envelope for two consecutive ticks.
         if want && self.pl.mode() == crate::pl::PlMode::TierEnvelope {
-            let now = ctx.now;
-            if self.pl.staging_blocked(now) {
-                // A timeout said "not now"; nothing to write, nothing to journal each tick.
-            } else if self.pl.note_load(ctx.telemetry.power_watts) {
-                self.pl.set_mode(crate::pl::PlMode::Staging);
-                self.pl.begin_staging(now);
-                self.journal.event(
-                    "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
-                );
-            } else if self.pl.staging_deferred_due() {
-                let load = ctx
-                    .telemetry
-                    .power_watts
-                    .map_or_else(|| "?".to_owned(), |watts| format!("{watts:.1}"));
-                self.journal.event(&format!(
-                    "vendor perf: staging deferred (load {load} W < {} W)",
-                    crate::pl::STAGING_LOAD_GATE_W
-                ));
-            }
+            self.pl.set_mode(crate::pl::PlMode::Staging);
+            self.journal.event(
+                "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
+            );
         }
         if want && self.pl.mode() == crate::pl::PlMode::Staging {
-            // TASKS r83 T105: a staging episode that cannot get the fan in position must not
-            // hang in `Staging` forever (that is the stuck state the gate above prevents from
-            // starting, but a fan that cannot reach 90 % -- dust, extreme cold -- can still
-            // stall here). Give up after 90 s, return to the tier envelope, and stay off
-            // staging for 5 minutes. NEVER force 0xFF: r38/r39 showed VR going 48 -> 57-58
-            // when 0xFF was entered before the fan was in position.
-            if self.pl.staging_expired(ctx.now) {
-                let duty = self.fan.duty();
-                let vr = ctx
-                    .telemetry
-                    .vr_c
-                    .map_or_else(|| "?".to_owned(), |vr| format!("{vr}C"));
-                self.pl.note_staging_timeout(ctx.now);
-                self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
-                self.journal.event(&format!(
-                    "vendor perf: staging timed out (duty {duty}%, VR {vr}); staying at the tier \
-                     envelope"
-                ));
-                return;
-            }
             // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
             // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
             // cut the confirmation is measuring. TASKS r41 S2: both writes must LAND before
@@ -1412,11 +1372,6 @@ mod tests {
             let lines = self.0.lock().expect("journal lock");
             lines.iter().any(|line| line.contains(needle))
         }
-
-        fn count(&self, needle: &str) -> usize {
-            let lines = self.0.lock().expect("journal lock");
-            lines.iter().filter(|line| line.contains(needle)).count()
-        }
     }
 
     impl Journal for RecordingJournal {
@@ -1668,9 +1623,7 @@ mod tests {
             now: crate::BootTime(100),
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
-                // TASKS r83 T105: the staging entry gate needs >= 20 W; a 17 W fixture would
-                // now be a test of "nothing happens".
-                power_watts: Some(25.0),
+                power_watts: Some(17.0),
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -1708,9 +1661,7 @@ mod tests {
             now: crate::BootTime(now),
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
-                // TASKS r83 T105: the staging entry gate needs >= 20 W; a 17 W fixture would
-                // now be a test of "nothing happens".
-                power_watts: Some(25.0),
+                power_watts: Some(17.0),
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -1843,162 +1794,10 @@ mod tests {
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
         assert!(!daemon.pl.exit_pending());
 
-        // ...and the request is still there: the load gate (r83 T105) needs two ticks at
-        // >= 20 W, then staging resumes -- nothing was lost.
+        // ...and the request is still there: the next tick stages again, nothing was lost.
         ctx.now = crate::BootTime(175);
         daemon.vendor_step(&mut ctx);
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
-        ctx.now = crate::BootTime(180);
-        daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
-    }
-
-    /// TASKS r83 T105: staging is a "prepare for 0xFF" action with a visible cost (clear to
-    /// eco 10 W, 17/20 cap, fan kicked to 100 %). A performance-tier machine at 13 W can never
-    /// pass the `duty >= 90 %` gate, so it must not even start.
-    #[test]
-    fn staging_gate_light_load_never_stages() {
-        let hw = TestHw::default();
-        hw.inner.clear_ok.store(true, Ordering::SeqCst);
-        hw.inner.pl_ok.store(true, Ordering::SeqCst);
-        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
-        let journal = RecordingJournal::default();
-        let mut daemon = Daemon::new(
-            TestClock,
-            TestTemps,
-            hw.clone(),
-            journal.clone(),
-            TestHost,
-            GovernorConfig {
-                vendor_perf: true,
-                pl_per_tier: true,
-                ..GovernorConfig::default()
-            },
-        );
-        daemon.policy.mode = crate::ControlMode::Sv;
-        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
-        daemon.loop_state.battery_now = Some(false);
-
-        let mut ctx = vendor_ctx(100);
-        ctx.telemetry.power_watts = Some(13.0);
-        for step in 0..10 {
-            ctx.now = crate::BootTime(100 + step * 5);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(
-            daemon.pl.mode(),
-            crate::pl::PlMode::TierEnvelope,
-            "13 W must never start staging"
-        );
-        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
-        assert!(journal.has("staging deferred (load 13.0 W < 20 W)"));
-        let deferred = journal.count("staging deferred");
-        assert_eq!(
-            deferred, 1,
-            "the deferred line is edge-triggered, not per tick"
-        );
-    }
-
-    /// TASKS r83 T105: a fan that cannot reach 90 % (dust, extreme cold) must not hang in
-    /// `Staging` forever: after 90 s it returns to the tier envelope and stays off staging for
-    /// 300 s; after that, with the load still there, one retry is allowed.
-    #[test]
-    fn staging_gate_times_out_and_blocks_for_five_minutes() {
-        let hw = TestHw::default();
-        hw.inner.clear_ok.store(true, Ordering::SeqCst);
-        hw.inner.pl_ok.store(true, Ordering::SeqCst);
-        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
-        let journal = RecordingJournal::default();
-        let mut daemon = Daemon::new(
-            TestClock,
-            TestTemps,
-            hw.clone(),
-            journal.clone(),
-            TestHost,
-            GovernorConfig {
-                vendor_perf: true,
-                pl_per_tier: true,
-                ..GovernorConfig::default()
-            },
-        );
-        daemon.policy.mode = crate::ControlMode::Sv;
-        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
-        daemon.loop_state.battery_now = Some(false);
-        // The fan never gets past 30 %.
-        daemon.fan.set_duty_for_test(30);
-
-        let mut ctx = vendor_ctx(100);
-        // Two ticks at 25 W put it in Staging on the second tick (100 -> 105).
-        for at in [100, 105] {
-            ctx.now = crate::BootTime(at);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
-
-        // 90 s after the episode began it must be back on the tier envelope.
-        ctx.now = crate::BootTime(195);
-        daemon.vendor_step(&mut ctx);
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
-        assert_eq!(
-            hw.inner.vendor_calls.load(Ordering::SeqCst),
-            0,
-            "a timeout must NEVER force 0xFF"
-        );
-        assert!(journal.has("staging timed out (duty 30%, VR 40C); staying at the tier envelope"));
-
-        // Inside the 300 s block nothing re-stages, even at 25 W.
-        for at in (200..=490).step_by(10) {
-            ctx.now = crate::BootTime(at);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
-        // The block ends at 195 + 300 = 495; two ticks at 25 W may stage again.
-        for at in [500, 505] {
-            ctx.now = crate::BootTime(at);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
-        assert_eq!(
-            journal.count("vendor perf: staging (eco"),
-            2,
-            "one staging line per attempt, the retry included"
-        );
-    }
-
-    /// TASKS r83 T105: the entry gate must not break the normal path -- 25 W and a fan in
-    /// position still reaches the firmware 0xFF.
-    #[test]
-    fn staging_gate_heavy_load_still_enters_vendor_perf() {
-        let hw = TestHw::default();
-        hw.inner.clear_ok.store(true, Ordering::SeqCst);
-        hw.inner.pl_ok.store(true, Ordering::SeqCst);
-        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
-        let mut daemon = Daemon::new(
-            TestClock,
-            TestTemps,
-            hw.clone(),
-            TestJournal,
-            TestHost,
-            GovernorConfig {
-                vendor_perf: true,
-                pl_per_tier: true,
-                ..GovernorConfig::default()
-            },
-        );
-        daemon.policy.mode = crate::ControlMode::Sv;
-        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
-        daemon.loop_state.battery_now = Some(false);
-        daemon.fan.set_duty_for_test(95);
-
-        let mut ctx = vendor_ctx(100);
-        for at in [100, 105, 110, 115, 120, 125, 130, 135] {
-            ctx.now = crate::BootTime(at);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
-        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 1);
     }
 
     /// TASKS r66 T73: an UNREADABLE AC state is not "on AC". With `intent=performance` and

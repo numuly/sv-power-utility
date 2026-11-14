@@ -163,12 +163,6 @@ fan_release_bleed_centi_pct = 500
 # under load, VR peak 49.4 C, skin peak 29.6 C, die peak 85 C). That is ONE short run, not a
 # stability claim. Requires `pl_per_tier = true`: leaving vendor with no tier envelope would
 # have nothing to re-assert. Revert = set false + restart.
-#
-# TASKS r83 T105: staging only STARTS when the package is near 20 W (the performance PL2
-# envelope) for two consecutive ticks -- light loads (video/office, 10-15 W) never kick the
-# fan to 100 % and never pay the eco->17/20 staging writes. If the fan cannot get in position
-# within 90 s, the governor gives up and stays on the 17/20 tier envelope for 5 minutes
-# before trying again (it never forces 0xFF with the fan behind).
 # vendor_perf = false
 
 # TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),
