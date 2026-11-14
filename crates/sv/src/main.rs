@@ -728,10 +728,7 @@ fn run_daemon(
     } else {
         let path = sv::governor_lock::lock_path();
         match sv::governor_lock::acquire_governor_lock(&path, config_path) {
-            Ok(file) => {
-                tracing::info!(target: "sv", "governor lock held: {}", path.display());
-                Some(file)
-            }
+            Ok(file) => Some(file),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 let holder = sv::governor_lock::describe_holder(&path);
                 tracing::error!(
@@ -750,10 +747,13 @@ fn run_daemon(
                 // machine without a thermal governor -- losing control is worse than the
                 // two-governor race this lock prevents. A HELD lock (`WouldBlock`) still
                 // refuses, because there another governor is doing the job.
+                // TASKS r68 T88: this is now the ONLY fail-open case -- no usable lock file
+                // at all (missing runtime directory, unreadable file). A merely read-only
+                // file is locked read-only instead of being treated as "no protection".
                 tracing::warn!(
                     target: "sv",
-                    "cannot take the governor lock {} ({err}); continuing WITHOUT \
-                     single-instance protection",
+                    "no usable governor lock {} ({err}); continuing WITHOUT single-instance \
+                     protection",
                     path.display()
                 );
                 None

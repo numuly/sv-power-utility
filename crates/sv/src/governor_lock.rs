@@ -38,24 +38,53 @@ pub fn lock_path() -> PathBuf {
 
 /// Take the governor lock, recording who holds it.
 ///
-/// `File::try_lock` is stable since Rust 1.89 while this workspace still DECLARES MSRV 1.85
-/// (`Cargo.toml`). Raising the MSRV is a project decision, not this task's; every machine
-/// that builds this crate runs rustc 1.93+/1.99 (see `rust-toolchain.toml` and AGENTS.md), so
-/// the allow is scoped to this call instead of a silent bump. `libc` and new crates are
-/// ruled out by the task book.
+/// `File::try_lock` is stable since Rust 1.89, which is why `[workspace.package]
+/// rust-version` is 1.89 (TASKS r68 T91): the workspace must not declare an MSRV it cannot
+/// compile. `libc` and new crates are ruled out by the task book.
 ///
 /// # Errors
 /// `ErrorKind::WouldBlock` when another governor holds it (the caller must NOT overwrite it,
-/// and must NOT `pkill` it: it may be the deployed unit); any other I/O error when the file
-/// cannot be opened or written.
+/// and must NOT `pkill` it: it may be the deployed unit); any other I/O error when no usable
+/// lock file can be opened at all (a missing runtime directory, an unreadable file). A
+/// read-only file is NOT such an error: `flock` needs no write permission (see
+/// [`open_for_lock`]).
 pub fn acquire_governor_lock(path: &Path, config: &Path) -> io::Result<File> {
-    let mut file = OpenOptions::new()
+    let (file, writable) = open_for_lock(path)?;
+    lock_file(file, writable, path, config)
+}
+
+/// Open the lock file, preferring read+write so the holder record can be written.
+///
+/// TASKS r68 T88: when only a permission / read-only-filesystem error stops the read+write
+/// open, fall back to a READ-ONLY handle and lock that. `flock` is independent of the open
+/// mode, so exclusivity still works -- only the holder record is skipped. Without this, a lock
+/// file created once by a root-run debug governor (`0644 root:root`) became permanently
+/// unopenable for the deployed `user=sv` governor, which then ran with a one-line warning and
+/// NO protection: exactly the hole this lock exists to close.
+fn open_for_lock(path: &Path) -> io::Result<(File, bool)> {
+    match OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(path)?;
-    #[allow(clippy::incompatible_msrv)] // see the doc comment above
+        .open(path)
+    {
+        Ok(file) => Ok((file, true)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            let file = OpenOptions::new().read(true).open(path)?;
+            Ok((file, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Lock an open file and (when possible) write the holder record.
+fn lock_file(mut file: File, writable: bool, path: &Path, config: &Path) -> io::Result<File> {
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -65,6 +94,14 @@ pub fn acquire_governor_lock(path: &Path, config: &Path) -> io::Result<File> {
             ))
         }
         Err(TryLockError::Error(err)) => return Err(err),
+    }
+    if !writable {
+        tracing::info!(
+            target: "sv",
+            "governor lock held (read-only; no holder record): {}",
+            path.display()
+        );
+        return Ok(file);
     }
     // Only the holder writes here, and only after it owns the lock, so the record can never
     // describe a process that does not hold it.
@@ -80,6 +117,7 @@ pub fn acquire_governor_lock(path: &Path, config: &Path) -> io::Result<File> {
     file.seek(SeekFrom::Start(0))?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
+    tracing::info!(target: "sv", "governor lock held: {}", path.display());
     Ok(file)
 }
 
@@ -93,7 +131,11 @@ pub fn describe_holder(path: &Path) -> String {
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        _ => "no holder record (a governor that died before writing one?)".to_owned(),
+        // Held but silent: an older governor, or a read-only lock file (T88: the fallback
+        // skips the record), or a hand-run `flock`.
+        Ok(_) => "no holder record (another process holds the lock)".to_owned(),
+        // The lock is held AND we cannot even read who holds it.
+        Err(err) => format!("holder record unreadable ({err})"),
     }
 }
 
@@ -151,6 +193,46 @@ mod tests {
         std::env::remove_var(LOCK_ENV);
         assert_eq!(lock_path(), default);
         assert_eq!(default, PathBuf::from(DEFAULT_GOVERNOR_LOCK));
+    }
+
+    /// TASKS r68 T88: a lock HELD on a `0444` file is still refused -- a read-only lock file
+    /// must never become "no protection". (The flock is taken on a separate read-only fd.)
+    #[test]
+    fn governor_lock_a_held_read_only_lock_is_still_refused() {
+        let (dir, lock, config) = scratch("readonly-held");
+        std::fs::write(&lock, "pid=1\n").expect("lock file");
+        std::fs::set_permissions(&lock, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+            .expect("chmod");
+        let held = File::open(&lock).expect("a read-only open works");
+        held.try_lock().expect("the first accessor takes it");
+
+        let err = acquire_governor_lock(&lock, &config)
+            .expect_err("a held lock is refused even when the file is read-only");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r68 T88: a read-only, FREE file is lockable without a holder record (`flock`
+    /// needs no write permission), and the normal path takes over after it is dropped.
+    #[test]
+    fn governor_lock_a_read_only_file_is_lockable_without_a_record() {
+        let (dir, lock, config) = scratch("readonly-free");
+        std::fs::write(&lock, "stale=1\n").expect("lock file");
+        let file = File::open(&lock).expect("a read-only open works");
+        let locked =
+            lock_file(file, false, &lock, &config).expect("flock does not need write permission");
+        // The record is stale, but it is NOT ours and we must not pretend otherwise.
+        assert_eq!(
+            std::fs::read_to_string(&lock).expect("readable"),
+            "stale=1\n"
+        );
+        drop(locked);
+
+        let _writer = acquire_governor_lock(&lock, &config).expect("free after the drop");
+        assert!(std::fs::read_to_string(&lock)
+            .expect("readable")
+            .contains(&format!("pid={}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A lock file with no record (a dead governor) still names something useful.
