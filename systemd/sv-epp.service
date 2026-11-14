@@ -9,10 +9,26 @@ ExecStart=/usr/local/lib/sv/sv-epp.sh
 # needs no capability, but /run/sv-sentinel/epp-state does not: the dir is sv:sv-ctl 0775
 # with no other-write, so uid 0 needs CAP_DAC_OVERRIDE (v2.0.3: an EMPTY set stripped it and the
 # state write failed silently).
+# TASKS r66 T78: same four lines the soak unit needed, plus the cheap ones that do not
+# touch systemctl/logger/sysfs/syscall coverage (measured with `systemd-analyze security
+# --offline` before installing). The EC write path is unchanged: `sv fan-profile cool` still
+# goes through the executor, never /proc/acpi/call from here.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_DAC_OVERRIDE

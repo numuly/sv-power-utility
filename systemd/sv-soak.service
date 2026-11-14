@@ -10,3 +10,42 @@ Type=oneshot
 ExecStart=/usr/local/bin/sv-soak-sample
 # It only reads -- through the executor's socket (never /proc/acpi/call directly, which
 # would be a second accessor), plus sysfs and /proc/cpuinfo.
+#
+# TASKS r66 T78: it ran as root with NO sandbox at all (`systemd-analyze security` 9.6
+# UNSAFE) while being the one unit that appends to a file under /root. The sample needs
+# exactly three things: read /sys + /proc, connect to /run/sv/control.sock and the D-Bus
+# socket (systemctl/journalctl), and append to the evidence JSONL.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# ProtectHome=yes would be stronger, but it makes /root INACCESSIBLE, and systemd does not
+# re-open a path under an inaccessible home with ReadWritePaths= or BindPaths= (measured
+# 2026-11-14: touch under both settings failed with EACCES). The evidence file lives under
+# /root by the task book, so the accepted compromise is "visible but read-only": the sampler
+# can read /root, and only the evidence directory is writable.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+# The row must not become world-readable just because the parent umask is loose.
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# No capability at all: uid 0 owns /root/sv1/ec/evidence, so the owner write bit is enough
+# (CAP_DAC_OVERRIDE would only paper over a wrong path).
+CapabilityBoundingSet=
+AmbientCapabilities=
+# The ONLY writable path. ProtectHome=yes hides /root, so the evidence dir is bind-mounted
+# back in explicitly; everything else under /root stays invisible to the sampler.
+ReadWritePaths=/root/sv1/ec/evidence

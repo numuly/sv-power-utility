@@ -25,6 +25,10 @@ CASES=(
   # 2026-11-04: the acpi_call guard writes the restored source tree; under
   # ProtectSystem=strict that write only lands because of its ReadWritePaths.
   "sv-acpi-guard.service:/usr/src/.sandbox-probe-guard"
+  # TASKS r66 T78: the soak sampler appends its row here. It is also the unit that proves
+  # ProtectHome=yes + ReadWritePaths under /root does NOT work (measured 2026-11-14), which is
+  # why the unit says `ProtectHome=read-only`; replaying the wrong one fails this probe.
+  "sv-soak.service:/root/sv1/ec/evidence/.sandbox-probe-soak"
 )
 # The sandbox properties that decide whether the write can land (the same set the units set).
 # ReadWritePaths belongs here: the acpi_call guard (2026-11-04) is exactly a unit that MUST

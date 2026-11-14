@@ -119,3 +119,39 @@ tick 重试。停治理器时，`sv.service` 的 `ExecStopPost` 在 `sv` 还活�
 `sv-soak-window-verdict.{service,timer}` 与 `sv-soak-window.conf.example` **已移除**（2026-11-07 C3）：
 `systemd/` 下没有这些文件，`deploy.sh` 也不再复制它们；verdict 只走手动
 `sv-soak-verdict --since <UTC>`，24 h 须 owner 明确批准，没有任何 timer 会触发。
+
+## 沙箱收紧（r66 T78，2026-11-14）
+
+`systemd-analyze security` 的分数只是**症状**，不是目标；每一项收紧都用实机跑过一次
+（`systemctl start` 对应单元 + `scripts/check-sandbox-write.sh` 回放）。
+
+| 单元 | 之前 | 现在 | 说明 |
+|---|---|---|---|
+| `sv.service` | 1.3 OK | 1.3 OK | 未动 |
+| `sv-hw.service` | 3.6 OK | 3.6 OK | 未动（EC 写路径的沙箱是专门调出来的，不要照抄） |
+| `sv-sentinel.service` | 5.5 MEDIUM | 2.4 OK | 加 `ProtectKernelLogs/ProtectClock/ProtectHostname/PrivateTmp/RestrictNamespaces/RestrictRealtime/RestrictSUIDSGID/LockPersonality/UMask/SystemCallFilter=@system-service` |
+| `sv-epp.service` | 5.5 MEDIUM | 2.4 OK | 同上 |
+| `sv-soak.service` | 9.6 UNSAFE | 1.8 OK | 之前**完全没沙箱**；现在严格只读 + 唯一可写路径 |
+
+哨兵与 EPP 都**保留** `CAP_DAC_OVERRIDE`：`/run/sv-sentinel` 是 `sv:sv-ctl 0775`、无 other-write，
+uid 0 不是它的 owner，去掉这个能力会让 streak/trip 计数和 `epp-applied` 静默 EACCES
+（v2.0.3 真踩过）。`@system-service` 不挡 `systemctl`/`logger`/`/sys`/`/proc`。
+
+soak 采样器需要三件事：读 `/sys`+`/proc`、连 `/run/sv/control.sock` 与 D-Bus（`systemctl`/
+`journalctl`）、往证据文件追加一行。所以给它：
+
+```
+NoNewPrivileges=yes  ProtectSystem=strict  ProtectHome=read-only  PrivateTmp=yes
+PrivateDevices=yes   ProtectKernelTunables/Modules/Logs=yes  ProtectControlGroups=yes
+ProtectClock/Hostname=yes  RestrictAddressFamilies=AF_UNIX  RestrictNamespaces=yes
+RestrictRealtime/SUIDSGID=yes  LockPersonality=yes  RemoveIPC=yes  UMask=0077
+SystemCallArchitectures=native  SystemCallFilter=@system-service  CapabilityBoundingSet=
+ReadWritePaths=/root/sv1/ec/evidence
+```
+
+**接受的例外（写下来是因为它不能更紧）**：`ProtectHome=read-only` 而不是 `yes`。
+`ProtectHome=yes` 会把 `/root` 变成**不可访问**，而 systemd 不会用 `ReadWritePaths=` 或
+`BindPaths=` 把其中的子目录再打开（2026-11-14 实测：两种写法都 EACCES）。证据目录按任务书
+就在 `/root` 下，所以 soaking 期间 `/root` 对采样器**可读**、只有证据目录可写。
+这是有意的取舍，不是漏配；要彻底改成 `ProtectHome=yes` 得先把证据目录移出 `/root`（未做，
+属于 owner 决定）。
