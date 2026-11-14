@@ -19,6 +19,11 @@
   **这不是长期稳定性结论**：只有一次 8 分钟、n=1。
 - example 的 `vendor_perf = false` 是 sv-sim 的 characterization 基线，**不要改**。
 
+**拔电是立即折返**：有效档位、PL、EPP 在**最迟一个 tick（5 s，通常同一 tick）**内切到电池
+策略（power-saver / ≤10 W / no vendor 0xFF）。**60 秒只作用于 AC 档位退出时的防抖**
+（auto 从 performance 回 balanced 的 `AUTO_MIN_DOWN`），**不是拔电后的等待**——
+别再把这两个数字混起来读。
+
 ## Phase 0 — 冻结基线
 
 ```sh
