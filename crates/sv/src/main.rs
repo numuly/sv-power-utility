@@ -491,16 +491,25 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 let Reply::Status {
                     limits,
                     limits_known,
+                    pl_mode,
                     ..
                 } = read_status(&socket)?
                 else {
                     return Err(CliError::error("executor answered with a non-status reply"));
                 };
                 let limits = limits.map(|l| (l.pl1, l.pl2));
+                // TASKS r67 T89: the regime travels with the numbers, so `sv pl` says
+                // `vendor (0xFF)` / `eco 10 W (cleared)` exactly like `sv status`.
                 if json {
-                    say!("{}", cli::format_pl_json(limits, limits_known));
+                    say!(
+                        "{}",
+                        cli::format_pl_json(limits, pl_mode.as_deref(), limits_known)
+                    );
                 } else {
-                    say!("{}", cli::format_pl(limits, limits_known));
+                    say!(
+                        "{}",
+                        cli::format_pl(limits, pl_mode.as_deref(), limits_known)
+                    );
                 }
                 Ok(ExitCode::from(EXIT_OK))
             } else {

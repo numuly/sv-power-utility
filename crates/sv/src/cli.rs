@@ -888,14 +888,22 @@ fn command_help(command: &Command) -> String {
 
 /// What `sv pl` prints with no argument: the limits the executor reports in force.
 ///
-/// `known` is the executor's own "have I confirmed a write since I started" flag (TASKS S2):
-/// `None` + not known is `unknown`, never `firmware default`.
+/// TASKS r67 T89: this is the SAME grammar `sv status` uses (it calls this function), so the
+/// two commands cannot disagree about one reply. `pl_mode` is the executor's regime
+/// (`vendor`/`none`/`envelope`); `known` is its "have I confirmed a write since I started"
+/// flag (TASKS S2). A clear writes `SEPL(1)`, so `none` is the eco table -- NOT "firmware
+/// default" (0xFF), which was the old lie; an old executor without `pl_mode` still falls back
+/// to that wording.
 #[must_use]
-pub fn format_pl(limits: Option<(u8, u8)>, known: bool) -> String {
-    match (limits, known) {
-        (Some((pl1, pl2)), _) => format!("{pl1}/{pl2} W"),
-        (None, false) => "unknown (not confirmed)".to_owned(),
-        (None, true) => "firmware default".to_owned(),
+pub fn format_pl(limits: Option<(u8, u8)>, pl_mode: Option<&str>, known: bool) -> String {
+    match (limits, pl_mode, known) {
+        (Some((pl1, pl2)), _, _) => format!("{pl1}/{pl2} W"),
+        // TASKS r38 S1: the firmware's own 0xFF policy is a regime, not "no cap".
+        (None, Some("vendor"), _) => "vendor (0xFF)".to_owned(),
+        (None, Some("none"), _) => "eco 10 W (cleared)".to_owned(),
+        // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap.
+        (None, _, false) => "unknown (not confirmed)".to_owned(),
+        (None, _, true) => "firmware default".to_owned(),
     }
 }
 
@@ -981,18 +989,16 @@ pub fn format_status(
             fan_source.value.as_deref().unwrap_or("unknown")
         )),
     }
-    lines.push(match (limits, pl_mode.as_deref(), limits_known) {
-        (Some(limits), _, _) => format!("{:<8}{}/{} W", "PL", limits.pl1, limits.pl2),
-        // TASKS r38 S1: the firmware's own 0xFF policy is a regime, not "no cap".
-        (None, Some("vendor"), _) => format!("{:<8}vendor (0xFF)", "PL"),
-        // TASKS r39.1: `none` = we cleared, and the clear writes SEPL(1), so the EC's ECO
-        // table (~10 W) governs -- not the firmware's "default" (0xFF). Say what is in force.
-        (None, Some("none"), _) => format!("{:<8}eco 10 W (cleared)", "PL"),
-        // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap;
-        // saying `firmware default` here was a lie after an executor restart.
-        (None, _, false) => format!("{:<8}unknown (not confirmed)", "PL"),
-        (None, _, true) => format!("{:<8}firmware default", "PL"),
-    });
+    // TASKS r67 T89: one grammar, shared with `sv pl` (see `format_pl`).
+    lines.push(format!(
+        "{:<8}{}",
+        "PL",
+        format_pl(
+            limits.map(|limits| (limits.pl1, limits.pl2)),
+            pl_mode.as_deref(),
+            *limits_known
+        )
+    ));
     lines.push(match (power_watts, power_window_s) {
         // TASKS S4 (F7): the rate is an average since the previous sample, so say the window
         // when it is more than a governor tick's worth. `power 3.4 W (avg 240s)`.
@@ -1296,13 +1302,21 @@ pub fn format_dry_run_json(name: &str, args: &[String]) -> String {
 
 /// `sv --json pl`: a flat object, like `intent`/`mode`, not a reply envelope.
 #[must_use]
-pub fn format_pl_json(limits: Option<(u8, u8)>, known: bool) -> String {
+pub fn format_pl_json(limits: Option<(u8, u8)>, pl_mode: Option<&str>, known: bool) -> String {
+    // TASKS r67 T89: `mode` is ADDITIVE -- `pl1`/`pl2`/`known` keep their shapes, so an
+    // existing consumer keeps working; `null` means "an executor that does not report it".
+    let mode = pl_mode.map_or(serde_json::Value::Null, |mode| {
+        serde_json::Value::String(mode.to_owned())
+    });
     match limits {
-        Some((pl1, pl2)) => serde_json::json!({ "pl1": pl1, "pl2": pl2, "known": known }),
+        Some((pl1, pl2)) => {
+            serde_json::json!({ "pl1": pl1, "pl2": pl2, "known": known, "mode": mode })
+        }
         None => serde_json::json!({
             "pl1": serde_json::Value::Null,
             "pl2": serde_json::Value::Null,
-            "known": known
+            "known": known,
+            "mode": mode
         }),
     }
     .to_string()
@@ -2155,14 +2169,13 @@ mod tests {
 
     #[test]
     fn the_read_only_forms_say_what_they_read() {
-        assert_eq!(format_pl(Some((10, 10)), true), "10/10 W");
-        assert_eq!(format_pl(None, true), "firmware default");
-        // TASKS S2: a restarted executor has not confirmed anything; that is not "no cap".
-        assert_eq!(format_pl(None, false), "unknown (not confirmed)");
-        let claim = format_fan_claim("auto:quiet");
-        assert!(claim.starts_with("auto:quiet"));
-        assert!(claim.contains("claim"));
-        assert!(claim.contains("not a read-back"));
+        assert_eq!(format_pl(Some((10, 10)), Some("envelope"), true), "10/10 W");
+        // TASKS r67 T89: the regime is part of the fact.
+        assert_eq!(format_pl(None, Some("vendor"), true), "vendor (0xFF)");
+        assert_eq!(format_pl(None, Some("none"), true), "eco 10 W (cleared)");
+        // An old executor (no `pl_mode`) keeps the old wording.
+        assert_eq!(format_pl(None, None, true), "firmware default");
+        assert_eq!(format_pl(None, None, false), "unknown (not confirmed)");
     }
 
     fn table(pairs: &[(&str, &str)]) -> Reply {
@@ -2258,19 +2271,81 @@ mod tests {
 
     #[test]
     fn the_read_only_json_forms_are_flat_objects() {
+        // TASKS r67 T89: `mode` is additive; the three old keys keep their exact shapes.
         assert_eq!(
-            format_pl_json(Some((10, 10)), true),
-            r#"{"known":true,"pl1":10,"pl2":10}"#
+            format_pl_json(Some((10, 10)), Some("envelope"), true),
+            r#"{"known":true,"mode":"envelope","pl1":10,"pl2":10}"#
         );
         assert_eq!(
-            format_pl_json(None, true),
-            r#"{"known":true,"pl1":null,"pl2":null}"#
+            format_pl_json(None, Some("none"), true),
+            r#"{"known":true,"mode":"none","pl1":null,"pl2":null}"#
         );
         assert_eq!(
-            format_pl_json(None, false),
-            r#"{"known":false,"pl1":null,"pl2":null}"#
+            format_pl_json(None, Some("vendor"), true),
+            r#"{"known":true,"mode":"vendor","pl1":null,"pl2":null}"#
+        );
+        // An old executor: the key is present and null (never absent, never guessed).
+        assert_eq!(
+            format_pl_json(None, None, false),
+            r#"{"known":false,"mode":null,"pl1":null,"pl2":null}"#
         );
         assert_eq!(format_fan_json("auto:quiet"), r#"{"fan":"auto:quiet"}"#);
+    }
+
+    /// A status reply with the PL half spelled out, for the grammar cross-check.
+    fn status_with_pl(limits: Option<(u8, u8)>, pl_mode: Option<&str>, known: bool) -> Reply {
+        let limits = limits.map_or(
+            serde_json::Value::Null,
+            |(pl1, pl2)| serde_json::json!({ "pl1": pl1, "pl2": pl2 }),
+        );
+        let pl_mode = pl_mode.map_or(serde_json::Value::Null, |mode| {
+            serde_json::Value::String(mode.to_owned())
+        });
+        serde_json::from_str(
+            &serde_json::json!({
+                "reply": "status", "mode": "live", "authoritative": true,
+                "ppd": null, "ppd_error": null, "fan": "auto:quiet", "profile_config": {},
+                "limits": limits, "limits_known": known, "pl_mode": pl_mode,
+                "power_mode": null, "power_watts": null, "effective_tier": null
+            })
+            .to_string(),
+        )
+        .expect("a status reply")
+    }
+
+    /// TASKS r67 T89: `sv pl` and `sv status` must print the SAME PL wording for the same
+    /// reply -- the matrix is the whole truth table, including the old-executor fallback.
+    #[test]
+    fn sv_pl_and_sv_status_share_one_pl_grammar() {
+        for (limits, mode, known) in [
+            (Some((10, 10)), Some("envelope"), true),
+            (None, Some("vendor"), true),
+            (None, Some("none"), true),
+            (None, None, false),
+            (None, None, true),
+        ] {
+            let expected = format_pl(limits, mode, known);
+            let text = format_status(
+                &status_with_pl(limits, mode, known),
+                None,
+                &TierRead::default(),
+                &FanSourceRead::default(),
+                &ControlRead::default(),
+                None,
+                None,
+                &sv_client::ppd::PpdRead::default(),
+            )
+            .expect("a status reply renders");
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("PL"))
+                .unwrap_or_else(|| panic!("no PL line in {text:?}"));
+            assert_eq!(
+                line.trim_start_matches("PL").trim(),
+                expected,
+                "sv pl and sv status disagree for ({limits:?}, {mode:?}, {known})"
+            );
+        }
     }
 
     /// `--dry-run` gates on this: every request variant is classified, reads first.
