@@ -12,9 +12,10 @@
 )]
 //! `sv-hw` — the SV1 privileged EC executor.
 //!
-//! The single writer of the EC control registers. `--shadow` decides and reads without
-//! writing (a safety mode for experiments); the deployed unit runs `--live`, so this
-//! binary is the authoritative EC writer.
+//! The single accessor of the EC control registers: one process at a time, live or shadow
+//! (TASKS r66 T72 -- `/proc/acpi/call` is a write-then-read mailbox). `--shadow` decides and
+//! reads without writing (a safety mode for experiments); the deployed unit runs `--live`,
+//! so this binary is the authoritative EC writer.
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -39,7 +40,8 @@ OPTIONS:
     --profile-config PATH  read the profile -> fan_profile map from here (default /etc/sv-profiles.conf)
     --log PATH      append the decision journal here (default: stderr)
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
-    --shadow        decide and read, never write
+    --shadow        decide and read, never write (still takes the single-accessor lock:
+                    a shadow reader interleaved with a live writer reads its answers)
     --live          perform the planned writes
     --other-socket PATH  refuse to start in live mode while this socket still answers
                          (default: /run/panafanpwr.sock; empty disables the guard)
@@ -50,8 +52,9 @@ OPTIONS:
     -V, --version   print the version
 
 `--live` writes through the held EC mailbox and is what the unit runs; `--shadow` plans
-every request, executes the reads, and reports exactly what it would have written. This
-binary IS the authoritative EC writer.
+every request, executes the reads, and reports exactly what it would have written. Only ONE
+sv-hw may run at a time (live or shadow, any socket): the mailbox is write-then-read, so two
+accessors read each other's answers. This binary IS the authoritative EC writer.
 ";
 
 fn main() -> ExitCode {
@@ -181,24 +184,19 @@ fn main() -> ExitCode {
         }
     };
 
-    // TASKS S9 (round 26) / r41 S9: the single-writer lock is taken BEFORE the socket is
-    // prepared or bound. It lives beside the socket, is taken while still root (the runtime
-    // directory may not be writable after the drop) and is held until exit.
-    //
-    // Order matters: `prepare_socket` probes whatever sits on the socket path, and that probe
-    // is exactly what hangs when the other executor is alive but wedged. Taking the lock first
-    // makes "another live executor" a definite, immediate answer from the kernel instead of a
-    // connect() whose outcome decides whether we unlink someone else's socket.
-    let _writer_lock = if mode == RunMode::Live {
-        match sv_hw::server::acquire_writer_lock(std::path::Path::new(sv_hw::server::WRITER_LOCK)) {
-            Ok(file) => Some(file),
-            Err(err) => {
-                eprintln!("sv-hw: {err}");
-                return ExitCode::from(3);
-            }
+    // TASKS r66 T72: the single-ACCESSOR invariant, ENFORCED at startup for EVERY mode.
+    // `/proc/acpi/call` is one write-then-read mailbox, so a live writer and a shadow reader
+    // that interleave read each other's answers -- "read-only" does not make a second
+    // accessor safe. The lock is taken (non-blocking) before the socket is touched, while
+    // still root: a second `sv-hw`, live or shadow, on any socket path, gets exit 3.
+    let _accessor_lock = match sv_hw::server::acquire_accessor_lock(std::path::Path::new(
+        sv_hw::server::ACCESSOR_LOCK,
+    )) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("sv-hw: {err}");
+            return ExitCode::from(3);
         }
-    } else {
-        None
     };
 
     if let Err(err) = prepare_socket(&socket) {
@@ -316,7 +314,8 @@ fn prepare_socket(path: &Path) -> Result<(), String> {
     }
     if UnixStream::connect(path).is_ok() {
         return Err(format!(
-            "{} is a live socket (something is listening) — refusing to replace it",
+            "accessor conflict: {} is a live socket (something is listening) — refusing to \
+             replace it",
             path.display()
         ));
     }

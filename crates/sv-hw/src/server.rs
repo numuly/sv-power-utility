@@ -21,17 +21,20 @@ use sv_ipc::{Reply, Request};
 /// server refuses and closes that connection rather than guessing.
 pub const MAX_LINE: usize = 64 * 1024;
 
-/// TASKS S9 (round 26): the single-writer lock. `--live` takes it non-blocking; a second
-/// `--live` executor (even on a different socket) is refused instead of becoming a second
-/// EC writer. `--shadow` does not take it.
-pub const WRITER_LOCK: &str = "/run/sv/executor.lock";
+/// TASKS S9 (round 26) / TASKS r66 T72: the single-ACCESSOR lock.
+///
+/// `/proc/acpi/call` is one global write-then-read mailbox: a writer and a reader that
+/// interleave can pick up each other's answers (a shadow read can come back as the live
+/// write's reply, and vice versa). So the invariant is "one process at a time", not "one
+/// WRITER at a time": every mode takes this lock, live or shadow, on any socket path.
+pub const ACCESSOR_LOCK: &str = "/run/sv/executor.lock";
 
-/// Take the exclusive writer lock, or say who holds it. The returned handle must live as
+/// Take the exclusive accessor lock, or say who holds it. The returned handle must live as
 /// long as the process: dropping it releases the lock.
 ///
 /// # Errors
-/// The file cannot be opened, or another process holds the lock.
-pub fn acquire_writer_lock(
+/// The file cannot be opened, or another process (live OR shadow) holds the lock.
+pub fn acquire_accessor_lock(
     path: &std::path::Path,
 ) -> Result<nix::fcntl::Flock<std::fs::File>, String> {
     use nix::fcntl::{Flock, FlockArg};
@@ -41,9 +44,18 @@ pub fn acquire_writer_lock(
         .write(true)
         .truncate(false)
         .open(path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    Flock::lock(file, FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, err)| format!("another live executor holds {}: {err}", path.display()))
+        .map_err(|err| {
+            format!(
+                "accessor conflict: cannot open the single-accessor lock {}: {err}",
+                path.display()
+            )
+        })?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| {
+        format!(
+            "accessor conflict: another sv-hw (live or shadow) holds {}: {err}",
+            path.display()
+        )
+    })
 }
 
 /// TASKS S9: at most this many simultaneous client connections; beyond it the executor
@@ -1175,9 +1187,10 @@ pub fn ensure_single_writer(other_socket: &std::path::Path) -> Result<(), String
     }
     match UnixStream::connect(other_socket) {
         Ok(_) => Err(format!(
-            "{} answers: another EC writer is live. Two writers on /proc/acpi/call read \
-             each other's results (DESIGN §1.2-7), so this process refuses to start in \
-             live mode. Stop that executor first.",
+            "accessor conflict: {} answers, so another EC writer is live. Two accessors on \
+             the write-then-read /proc/acpi/call mailbox read each other's results \
+             (DESIGN §1.2-7), so this process refuses to start in live mode. Stop that \
+             executor first.",
             other_socket.display()
         )),
         Err(_) => Ok(()),
@@ -2276,21 +2289,21 @@ mod tests {
         );
     }
 
-    /// TASKS S9 (round 26): a second live executor (even on another socket) must not start,
-    /// and dropping the first releases the lock so a restart can take it again.
+    /// TASKS S9 (round 26) / TASKS r66 T72: the single-ACCESSOR lock is exclusive across
+    /// modes -- a shadow `sv-hw` hits the same lock a live one holds (any socket path) -- and
+    /// dropping the first releases it, so a restart (or a shadow after the live one stops)
+    /// can take it again.
     #[test]
-    fn the_writer_lock_is_exclusive_and_released_on_drop() {
-        let dir = std::env::temp_dir().join(format!("sv-writer-lock-{}", std::process::id()));
+    fn a_second_accessor_live_or_shadow_is_refused_until_the_first_exits() {
+        let dir = std::env::temp_dir().join(format!("sv-accessor-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let path = dir.join("executor.lock");
-        let first = acquire_writer_lock(&path).expect("the first live executor takes it");
-        assert!(
-            acquire_writer_lock(&path).is_err(),
-            "a second live executor must be refused, even on another socket"
-        );
+        let first = acquire_accessor_lock(&path).expect("the first executor takes it");
+        let err = acquire_accessor_lock(&path).expect_err("a second accessor must be refused");
+        assert!(err.contains("accessor conflict"), "{err}");
         drop(first);
         assert!(
-            acquire_writer_lock(&path).is_ok(),
+            acquire_accessor_lock(&path).is_ok(),
             "dropping the lock must release it (a stale lock does not block)"
         );
         let _ = std::fs::remove_dir_all(&dir);

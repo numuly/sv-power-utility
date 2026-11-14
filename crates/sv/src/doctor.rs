@@ -164,8 +164,9 @@ pub struct Snapshot {
     /// Whether a live `sv-hw` was started with `--ppd` (TASKS S6: it must not be; the
     /// executor no longer observes PPD and the unit no longer passes the flag).
     pub executor_ppd_flag: bool,
-    /// How many `sv-hw --shadow` processes exist: a read-only replay, not a second writer
-    /// (round 28 S5).
+    /// How many `sv-hw --shadow` processes exist (round 28 S5). TASKS r66 T72: a shadow is
+    /// still a second ACCESSOR of the write-then-read mailbox, so it must never run beside a
+    /// live executor -- the pair is a `writer` failure, not a harmless read-only replay.
     pub executor_shadows: usize,
     /// Per-binary installed/manifest/built hashes (round 28 S1/S5).
     pub binary_hashes: Vec<BinaryHash>,
@@ -506,6 +507,21 @@ fn check_writer(snap: &Snapshot) -> Check {
             "a panafanpwr process is running: the EC would have two writers",
         );
     }
+    // TASKS r66 T72: `--shadow` reads through the same write-then-read mailbox, so a shadow
+    // beside a live executor is two accessors: each can pick up the other's answer. The
+    // executor itself refuses this at startup (exit 3), so seeing it means an old binary or a
+    // hand-started one -- either way it must be visible, not called "read-only".
+    if snap.executor_processes > 0 && snap.executor_shadows > 0 {
+        return fail(
+            "writer",
+            format!(
+                "{} live + {} shadow sv-hw processes: /proc/acpi/call is write-then-read, so \
+                 the two accessors read each other's answers. Stop one (the executor refuses \
+                 this at startup; an old or hand-started binary is the likely cause)",
+                snap.executor_processes, snap.executor_shadows
+            ),
+        );
+    }
     if snap.units.is_empty() {
         return warn("writer", "unit state unavailable (systemctl show failed)");
     }
@@ -842,7 +858,10 @@ fn check_deploy(snap: &Snapshot) -> Check {
         n => detail.push_str(&format!("{n} live executor processes")),
     }
     if snap.executor_shadows > 0 {
-        detail.push_str(&format!(", {} shadow (read-only)", snap.executor_shadows));
+        detail.push_str(&format!(
+            ", {} shadow accessor (no live executor)",
+            snap.executor_shadows
+        ));
     }
     ok("deploy", detail)
 }
@@ -937,9 +956,11 @@ fn probe_restarts() -> Option<u32> {
 /// Live (`--live`) and shadow (`--shadow` / no flag) `sv-hw` processes.
 ///
 /// Round 28 S5 / round 29 S3: only an EXPLICIT `--live` writes the EC. `sv-hw` defaults to
-/// shadow when neither flag is given, so a bare `sv-hw` (or `--shadow`) is counted as shadow,
-/// never as a second writer. An unreadable/empty cmdline falls back to "live": over-counting
-/// a writer is a warning, under-counting one is the lie that matters.
+/// shadow when neither flag is given, so a bare `sv-hw` (or `--shadow`) is counted as shadow.
+/// TASKS r66 T72: shadow is still an ACCESSOR -- `check_writer` fails the live+shadow pair --
+/// so the count is "who may touch the mailbox", not "who writes". An unreadable/empty cmdline
+/// falls back to "live": over-counting an accessor is a warning, under-counting one is the lie
+/// that matters.
 /// Whether a LIVE `sv-hw` process still carries `--ppd` (TASKS S6/F2).
 fn live_executor_asks_for_ppd() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1732,20 +1753,38 @@ mod tests {
         snap.executor_processes = 2;
         assert_eq!(level(&snap, "deploy"), Level::Fail);
         snap.executor_processes = 1;
-        // A shadow replay is not a second writer: ok, and the detail says so.
+
+        // TASKS r66 T72: a shadow alone (no live executor) is still a legitimate inspection
+        // state, and the detail must say it is alone.
+        snap.executor_processes = 0;
         snap.executor_shadows = 1;
         assert_eq!(level(&snap, "deploy"), Level::Ok);
         let check = diagnose(&snap)
             .into_iter()
             .find(|check| check.name == "deploy")
             .expect("deploy check");
-        assert!(check.detail.contains("1 shadow"), "{}", check.detail);
         assert!(
-            check.detail.contains("1 live executor process"),
+            check.detail.contains("1 shadow accessor"),
             "{}",
             check.detail
         );
+        assert!(
+            check.detail.contains("no live executor"),
+            "{}",
+            check.detail
+        );
+
+        // ...but a live + shadow pair is TWO ACCESSORS of the write-then-read mailbox: the
+        // `writer` check must fail, and `deploy` must not call the pair harmless.
+        snap.executor_processes = 1;
+        assert_eq!(level(&snap, "writer"), Level::Fail);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "writer")
+            .expect("writer check");
+        assert!(check.detail.contains("live + 1 shadow"), "{}", check.detail);
         snap.executor_shadows = 0;
+        assert_eq!(level(&snap, "writer"), Level::Ok);
     }
 
     /// Round 29 S2: the detail must describe the actual live count, including zero.

@@ -35,8 +35,10 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 - **获取**：闭环首次把 duty 提到 >0 时获取（写 `_FSL=duty`）。
 - **释放**（谁获取谁释放）：`duty==0`、`mode=system`、执行器退出 / **哨兵**直写 `_FSL=0`。
 - **记一条**：获取/释放各写一条 journal（令牌语义要可审计，而非隐式状态）。
-- **单写者锁**（round 26 S9）：`--live` 在 `/run/sv/executor.lock` 上 `flock`，第二个 live
-  执行器（哪怕换了 socket）直接退出 3；`--shadow` 不拿锁。
+- **单访问者锁**（round 26 S9 / r66 T72）：`/proc/acpi/call` 是「先写命令再读回答」的信箱，
+  所以约束是**同一时刻只有一个访问者**，不是只有一个写者。`--live` 与 `--shadow` 都在
+  `/run/sv/executor.lock` 上 `flock`（非阻塞），第二个 `sv-hw`（任何模式、哪怕换了 socket）
+  直接退出 3；`sv doctor` 的 `writer` 检查看到 live+shadow 并存会 fail。
 
 ### 2.2 风扇 = 掩蔽
 
