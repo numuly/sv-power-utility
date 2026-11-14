@@ -9,13 +9,15 @@
 ## 本机启用项（`/etc/sv.conf`，与 `systemd/sv.conf.example` 的差异）
 
 `deploy.sh` 只在 `/etc/sv.conf` **不存在**时安装 example，所以两者的差异是"本机状态"，
-不是"默认值"。当前本机（CF-SV1）与 example **一致**：
+不是"默认值"。当前本机（CF-SV1）与 example 的 `vendor_perf` **不同**：
 
-- `vendor_perf = false` —— **安全临时态（T70a，2026-11-14）**：0xFF 退出的兜底（r67 T84）
-  关闭前不启用。恢复条件：T84 关闭 + owner 拍板 + 最多 8 min 的真机 n=1 证据（记在
-  `ec/evidence/`），三条都满足才改成 `true`；需要同时 `pl_per_tier = true`，否则
-  `validate()` 拒绝启动。example 的 `false` 同时是 sv-sim 的 characterization 基线，
-  **不要为了"本机开过"去改 example**。
+- `vendor_perf = true` —— **2026-11-14（r74）owner 拍板恢复**，依据是
+  `ec/evidence/r74-vendor-20261114.md`（一次 ≤8 min、n=1 的真机进/出 0xFF 证据：负载下
+  36–39 W、VR 峰值 49.4 ℃、skin 峰值 29.6 ℃、die 峰值 85 ℃，全程在硬线内）。
+  它需要同时 `pl_per_tier = true`（否则 `validate()` 拒绝启动）；手动 performance 档、
+  或 auto 在高负载下升到 performance 时，会进固件的 0xFF（~28–37 W、风扇 100 %）。
+  **这不是长期稳定性结论**：只有一次 8 分钟、n=1。
+- example 的 `vendor_perf = false` 是 sv-sim 的 characterization 基线，**不要改**。
 
 ## Phase 0 — 冻结基线
 

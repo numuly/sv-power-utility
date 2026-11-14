@@ -157,11 +157,12 @@ fan_release_bleed_centi_pct = 500
 # unchanged (17/17, 10/10). Risk: the fan runs 100 % and there is no thermal margin beyond the
 # skin/die lines.
 #
-# This file keeps `false` on purpose: it is sv-sim's characterization baseline, and the
-# machine's /etc/sv.conf is `false` too right now (T70a's safety state, 2026-11-14). Enabling it
-# requires an owner decision, T84 closed, and <=8 min of real-hardware n=1 evidence (see
-# DEPLOYMENT.md "本机启用项"). Requires `pl_per_tier = true`: leaving vendor with no tier
-# envelope would have nothing to re-assert. Revert = set false + restart.
+# This file keeps `false` on purpose: it is sv-sim's characterization baseline. The machine's
+# /etc/sv.conf is `true` since 2026-11-14 (r74): the owner approved the restore after one
+# <=8 min, n=1 real-hardware run -- evidence in ec/evidence/r74-vendor-20261114.md (36-39 W
+# under load, VR peak 49.4 C, skin peak 29.6 C, die peak 85 C). That is ONE short run, not a
+# stability claim. Requires `pl_per_tier = true`: leaving vendor with no tier envelope would
+# have nothing to re-assert. Revert = set false + restart.
 # vendor_perf = false
 
 # TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),
