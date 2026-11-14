@@ -967,11 +967,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         )
     }
 
-    /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
-    ///
-    /// TASKS r66 T73: the old "unreadable sysfs is treated as AC" was the unsafe default (it
-    /// allowed the 0xFF performance path and skipped the 10 W battery cap). Unknown now goes
-    /// through [`crate::battery_failsafe`], i.e. towards cooler.
     /// Whether this config makes the governor an authority on `0xCA`/`0xCB` at all
     /// (TASKS r71 T97).
     ///
@@ -984,6 +979,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         pl_authority(&self.config)
     }
 
+    /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
+    ///
+    /// TASKS r66 T73: the old "unreadable sysfs is treated as AC" was the unsafe default (it
+    /// allowed the 0xFF performance path and skipped the 10 W battery cap). Unknown now goes
+    /// through [`crate::battery_failsafe`], i.e. towards cooler.
     fn on_battery(&self) -> bool {
         // Every control path (vendor gate, battery cap, envelope) reads this ONE answer, so
         // it must be the fail-safe one.

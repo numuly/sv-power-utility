@@ -256,7 +256,8 @@ pub struct GovernorConfig {
     /// lost vote the fan falls back to the die-based conservative envelope. ON by default: a
     /// safety net that is off when it matters is not a safety net.
     pub skin_trust: bool,
-    /// Non-fatal parse problems collected during [`GovernorConfig::load`]
+    /// Non-fatal parse problems collected while reading the config file (the loader itself
+    /// lives in the `sv` binary: `sv::config::load`)
     /// (e.g. an unparseable value keeps its default). Empty when clean.
     pub warnings: Vec<String>,
 }
