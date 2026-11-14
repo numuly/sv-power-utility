@@ -21,6 +21,10 @@ APPLIED_FILE="${SV_EPP_APPLIED:-/run/sv-sentinel/epp-applied}"
 NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
 EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
+# TASKS r66 T75: the SAME governor config the CLI/tray use. Passing no `--config` made this
+# read the default `/etc/sv.conf` even when the stack was configured elsewhere, so the lever
+# could be written from a different mode/tier pair than the one governing.
+GOVERNOR_CONF="${SV_EPP_GOVERNOR_CONF:-/etc/sv.conf}"
 log() { logger -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
 # TASKS r41.1 S14: a write/confirm failure is a real problem and must reach the soak's
 # `journal_errors` (`journalctl -p warning`); a TEXT prefix does not set the priority
@@ -185,7 +189,7 @@ while IFS='=' read -r key value; do
     no_turbo) no_turbo_want="$value" ;;
     epp) epp_want="$value" ;;
   esac
-done < <("$SV_BIN" policy --kv 2>/dev/null)
+done < <("$SV_BIN" --config "$GOVERNOR_CONF" policy --kv 2>/dev/null)
 
 # An unreadable policy snapshot means the governor's state cannot be established. The neutral
 # hand-back is the safe direction (EPP affects efficiency, not thermals): apply it once and say

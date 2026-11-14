@@ -237,8 +237,9 @@ pub struct PowerState {
 /// Round 30 S8: this copy is deliberate -- `sv-hw` must not depend on `sv-client` (the
 /// privileged executor stays a leaf). The classifier itself is still the one
 /// `sv_core::on_battery_from` (keyed on `type=Mains`), so it cannot disagree with the CLI.
-/// `None` (unknown) is treated as AC by the caller: this field is a DISPLAY value, and
-/// claiming "on battery" from an unreadable directory would show a cap that is not applied.
+/// `None` (unknown) is folded like every other control path (TASKS r66 T73:
+/// [`sv_core::battery_failsafe`], i.e. battery). This field is a DISPLAY value, but it must
+/// not be the one surface that claims AC on a failed read.
 fn on_battery(dir: &Path) -> Option<bool> {
     let entries = std::fs::read_dir(dir).ok()?;
     let supplies = entries.flatten().map(|entry| {

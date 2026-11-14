@@ -53,6 +53,10 @@ TimeoutStopSec=10
 #                   which throws away the fd-first de-privileging (DESIGN §13.4)
 # --profile-config: the three-profile safety map; explicit so swapping in an older
 #                   binary cannot silently fall back to the retired panafanpwrd path.
+# --governor-config is NOT passed: the default /etc/sv.conf is the one sv.service uses above.
+# If the governor's config moves, pass it to BOTH units -- sv-hw takes only the mode/tier
+# PATHS from it, to fill the DISPLAY-only `effective_tier` status field (TASKS r66 T75); no
+# control decision is made from that field, and a stale display never changes a write.
 # No `--ppd`: TASKS S6 moved the power-profiles-daemon observation OUT of the privileged
 # EC writer (PPD is display-only), so this unit passes no such flag and the binary no
 # longer links zbus/tokio. The unprivileged side reads PPD with `busctl`.

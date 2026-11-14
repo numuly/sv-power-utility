@@ -242,6 +242,24 @@ pub fn load_profile_config(path: &Path) -> std::collections::BTreeMap<String, Pr
     profile_config_from(&load_ini(path))
 }
 
+/// The governor's policy-file paths (`intent`, `mode`) for the executor's DISPLAY-only
+/// `effective_tier` field (TASKS r66 T75).
+///
+/// Hardcoding the default pair made the field disagree with `sv --config <other>`: the
+/// governor would read/write one pair while `sv status` and the tray showed a tier derived
+/// from the other. The paths come from the governor's own config, so a custom path moves
+/// both; an unreadable file is the shipped default (never an error: this is a display field,
+/// and the control decisions do not live here).
+#[must_use]
+pub fn governor_policy_paths(path: &Path) -> (PathBuf, PathBuf) {
+    let ini = match std::fs::read_to_string(path) {
+        Ok(text) => Ini::parse(&text),
+        Err(_) => Ini::default(),
+    };
+    let governor = sv_core::config::GovernorConfig::from_ini(&ini, None);
+    (governor.intent_file, governor.mode_file)
+}
+
 /// The pure part, so the mapping is testable without a file.
 #[must_use]
 pub fn profile_config_from(ini: &Ini) -> std::collections::BTreeMap<String, ProfileFanConfig> {
@@ -305,6 +323,38 @@ mod profile_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TASKS r66 T75: the executor's display field follows the governor's config, not the
+    /// two default paths; an unreadable file falls back to those defaults.
+    #[test]
+    fn the_power_state_paths_follow_the_governor_config() {
+        let dir = std::env::temp_dir().join(format!("sv-hw-governor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sv.conf");
+        std::fs::write(
+            &path,
+            format!(
+                "[governor]\nmode_file = {}/custom-mode\nintent_file = {}/custom-tier\n",
+                dir.display(),
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let (tier, mode) = governor_policy_paths(&path);
+        assert_eq!(tier, dir.join("custom-tier"));
+        assert_eq!(mode, dir.join("custom-mode"));
+
+        let (tier, mode) = governor_policy_paths(&dir.join("missing.conf"));
+        assert_eq!(
+            tier,
+            std::path::PathBuf::from(sv_core::config::DEFAULT_INTENT_FILE)
+        );
+        assert_eq!(
+            mode,
+            std::path::PathBuf::from(sv_core::config::DEFAULT_MODE_FILE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cfg(text: &str) -> Config {
         Config::from_ini(&Ini::parse(text))

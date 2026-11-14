@@ -119,7 +119,7 @@ while IFS='=' read -r pkey pvalue; do
     heartbeat_stale) POLICY_STALE="$pvalue" ;;
     grace) POLICY_GRACE="$pvalue" ;;
   esac
-done < <("$SV_BIN" policy --kv 2>/dev/null)
+done < <("$SV_BIN" --config "$GOV_CONF" policy --kv 2>/dev/null)
 
 # TASKS S2: the sentinel must outlive the governor, and now also the CLI it asks about the
 # governor. If `sv policy` cannot answer (binary deleted/replaced, CLI regression), fall back

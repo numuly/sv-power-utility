@@ -39,9 +39,14 @@ echo "$*" >> "${DRILL_LOG:-/dev/null}"
 EOF
 cat > "$BIN/sv" <<'EOF'
 #!/usr/bin/env bash
-if [ "${1:-}" = "policy" ]; then
-  exec "$DRILL_REAL_SV" "$@" --config "$DRILL_CONFIG"
-fi
+# TASKS r66 T75: sv-epp calls `sv --config <file> policy --kv`, so `policy` is not $1 any
+# more. Log the call (the drill asserts --config) and pass the args through unchanged.
+for arg in "$@"; do
+  if [ "$arg" = "policy" ]; then
+    echo "policy $*" >> "${DRILL_POLICY_LOG:-/dev/null}"
+    exec "$DRILL_REAL_SV" "$@"
+  fi
+done
 exit 0
 EOF
 chmod +x "$BIN"/*
@@ -49,12 +54,17 @@ chmod +x "$BIN"/*
 export DRILL_REAL_SV="$REAL_SV"
 export DRILL_CONFIG="$CONFIG"
 export DRILL_LOG="$SB/drill.log"
+export DRILL_POLICY_LOG="$SB/policy.log"
 export SV_BIN="$BIN/sv"
 export PATH="$BIN:$PATH"
 export SV_NO_TURBO_PATH="$SB/sys/no_turbo"
 export SV_EPP_GLOB="$SB/sys/cpu*/cpufreq/energy_performance_preference"
 export SV_EPP_STATE="$SB/state/epp-state"
 export SV_EPP_APPLIED="$SB/state/epp-applied"
+# TASKS r66 T75: the script reads the governor config named by this variable; pin it to the
+# drill's config so the classifier runs against the temp mode/tier files.
+export SV_EPP_GOVERNOR_CONF="$CONFIG"
+
 # The drill must not depend on the HOST's AC state (a laptop may be on battery): every AC
 # case reads a stub Mains node with online=1. The battery case overrides it per run.
 mkdir -p "$SB/power/AC" "$SB/power-battery/AC"
@@ -284,6 +294,15 @@ if grep -q "cannot write" "$DRILL_LOG"; then
   ok "the write failure is logged"
 else
   fail "the write failure was not logged"
+fi
+
+# TASKS r66 T75: every policy read carried the drill's config path (the script used to read
+# the default /etc/sv.conf no matter what the stack was configured with).
+if grep -q -- "--config $CONFIG policy --kv" "$DRILL_POLICY_LOG"; then
+  ok "the policy read passes --config"
+else
+  fail "the policy read does not pass --config"
+  sed 's/^/     policy: /' "$DRILL_POLICY_LOG" >&2 || true
 fi
 
 if [ "$FAILS" -ne 0 ]; then

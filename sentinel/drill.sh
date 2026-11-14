@@ -58,10 +58,16 @@ EOF
 printf 'power-saver\n' > "$SB/tier"
 cat > "$BIN/sv" <<EOF
 #!/usr/bin/env bash
-if [ "\$1" = "policy" ]; then
-  [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
-  exec "$REAL_SV" "\$@" --config "$DRILL_CONFIG"
-fi
+# TASKS r66 T75: the sentinel now calls \`sv --config <file> policy --kv\`, so `policy` is
+# not \$1 any more. Log the call (so the drill can assert --config was passed) and hand the
+# args through unchanged: the point of this stub is to run the REAL classifier.
+for arg in "\$@"; do
+  if [ "\$arg" = "policy" ]; then
+    echo "policy \$*" >> "\${DRILL_POLICY_LOG:-/dev/null}"
+    [ -n "\${DRILL_SV_FAIL:-}" ] && exit 1
+    exec "$REAL_SV" "\$@"
+  fi
+done
 # TASKS S7/r42 S7: the sentinel probes an ACTIVE/running executor with
 # \`sv --config ... probe\` (default one `status`, no EC read; `--ec` = the lean snapshot,
 # kept for manual diagnosis). The probe is recorded in its OWN log so it cannot disturb an
@@ -125,12 +131,16 @@ chmod +x "$BIN"/*
 
 export DRILL_LOG="$SB/drill.log"
 export DRILL_PROBE_LOG="$SB/probe.log"
+export DRILL_POLICY_LOG="$SB/policy.log"
 export DRILL_SENTINEL_LOG="$SB/sentinel.log"
 # Pin the control mode. The sentinel exits immediately unless the mode file says `sv`, so on a
 # host left in `system` mode every case used to "pass" with zero actions.
 export SV_MODE_FILE="$SB/mode"
 # TASKS S2: the sentinel's minimal fallback reads this path when `sv policy` fails.
 export SV_SENTINEL_MODE_FILE="$SB/mode"
+# TASKS r66 T75: the policy read must use the DRILL config, not the host's /etc/sv.conf --
+# otherwise every case would classify the production mode/tier.
+export SV_SENTINEL_GOVERNOR_CONF="$DRILL_CONFIG"
 printf 'sv\n' > "$SB/mode"
 
 reset_case() {
@@ -141,6 +151,7 @@ reset_case() {
         "$SB/state/executor_probe_fails" \
         "$SB/state/direct_pending" "$SB/state/direct_state"
   : > "$DRILL_PROBE_LOG"
+  : > "$DRILL_POLICY_LOG"
 }
 
 expect_actions() {
@@ -651,6 +662,16 @@ if grep -q "systemctl stop" "$DRILL_LOG"; then
   fail "a probe failure must never trip the governor"
 else
   ok "a probe failure is not a thermal trip"
+fi
+
+# 21. TASKS r66 T75: the policy read carries the sentinel's OWN config path, so a custom
+# `SV_SENTINEL_GOVERNOR_CONF` is what gets classified (not the default /etc/sv.conf).
+run_case "custom-governor-config" SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=active
+if grep -q -- "policy --config $DRILL_CONFIG policy --kv" "$DRILL_POLICY_LOG"; then
+  ok "the policy read passes --config"
+else
+  fail "the policy read does not pass --config"
+  sed 's/^/     policy: /' "$DRILL_POLICY_LOG" || true
 fi
 
 # 20. A successful probe clears the count and restarts nothing.

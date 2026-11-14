@@ -14,6 +14,23 @@
 - `ExecStopPost=-/usr/local/bin/sv fan-profile cool`（fail-safe 拉回 cool）
 - 非特权用户 `sv`、组 `sv-ctl`（拥有控制 socket），沿用原加固项。
 
+### 默认配置 vs 自定义配置（容易踩）
+
+`/etc/sv.conf` 是**默认**路径，不是唯一路径：`sv --config <file>` 可以指向任何文件，里面
+`intent_file`/`mode_file` 决定读哪个 tier/mode。凡是**替别人读策略**的地方，都必须把同一个
+`--config` 传下去，否则它读的是另一份文件（r66 T75 之前就踩过）：
+
+| 谁 | 怎么拿到配置 | 说明 |
+|---|---|---|
+| `sv.service` | `--config /etc/sv.conf` | 治理器本体 |
+| `sv-sentinel.sh` | `SV_SENTINEL_GOVERNOR_CONF`（默认 `/etc/sv.conf`） | 传 `--config` 给 `sv policy --kv` |
+| `sv-epp.sh` | `SV_EPP_GOVERNOR_CONF`（默认 `/etc/sv.conf`） | 同上；EPP 的档位来自这份快照 |
+| `sv-hw` | `--governor-config`（默认 `/etc/sv.conf`） | **只**为 status 里 DISPLAY-only 的 `effective_tier` 取 mode/tier 路径 |
+
+`sv-hw` 的 `effective_tier` 是**显示字段**，不是控制事实：控制权始终在治理器/`sv policy`。
+自定义配置时把 `--governor-config` 也指到同一个文件，否则 `sv status`/托盘显示的是默认路径
+算出来的档位（控制行为不受影响，但会误导人）。
+
 ## 热哨兵（独立看门狗，§11.3(a)）
 
 | 文件 | 安装路径 |

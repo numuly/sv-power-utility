@@ -38,6 +38,8 @@ OPTIONS:
     --socket PATH   unix socket to serve (default /run/sv/control.sock)
     --config PATH   read [daemon] from here (default /etc/sv-hw.conf)
     --profile-config PATH  read the profile -> fan_profile map from here (default /etc/sv-profiles.conf)
+    --governor-config PATH read the governor's policy paths from here, for the DISPLAY-only
+                         effective_tier field (default /etc/sv.conf)
     --log PATH      append the decision journal here (default: stderr)
     --acpi PATH     acpi_call interface (default /proc/acpi/call)
     --shadow        decide and read, never write (still takes the single-accessor lock:
@@ -65,6 +67,8 @@ fn main() -> ExitCode {
     // The profile -> fan-profile map lives where the operator already keeps it; it is read
     // read-only (never written: see ROADMAP §15.5 defect 7).
     let mut profile_config_path = PathBuf::from("/etc/sv-profiles.conf");
+    // TASKS r66 T75: the policy-file paths behind the DISPLAY-only `effective_tier` field.
+    let mut governor_config_path = PathBuf::from("/etc/sv.conf");
     let mut log_raw_writes = false;
 
     let mut args = std::env::args().skip(1);
@@ -77,6 +81,10 @@ fn main() -> ExitCode {
             "--profile-config" => match args.next() {
                 Some(v) => profile_config_path = PathBuf::from(v),
                 None => return usage_error("--profile-config needs a path"),
+            },
+            "--governor-config" => match args.next() {
+                Some(v) => governor_config_path = PathBuf::from(v),
+                None => return usage_error("--governor-config needs a path"),
             },
             "--socket" => match args.next() {
                 Some(v) => overrides.socket = Some(PathBuf::from(v)),
@@ -235,6 +243,10 @@ fn main() -> ExitCode {
         None => FileJournal::to_stderr(),
     };
     let profile_config = config::load_profile_config(&profile_config_path);
+    // TASKS r66 T75: read these while still privileged (same reason as the profile map): the
+    // status field must follow the SAME mode/tier files `sv --config` uses, not the defaults.
+    let (governor_tier_file, governor_mode_file) =
+        config::governor_policy_paths(&governor_config_path);
 
     // Everything needing privilege is done: the EC mailbox is open and the control socket
     // is published (bind + chmod inside the runtime directory, which a dropped process
@@ -253,8 +265,8 @@ fn main() -> ExitCode {
     let mut server = Server::new(acpi, Context::default(), mode, journal)
         .with_profile_config(profile_config)
         .with_power_state(sv_hw::server::PowerState {
-            tier_file: sv_hw::server::DEFAULT_TIER_FILE.into(),
-            mode_file: sv_core::config::DEFAULT_MODE_FILE.into(),
+            tier_file: governor_tier_file,
+            mode_file: governor_mode_file,
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
             auto_tier_file: Some(sv_core::policy::AUTO_TIER_FILE.into()),
         })
