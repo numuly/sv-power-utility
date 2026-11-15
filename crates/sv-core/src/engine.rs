@@ -649,6 +649,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             let now = ctx.now;
             let min_busy = self.config.vendor_min_busy_pct;
             let busy = self.host.cpu_busy_pct();
+            let gate_ok = busy.is_some_and(|busy| busy >= min_busy);
             if self.pl.staging_blocked(now) {
                 // A timeout said "not now"; nothing to write, nothing to journal each tick.
             } else if min_busy == 0 {
@@ -659,13 +660,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.journal.event(
                     "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
                 );
-            } else if self.pl.note_gate(busy.is_some_and(|busy| busy >= min_busy)) {
+            } else if self.pl.note_gate(gate_ok) {
                 self.pl.set_mode(crate::pl::PlMode::Staging);
                 self.pl.begin_staging(now);
                 self.journal.event(
                     "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
                 );
-            } else if self.pl.staging_deferred_due() {
+            } else if !gate_ok && self.pl.staging_deferred_due() {
+                // Only say "cpu X% < Y%" when that is TRUE. When the gate IS satisfied but the
+                // two-tick count is not full yet, the next tick stages -- a deferred line
+                // reading "cpu 69% < 50%" would be a lie (seen on the machine).
                 let cpu = busy.map_or_else(|| "?".to_owned(), |busy| busy.to_string());
                 self.journal.event(&format!(
                     "vendor perf: staging deferred (cpu {cpu}% < {min_busy}%)"
