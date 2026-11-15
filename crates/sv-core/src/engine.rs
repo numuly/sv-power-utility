@@ -736,6 +736,38 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
             if outcome.ok {
                 self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+                // TASKS r85 T109: `enter_vendor_perf()` sends
+                // `ApplySystemPowerProfile{Performance}`, and the executor answers by
+                // re-deriving the curve -- its claim becomes `auto:<curve>`. The fan
+                // controller reads any claim that is not `override:<our duty>` as an EXTERNAL
+                // takeover, so it would drop `_FSL` and the fan would fall to 0 % and climb
+                // back immediately after we proved it was in position (measured: die 63 -> 68
+                // while the fan crawled 5 -> 100 %). Re-write our own duty ONCE so the claim
+                // is `override:<duty>` again and reads as ours.
+                //
+                // A refused write is NOT hidden: the reconcile logic keeps working (the fan
+                // may be released) and the journal says why, so nobody claims ownership we
+                // could not confirm.
+                if self.config.fan_continuous && self.fan.duty() > 0 {
+                    let duty = self.fan.duty();
+                    let reassert = if self.config.dry_run {
+                        crate::ApplyOutcome {
+                            ok: true,
+                            warnings: Vec::new(),
+                        }
+                    } else {
+                        self.hw.set_fan_speed(duty)
+                    };
+                    for warning in &reassert.warnings {
+                        self.journal.warn(warning);
+                    }
+                    if !reassert.ok {
+                        self.journal.warn(&format!(
+                            "vendor perf: re-asserting our fan claim (duty {duty}%) after entering \
+                             0xFF failed; the claim may read as an external takeover"
+                        ));
+                    }
+                }
                 self.journal.event(&format!(
                     "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
                     self.fan.duty()
@@ -1553,6 +1585,13 @@ mod tests {
         /// TASKS r66 T70: make the FIRST `clear_power_limits` refuse, then accept -- the
         /// executor that hiccups once and then answers.
         clear_fail_first: AtomicBool,
+        /// TASKS r85 T109: the executor's fan claim (what `status` reports). `None` keeps the
+        /// historical `override:60` so existing tests are unchanged.
+        claim: std::sync::Mutex<Option<String>>,
+        /// TASKS r85 T109: make `enter_vendor_perf` re-derive the curve, i.e. flip the claim
+        /// to `auto:cool` -- exactly what `ApplySystemPowerProfile{Performance}` does on the
+        /// machine.
+        vendor_drops_claim: AtomicBool,
         /// TASKS r67 T84: the PL regime this executor reports (a real executor always does).
         status_pl: std::sync::Mutex<Option<crate::PlStateView>>,
         /// TASKS r67 T84: the per-tick snapshot, for reconnect tests. `None` = the mock does
@@ -1564,7 +1603,14 @@ mod tests {
 
     impl HwClient for TestHw {
         fn status(&self) -> Option<crate::StatusView> {
-            let view = crate::StatusView::new("override:60", BTreeMap::new());
+            let claim = self
+                .inner
+                .claim
+                .lock()
+                .expect("claim lock")
+                .clone()
+                .unwrap_or_else(|| "override:60".to_owned());
+            let view = crate::StatusView::new(claim, BTreeMap::new());
             match self.inner.status_pl.lock().expect("status lock").clone() {
                 Some(pl) => Some(crate::StatusView {
                     pl: Some(pl),
@@ -1589,10 +1635,15 @@ mod tests {
                 warnings: Vec::new(),
             }
         }
-        fn set_fan_speed(&self, _pct: u8) -> ApplyOutcome {
+        fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
             self.inner.fan_calls.fetch_add(1, Ordering::SeqCst);
+            let ok = self.inner.fan_ok.load(Ordering::SeqCst);
+            if ok {
+                // A real `set-fan-speed` leaves the claim as `override:<pct>`.
+                *self.inner.claim.lock().expect("claim lock") = Some(format!("override:{pct}"));
+            }
             ApplyOutcome {
-                ok: self.inner.fan_ok.load(Ordering::SeqCst),
+                ok,
                 warnings: Vec::new(),
             }
         }
@@ -1609,8 +1660,14 @@ mod tests {
         }
         fn enter_vendor_perf(&self) -> ApplyOutcome {
             self.inner.vendor_calls.fetch_add(1, Ordering::SeqCst);
+            let ok = self.inner.vendor_ok.load(Ordering::SeqCst);
+            if ok && self.inner.vendor_drops_claim.load(Ordering::SeqCst) {
+                // TASKS r85 T109: the system profile re-derives 0x79, so the claim becomes
+                // `auto:<curve>` and no longer names our duty.
+                *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+            }
             ApplyOutcome {
-                ok: self.inner.vendor_ok.load(Ordering::SeqCst),
+                ok,
                 warnings: Vec::new(),
             }
         }
@@ -1940,6 +1997,9 @@ mod tests {
                 vendor_perf: true,
                 pl_per_tier: true,
                 vendor_min_busy_pct: min_busy,
+                // Production runs the continuous fan; the claim re-assert (T109) only applies
+                // when the governor owns the fan at all.
+                fan_continuous: true,
                 ..GovernorConfig::default()
             },
         );
@@ -2038,6 +2098,67 @@ mod tests {
         daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
         assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// TASKS r85 T109: `enter_vendor_perf` makes the executor re-derive the curve, so its
+    /// claim becomes `auto:<curve>` -- which the fan controller reads as an external takeover
+    /// and answers by releasing `_FSL`. The entry path must re-write our own duty once, so the
+    /// next tick's claim is `override:<duty>` again.
+    #[test]
+    fn vendor_entry_keeps_the_claim_after_the_profile_write() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 95, 50);
+        hw.inner.vendor_drops_claim.store(true, Ordering::SeqCst);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        let mut ctx = vendor_ctx(100);
+        for at in [100, 105, 110, 115, 120, 125, 130, 135] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(
+            hw.inner.fan_calls.load(Ordering::SeqCst) >= 1,
+            "the entry must re-write our duty once"
+        );
+        let claim = hw.inner.claim.lock().expect("claim lock").clone();
+        assert_eq!(
+            claim.as_deref(),
+            Some("override:95"),
+            "the claim must name OUR duty again, not the re-derived curve"
+        );
+        assert!(
+            !daemon.fan.reconcile_claim(true, "override:95", false),
+            "the next reconcile must not treat our own duty as an external takeover"
+        );
+        assert_eq!(daemon.fan.duty(), 95, "no release, no duty reset");
+        assert!(!journal.has("claim may read as an external takeover"));
+
+        // And without the re-write the same claim WOULD be read as external: the guard is
+        // meaningful, not vacuous.
+        let mut stale = crate::fan::FanController::default();
+        stale.set_duty_for_test(95);
+        assert!(stale.reconcile_claim(true, "auto:cool", false));
+    }
+
+    /// A REFUSED re-write is reported (never silently claimed as ownership) and the normal
+    /// release/reconcile logic is allowed to run.
+    #[test]
+    fn vendor_entry_keeps_the_claim_and_warns_when_the_rewrite_is_refused() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 95, 50);
+        hw.inner.vendor_drops_claim.store(true, Ordering::SeqCst);
+        hw.inner.fan_ok.store(false, Ordering::SeqCst);
+        let mut ctx = vendor_ctx(100);
+        for at in [100, 105, 110, 115, 120, 125, 130, 135] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(hw.inner.fan_calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            journal.has("re-asserting our fan claim (duty 95%) after entering 0xFF failed"),
+            "a refused re-write must be visible"
+        );
+        // The stale claim is still `auto:cool`, and the release logic keeps working.
+        assert!(daemon.fan.reconcile_claim(true, "auto:cool", false));
     }
 
     /// TASKS r66 T73: an UNREADABLE AC state is not "on AC". With `intent=performance` and
