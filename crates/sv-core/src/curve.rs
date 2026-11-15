@@ -77,6 +77,8 @@ impl FirmwareState {
     }
 
     /// Pin the durable fan policy to `CEFM=0`, remembering the attempt either way.
+    /// Returns whether the pin actually LANDED (TASKS r86 T110: the caller must know, because
+    /// a pin writes SEFM and the executor's fan claim becomes `auto:<curve>`).
     pub fn pin_if_needed<H: HwClient, J: Journal>(
         &mut self,
         now: crate::BootTime,
@@ -84,11 +86,11 @@ impl FirmwareState {
         journal: &mut J,
         dry_run: bool,
         reassert_cool: u64,
-    ) {
+    ) -> bool {
         self.last_attempt = Some(now);
         if dry_run {
             journal.event("[dry-run] would pin CEFM=0 (durable cool)");
-            return;
+            return false;
         }
         let outcome = hw.pin_durable_curve();
         for warning in &outcome.warnings {
@@ -103,6 +105,7 @@ impl FirmwareState {
                 "pin_failed: CEFM=0 was refused (ok=false); retrying in {reassert_cool}s"
             ));
         }
+        outcome.ok
     }
 }
 

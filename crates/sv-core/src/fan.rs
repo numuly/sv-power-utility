@@ -96,6 +96,12 @@ pub struct FanController {
     gate: Gate,
     /// The candidate state and when it was first seen (the dwell timer).
     gate_candidate: Option<(Gate, BootTime)>,
+    /// TASKS r86 T110: one of OUR OWN requests just changed the executor's fan claim (a clear
+    /// of the PL, a vendor entry, a durable-curve pin -- they all make the executor report
+    /// `auto:<curve>` instead of `override:<our duty>`). The next `step` re-writes the current
+    /// duty once so the claim names us again; until it lands, nothing may treat the claim as
+    /// an external takeover. `reconcile_claim` itself is unchanged.
+    claim_refresh_pending: bool,
 }
 
 impl Default for FanController {
@@ -113,6 +119,7 @@ impl Default for FanController {
             hard_until: None,
             gate: Gate::Load,
             gate_candidate: None,
+            claim_refresh_pending: false,
         }
     }
 }
@@ -129,6 +136,12 @@ impl FanController {
     #[cfg(test)]
     pub(crate) fn set_duty_for_test(&mut self, duty: u8) {
         self.duty = duty;
+    }
+
+    /// Test-only: is a claim refresh still owed?
+    #[cfg(test)]
+    pub(crate) fn claim_refresh_pending(&self) -> bool {
+        self.claim_refresh_pending
     }
 
     /// The current idle/load gate (TASKS r36 S1).
@@ -235,6 +248,15 @@ impl FanController {
         self.duty = 0;
         self.integral = 0;
         true
+    }
+
+    /// TASKS r86 T110: one of OUR requests changed the executor's fan claim. The next `step`
+    /// re-writes the current duty once (the claim goes back to `override:<duty>`).
+    ///
+    /// Deliberately NOT set when we hand the fan back on purpose (`mode=system`): there the
+    /// claim SHOULD stay `auto:<curve>`.
+    pub fn note_claim_change(&mut self) {
+        self.claim_refresh_pending = true;
     }
 
     /// The human released the fan (`fan-speed 0`, `fan-profile`, `restore`, or the marker
@@ -365,8 +387,12 @@ impl FanController {
         // Releasing: write at most ONCE (a per-tick `set-fan-speed 0` flips the claim to
         // `override:0` and makes the governor reconcile every tick, i.e. permanent EC churn).
         let force_release = duty == 0 && self.release_pending;
+        // TASKS r86 T110: `claim_refresh_pending` means one of our OWN requests changed the
+        // executor's claim (`auto:<curve>`). Force one write of the duty we already hold so
+        // the claim becomes `override:<duty>` again -- without it, the next reconcile reads
+        // our own write as an external takeover and releases `_FSL`.
         let needs_write = if duty > 0 {
-            duty != self.duty || input.applied
+            duty != self.duty || input.applied || self.claim_refresh_pending
         } else {
             self.duty != 0 || force_release
         };
@@ -401,6 +427,9 @@ impl FanController {
             self.release_pending = false;
             self.refused = 0;
             self.fallback_until = None;
+            // The claim now names us again (TASKS r86 T110). A refused write keeps the flag:
+            // nothing was proven, and the bounded retry below will try again.
+            self.claim_refresh_pending = false;
             return FanStep::Done;
         }
         // A refused write must NOT be recorded as applied: keep the last CONFIRMED duty and

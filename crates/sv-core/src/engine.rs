@@ -422,13 +422,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
         );
         if firmware.pin_now {
-            self.curve.firmware.pin_if_needed(
+            let pinned = self.curve.firmware.pin_if_needed(
                 now,
                 &mut self.hw,
                 &mut self.journal,
                 self.config.dry_run,
                 reassert_cool,
             );
+            // TASKS r86 T110: pinning writes SEFM, i.e. the executor's claim becomes
+            // `auto:<curve>`. Mark it as OUR change so the next fan step re-writes the duty.
+            if pinned {
+                self.fan.note_claim_change();
+            }
         }
         firmware.drift
     }
@@ -736,38 +741,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
             if outcome.ok {
                 self.pl.set_mode(crate::pl::PlMode::VendorPerf);
-                // TASKS r85 T109: `enter_vendor_perf()` sends
+                // TASKS r86 T110: `enter_vendor_perf()` sends
                 // `ApplySystemPowerProfile{Performance}`, and the executor answers by
-                // re-deriving the curve -- its claim becomes `auto:<curve>`. The fan
-                // controller reads any claim that is not `override:<our duty>` as an EXTERNAL
-                // takeover, so it would drop `_FSL` and the fan would fall to 0 % and climb
-                // back immediately after we proved it was in position (measured: die 63 -> 68
-                // while the fan crawled 5 -> 100 %). Re-write our own duty ONCE so the claim
-                // is `override:<duty>` again and reads as ours.
-                //
-                // A refused write is NOT hidden: the reconcile logic keeps working (the fan
-                // may be released) and the journal says why, so nobody claims ownership we
-                // could not confirm.
-                if self.config.fan_continuous && self.fan.duty() > 0 {
-                    let duty = self.fan.duty();
-                    let reassert = if self.config.dry_run {
-                        crate::ApplyOutcome {
-                            ok: true,
-                            warnings: Vec::new(),
-                        }
-                    } else {
-                        self.hw.set_fan_speed(duty)
-                    };
-                    for warning in &reassert.warnings {
-                        self.journal.warn(warning);
-                    }
-                    if !reassert.ok {
-                        self.journal.warn(&format!(
-                            "vendor perf: re-asserting our fan claim (duty {duty}%) after entering \
-                             0xFF failed; the claim may read as an external takeover"
-                        ));
-                    }
-                }
+                // re-deriving the curve -- its claim becomes `auto:<curve>`, which is the SAME
+                // shape an external writer produces. Mark it as OUR change; the fan controller
+                // re-writes the duty once, so the claim names us again. (T109 did this inline
+                // here; the flag covers every call site instead.)
+                self.fan.note_claim_change();
                 self.journal.event(&format!(
                     "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
                     self.fan.duty()
@@ -824,6 +804,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         self.pl.clear_exit_pending();
         self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        // TASKS r86 T110: the clear re-derives `0x79`, so the executor's claim is now
+        // `auto:<curve>` -- our own doing. Mark it; the fan step re-writes the duty once.
+        self.fan.note_claim_change();
         self.journal
             .event("vendor perf: released to firmware eco; re-asserting the tier cap");
         true
@@ -867,6 +850,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 ));
                 return false;
             }
+            // TASKS r86 T110: the eco clear re-derives `0x79`, so the claim is `auto:<curve>`.
+            self.fan.note_claim_change();
         }
         self.pl.mark_staging_caps();
         true
@@ -1592,6 +1577,12 @@ mod tests {
         /// to `auto:cool` -- exactly what `ApplySystemPowerProfile{Performance}` does on the
         /// machine.
         vendor_drops_claim: AtomicBool,
+        /// TASKS r86 T110: a successful `clear-power-limits` also re-derives the curve.
+        clear_drops_claim: AtomicBool,
+        /// TASKS r86 T110: and so does a durable-curve pin (`SEFM`).
+        pin_drops_claim: AtomicBool,
+        /// Whether `pin_durable_curve` succeeds.
+        pin_ok: AtomicBool,
         /// TASKS r67 T84: the PL regime this executor reports (a real executor always does).
         status_pl: std::sync::Mutex<Option<crate::PlStateView>>,
         /// TASKS r67 T84: the per-tick snapshot, for reconnect tests. `None` = the mock does
@@ -1650,13 +1641,24 @@ mod tests {
         fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
             self.inner.clear_calls.fetch_add(1, Ordering::SeqCst);
             let refused_once = self.inner.clear_fail_first.swap(false, Ordering::SeqCst);
+            let ok = !refused_once && self.inner.clear_ok.load(Ordering::SeqCst);
+            if ok && self.inner.clear_drops_claim.load(Ordering::SeqCst) {
+                *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+            }
             ApplyOutcome {
-                ok: !refused_once && self.inner.clear_ok.load(Ordering::SeqCst),
+                ok,
                 warnings: Vec::new(),
             }
         }
         fn pin_durable_curve(&self) -> ApplyOutcome {
-            ApplyOutcome::default()
+            let ok = self.inner.pin_ok.load(Ordering::SeqCst);
+            if ok && self.inner.pin_drops_claim.load(Ordering::SeqCst) {
+                *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+            }
+            ApplyOutcome {
+                ok,
+                warnings: Vec::new(),
+            }
         }
         fn enter_vendor_perf(&self) -> ApplyOutcome {
             self.inner.vendor_calls.fetch_add(1, Ordering::SeqCst);
@@ -2100,65 +2102,188 @@ mod tests {
         assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// TASKS r85 T109: `enter_vendor_perf` makes the executor re-derive the curve, so its
-    /// claim becomes `auto:<curve>` -- which the fan controller reads as an external takeover
-    /// and answers by releasing `_FSL`. The entry path must re-write our own duty once, so the
-    /// next tick's claim is `override:<duty>` again.
-    #[test]
-    fn vendor_entry_keeps_the_claim_after_the_profile_write() {
-        let (mut daemon, hw, journal) = busy_daemon(Some(100), 95, 50);
-        hw.inner.vendor_drops_claim.store(true, Ordering::SeqCst);
-        hw.inner.fan_ok.store(true, Ordering::SeqCst);
-        let mut ctx = vendor_ctx(100);
-        for at in [100, 105, 110, 115, 120, 125, 130, 135] {
-            ctx.now = crate::BootTime(at);
-            daemon.vendor_step(&mut ctx);
-        }
-        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
-        assert!(
-            hw.inner.fan_calls.load(Ordering::SeqCst) >= 1,
-            "the entry must re-write our duty once"
-        );
-        let claim = hw.inner.claim.lock().expect("claim lock").clone();
-        assert_eq!(
-            claim.as_deref(),
-            Some("override:95"),
-            "the claim must name OUR duty again, not the re-derived curve"
-        );
-        assert!(
-            !daemon.fan.reconcile_claim(true, "override:95", false),
-            "the next reconcile must not treat our own duty as an external takeover"
-        );
-        assert_eq!(daemon.fan.duty(), 95, "no release, no duty reset");
-        assert!(!journal.has("claim may read as an external takeover"));
-
-        // And without the re-write the same claim WOULD be read as external: the guard is
-        // meaningful, not vacuous.
-        let mut stale = crate::fan::FanController::default();
-        stale.set_duty_for_test(95);
-        assert!(stale.reconcile_claim(true, "auto:cool", false));
+    /// TASKS r86 T110: drive one fan step that CANNOT write on its own -- the PI's target duty
+    /// equals the duty we hold (hot skin, already at max) -- so any `set_fan_speed` seen comes
+    /// from the claim-refresh flag alone.
+    fn hot_ctx(now: u64) -> TickContext {
+        let mut ctx = vendor_ctx(now);
+        ctx.skin_for_fan = Some(45.0);
+        ctx.telemetry.skin1 = Some(45);
+        ctx.telemetry.skin2 = Some(45);
+        ctx.t = 95;
+        ctx.trusted = true;
+        ctx
     }
 
-    /// A REFUSED re-write is reported (never silently claimed as ownership) and the normal
-    /// release/reconcile logic is allowed to run.
+    fn claim(hw: &TestHw) -> Option<String> {
+        hw.inner.claim.lock().expect("claim lock").clone()
+    }
+
+    /// The counter-proof test for T110: an own-request that changes the claim (here the vendor
+    /// EXIT's clear) must be followed by exactly one duty write. On `d41af01` (T109 only, which
+    /// patched the entry inline) this test fails: the clear leaves `auto:cool` and nothing
+    /// writes, because the PI's duty does not change.
     #[test]
-    fn vendor_entry_keeps_the_claim_and_warns_when_the_rewrite_is_refused() {
-        let (mut daemon, hw, journal) = busy_daemon(Some(100), 95, 50);
+    fn claim_change_counter_proof_after_the_vendor_exit() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw.inner.clear_drops_claim.store(true, Ordering::SeqCst);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+        // Leave vendor: `want` is false (balanced intent).
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(
+            claim(&hw).as_deref(),
+            Some("auto:cool"),
+            "the clear re-derived the curve"
+        );
+
+        let before = hw.inner.fan_calls.load(Ordering::SeqCst);
+        let mut hot = hot_ctx(105);
+        daemon.fan_step(&mut hot);
+        assert_eq!(
+            hw.inner.fan_calls.load(Ordering::SeqCst) - before,
+            1,
+            "exactly one refresh write, and the PI itself had no reason to write"
+        );
+        assert_eq!(claim(&hw).as_deref(), Some("override:100"));
+        assert!(!daemon.fan.reconcile_claim(true, "override:100", false));
+    }
+
+    /// The entry is the same mechanism now (T109's inline write is gone).
+    #[test]
+    fn claim_change_after_the_vendor_entry_refreshes_the_claim() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
         hw.inner.vendor_drops_claim.store(true, Ordering::SeqCst);
-        hw.inner.fan_ok.store(false, Ordering::SeqCst);
         let mut ctx = vendor_ctx(100);
         for at in [100, 105, 110, 115, 120, 125, 130, 135] {
             ctx.now = crate::BootTime(at);
             daemon.vendor_step(&mut ctx);
         }
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
-        assert!(hw.inner.fan_calls.load(Ordering::SeqCst) >= 1);
-        assert!(
-            journal.has("re-asserting our fan claim (duty 95%) after entering 0xFF failed"),
-            "a refused re-write must be visible"
+        assert_eq!(claim(&hw).as_deref(), Some("auto:cool"));
+
+        let before = hw.inner.fan_calls.load(Ordering::SeqCst);
+        let mut hot = hot_ctx(140);
+        daemon.fan_step(&mut hot);
+        assert_eq!(hw.inner.fan_calls.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(claim(&hw).as_deref(), Some("override:100"));
+        assert!(!daemon.fan.reconcile_claim(true, "override:100", false));
+    }
+
+    /// The staging caps' eco clear is the third call site.
+    #[test]
+    fn claim_change_after_the_staging_caps_refreshes_the_claim() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw.inner.clear_drops_claim.store(true, Ordering::SeqCst);
+        daemon.pl.set_mode(crate::pl::PlMode::Staging);
+        assert!(daemon.stage_caps_step(crate::BootTime(100)));
+        assert_eq!(claim(&hw).as_deref(), Some("auto:cool"));
+
+        let before = hw.inner.fan_calls.load(Ordering::SeqCst);
+        let mut hot = hot_ctx(105);
+        daemon.fan_step(&mut hot);
+        assert_eq!(hw.inner.fan_calls.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(claim(&hw).as_deref(), Some("override:100"));
+    }
+
+    /// The durable-curve pin (`SEFM`) is the fourth.
+    #[test]
+    fn claim_change_after_the_durable_pin_refreshes_the_claim() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw.inner.pin_ok.store(true, Ordering::SeqCst);
+        hw.inner.pin_drops_claim.store(true, Ordering::SeqCst);
+        let mut aml = BTreeMap::new();
+        aml.insert("CEFM".to_owned(), "0x0".to_owned());
+        aml.insert("EPLE".to_owned(), "0x0".to_owned());
+        let telemetry = crate::Telemetry {
+            status: crate::StatusView::new("auto:cool", BTreeMap::new()),
+            power_watts: Some(25.0),
+            skin1: Some(30),
+            skin2: Some(30),
+            skin_raw_c: Some(30.0),
+            vr_c: Some(40),
+            aml: Some(aml),
+        };
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+        assert_eq!(
+            claim(&hw).as_deref(),
+            Some("auto:cool"),
+            "the pin wrote SEFM"
         );
-        // The stale claim is still `auto:cool`, and the release logic keeps working.
+
+        let before = hw.inner.fan_calls.load(Ordering::SeqCst);
+        let mut hot = hot_ctx(105);
+        daemon.fan_step(&mut hot);
+        assert_eq!(hw.inner.fan_calls.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(claim(&hw).as_deref(), Some("override:100"));
+    }
+
+    /// No churn: once the refresh has landed, a stable duty writes nothing for five ticks.
+    #[test]
+    fn claim_change_does_not_churn_after_the_refresh() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw.inner.clear_drops_claim.store(true, Ordering::SeqCst);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx); // exit -> flag
+
+        let mut hot = hot_ctx(105);
+        daemon.fan_step(&mut hot);
+        let after_refresh = hw.inner.fan_calls.load(Ordering::SeqCst);
+        for tick in 1..=5 {
+            let mut hot = hot_ctx(105 + tick * 5);
+            daemon.fan_step(&mut hot);
+        }
+        assert_eq!(
+            hw.inner.fan_calls.load(Ordering::SeqCst),
+            after_refresh,
+            "a consumed refresh must not become a per-tick writer"
+        );
+    }
+
+    /// A refused refresh is not silent: the warn is journalled, the flag is KEPT (nothing was
+    /// proven) and `reconcile_claim` does not release while a write is being refused.
+    #[test]
+    fn claim_change_refresh_refused_is_warned_and_retried() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 100, 50);
+        hw.inner.fan_ok.store(false, Ordering::SeqCst);
+        hw.inner.clear_drops_claim.store(true, Ordering::SeqCst);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+
+        let mut hot = hot_ctx(105);
+        daemon.fan_step(&mut hot);
+        assert!(
+            journal.has("was REFUSED"),
+            "a refused fan write must be visible"
+        );
+        assert!(
+            daemon.fan.claim_refresh_pending(),
+            "nothing was proven, so the refresh stays owed"
+        );
+        assert!(
+            !daemon.fan.reconcile_claim(true, "auto:cool", false),
+            "while our own write is refused, the claim is OUR doing, not an external release"
+        );
+    }
+
+    /// An external `auto:cool` (no request from us) must still be reconciled -- the flag must
+    /// not weaken the ownership check.
+    #[test]
+    fn claim_change_external_claim_still_reconciles() {
+        let (mut daemon, _hw, _journal) = busy_daemon(Some(100), 95, 50);
         assert!(daemon.fan.reconcile_claim(true, "auto:cool", false));
+        assert_eq!(daemon.fan.duty(), 0);
     }
 
     /// TASKS r66 T73: an UNREADABLE AC state is not "on AC". With `intent=performance` and
