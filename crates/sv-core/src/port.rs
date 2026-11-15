@@ -196,6 +196,17 @@ pub trait Host: Send + Sync {
     /// Whether the machine is on battery. `None` = the supply state could not be read; the
     /// caller treats that as AC (no battery cap) rather than guessing a cap.
     fn on_battery(&self) -> Option<bool>;
+
+    /// TASKS r84 T107: CPU busy % over the interval since the previous call (0-100), or `None`
+    /// when there is no reading yet (the first call caches a sample), the platform does not
+    /// expose it, or a mock does not model it.
+    ///
+    /// Defaulted to `None` so a Host that does not implement it keeps the OLD behaviour out of
+    /// the picture entirely: with the staging gate, `None` means "do not stage", never "assume
+    /// busy" (a silent `Some(100)` would let every test and every old platform stage again).
+    fn cpu_busy_pct(&self) -> Option<u8> {
+        None
+    }
 }
 
 /// Where the governor's audit trail goes.

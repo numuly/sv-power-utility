@@ -107,6 +107,7 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "fan_load_kick_pct",
     "vendor_perf",
     "vendor_vr_fallback_c",
+    "vendor_min_busy_pct",
 ];
 
 /// The control mode (TASKS A): who owns the fan, PL and EPP. `System` returns everything to the
@@ -247,6 +248,13 @@ pub struct GovernorConfig {
     /// TASKS r39.1: the VR line that trips the vendor eco fallback (°C). Production 55; a
     /// drill may lower it (52) to exercise the cut without waiting for a real overheat.
     pub vendor_vr_fallback_c: i32,
+    /// TASKS r84 T107: minimum CPU busy % before `staging` for the 0xFF path starts (0-100).
+    ///
+    /// `vendor_perf` used to stage on every performance-tier tick, kick the fan to 100 % and
+    /// clear the PL even for a 13 W video machine. Package power cannot tell the two apart
+    /// (the envelope holds both at ~17 W), CPU occupancy can. `0` = the old behaviour (stage
+    /// on the first tick, no occupancy requirement).
+    pub vendor_min_busy_pct: u8,
     /// Hold the fan duty while the error is within this many °C (stops target chatter).
     pub fan_deadband_c: i32,
     /// The fan controller's die target/scale (the fast term).
@@ -297,6 +305,7 @@ impl Default for GovernorConfig {
             fan_load_kick_pct: 30,
             vendor_perf: false,
             vendor_vr_fallback_c: 55,
+            vendor_min_busy_pct: 50,
             fan_deadband_c: 1,
             fan_die_target_c: 88,
             fan_die_scale: 5,
@@ -496,6 +505,12 @@ impl GovernorConfig {
         cfg.fan_die_scale = get_i32(ini, "fan_die_scale", cfg.fan_die_scale, &mut warnings);
         set_bool(ini, "skin_trust", &mut cfg.skin_trust, &mut warnings);
         set_bool(ini, "vendor_perf", &mut cfg.vendor_perf, &mut warnings);
+        cfg.vendor_min_busy_pct = get_u8(
+            ini,
+            "vendor_min_busy_pct",
+            cfg.vendor_min_busy_pct,
+            &mut warnings,
+        );
         cfg.vendor_vr_fallback_c = get_i32(
             ini,
             "vendor_vr_fallback_c",
@@ -586,6 +601,12 @@ impl GovernorConfig {
         // Without `pl_per_tier` there is no envelope to re-assert, so the exit would leave the
         // firmware's eco (~10 W) or 0xFF in force indefinitely. Refuse the combination at
         // startup rather than run a policy with no way back.
+        if self.vendor_min_busy_pct > 100 {
+            errors.push(format!(
+                "[governor] vendor_min_busy_pct must be 0-100, got {}",
+                self.vendor_min_busy_pct
+            ));
+        }
         if self.vendor_perf && !self.pl_per_tier {
             errors.push(
                 "[governor] vendor_perf requires pl_per_tier: leaving vendor perf has no tier \

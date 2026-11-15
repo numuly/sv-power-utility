@@ -42,6 +42,17 @@ pub struct VendorSample {
     pub now: BootTime,
 }
 
+/// TASKS r84 T107: consecutive ticks the staging gate must be satisfied before staging starts
+/// (2 x 5 s tick = 10 s).
+pub const STAGING_BUSY_TICKS: u32 = 2;
+
+/// TASKS r84 T107: a staging episode that cannot get the fan in position gives up after this.
+pub const STAGING_TIMEOUT_S: u64 = 90;
+
+/// ...and no new staging attempt for this long, so a fan that cannot reach 90 % does not get
+/// kicked every 90 s.
+pub const STAGING_RETRY_BLOCK_S: u64 = 300;
+
 /// Which regime the power limits are in (TASKS r38 S1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlMode {
@@ -99,6 +110,16 @@ pub struct PlController {
     /// TASKS r66 T70: when the hand-back was last ATTEMPTED (bounds the retries at
     /// [`crate::RETRY_BACKOFF_S`], never per tick).
     last_exit_attempt: Option<BootTime>,
+    /// TASKS r84 T107: consecutive ticks the staging entry gate has been satisfied.
+    staging_gate_ticks: u32,
+    /// TASKS r84 T107: the "staging deferred" line was already journalled for this below-gate
+    /// episode (edge-triggered, never per tick).
+    staging_deferred_logged: bool,
+    /// TASKS r84 T107: when the current staging episode began (the 90 s timeout counts here).
+    staging_since: Option<BootTime>,
+    /// TASKS r84 T107: no new staging before this time (set by a timeout). Survives
+    /// `set_mode`, which is how the timeout returns to the envelope without re-staging.
+    staging_blocked_until: Option<BootTime>,
 }
 
 /// The direction of the last envelope move (TASKS r35 S1).
@@ -130,6 +151,10 @@ impl PlController {
             vr50_since: None,
             exit_pending: false,
             last_exit_attempt: None,
+            staging_gate_ticks: 0,
+            staging_deferred_logged: false,
+            staging_since: None,
+            staging_blocked_until: None,
         }
     }
 
@@ -259,7 +284,63 @@ impl PlController {
             self.last_send = None;
             self.exit_pending = false;
             self.last_exit_attempt = None;
+            // TASKS r84 T107: a new regime starts with a fresh gate and a fresh timeout;
+            // `staging_blocked_until` deliberately survives (the timeout returns to the
+            // envelope through this same `set_mode`).
+            self.staging_gate_ticks = 0;
+            self.staging_since = None;
+            self.staging_deferred_logged = false;
         }
+    }
+
+    /// TASKS r84 T107: feed this tick's staging entry gate (CPU busy % >= the configured
+    /// minimum). Returns true when it has been satisfied for [`STAGING_BUSY_TICKS`]
+    /// consecutive ticks; an unsatisfied or unknown tick resets the count.
+    pub fn note_gate(&mut self, satisfied: bool) -> bool {
+        if satisfied {
+            self.staging_gate_ticks = self.staging_gate_ticks.saturating_add(1);
+        } else {
+            self.staging_gate_ticks = 0;
+        }
+        self.staging_gate_ticks >= STAGING_BUSY_TICKS
+    }
+
+    /// TASKS r84 T107: whether the deferred line is due -- once per below-gate episode, so a
+    /// lazy afternoon does not fill the journal.
+    pub fn staging_deferred_due(&mut self) -> bool {
+        if self.staging_deferred_logged {
+            return false;
+        }
+        self.staging_deferred_logged = true;
+        true
+    }
+
+    /// TASKS r84 T107: whether staging is still blocked by a recent timeout.
+    #[must_use]
+    pub fn staging_blocked(&self, now: BootTime) -> bool {
+        self.staging_blocked_until
+            .is_some_and(|until| now.0 < until.0)
+    }
+
+    /// TASKS r84 T107: a staging episode began now.
+    pub fn begin_staging(&mut self, now: BootTime) {
+        self.staging_since = Some(now);
+    }
+
+    /// TASKS r84 T107: whether the current staging episode has spent its 90 s.
+    #[must_use]
+    pub fn staging_expired(&self, now: BootTime) -> bool {
+        self.staging_since
+            .is_some_and(|since| now.saturating_since(since) >= STAGING_TIMEOUT_S)
+    }
+
+    /// TASKS r84 T107: give up on this staging episode and stay off staging for
+    /// [`STAGING_RETRY_BLOCK_S`]. The block is not cleared by `set_mode`.
+    pub fn note_staging_timeout(&mut self, now: BootTime) {
+        self.staging_blocked_until = Some(BootTime(now.0.saturating_add(STAGING_RETRY_BLOCK_S)));
+        self.staging_since = None;
+        self.staging_gate_ticks = 0;
+        self.staging_deferred_logged = false;
     }
 
     /// TASKS r66 T70: whether a refused hand-back is still owed (the EC may hold 0xFF).

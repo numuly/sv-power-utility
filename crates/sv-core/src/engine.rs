@@ -639,13 +639,58 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
         // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
         // actuator until the fan is in position.
+        //
+        // TASKS r84 T107: staging is EXPENSIVE (clear to eco 10 W, write 17/20, kick the fan
+        // to 100 %). A performance-tier machine watching video (1-2 busy cores, ~13-16 W)
+        // never sustains the 90 % fan the gate needs, so it would pay that price and then sit
+        // in `Staging`. Package power cannot tell the two cases apart -- the tier envelope
+        // holds both at ~17 W -- CPU occupancy can (r84: 1/2/4/8 threads = 14/26/51/100 %).
         if want && self.pl.mode() == crate::pl::PlMode::TierEnvelope {
-            self.pl.set_mode(crate::pl::PlMode::Staging);
-            self.journal.event(
-                "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
-            );
+            let now = ctx.now;
+            let min_busy = self.config.vendor_min_busy_pct;
+            let busy = self.host.cpu_busy_pct();
+            if self.pl.staging_blocked(now) {
+                // A timeout said "not now"; nothing to write, nothing to journal each tick.
+            } else if min_busy == 0 {
+                // Old behaviour (`vendor_min_busy_pct = 0`): stage on the first tick with no
+                // occupancy requirement, exactly as before T107.
+                self.pl.set_mode(crate::pl::PlMode::Staging);
+                self.pl.begin_staging(now);
+                self.journal.event(
+                    "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
+                );
+            } else if self.pl.note_gate(busy.is_some_and(|busy| busy >= min_busy)) {
+                self.pl.set_mode(crate::pl::PlMode::Staging);
+                self.pl.begin_staging(now);
+                self.journal.event(
+                    "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
+                );
+            } else if self.pl.staging_deferred_due() {
+                let cpu = busy.map_or_else(|| "?".to_owned(), |busy| busy.to_string());
+                self.journal.event(&format!(
+                    "vendor perf: staging deferred (cpu {cpu}% < {min_busy}%)"
+                ));
+            }
         }
         if want && self.pl.mode() == crate::pl::PlMode::Staging {
+            // TASKS r84 T107: a staging episode that cannot get the fan in position must not
+            // hang in `Staging` forever. Give up after 90 s, return to the tier envelope, and
+            // stay off staging for 5 minutes. NEVER force 0xFF: r38/r39 showed VR going
+            // 48 -> 57-58 when 0xFF was entered before the fan was in position.
+            if self.pl.staging_expired(ctx.now) {
+                let duty = self.fan.duty();
+                let vr = ctx
+                    .telemetry
+                    .vr_c
+                    .map_or_else(|| "?".to_owned(), |vr| format!("{vr}C"));
+                self.pl.note_staging_timeout(ctx.now);
+                self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+                self.journal.event(&format!(
+                    "vendor perf: staging timed out (duty {duty}%, VR {vr}); staying at the tier \
+                     envelope"
+                ));
+                return;
+            }
             // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
             // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
             // cut the confirmation is measuring. TASKS r41 S2: both writes must LAND before
@@ -1372,6 +1417,11 @@ mod tests {
             let lines = self.0.lock().expect("journal lock");
             lines.iter().any(|line| line.contains(needle))
         }
+
+        fn count(&self, needle: &str) -> usize {
+            let lines = self.0.lock().expect("journal lock");
+            lines.iter().filter(|line| line.contains(needle)).count()
+        }
     }
 
     impl Journal for RecordingJournal {
@@ -1420,6 +1470,63 @@ mod tests {
         }
         fn on_battery(&self) -> Option<bool> {
             Some(false)
+        }
+        /// TASKS r84 T107: the staging gate reads this; say "busy" EXPLICITLY so an existing
+        /// vendor test cannot pass just because the default is `None` (that would be the
+        /// silent old behaviour the task book warns about).
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            Some(100)
+        }
+    }
+
+    /// A host whose CPU is exactly as busy as the test says (TASKS r84 T107).
+    struct BusyHost(Option<u8>);
+
+    impl Host for BusyHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            self.0
         }
     }
 
@@ -1623,7 +1730,7 @@ mod tests {
             now: crate::BootTime(100),
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
-                power_watts: Some(17.0),
+                power_watts: Some(25.0),
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -1661,7 +1768,7 @@ mod tests {
             now: crate::BootTime(now),
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
-                power_watts: Some(17.0),
+                power_watts: Some(25.0),
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -1794,10 +1901,139 @@ mod tests {
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
         assert!(!daemon.pl.exit_pending());
 
-        // ...and the request is still there: the next tick stages again, nothing was lost.
+        // ...and the request is still there: the busy gate (r84 T107) wants two ticks, then
+        // staging resumes -- nothing was lost.
         ctx.now = crate::BootTime(175);
         daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        ctx.now = crate::BootTime(180);
+        daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+    }
+
+    /// A vendor-ready daemon whose CPU reports `busy` and whose fan sits at `duty`.
+    fn busy_daemon(
+        busy: Option<u8>,
+        duty: u8,
+        min_busy: u8,
+    ) -> (
+        Daemon<TestClock, TestTemps, TestHw, RecordingJournal, BusyHost>,
+        TestHw,
+        RecordingJournal,
+    ) {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            BusyHost(busy),
+            GovernorConfig {
+                vendor_perf: true,
+                pl_per_tier: true,
+                vendor_min_busy_pct: min_busy,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.loop_state.battery_now = Some(false);
+        daemon.fan.set_duty_for_test(duty);
+        (daemon, hw, journal)
+    }
+
+    /// TASKS r84 T107: two busy cores (25 %) must never start staging -- the fan never
+    /// sustains 90 % at that load, so staging would kick it for nothing.
+    #[test]
+    fn staging_busy_gate_light_load_never_stages() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(25), 30, 50);
+        let mut ctx = vendor_ctx(100);
+        for step in 0..10 {
+            ctx.now = crate::BootTime(100 + step * 5);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+        assert!(journal.has("staging deferred (cpu 25% < 50%)"));
+        assert_eq!(journal.count("staging deferred"), 1, "edge-triggered only");
+    }
+
+    /// A busy CPU with a fan that never reaches 90 %: stage, then give up at 90 s, stay off
+    /// for 300 s, retry once after it. Never force 0xFF.
+    #[test]
+    fn staging_busy_gate_times_out_and_blocks_for_five_minutes() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 30, 50);
+        let mut ctx = vendor_ctx(100);
+        for at in [100, 105] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+
+        ctx.now = crate::BootTime(195);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "a timeout must NEVER force 0xFF"
+        );
+        assert!(journal.has("staging timed out (duty 30%, VR 40C); staying at the tier envelope"));
+
+        for at in (200..=490).step_by(10) {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        for at in [500, 505] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+        assert_eq!(journal.count("vendor perf: staging (eco"), 2);
+    }
+
+    /// Busy CPU + fan in position still reaches the firmware 0xFF (regression).
+    #[test]
+    fn staging_busy_gate_heavy_load_still_enters_vendor_perf() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(100), 95, 50);
+        let mut ctx = vendor_ctx(100);
+        for at in [100, 105, 110, 115, 120, 125, 130, 135] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// No CPU reading (first tick, or a platform without one) is NOT "busy enough".
+    #[test]
+    fn staging_busy_gate_none_never_stages() {
+        let (mut daemon, hw, _journal) = busy_daemon(None, 95, 50);
+        let mut ctx = vendor_ctx(100);
+        for at in [100, 105, 110, 115, 120, 125] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `vendor_min_busy_pct = 0` restores the old behaviour: stage on the first tick.
+    #[test]
+    fn staging_busy_gate_zero_threshold_is_the_old_behaviour() {
+        let (mut daemon, hw, _journal) = busy_daemon(Some(25), 30, 0);
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
     }
 
     /// TASKS r66 T73: an UNREADABLE AC state is not "on AC". With `intent=performance` and

@@ -123,6 +123,14 @@ impl FanController {
         self.duty
     }
 
+    /// Test-only: set the duty the controller believes it holds. Production only changes it
+    /// through [`FanController::step`]; the staging gate (TASKS r84 T107) reads `duty()`, so a
+    /// test that drives `vendor_step` directly needs a way to say "the fan is at 90 %".
+    #[cfg(test)]
+    pub(crate) fn set_duty_for_test(&mut self, duty: u8) {
+        self.duty = duty;
+    }
+
     /// The current idle/load gate (TASKS r36 S1).
     #[must_use]
     pub fn gate(&self) -> Gate {

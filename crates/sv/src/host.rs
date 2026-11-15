@@ -24,6 +24,9 @@ pub struct FileHost {
     /// Round 29 E4: the boot id is constant for a boot, so read it once instead of on every
     /// tick that has a manual marker / writes the fan source.
     boot_id: BootIdCache,
+    /// TASKS r84 T107: the previous `/proc/stat` total/idle pair, for the busy % of the
+    /// interval. `None` until the first call has stored a sample.
+    cpu_sample: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
 }
 
 impl FileHost {
@@ -38,6 +41,7 @@ impl FileHost {
             auto_tier_file: config.auto_tier_file.clone(),
             heartbeat: config.heartbeat.clone(),
             boot_id: BootIdCache::default(),
+            cpu_sample: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -136,6 +140,37 @@ impl Host for FileHost {
         // helper refuses to replace a symlink.
         sv_client::policy::write_policy_file(path, &boot_time.to_string())
             .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    /// TASKS r84 T107: busy % of the interval since the previous call, from `/proc/stat`'s
+    /// aggregate `cpu ` line. The first call only stores a sample (`None`): a percentage needs
+    /// two points, and guessing one would be exactly the kind of invented fact this project
+    /// keeps removing.
+    fn cpu_busy_pct(&self) -> Option<u8> {
+        let text = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = text.lines().find(|line| line.starts_with("cpu "))?;
+        let fields: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|value| value.parse().ok())
+            .collect();
+        // user nice system idle iowait irq softirq steal (the rest are guest extensions).
+        if fields.len() < 4 {
+            return None;
+        }
+        let total: u64 = fields.iter().take(8).sum();
+        let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+        let mut sample = self.cpu_sample.lock().ok()?;
+        let previous = *sample;
+        *sample = Some((total, idle));
+        let (prev_total, prev_idle) = previous?;
+        let delta_total = total.saturating_sub(prev_total);
+        let delta_idle = idle.saturating_sub(prev_idle);
+        if delta_total == 0 {
+            return None;
+        }
+        let busy = delta_total.saturating_sub(delta_idle) as f64 * 100.0 / delta_total as f64;
+        Some(busy.round().clamp(0.0, 100.0) as u8)
     }
 
     fn on_battery(&self) -> Option<bool> {
