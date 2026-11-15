@@ -165,6 +165,17 @@ fan_release_bleed_centi_pct = 500
 # have nothing to re-assert. Revert = set false + restart.
 # vendor_perf = false
 
+# TASKS r84 T107: staging for the 0xFF path only starts when BOTH hold: the CPU has been busy
+# at/above `vendor_min_busy_pct` for two consecutive ticks, AND the fan can still get in
+# position (>= 90 % x5, VR <= 48). Busy % is measured from /proc/stat between ticks.
+#   0-100, default 50; 0 = the old behaviour (stage on the first tick, no occupancy gate).
+# A light load (video/office: 1-2 busy cores, 14-26 %) never kicks the fan to 100 % and leaves
+# PL at the tier envelope. If staging cannot reach 0xFF within 90 seconds it gives up, stays at
+# the 17/20 envelope for 5 minutes and then may try once more -- it never forces 0xFF.
+# Package power CANNOT be the gate: the performance envelope applies 17/20 W, so a 2-thread and
+# an 8-thread load both sit at ~16-19 W (r83 measured it; a 20 W gate blocked 0xFF entirely).
+# vendor_min_busy_pct = 50
+
 # TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),
 # 55 in production. A DRILL may lower it (52) to exercise the cut without a real overheat;
 # it is not a tuning knob -- raising it weakens the fallback.
