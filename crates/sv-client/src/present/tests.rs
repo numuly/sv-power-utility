@@ -254,7 +254,11 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
         auto_source: Some(PolicySource::Missing),
         ..view_at(true)
     };
-    assert_eq!(details_page_rows(&missing, &t).len(), 6, "no stale row");
+    assert_eq!(
+        details_page_rows(&missing, &t).len(),
+        9,
+        "no stale row (6 readings + control/power/EPP)"
+    );
     assert_eq!(rows(&missing).len(), 4);
 }
 
@@ -920,14 +924,22 @@ fn the_menu_rows_are_ordered_and_aligned() {
 fn the_details_page_is_localized() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = details_page_rows(&view_at(true), &zh);
-    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(
+        rows.len(),
+        9,
+        "6 readings + control/power/EPP (TASKS r89 T111)"
+    );
     let page = rows.join("\n");
     for english in ["executor", "fan src", "ppd", "PL", "live", "shadow", "file"] {
         assert!(!page.contains(english), "{english} leaked into {page:?}");
     }
     assert!(rows[2].starts_with(&format!("{}: ", zh.skin)), "{rows:?}");
     assert!(rows[4].contains(zh.limit_label), "{rows:?}");
-    assert!(rows[5].contains(zh.executor_label), "{rows:?}");
+    assert!(rows[8].contains(zh.executor_label), "{rows:?}");
+    // TASKS r89 T111: the three new policy rows carry Chinese labels, not English ones.
+    assert!(rows[5].contains(zh.control_label), "{rows:?}");
+    assert!(rows[6].contains(zh.power_source_label), "{rows:?}");
+    assert!(rows[7].contains(zh.epp_label), "{rows:?}");
 
     let en = text_for("en_US.UTF-8");
     let rows = details_page_rows(&view_at(true), &en);
@@ -938,6 +950,8 @@ fn the_details_page_is_localized() {
         "Fan",
         "Skin",
         "Limit",
+        "Control",
+        "EPP",
         "System profile",
         "Executor",
         "normal",
@@ -1032,6 +1046,49 @@ fn the_language_follows_the_gettext_order() {
 fn the_title_is_the_product_plus_the_version() {
     assert_eq!(title_line("2.0.0"), "SV Power Utility · 2.0.0");
     assert_eq!(PROMPT, "> ");
+}
+
+/// TASKS r89 T115: the sparkline is normalized by the series' own min/max.
+#[test]
+fn the_sparkline_is_eight_levels_normalized_to_the_series() {
+    assert_eq!(sparkline(&[]), "");
+    // Flat: one level, and the lowest one (no invented variation).
+    assert_eq!(sparkline(&[5.0, 5.0, 5.0]), "▁▁▁");
+    // Increasing: the ramp uses every level.
+    assert_eq!(
+        sparkline(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]),
+        "▁▂▃▄▅▆▇█"
+    );
+    // Normalization is per series, not absolute: the same shape at 30-37 C.
+    assert_eq!(
+        sparkline(&[30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0]),
+        "▁▂▃▄▅▆▇█"
+    );
+    // A dip comes back down.
+    assert_eq!(sparkline(&[1.0, 3.0, 1.0]), "▁█▁");
+}
+
+/// TASKS r89 T115: the details page grows ONE row for the trend, and says `-` before there
+/// are two samples (a one-point "trend" would be a guess).
+#[test]
+fn the_trend_row_needs_two_samples() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = view_at(true);
+    let none = details_page_rows_with_trend(&view, &t, None);
+    assert!(none.last().expect("row").contains("趋势: -"), "{none:?}");
+    let one = details_page_rows_with_trend(&view, &t, Some(&[30.0]));
+    assert!(one.last().expect("row").contains("趋势: -"), "{one:?}");
+    let two = details_page_rows_with_trend(&view, &t, Some(&[30.0, 31.0]));
+    assert!(two.last().expect("row").contains("趋势: ▁█"), "{two:?}");
+    // Unreachable: the page keeps its single "readings unavailable" row.
+    let dead = View {
+        reachable: false,
+        ..view_at(true)
+    };
+    assert_eq!(
+        details_page_rows_with_trend(&dead, &t, Some(&[1.0, 2.0])).len(),
+        1
+    );
 }
 
 /// TASKS r66 T81: the four claims the UI must not present as facts.

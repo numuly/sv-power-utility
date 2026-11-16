@@ -103,10 +103,40 @@ pub struct Text {
     pub stale_word: &'static str,
     /// `读数暂时不可用` / `readings unavailable` (the only row when unreachable).
     pub unreachable_readings: &'static str,
+    /// `控制` / `Control` (the details page's control-mode row, TASKS r89 T111).
+    pub control_label: &'static str,
+    /// `电源` / `Power` (AC / battery / unknown).
+    pub power_source_label: &'static str,
+    /// `AC` (the power-source word; `battery` already exists).
+    pub ac_word: &'static str,
+    /// `EPP` (the OS-lever row: EPP personality + no_turbo).
+    pub epp_label: &'static str,
+    /// Policy provenance words for the control row (`file` / `missing` / `invalid`), localized
+    /// because the terminal is bilingual.
+    pub source_file: &'static str,
+    pub source_missing: &'static str,
+    pub source_invalid: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
     pub tier_inert_invalid: &'static str,
+    // ---- r89 T111: the menu's help page and its own notes ----
+    /// `帮助` / `Help` (the `?` page's title).
+    pub help_title: &'static str,
+    /// The help page's body, one line per entry (fixed height; the page never scrolls).
+    pub help_lines: &'static [&'static str],
+    /// `需要 root: ` / `needs root: ` -- the menu's reply to a command it will not run.
+    pub needs_root: &'static str,
+    /// `已在运行` / `already running`.
+    pub tray_already: &'static str,
+    /// `失败: ` / `failed: ` before a one-line reason.
+    pub failed: &'static str,
+    /// TASKS r89 T114: the desktop notification a sentinel trip raises.
+    /// `趋势` / `Trend` (the menu's in-memory sparkline, TASKS r89 T115).
+    pub trend_label: &'static str,
+    pub trip_title: &'static str,
+    /// The body template; `{}` is the trip time.
+    pub trip_body: &'static str,
 }
 
 const EN: Text = Text {
@@ -163,6 +193,37 @@ const EN: Text = Text {
     clause_sep: ", ",
     exec_unknown: "unknown",
     stale_word: "expired",
+    help_title: "Help",
+    help_lines: &[
+        "1-4   pick a tier (auto/power-saver/balanced/performance)",
+        "f     hand control to the firmware, or take it back",
+        "d     details (readings, limits, control, power, EPP)",
+        "?     this page (other keys here only return to the menu)",
+        "q     quit",
+        "tray  status | show | hide | quit | autostart on|off|status",
+        "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
+        "      the menu will not run these: it prints the sudo line instead",
+        "sudo sv pl 12                cap both power limits at 12 W",
+        "sudo sv fan-profile cool     pick the quiet/cool curve",
+        "sudo sv fan-speed 40         override the fan; 0 releases",
+        "sudo sv restore              hand every knob back to the firmware",
+        "sudo sv off | on             stop / start the stack for this boot",
+        "sudo sv autostart on|off     manage the boot-time autostart set",
+    ],
+    needs_root: "needs root: ",
+    tray_already: "already running",
+    failed: "failed: ",
+    trend_label: "Trend",
+    trip_title: "sv: thermal sentinel tripped",
+    trip_body: "the fan was handed back to cool at {}",
+
+    control_label: "Control",
+    power_source_label: "Power",
+    ac_word: "AC",
+    epp_label: "EPP",
+    source_file: "file",
+    source_missing: "missing",
+    source_invalid: "invalid",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -182,6 +243,37 @@ const ZH: Text = Text {
     auto_word: "自动",
     hot_word: "热",
     record_stale: "记录过期",
+    help_title: "帮助",
+    help_lines: &[
+        "1-4   选择档位（自动/省电/平衡/性能）",
+        "f     交给固件管理，或收回来",
+        "d     详情（读数、上限、控制、电源、EPP）",
+        "?     本页（这里的其他键只回到菜单，不执行动作）",
+        "q     退出",
+        "tray  status | show | hide | quit | autostart on|off|status",
+        "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
+        "      菜单不会代跑这些命令，只打印对应的 sudo 行",
+        "sudo sv pl 12                两个功耗上限都设到 12 W",
+        "sudo sv fan-profile cool     选 quiet/cool 曲线",
+        "sudo sv fan-speed 40         手动风扇；0 表示交回",
+        "sudo sv restore              把风扇/PL/曲线/档位/模式都交回固件",
+        "sudo sv off | on             本次开机停止 / 重新启动整套服务",
+        "sudo sv autostart on|off     管理开机自启",
+    ],
+    needs_root: "需要 root: ",
+    tray_already: "已在运行",
+    failed: "失败: ",
+    trend_label: "趋势",
+    trip_title: "sv: 温控哨兵已触发",
+    trip_body: "风扇已交回 cool，时间 {}",
+
+    control_label: "控制",
+    power_source_label: "电源",
+    ac_word: "交流",
+    epp_label: "EPP",
+    source_file: "文件",
+    source_missing: "缺失",
+    source_invalid: "无效",
     power_label: "功率",
     temp_label: "最高部件",
     pl_vendor: "vendor (0xFF)",
@@ -492,6 +584,12 @@ pub struct View {
     pub spp: Option<String>,
     /// The executor mode: `live` or `shadow`.
     pub exec_mode: String,
+    // ---- r89 T111: the policy lever, for the details page ----
+    /// The `no_turbo` value the EPP applier last wrote (`0`/`1`). `None` = unknown.
+    pub no_turbo: Option<u8>,
+    /// The EPP personality in force (`power`/`balance_performance`/`performance`).
+    /// `None` = unknown -- the page says so instead of guessing.
+    pub epp: Option<String>,
 }
 
 impl View {
@@ -752,6 +850,39 @@ impl View {
         Self::two_columns(&left, &right)
     }
 
+    /// `控制: sv (file)` -- the control mode plus its provenance (TASKS r89 T111).
+    #[must_use]
+    pub fn control_row(&self, t: &Text) -> String {
+        let name = self.control.value.map_or(t.unknown, |mode| mode.name());
+        let source = match self.control.source {
+            PolicySource::File => t.source_file,
+            PolicySource::Missing => t.source_missing,
+            PolicySource::Invalid => t.source_invalid,
+        };
+        format!("{}{}{name} ({source})", t.control_label, t.colon)
+    }
+
+    /// `电源: AC|电池|未知`.
+    #[must_use]
+    pub fn power_source_row(&self, t: &Text) -> String {
+        let word = match self.on_ac {
+            Some(true) => t.ac_word,
+            Some(false) => t.battery,
+            None => t.unknown,
+        };
+        format!("{}{}{word}", t.power_source_label, t.colon)
+    }
+
+    /// `EPP: power · no_turbo=1` (unknown halves say `未知`, never a guess).
+    #[must_use]
+    pub fn lever_row(&self, t: &Text) -> String {
+        let epp = self.epp.as_deref().unwrap_or(t.unknown);
+        let no_turbo = self
+            .no_turbo
+            .map_or_else(|| t.unknown.to_owned(), |value| value.to_string());
+        format!("{}{}{epp} · no_turbo={no_turbo}", t.epp_label, t.colon)
+    }
+
     /// `执行器: 正常` (or `影子` / `状态未知`).
     #[must_use]
     pub fn executor_row(&self, t: &Text) -> String {
@@ -897,6 +1028,10 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         pl_mode: snapshot.pl_mode().map(str::to_owned),
         spp,
         exec_mode: snapshot.mode().to_owned(),
+        // TASKS r89 T111: the OS lever the policy snapshot implies (same fold `sv policy`
+        // prints), so the details page can show what EPP/turbo are actually doing.
+        no_turbo: Some(policy.lever().0),
+        epp: Some(policy.lever().1.to_owned()),
         claim: snapshot.claim().to_owned(),
         tier: policy.tier_read(),
         effective_tier: snapshot
@@ -1130,10 +1265,60 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
         view.skin_supply_row(t),
         view.memory_charger_row(t),
         view.limits_row(t),
+        // TASKS r89 T111: who owns what, where the power comes from, and what the OS lever
+        // actually does -- the three questions the page could not answer before.
+        view.control_row(t),
+        view.power_source_row(t),
+        view.lever_row(t),
         view.executor_row(t),
     ];
     if view.auto_source == Some(PolicySource::Invalid) {
         rows.push(view.stale_record_row(t));
+    }
+    rows
+}
+
+/// TASKS r89 T115: eight block levels, lowest to highest.
+const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// A one-line sparkline over `values`, normalized by their own min/max (TASKS r89 T115).
+///
+/// Empty in, empty out; a flat series is all-lowest (there is no "interesting" height to
+/// show, and inventing one would be a guess). The caller decides how many samples to keep.
+#[must_use]
+pub fn sparkline(values: &[f32]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let min = values.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = max - min;
+    values
+        .iter()
+        .map(|value| {
+            let level = if span <= f32::EPSILON {
+                0
+            } else {
+                (((value - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
+            };
+            SPARK_BLOCKS[level]
+        })
+        .collect()
+}
+
+/// `details_page_rows` plus the menu's in-memory trend (TASKS r89 T115). The trend lives in the
+/// MENU process only: no file, no history command, and the tray has no text row to put it in.
+#[must_use]
+pub fn details_page_rows_with_trend(view: &View, t: &Text, trend: Option<&[f32]>) -> Vec<String> {
+    let mut rows = details_page_rows(view, t);
+    if view.reachable {
+        let line = match trend {
+            Some(samples) if samples.len() >= 2 => {
+                format!("{}: {} (5 min)", t.trend_label, sparkline(samples))
+            }
+            _ => format!("{}: -", t.trend_label),
+        };
+        rows.push(line);
     }
     rows
 }

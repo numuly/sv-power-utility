@@ -722,6 +722,11 @@ fn table_width(syntax: bool) -> usize {
 fn command_rows(syntax: bool) -> String {
     let mut out = String::new();
     let width = table_width(syntax);
+    // TASKS r89: ONE summary column for every row. A long invocation gets its own line and
+    // its summary still starts in that column; a long summary wraps there too, so the page
+    // never runs past 80 columns (the old code mixed 8-space and column indents).
+    let column = 4 + width;
+    let summary_width = 80usize.saturating_sub(column).max(24);
     for group in Group::ALL {
         let rows: Vec<&Command> = COMMANDS
             .iter()
@@ -740,24 +745,38 @@ fn command_rows(syntax: bool) -> String {
             } else {
                 short_summary(command)
             };
+            let wrapped = wrap(summary, summary_width);
             if invocation.len() + 2 > width {
-                out.push_str(&format!("    {invocation}\n        {summary}\n"));
+                out.push_str(&format!("    {invocation}\n"));
+                let indent = " ".repeat(column);
+                for line in &wrapped {
+                    out.push_str(&format!("{indent}{line}\n"));
+                }
             } else {
-                out.push_str(&format!(
-                    "    {invocation:<width$}{summary}\n",
-                    width = width
-                ));
+                out.push_str(&format!("    {invocation:<width$}{}\n", wrapped[0]));
+                let indent = " ".repeat(column);
+                for line in wrapped.iter().skip(1) {
+                    out.push_str(&format!("{indent}{line}\n"));
+                }
             }
         }
     }
     // TASKS r44 T22: the tray is a SEPARATE binary, so it cannot be a `COMMANDS` row (the
     // table drives dispatch). META still names it: a reader looking for "tray" finds it.
-    out.push_str(&format!(
-        "    {:<width$}{}\n",
-        "sv-tray",
-        "tray process: --status|--show|--hide|--quit|autostart",
-        width = width
-    ));
+    {
+        let summary = "tray process: --status|--show|--hide|--quit|autostart";
+        let wrapped = wrap(summary, summary_width);
+        out.push_str(&format!(
+            "    {:<width$}{}\n",
+            "sv-tray",
+            wrapped[0],
+            width = width
+        ));
+        let indent = " ".repeat(column);
+        for line in wrapped.iter().skip(1) {
+            out.push_str(&format!("{indent}{line}\n"));
+        }
+    }
     out
 }
 
@@ -775,14 +794,24 @@ fn hidden_rows() -> String {
         .max()
         .unwrap_or(0)
         + 2;
+    let column = 4 + width;
+    let summary_width = 80usize.saturating_sub(column).max(24);
+    let indent = " ".repeat(column);
     let mut out = String::from("\nHIDDEN (still runnable)\n");
     for command in rows {
-        out.push_str(&format!(
-            "    {:<width$}{}\n",
-            invocation(command, true),
-            command.summary,
-            width = width
-        ));
+        let invocation = invocation(command, true);
+        if invocation.len() + 2 > width {
+            out.push_str(&format!("    {invocation}\n"));
+            for line in wrap(command.summary, summary_width) {
+                out.push_str(&format!("{indent}{line}\n"));
+            }
+        } else {
+            let wrapped = wrap(command.summary, summary_width);
+            out.push_str(&format!("    {invocation:<width$}{}\n", wrapped[0]));
+            for line in wrapped.iter().skip(1) {
+                out.push_str(&format!("{indent}{line}\n"));
+            }
+        }
     }
     out
 }
@@ -813,9 +842,7 @@ fn full_help_all() -> String {
     ));
     out.push_str("\nUSAGE\n");
     out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
-    out.push_str(
-        "    sv                  in a terminal: overview + menu (line input; no TUI, no raw mode)\n",
-    );
+    out.push_str("    sv                  in a terminal: overview + menu\n");
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");
