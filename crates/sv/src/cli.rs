@@ -923,6 +923,9 @@ fn full_help() -> String {
     ));
     out.push_str("Usage  sv            terminal: overview + menu; otherwise: the governor\n");
     out.push_str("       sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
+    out.push_str(
+        "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
+    );
     out.push_str(&command_rows(false));
     out.push('\n');
     out.push_str(EXIT_SUMMARY);
@@ -2418,8 +2421,32 @@ mod tests {
     fn the_short_help_fits_one_screen() {
         let help = full_help();
         assert!(help.lines().count() <= 40, "{} lines", help.lines().count());
-        let widest = help.lines().map(str::len).max().unwrap_or(0);
+        let widest = help
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
         assert!(widest <= 80, "widest line is {widest} columns");
+    }
+
+    /// TASKS r102 T136: the short page lists the menu keys, inside 80 columns.
+    #[test]
+    fn the_short_help_lists_the_menu_keys() {
+        let help = full_help();
+        for needle in [
+            "1-4 tier",
+            "t tray",
+            "r turbo",
+            "f firmware",
+            "d details",
+            "q quit",
+        ] {
+            assert!(help.contains(needle), "missing {needle:?} in\n{help}");
+        }
+        assert!(
+            help.lines().all(|line| line.chars().count() <= 80),
+            "a short-help line is wider than 80"
+        );
     }
 
     /// The short page is one table with one detail column: the old grid + example block was
@@ -2427,7 +2454,7 @@ mod tests {
     #[test]
     fn the_short_help_is_one_table_with_one_detail_column() {
         let help = full_help();
-        assert!(help.lines().count() <= 36, "{} lines", help.lines().count());
+        assert!(help.lines().count() <= 37, "{} lines", help.lines().count());
         assert!(
             !help
                 .lines()

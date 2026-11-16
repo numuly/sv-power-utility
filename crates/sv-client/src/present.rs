@@ -78,9 +78,9 @@ pub struct Text {
     pub quit_short: &'static str,
     /// `托盘自启` / `Tray autostart` (the tray's LOGIN unit, TASKS r92 T120).
     pub tray_autostart_word: &'static str,
-    /// `托盘` / `Tray`: the compact action row on a 64-79 column terminal (TASKS r95 T128).
+    /// `托盘` / `Tray`: the 3+2 fallback word (TASKS r102 T140).
     pub tray_word_short: &'static str,
-    /// `固件` / `Firmware`: the compact action row (TASKS r95 T128).
+    /// `固件` / `Firmware`: the 3+2 fallback word.
     pub menu_firmware_short: &'static str,
     /// The tail of the "turned off" note: the tray keeps running until logout.
     pub tray_autostart_off_note: &'static str,
@@ -1219,9 +1219,11 @@ pub fn status_row(view: &View, t: &Text, style: Style) -> String {
     if !view.reachable {
         return Ink::Danger.paint(&value);
     }
+    // TASKS r102 T140: the state sentence is the menu's bold line; a hot tail keeps the
+    // danger ink. `strip_ansi` is still exactly the plain sentence.
     match view.hot_suffix(t) {
-        Some(suffix) => format!("{value}{}", Ink::Danger.paint(suffix)),
-        None => value,
+        Some(suffix) => format!("{}{}", Ink::Bold.paint(&value), Ink::Danger.paint(suffix)),
+        None => Ink::Bold.paint(&value),
     }
 }
 
@@ -1346,6 +1348,8 @@ enum Ink {
     Danger,
     /// Numbers, so the accent stays the thing the eye lands on.
     Dim,
+    /// The menu's status sentence (TASKS r102 T140).
+    Bold,
 }
 
 impl Ink {
@@ -1356,6 +1360,7 @@ impl Ink {
             // Bright red + bold, the only two states that need attention (r47 T28).
             Ink::Danger => "91;1",
             Ink::Dim => "2",
+            Ink::Bold => "1",
         }
     }
 
@@ -1562,14 +1567,13 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
     })
 }
 
-/// The menu's three rows (TASKS r98 T134): the four tiers, then the 3+2 action split --
-/// `[D]/[T]/[R]` and `[F]/[Q]`. Full labels only: at 64 columns the widest English row is
-/// 57 cells, so there is no compact wording to fall back to.
+/// The menu's three action rows (TASKS r102 T140): tiers, `[F]/[T]/[R]`, `[D]/[Q]`.
 ///
-/// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
-/// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
-/// monochrome terminal (`NO_COLOR=1`, `TERM=dumb`) still shows the selection. The slot is
-/// reserved for every cell, whether or not it holds the mark, so the grid never moves.
+/// On a wide enough terminal all three share the tier columns: `[F]/[D]` under `[1]`,
+/// `[T]` under `[2]`, `[R]` under `[3]`, `[Q]` under `[4]`. The zh layout fits 68 cells and
+/// the English one (compact action words) 83; below that, the 3+2 fallback puts
+/// `[F]/[T]/[R]` on one row and `[D]/[Q]` on the next with compact words. The tier row itself
+/// keeps its own 46/64-cell grid in the fallback.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     menu_lines_in(view, t, style, 80)
@@ -1578,17 +1582,12 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// [`menu_lines`] for a terminal of `width` display cells.
 #[must_use]
 pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<String> {
-    // TASKS r51 T37: only a machine that `sv` actually controls has a "current" tier. Under
-    // firmware (or an unreadable mode file) all four cells are dim and unmarked, exactly
-    // like the tray's disabled radio.
     let inert = tier_inert(view, t);
     let current = if inert.is_none() {
         view.tier.name().map(tier_index)
     } else {
         None
     };
-
-    // One cell per tier: `[n] label` plus a two-cell marker slot (` ●` or two spaces).
     let cells: Vec<(String, &str)> = t
         .tier_labels
         .iter()
@@ -1606,8 +1605,6 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
             let used = display_width(cell) + display_width(marker);
             let pad = " ".repeat(widths[index].saturating_sub(used));
             let selected = current == Some(index);
-            // Paint the label and the mark only: the padding stays plain, so the trailing
-            // spaces can be trimmed and `strip_ansi` equals the uncoloured line.
             if style.color && selected {
                 line.push_str(&Ink::Accent.paint(cell));
                 line.push_str(&Ink::Accent.paint(marker));
@@ -1622,63 +1619,141 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
         }
         line.trim_end().to_owned()
     };
-    // TASKS r95 T128: the full gap first; a 1-cell gap is the only squeeze left, and the
-    // 64-column floor exists because the English tier row is exactly 64 with gap 2.
+
+    let (firmware_state, tray_state) = (
+        if view.control.name() == Some("system") {
+            t.on_word
+        } else {
+            t.off_word
+        },
+        match view.tray_autostart {
+            Some(true) => t.on_word,
+            Some(false) => t.off_word,
+            None => "?",
+        },
+    );
+    let turbo_state = view.turbo_word(t);
+    let parts = |compact: bool| {
+        let fw_label = if compact {
+            t.menu_firmware_short
+        } else {
+            t.menu_firmware
+        };
+        let tray_label = if compact {
+            t.tray_word_short
+        } else {
+            t.tray_autostart_word
+        };
+        (
+            format!("[F] {fw_label}{}({firmware_state})", t.paren_gap),
+            format!("[T] {tray_label}{}({tray_state})", t.paren_gap),
+            format!("[R] {}{}({turbo_state})", t.turbo_label, t.paren_gap),
+            format!("[D] {}", t.details),
+            format!("[Q] {}", t.quit_short),
+            fw_label,
+            tray_label,
+        )
+    };
+
+    // The 4+1 aligned layout: columns are as wide as the tier cell OR the widest action
+    // cell that lands there, plus the two-cell gap. `[Q]` sits at the `[4]` start.
+    let build_aligned = |compact: bool| {
+        let (f, tr, r, d, q, fw_label, tray_label) = parts(compact);
+        let fw = |state: &str| format!("[F] {fw_label}{}({state})", t.paren_gap);
+        let tray = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
+        let turbo = |state: &str| format!("[R] {}{}({state})", t.turbo_label, t.paren_gap);
+        let action_max = |cells: &[String]| {
+            cells
+                .iter()
+                .map(|cell| display_width(cell))
+                .max()
+                .unwrap_or(0)
+        };
+        let col0 = action_max(&[fw(t.on_word), fw(t.off_word)]);
+        let col1 = action_max(&[tray(t.on_word), tray(t.off_word), tray("?")]);
+        let col2 = action_max(&[
+            turbo(t.turbo_auto),
+            turbo(t.on_word),
+            turbo(t.off_word),
+            turbo(t.turbo_firmware),
+            turbo(t.turbo_battery),
+            turbo("?"),
+        ]);
+        let tier_width =
+            |index: usize| display_width(&cells[index].0) + display_width(cells[index].1);
+        let mut widths = [0usize; 4];
+        for (index, action) in [col0, col1, col2, 0].iter().enumerate() {
+            widths[index] = (tier_width(index) + 2).max(*action) + 2;
+        }
+        let mut starts = [2usize; 4];
+        for index in 1..4 {
+            starts[index] = starts[index - 1] + widths[index - 1];
+        }
+
+        // Tier row padded to those starts (the last cell is trimmed).
+        let mut tier = String::from("  ");
+        for (index, (cell, marker)) in cells.iter().enumerate() {
+            let selected = current == Some(index);
+            if style.color && selected {
+                tier.push_str(&Ink::Accent.paint(cell));
+                tier.push_str(&Ink::Accent.paint(marker));
+            } else if style.color && inert.is_some() {
+                tier.push_str(&Ink::Dim.paint(cell));
+                tier.push_str(marker);
+            } else {
+                tier.push_str(cell);
+                tier.push_str(marker);
+            }
+            let used = display_width(cell) + display_width(marker);
+            if index + 1 < 4 {
+                tier.push_str(&" ".repeat(widths[index].saturating_sub(used)));
+            }
+        }
+        let tier = tier.trim_end().to_owned();
+
+        let place = |items: &[(usize, &str)]| {
+            let mut row = String::new();
+            for (index, (at, text)) in items.iter().enumerate() {
+                let current = if index == 0 { 0 } else { display_width(&row) };
+                if *at > current {
+                    row.push_str(&" ".repeat(at - current));
+                }
+                row.push_str(text);
+            }
+            row.trim_end().to_owned()
+        };
+        // `starts[0]` is the two-space indent; positions are absolute from column 0.
+        let ftr = place(&[(starts[0], &f), (starts[1], &tr), (starts[2], &r)]);
+        let dq = place(&[(starts[0], &d), (starts[3], &q)]);
+        (tier, ftr, dq)
+    };
+
+    let threshold = if t.zh { 68 } else { 82 };
+    let fits = |rows: &(String, String, String)| {
+        [&rows.0, &rows.1, &rows.2]
+            .iter()
+            .all(|row| display_width(&strip_ansi(row)) <= width)
+    };
+    if width >= threshold {
+        let full = build_aligned(false);
+        if fits(&full) {
+            return vec![full.0, full.1, full.2];
+        }
+        let compact = build_aligned(true);
+        if fits(&compact) {
+            return vec![compact.0, compact.1, compact.2];
+        }
+    }
+
+    // 3+2 fallback: the tier row keeps its own grid, actions use the short words.
     let mut first = tier_row(2);
     if display_width(&strip_ansi(&first)) > width {
         first = tier_row(1);
     }
-
-    let state = |on: bool| if on { t.on_word } else { t.off_word };
-    let firmware_state = state(view.control.name() == Some("system"));
-    let tray_autostart = match view.tray_autostart {
-        Some(true) => t.on_word,
-        Some(false) => t.off_word,
-        None => "?",
-    };
-    let turbo_state = view.turbo_word(t);
-    let top = action_row(
-        t,
-        style,
-        &[
-            format!("[D] {}", t.details),
-            format!(
-                "[T] {}{}({tray_autostart})",
-                t.tray_autostart_word, t.paren_gap
-            ),
-            format!("[R] {}{}({turbo_state})", t.turbo_label, t.paren_gap),
-        ],
-        None,
-    );
-    let bottom = action_row(
-        t,
-        style,
-        &[
-            format!("[F] {}{}({firmware_state})", t.menu_firmware, t.paren_gap),
-            format!("[Q] {}", t.quit_short),
-        ],
-        (view.control.name() == Some("system")).then_some(0),
-    );
-
-    vec![first, top, bottom]
-}
-
-/// Join action cells with two spaces. `painted` is the cell index to accent (the firmware
-/// switch when it is on); padding stays outside the paint.
-fn action_row(t: &Text, style: Style, cells: &[String], painted: Option<usize>) -> String {
-    let _ = t;
-    let mut row = String::from("  ");
-    for (index, cell) in cells.iter().enumerate() {
-        if index > 0 {
-            row.push_str("  ");
-        }
-        if style.color && painted == Some(index) {
-            row.push_str(&Ink::Accent.paint(cell));
-        } else {
-            row.push_str(cell);
-        }
-    }
-    row.trim_end().to_owned()
+    let (f, tr, r, d, q, _, _) = parts(true);
+    let ftr = format!("  {f}  {tr}  {r}");
+    let dq = format!("  {d}  {q}");
+    vec![first, ftr.trim_end().to_owned(), dq.trim_end().to_owned()]
 }
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.

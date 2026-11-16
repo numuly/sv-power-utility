@@ -514,8 +514,9 @@ fn overview_is_the_status_sentence_plus_the_readings() {
 fn the_menu_is_generated_from_the_shared_tier_labels() {
     let zh = text_for("zh_CN.UTF-8");
     let view = view_at(true);
-    let lines = menu_lines(&view, &zh, Style::plain());
-    assert_eq!(lines.len(), 3, "tiers + D/T/R + F/Q (TASKS r98 T134)");
+    // 64 columns use the 3+2 fallback: tiers keep their own 46-cell grid.
+    let lines = menu_lines_in(&view, &zh, Style::plain(), 64);
+    assert_eq!(lines.len(), 3, "tiers + F/T/R + D/Q (TASKS r102 T140)");
     assert_eq!(
         lines[0],
         format!(
@@ -524,14 +525,15 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
         )
     );
     assert!(
-        lines[2].contains(&format!(
+        lines[1].contains(&format!(
             "[F] {}{}({})",
-            zh.menu_firmware, zh.paren_gap, zh.off_word
+            zh.menu_firmware_short, zh.paren_gap, zh.off_word
         )),
         "{:?}",
         lines[1]
     );
-    assert!(lines[1].contains(&format!("[D] {}", zh.details)));
+    assert!(lines[1].contains(&format!("[R] {}", zh.turbo_label)));
+    assert!(lines[2].contains(&format!("[D] {}", zh.details)));
     assert!(lines[2].ends_with(&format!("[Q] {}", zh.quit_short)));
 
     let firmware = View {
@@ -539,7 +541,7 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
         ..view_at(true)
     };
     assert!(
-        menu_lines(&firmware, &zh, Style::plain())[2].contains(&format!("({})", zh.on_word)),
+        menu_lines(&firmware, &zh, Style::plain())[1].contains(&format!("({})", zh.on_word)),
         "{:?}",
         menu_lines(&firmware, &zh, Style::plain())
     );
@@ -549,11 +551,12 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
     let lines = menu_lines(&view, &en, Style::plain());
     assert!(lines[0].starts_with(&format!("  [1] {}", en.tier_labels[0])));
     assert!(
-        lines[1].starts_with("  [D] Details")
+        lines[1].starts_with("  [F] Firmware (off)")
             && lines[1].contains("[R] Turbo (auto)")
-            && lines[2].contains("[F] Firmware control (off)"),
+            && lines[2].starts_with("  [D] Details")
+            && lines[2].contains("[Q] Quit"),
         "{:?}",
-        lines[1]
+        lines
     );
     assert!(bad_choice("x", &en).contains("unknown key"));
     assert!(bad_choice("x", &zh).contains("未知键"));
@@ -576,7 +579,7 @@ fn the_menu_indents_and_marks_the_current_tier_without_colour() {
             effective_tier: "balanced".to_owned(),
             ..view_at(true)
         };
-        let lines = menu_lines(&view, &t, Style::plain());
+        let lines = menu_lines_in(&view, &t, Style::plain(), 64);
         for line in &lines {
             assert!(line.starts_with("  "), "not indented: {line:?}");
         }
@@ -692,7 +695,7 @@ fn only_the_accent_danger_and_dim_sgr_codes_are_used() {
         let found = codes(&line);
         for code in &found {
             assert!(
-                ["96;1", "91;1", "2"].contains(&code.as_str()),
+                ["96;1", "91;1", "2", "1"].contains(&code.as_str()),
                 "{name}: unexpected SGR {code:?} in {line:?}"
             );
         }
@@ -704,11 +707,11 @@ fn only_the_accent_danger_and_dim_sgr_codes_are_used() {
                 "{name}: danger missing in {line:?}"
             );
         } else {
-            assert!(found.is_empty(), "{name}: unexpected colour in {line:?}");
+            assert_eq!(found, ["1"], "{name}: the status row is bold: {line:?}");
         }
         for code in codes(&menu) {
             assert!(
-                ["96;1", "91;1", "2"].contains(&code.as_str()),
+                ["96;1", "91;1", "2", "1"].contains(&code.as_str()),
                 "{name}: unexpected menu SGR {code:?}"
             );
         }
@@ -1342,5 +1345,92 @@ mod r66_claims {
         let page = details_page_rows(&view_at(true), &zh).join("\n");
         assert!(!page.contains("文件"), "{page}");
         assert!(!page.contains("system"), "{page}");
+    }
+
+    /// TASKS r102 T140: at 83 columns the tier and action rows share the same starts;
+    /// `[F]/[D]` under `[1]`, `[T]` under `[2]`, `[R]` under `[3]`, `[Q]` under `[4]`.
+    #[test]
+    fn the_wide_menu_shares_one_set_of_columns() {
+        let column = |row: &str, needle: &str| {
+            let at = row.find(needle).expect("needle");
+            display_width(&row[..at])
+        };
+        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
+            let t = text_for(lang);
+            let view = view_at(true);
+            let lines = menu_lines_in(&view, &t, Style::plain(), 83);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            let (tier, ftr, dq) = (&lines[0], &lines[1], &lines[2]);
+            let starts: Vec<usize> = (1..=4).map(|n| column(tier, &format!("[{n}]"))).collect();
+            assert_eq!(column(ftr, "[F]"), starts[0], "{lang}: {ftr}");
+            assert_eq!(column(ftr, "[T]"), starts[1], "{lang}: {ftr}");
+            assert_eq!(column(ftr, "[R]"), starts[2], "{lang}: {ftr}");
+            assert_eq!(column(dq, "[D]"), starts[0], "{lang}: {dq}");
+            assert_eq!(column(dq, "[Q]"), starts[3], "{lang}: {dq}");
+            for line in &lines {
+                assert!(
+                    display_width(line) <= 83,
+                    "{lang}: {} > 83: {line:?}",
+                    display_width(line)
+                );
+            }
+            // zh 83 uses the full words; en 83 uses the short ones so the 82-cell grid fits.
+            if lang.starts_with("zh") {
+                assert!(ftr.contains(t.tray_autostart_word), "{ftr}");
+                assert_eq!(starts, [2, 22, 40, 58], "{lang}: {starts:?}");
+            } else {
+                assert!(
+                    ftr.contains("Tray (on)") && !ftr.contains("Tray autostart"),
+                    "{ftr}"
+                );
+            }
+        }
+    }
+
+    /// TASKS r102 T140: the fallback at 80 (en) and 64 (zh) is 3+2, every row fits.
+    #[test]
+    fn the_narrow_menu_falls_back_to_3_plus_2() {
+        for (lang, cols) in [("en_US.UTF-8", 80), ("zh_CN.UTF-8", 64)] {
+            let t = text_for(lang);
+            let view = view_at(true);
+            let lines = menu_lines_in(&view, &t, Style::plain(), cols);
+            assert_eq!(lines.len(), 3);
+            assert!(
+                lines[1].contains("[F]") && lines[1].contains("[R]"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[2].contains("[D]") && lines[2].contains("[Q]"),
+                "{lines:?}"
+            );
+            for line in &lines {
+                assert!(display_width(line) <= cols, "{lang}: {line:?}");
+            }
+        }
+    }
+
+    /// TASKS r102 T140: only the coloured status sentence is bold; `strip_ansi` is the plain
+    /// sentence and the plain style never emits an escape.
+    #[test]
+    fn the_status_sentence_is_bold_in_the_coloured_menu_only() {
+        let t = text_for("zh_CN.UTF-8");
+        let view = view_at(true);
+        let plain = view.status_sentence(&t);
+        let coloured = status_row(&view, &t, Style::color());
+        assert!(coloured.contains("\x1b[1m"), "{coloured:?}");
+        assert_eq!(strip_ansi(&coloured), plain);
+        assert!(!status_row(&view, &t, Style::plain()).contains('\x1b'));
+        // Hot keeps the danger tail; the base is still bold and strips to the same sentence.
+        let hot = View {
+            t_max: Some(50.0),
+            temps: [("vr".to_owned(), Some(50.0))].into_iter().collect(),
+            ..view_at(true)
+        };
+        let coloured = status_row(&hot, &t, Style::color());
+        assert!(
+            coloured.contains("\x1b[1m") && coloured.contains("\x1b[91;1m"),
+            "{coloured:?}"
+        );
+        assert_eq!(strip_ansi(&coloured), hot.status_text(&t));
     }
 }

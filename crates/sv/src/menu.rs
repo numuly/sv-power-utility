@@ -383,15 +383,21 @@ fn menu_page(
     note: Option<&str>,
     cols: usize,
 ) -> Vec<String> {
+    // TASKS r102 T140: title, the four readings, then the bold state sentence, the note,
+    // then the action rows. `sv overview` and the tray keep status-first (they do not use
+    // this page).
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
-        String::new(),
-        indent(&fit_line(&present::status_row(view, text, style), cols - 2)),
         String::new(),
     ];
     for row in present::readings_rows(view, text) {
         lines.push(indent(&row));
     }
+    lines.push(String::new());
+    lines.push(indent(&fit_line(
+        &present::status_row(view, text, style),
+        cols - 2,
+    )));
     lines.push(note.map_or_else(String::new, |note| indent(&fit_line(note, cols - 2))));
     lines.extend(present::menu_lines_in(view, text, style, cols));
     lines.push(String::new());
@@ -1273,6 +1279,42 @@ mod tests {
         let flat = page.join("\n");
         assert!(flat.contains(text.unreachable_readings), "{flat}");
         assert!(!flat.contains(" s 前"), "{flat}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r102 T140: readings -> bold state sentence -> note -> tiers -> F/T/R -> D/Q.
+    #[test]
+    fn the_menu_order_is_readings_then_state_then_actions() {
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let view = cli::present_view(&config, &config.socket);
+        let page = menu_page(
+            &view,
+            &text,
+            Style::plain(),
+            Some("提示: 档位文件无效"),
+            DEFAULT_COLS,
+        );
+        assert_eq!(page.len(), MENU_HEIGHT);
+        assert!(page[0].contains("SV Power Utility"));
+        assert_eq!(page[1], "");
+        assert!(page[2].contains(text.power_label), "{page:?}");
+        assert!(page[3].contains(text.cpu_label), "{page:?}");
+        assert!(page[4].contains(text.hottest_label), "{page:?}");
+        assert!(page[5].contains(text.fan_label), "{page:?}");
+        assert_eq!(page[6], "");
+        assert_eq!(page[7].trim_start(), view.status_text(&text));
+        assert!(page[8].contains("提示"), "{page:?}");
+        assert!(page[9].contains("[1]"), "{page:?}");
+        assert!(
+            page[10].contains("[F]") && page[10].contains("[R]"),
+            "{page:?}"
+        );
+        assert!(
+            page[11].contains("[D]") && page[11].contains("[Q]"),
+            "{page:?}"
+        );
+        assert_eq!(page[12], "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
