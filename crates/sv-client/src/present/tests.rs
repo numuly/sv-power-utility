@@ -2,7 +2,9 @@
 //! is unchanged, only the location).
 
 use super::*;
-use sv_core::{classify_control, classify_tier, PolicyRead};
+use sv_core::{
+    classify_control, classify_tier, ControlMode, ControlRead, PolicyRead, PolicySource,
+};
 
 /// A reachable, healthy auto/balanced view; the tests below turn one field at a time.
 fn view_at(reachable: bool) -> View {
@@ -117,12 +119,13 @@ fn the_tooltip_is_the_status_sentence() {
     .ends_with(t.overheated()));
 }
 
-/// TASKS r54: exactly four rows -- power (with the range), hottest temperature, fan,
-/// and the one-line state.
+/// TASKS r95 T129: five tray-details rows -- the state sentence, then power, CPU, the
+/// hottest EC part, and the fan.
 #[test]
-fn the_details_rows_are_four_and_in_user_words() {
-    let t = text();
+fn the_details_rows_are_five_and_in_user_words() {
+    let t = text_for("zh_CN.UTF-8");
     let view = View {
+        cpu_c: Some(33),
         temps: [
             ("skin1".to_owned(), Some(33.0)),
             ("skin2".to_owned(), Some(31.1)),
@@ -135,47 +138,45 @@ fn the_details_rows_are_four_and_in_user_words() {
         ..view_at(true)
     };
     let details = rows(&view);
-    assert_eq!(details.len(), 4, "{details:?}");
+    assert_eq!(details.len(), 5, "{details:?}");
     assert_eq!(details[0], view.status_text(&t), "the sentence comes first");
-    // The label column is as wide as the longest of power/temp/fan (TASKS r66 T81 made the
-    // temp label `最高部件`), so the shorter labels are padded.
+    let cell = |label: &str| {
+        let width = [t.power_label, t.cpu_label, t.hottest_label, t.fan_label]
+            .iter()
+            .map(|label| display_width(label))
+            .max()
+            .unwrap_or(0);
+        format!(
+            "{label}{}{}",
+            t.colon,
+            " ".repeat(width.saturating_sub(display_width(label)))
+        )
+    };
     assert_eq!(
         details[1],
-        format!("{}{}    3.0 W (3-17 W)", t.power_label, t.colon)
+        format!("{}{}", cell(t.power_label), "3.0 W (3-17 W)")
     );
-    assert_eq!(
-        details[2],
-        format!("{}{}27 °C", t.temp_label, t.colon),
-        "the hottest sensor, one number"
-    );
+    assert_eq!(details[2], format!("{}{}", cell(t.cpu_label), "33 °C"));
     assert_eq!(
         details[3],
-        format!("{}{}    {}({})", t.fan_label, t.colon, t.fan_ec, t.quiet)
+        format!("{}{}", cell(t.hottest_label), "供电 39 °C"),
+        "vr is the hottest valid EC sensor"
+    );
+    assert_eq!(
+        details[4],
+        format!("{}{}({})", cell(t.fan_label), t.fan_ec, t.quiet)
     );
 
-    // No technical words or removed diagnostics leak into the four rows.
+    // The tray rows are the four readings only: no technical detail rows.
     let flat = details.join("\n");
-    for gone in [
-        "VR",
-        "PL",
-        "PPD",
-        "override:",
-        "内存",
-        "充电",
-        "执行器",
-        "AC",
-        "规则",
-        "驻留",
-        "实际",
-        "记录",
-    ] {
+    for gone in ["VR", "PPD", "override:", "执行器", "AC", "记录"] {
         assert!(
             !flat.contains(gone),
-            "{gone} must not be in the details: {flat}"
+            "{gone} must not be in the tray details: {flat}"
         );
     }
 
-    // An unreachable executor keeps the four rows with `-`.
+    // An unreachable executor keeps the five rows with `-`.
     let dead = View {
         reachable: false,
         ..view_at(true)
@@ -184,9 +185,10 @@ fn the_details_rows_are_four_and_in_user_words() {
         rows(&dead),
         vec![
             t.executor_silent().to_owned(),
-            format!("{}{}    -", t.power_label, t.colon),
-            format!("{}{}-", t.temp_label, t.colon),
-            format!("{}{}    -", t.fan_label, t.colon),
+            format!("{}{}", cell(t.power_label), "-"),
+            format!("{}{}", cell(t.cpu_label), "-"),
+            format!("{}{}", cell(t.hottest_label), "-"),
+            format!("{}{}", cell(t.fan_label), "-"),
         ]
     );
 }
@@ -243,8 +245,11 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
     };
     // TASKS r62: a stale record adds exactly the `记录: 已过期` row to the details page.
     let stale_rows = details_page_rows(&stale, &t);
-    let want = format!("{}{}{}", t.record_label, t.colon, t.stale_word);
-    assert_eq!(stale_rows.last(), Some(&want));
+    let last = stale_rows.last().expect("a stale row");
+    assert!(
+        last.starts_with(&format!("{}:", t.record_label)) && last.ends_with(t.stale_word),
+        "{last:?}"
+    );
     assert!(
         !stale_rows.join("\n").contains("90s old"),
         "the raw error stays in `sv policy`"
@@ -259,9 +264,9 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
     assert_eq!(
         details_page_rows(&missing, &t).len(),
         9,
-        "no stale row (6 readings + control/power/EPP)"
+        "no stale row (TASKS r95 T124: nine facts)"
     );
-    assert_eq!(rows(&missing).len(), 4);
+    assert_eq!(rows(&missing).len(), 5);
 }
 
 /// r43.4 T12: the visible text is half-width punctuation only; `·`, `→` and `●` stay.
@@ -277,36 +282,23 @@ fn the_text_uses_half_width_punctuation() {
         );
     };
     let t = ZH;
-    for field in [
-        t.manual,
-        t.firmware,
-        t.invalid,
-        t.battery,
-        t.quit,
-        t.details,
-        t.firmware_toggle,
-        t.recommended,
-        t.auto_word,
-        t.hot_word,
-        t.record_stale,
-        t.power_label,
-        t.temp_label,
-        t.fan_label,
-        t.hint,
-        t.colon,
-        t.skin,
-        t.supply,
-        t.fan_sv,
-        t.fan_ec,
-        t.fan_released,
-        t.unknown,
-        t.quiet,
-        t.cool,
-    ] {
+    // TASKS r95 T125: the list is `Text::copy_fields()`, so a new copy field cannot be
+    // forgotten; `tier_labels` (an array) is checked separately.
+    for field in t.copy_fields() {
+        assert!(!field.is_empty(), "empty Chinese copy field");
         check(field);
     }
     for label in t.tier_labels {
         check(label);
+    }
+    // English copy must never leak CJK.
+    for field in EN.copy_fields() {
+        assert!(!field.is_empty(), "empty English copy field");
+        assert!(
+            !field.chars().any(|c| matches!(c as u32,
+                0x3000..=0x303F | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF)),
+            "CJK in English copy {field:?}"
+        );
     }
     let states = [
         view_at(true),
@@ -498,9 +490,9 @@ fn overview_is_the_status_sentence_plus_the_readings() {
     let (line, details) = overview(&view, &t);
     assert_eq!(line, status_row(&view, &t, Style::plain()));
     assert_eq!(details, readings_rows(&view, &t));
-    assert_eq!(details.len(), 3);
+    assert_eq!(details.len(), 4);
     let lines = overview_lines(&view, &t, Style::plain());
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(lines[0], format!("  {line}"));
     for line in &lines[1..] {
         assert!(line.contains(": "), "the readings carry a colon: {line:?}");
@@ -511,7 +503,7 @@ fn overview_is_the_status_sentence_plus_the_readings() {
         ..view_at(true)
     };
     let lines = overview_lines(&dead, &t, Style::plain());
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(lines[0], format!("  {}", t.executor_silent()));
     assert!(lines[1].ends_with(" -"), "{lines:?}");
 }
@@ -819,9 +811,10 @@ fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
     };
     assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
     let rows = readings_rows(&view, &t);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0], "功率:     3.0 W");
-    assert_eq!(rows[1], "最高部件: 27 °C");
+    assert!(rows[1].starts_with("CPU:"), "{rows:?}");
+    assert!(rows[2].starts_with("机身最热:"), "{rows:?}");
     assert_eq!(view.power_band(), None);
     assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
 
@@ -937,9 +930,9 @@ fn english_puts_a_space_before_a_parenthesis() {
     let mut view = view_at(true);
     view.tray_autostart = Some(false);
     assert!(
-        view.temp_fan_row(&en).contains("EC curve (quiet)"),
+        view.fan_summary(&en).contains("EC curve (quiet)"),
         "{}",
-        view.temp_fan_row(&en)
+        view.fan_summary(&en)
     );
     let row = menu_lines(&view, &en, Style::plain())[1].clone();
     assert!(row.contains("[T] Tray autostart (off)"), "{row}");
@@ -947,8 +940,232 @@ fn english_puts_a_space_before_a_parenthesis() {
     assert!(row.contains("[F] Firmware control (off)"), "{row}");
     // Chinese keeps the half-width parenthesis glued to the label.
     let zh = text_for("zh_CN.UTF-8");
-    assert!(view.temp_fan_row(&zh).contains("EC 曲线(静音)"));
+    assert!(view.fan_summary(&zh).contains("EC 曲线(静音)"));
     assert!(menu_lines(&view, &zh, Style::plain())[1].contains("[T] 托盘自启(关)"));
+}
+
+/// TASKS r95 T129: the argmax ignores invalid sensors and breaks ties in the fixed order
+/// `skin1 > skin2 > vr > memory > charger1`; all invalid -> `-`.
+#[test]
+fn the_hottest_part_uses_the_fixed_tie_order() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = |pairs: &[(&str, Option<f64>)]| View {
+        temps: pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), *value))
+            .collect(),
+        ..view_at(true)
+    };
+    assert_eq!(view(&[]).hottest_part(&t), None);
+    assert_eq!(
+        readings_rows(&view(&[]), &t)[2],
+        "机身最热: -",
+        "all invalid -> -"
+    );
+    assert_eq!(
+        view(&[("skin1", Some(30.0)), ("skin2", Some(30.0))])
+            .hottest_part(&t)
+            .map(|(part, _)| part),
+        Some("皮肤"),
+        "skin1 wins the tie"
+    );
+    assert_eq!(
+        view(&[("vr", Some(40.0)), ("memory", Some(40.0))])
+            .hottest_part(&t)
+            .map(|(part, _)| part),
+        Some("供电"),
+        "vr wins the tie over memory"
+    );
+    // An invalid register does not hide a valid one.
+    assert_eq!(
+        view(&[("skin1", None), ("skin2", Some(28.0))]).hottest_part(&t),
+        Some(("皮肤", 28.0))
+    );
+    // The English part names come from the same Text fields.
+    let en = text_for("en_US.UTF-8");
+    assert_eq!(
+        view(&[("memory", Some(35.0))])
+            .hottest_part(&en)
+            .map(|(part, _)| part),
+        Some("Memory")
+    );
+}
+
+/// TASKS r95 T130: the control row says WHO manages the machine; the mode file's state is
+/// only named when it is missing or invalid.
+#[test]
+fn the_control_row_says_who_manages_it() {
+    let value = |row: &str, t: &Text| {
+        let prefix = format!("{}:", t.control_label);
+        assert!(row.starts_with(&prefix), "{row:?}");
+        row[prefix.len()..].trim_start().to_owned()
+    };
+    let cases = [
+        (
+            Some(ControlMode::Sv),
+            PolicySource::File,
+            "由 sv 接管",
+            "managed by sv",
+        ),
+        (
+            Some(ControlMode::System),
+            PolicySource::File,
+            "由固件管理",
+            "managed by firmware",
+        ),
+        (
+            Some(ControlMode::Sv),
+            PolicySource::Missing,
+            "由 sv 接管(模式文件缺失)",
+            "managed by sv (mode file missing)",
+        ),
+        (
+            Some(ControlMode::System),
+            PolicySource::Missing,
+            "由固件管理(模式文件缺失)",
+            "managed by firmware (mode file missing)",
+        ),
+        (
+            None,
+            PolicySource::Invalid,
+            "未知(模式文件无效)",
+            "unknown (mode file invalid)",
+        ),
+    ];
+    for (mode, source, zh_want, en_want) in cases {
+        let view = View {
+            control: ControlRead {
+                value: mode,
+                source,
+                error: None,
+            },
+            ..view_at(true)
+        };
+        for (lang, want) in [("zh_CN.UTF-8", zh_want), ("en_US.UTF-8", en_want)] {
+            let t = text_for(lang);
+            assert_eq!(value(&details_page_rows(&view, &t)[4], &t), want);
+        }
+    }
+    // The normal row does not drag `(文件)` / English `system` along.
+    let zh = text_for("zh_CN.UTF-8");
+    let page = details_page_rows(&view_at(true), &zh).join("\n");
+    assert!(!page.contains("文件"), "{page}");
+    assert!(!page.contains("system"), "{page}");
+}
+
+/// TASKS r95 T124: `[F]/[Q]` sit at fixed columns for every toggle state, in both languages.
+#[test]
+fn the_menu_action_cells_have_fixed_columns() {
+    let column = |row: &str, needle: &str| {
+        let at = row.find(needle).expect("needle");
+        display_width(&row[..at])
+    };
+    for (lang, f_col, q_col, row_width) in
+        [("zh_CN.UTF-8", 30, 50, 58), ("en_US.UTF-8", 41, 69, 77)]
+    {
+        let t = text_for(lang);
+        for tray in [None, Some(true), Some(false)] {
+            for control in ["sv", "system"] {
+                let view = View {
+                    tray_autostart: tray,
+                    control: classify_control(PolicyRead::Value(control.to_owned())),
+                    ..view_at(true)
+                };
+                let row = &menu_lines(&view, &t, Style::plain())[1];
+                assert_eq!(
+                    column(row, "[F]"),
+                    f_col,
+                    "{lang} {tray:?} {control}: {row}"
+                );
+                assert_eq!(
+                    column(row, "[Q]"),
+                    q_col,
+                    "{lang} {tray:?} {control}: {row}"
+                );
+                assert_eq!(display_width(row), row_width, "{row}");
+            }
+        }
+    }
+}
+
+/// TASKS r95 T124/T125: the full details page and the overview, verbatim, in both languages.
+#[test]
+fn the_details_and_overview_golden() {
+    let golden = View {
+        power_w: Some(1.9),
+        cpu_c: Some(33),
+        tier: classify_tier(PolicyRead::Value("auto".to_owned())),
+        auto_reason: Some("idle".to_owned()),
+        auto_load: Some(1.9),
+        temps: [
+            ("skin1".to_owned(), Some(30.1)),
+            ("skin2".to_owned(), Some(28.1)),
+            ("vr".to_owned(), Some(31.0)),
+            ("memory".to_owned(), Some(28.6)),
+            ("charger1".to_owned(), Some(28.1)),
+        ]
+        .into_iter()
+        .collect(),
+        claim: "auto:quiet".to_owned(),
+        fan_source: Some(sv_core::FanSource::Released),
+        fan_source_source: Some(PolicySource::File),
+        spp: Some("balanced".to_owned()),
+        on_ac: Some(true),
+        no_turbo: Some(1),
+        epp: Some("balance_performance".to_owned()),
+        exec_mode: "live".to_owned(),
+        ..view_at(true)
+    };
+    let zh = text_for("zh_CN.UTF-8");
+    assert_eq!(
+        details_page_rows(&golden, &zh),
+        vec![
+            "功率:       1.9 W (3-17 W)  皮肤: 30.1/28.1 °C",
+            "CPU:        33 °C           供电: 31.0 °C",
+            "风扇:       EC 曲线(静音)   内存: 28.6 °C",
+            "上限:       17/17 W         充电: 28.1 °C",
+            "控制:       由 sv 接管",
+            "系统电源档: 平衡",
+            "电源:       交流",
+            "EPP:        balance_performance · no_turbo=1",
+            "执行器:     正常",
+        ]
+    );
+    assert_eq!(
+        overview_lines(&golden, &zh, Style::plain()),
+        vec![
+            "  自动保持平衡档，现在空闲",
+            "  功率:     1.9 W (3-17 W)",
+            "  CPU:      33 °C",
+            "  机身最热: 供电 31 °C",
+            "  风扇:     EC 曲线(静音)",
+        ]
+    );
+    let en = text_for("en_US.UTF-8");
+    assert_eq!(
+        details_page_rows(&golden, &en),
+        vec![
+            "Power:          1.9 W (3-17 W)    Skin:    30.1/28.1 °C",
+            "CPU:            33 °C             Supply:  31.0 °C",
+            "Fan:            EC curve (quiet)  Memory:  28.6 °C",
+            "Limit:          17/17 W           Charger: 28.1 °C",
+            "Control:        managed by sv",
+            "System profile: Balanced",
+            "Power:          AC",
+            "EPP:            balance_performance · no_turbo=1",
+            "Executor:       normal",
+        ]
+    );
+    assert_eq!(
+        overview_lines(&golden, &en, Style::plain()),
+        vec![
+            "  auto-holding the balanced tier, now idle",
+            "  Power:   1.9 W (3-17 W)",
+            "  CPU:     33 °C",
+            "  Hottest: Supply 31 °C",
+            "  Fan:     EC curve (quiet)",
+        ]
+    );
 }
 
 /// TASKS r92 T120: the one toggle renders the three honest states.
@@ -980,29 +1197,49 @@ fn the_menu_tray_toggle_shows_on_off_and_unknown() {
 fn the_details_page_is_localized() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = details_page_rows(&view_at(true), &zh);
-    assert_eq!(
-        rows.len(),
-        9,
-        "6 readings + control/power/EPP (TASKS r89 T111)"
-    );
+    assert_eq!(rows.len(), 9, "TASKS r95 T124: nine facts");
     let page = rows.join("\n");
-    for english in ["executor", "fan src", "ppd", "PL", "live", "shadow", "file"] {
+    for english in [
+        "executor",
+        "fan src",
+        "ppd",
+        "PL",
+        "live",
+        "shadow",
+        "file",
+        "managed by",
+    ] {
         assert!(!page.contains(english), "{english} leaked into {page:?}");
     }
-    assert!(rows[2].starts_with(&format!("{}: ", zh.skin)), "{rows:?}");
-    assert!(rows[4].contains(zh.limit_label), "{rows:?}");
-    assert!(rows[8].contains(zh.executor_label), "{rows:?}");
-    // TASKS r89 T111: the three new policy rows carry Chinese labels, not English ones.
-    assert!(rows[5].contains(zh.control_label), "{rows:?}");
+    // TASKS r95 T124: 4 rows with a right column, then one fact per row.
+    assert!(
+        rows[0].contains(zh.power_label) && rows[0].contains(zh.skin),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].contains(zh.cpu_label) && rows[1].contains(zh.supply),
+        "{rows:?}"
+    );
+    assert!(
+        rows[2].contains(zh.fan_label) && rows[2].contains(zh.memory_label),
+        "{rows:?}"
+    );
+    assert!(
+        rows[3].contains(zh.limit_label) && rows[3].contains(zh.charger_label),
+        "{rows:?}"
+    );
+    assert!(rows[4].contains(zh.control_label), "{rows:?}");
+    assert!(rows[5].contains(zh.spp_label), "{rows:?}");
     assert!(rows[6].contains(zh.power_source_label), "{rows:?}");
     assert!(rows[7].contains(zh.epp_label), "{rows:?}");
+    assert!(rows[8].contains(zh.executor_label), "{rows:?}");
 
     let en = text_for("en_US.UTF-8");
     let rows = details_page_rows(&view_at(true), &en);
     let page = rows.join("\n");
     for word in [
         "Power",
-        "Hottest",
+        "CPU",
         "Fan",
         "Skin",
         "Limit",
@@ -1015,34 +1252,56 @@ fn the_details_page_is_localized() {
         assert!(page.contains(word), "{word} missing in {page:?}");
     }
 
-    // TASKS r62: the second column starts at one fixed display column in both languages.
-    for lang in [zh, en] {
+    // TASKS r95 T124: B labels at 28 (zh) / 34 (en), B values at 34 / 43; every left value
+    // at 12 / 16.
+    for (lang, label_w, column2, label2_w) in [(zh, 12, 28, 6), (en, 16, 34, 9)] {
         let rows = details_page_rows(&view_at(true), &lang);
-        let column = |row: &str, needle: &str| {
-            let at = row
+        let at = |row: &str, needle: &str| {
+            let byte = row
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle} missing in {row:?}"));
-            display_width(&row[..at])
+            display_width(&row[..byte])
         };
-        let supply = column(&rows[2], lang.supply);
-        let charger = column(&rows[3], lang.charger_label);
-        let spp = column(&rows[4], lang.spp_label);
-        assert_eq!(supply, charger, "{rows:?}");
-        assert_eq!(supply, spp, "{rows:?}");
+        assert_eq!(at(&rows[0], lang.skin), column2, "{rows:?}");
+        assert_eq!(at(&rows[1], lang.supply), column2, "{rows:?}");
+        assert_eq!(at(&rows[2], lang.memory_label), column2, "{rows:?}");
+        assert_eq!(at(&rows[3], lang.charger_label), column2, "{rows:?}");
+        for row in &rows[4..9] {
+            let byte = row.find(": ").expect("a colon") + 2;
+            let pad = row[byte..].chars().take_while(|c| *c == ' ').count();
+            assert_eq!(display_width(&row[..byte]) + pad, label_w, "{row:?}");
+        }
+        // The B value column.
+        for (row, needle) in [
+            (&rows[0], lang.skin),
+            (&rows[1], lang.supply),
+            (&rows[2], lang.memory_label),
+            (&rows[3], lang.charger_label),
+        ] {
+            let byte = row.find(needle).expect("B label") + needle.len();
+            let after = &row[byte..];
+            assert!(after.starts_with(':'), "{row:?}");
+            let pad = after[1..].chars().take_while(|c| *c == ' ').count();
+            assert_eq!(
+                display_width(&row[..byte]) + 1 + pad,
+                column2 + label2_w,
+                "{row:?}"
+            );
+        }
     }
 }
 
-/// TASKS r63: every reading row is `label: value`, and the values start in one column per
-/// language (padding after the colon to the longest label).
+/// TASKS r63/r95 T129: every reading row is `label: value`, and the four values start in
+/// one column per language (padding after the colon to the longest label).
 #[test]
 fn the_reading_rows_use_colons_and_align_the_values() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = readings_rows(&view_at(true), &zh);
-    // TASKS r66 T81: `温度` was the MAX of every EC sensor and read like the skin value; the
-    // label now says what the number is. The label column is padded to the longest one.
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0], "功率:     3.0 W (3-17 W)");
-    assert_eq!(rows[1], "最高部件: 27 °C");
-    assert_eq!(rows[2], "风扇:     EC 曲线(静音)");
+    assert_eq!(rows[1], "CPU:      -");
+    assert_eq!(rows[2], "机身最热: -");
+    assert_eq!(rows[3], "风扇:     EC 曲线(静音)");
 
     let en = text_for("en_US.UTF-8");
     let rows = readings_rows(&view_at(true), &en);
@@ -1051,12 +1310,13 @@ fn the_reading_rows_use_colons_and_align_the_values() {
     }
     let value_column = |row: &str| {
         let at = row.find(": ").expect("a colon") + 2;
-        let rest = &row[at..];
-        let pad = rest.len() - rest.trim_start().len();
+        let pad = row[at..].chars().take_while(|c| *c == ' ').count();
         display_width(&row[..at]) + pad
     };
-    assert_eq!(value_column(&rows[0]), value_column(&rows[1]), "{rows:?}");
-    assert_eq!(value_column(&rows[0]), value_column(&rows[2]), "{rows:?}");
+    let column = value_column(&rows[0]);
+    for row in &rows[1..] {
+        assert_eq!(value_column(row), column, "{rows:?}");
+    }
 
     // `sv overview` uses the same rows.
     let (_, details) = overview(&view_at(true), &zh);
@@ -1179,7 +1439,7 @@ mod r66_claims {
                 limits,
                 ..view_at(true)
             };
-            details_page_rows(&view, &zh)[4].clone()
+            details_page_rows(&view, &zh)[3].clone()
         };
         assert!(row("vendor", None).contains("vendor (0xFF)"));
         assert!(row("none", None).contains(zh.pl_cleared));
@@ -1188,13 +1448,13 @@ mod r66_claims {
         assert!(row("", None).contains('-'));
     }
 
-    /// (d) The overview's temperature row says WHAT the number is (the hottest EC part), so
-    /// it cannot be read as the skin temperature.
+    /// (d) TASKS r95 T129: CPU and the hottest EC part are separate readings; the part
+    /// name comes from the sensor that actually won.
     #[test]
-    fn the_temperature_row_names_the_hottest_part() {
+    fn the_temperature_rows_name_the_cpu_and_the_hottest_part() {
         let zh = text_for("zh_CN.UTF-8");
         let view = View {
-            t_max: Some(35.0),
+            cpu_c: Some(35),
             temps: [
                 ("skin1".to_owned(), Some(30.1)),
                 ("skin2".to_owned(), Some(29.1)),
@@ -1205,13 +1465,44 @@ mod r66_claims {
             ..view_at(true)
         };
         let rows = readings_rows(&view, &zh);
-        assert_eq!(rows[1], format!("{}{}35 °C", zh.temp_label, zh.colon));
-        assert_eq!(zh.temp_label, "最高部件", "not the skin, and it says so");
+        assert_eq!(rows.len(), 4);
+        assert!(rows[1].ends_with("35 °C"), "the CPU row: {rows:?}");
+        assert!(rows[2].ends_with("供电 35 °C"), "vr wins: {rows:?}");
+        assert_eq!(zh.hottest_label, "机身最热");
         // The details page still shows the skin pair, so both numbers are available.
         let details = details_page_rows(&view, &zh);
         assert!(
             details.iter().any(|row| row.contains("30.1/29.1")),
             "{details:?}"
+        );
+        let memory = View {
+            temps: [
+                ("skin1".to_owned(), Some(30.0)),
+                ("memory".to_owned(), Some(36.2)),
+                ("charger1".to_owned(), Some(35.0)),
+            ]
+            .into_iter()
+            .collect(),
+            ..view_at(true)
+        };
+        assert!(
+            readings_rows(&memory, &zh)[2].ends_with("内存 36 °C"),
+            "{:?}",
+            readings_rows(&memory, &zh)
+        );
+        let skin = View {
+            temps: [
+                ("skin1".to_owned(), Some(30.1)),
+                ("skin2".to_owned(), Some(28.1)),
+            ]
+            .into_iter()
+            .collect(),
+            ..view_at(true)
+        };
+        assert!(
+            readings_rows(&skin, &zh)[2].ends_with("皮肤 30 °C"),
+            "{:?}",
+            readings_rows(&skin, &zh)
         );
     }
 }

@@ -34,9 +34,59 @@ const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance
 /// Refresh period: the governor's own tick, like the tray.
 pub const REFRESH_S: u64 = 5;
 
-/// Body height (the prompt is the extra line): title, blank, main, blank, 3 details,
-/// hint/blank, 2 menu rows, blank.
-const MENU_HEIGHT: usize = 11;
+/// The narrowest terminal the menu draws on: the English tier row is exactly this wide
+/// (TASKS r95 T128). Below it, print one line and exit 2.
+pub const MIN_COLS: usize = 64;
+
+/// Width used for pipes and for a terminal that will not answer `TIOCGWINSZ`.
+pub const DEFAULT_COLS: usize = 80;
+
+/// The terminal's columns, or `None` when stdin is not a terminal. `rustix` is a safe
+/// wrapper over `ioctl(TIOCGWINSZ)`: this crate forbids `unsafe`.
+#[must_use]
+pub fn terminal_width() -> Option<usize> {
+    rustix::termios::tcgetwinsize(std::io::stdin())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|cols| *cols > 0)
+}
+
+/// The number of PHYSICAL rows a body occupies at `cols` (a long line soft-wraps).
+#[must_use]
+pub fn physical_height(body: &[String], cols: usize) -> usize {
+    let cols = cols.max(1);
+    body.iter()
+        .map(|line| {
+            let width = present::display_width(&present::strip_ansi(line)).max(1);
+            width.div_ceil(cols)
+        })
+        .sum()
+}
+
+/// Truncate one line to `cols` cells, with `…` for what was cut. A coloured line that fits
+/// is returned untouched; a cut one is returned plain (the escapes cannot be split safely).
+fn fit_line(line: &str, cols: usize) -> String {
+    let plain = present::strip_ansi(line);
+    if present::display_width(&plain) <= cols {
+        return line.to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in plain.chars() {
+        let cell = present::display_width(&ch.to_string());
+        if width + cell + 1 > cols {
+            break;
+        }
+        out.push(ch);
+        width += cell;
+    }
+    out.push('…');
+    out
+}
+
+/// Body height (the prompt is the extra line): title, blank, main, blank, 4 readings
+/// (TASKS r95 T129), hint/blank, 2 menu rows, blank.
+const MENU_HEIGHT: usize = 12;
 
 /// One thing the loop can wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,12 +162,19 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     // TASKS r92 T120: the tray's LOGIN autostart, read ONCE here and again after each `t`
     // (the menu must not spawn `sv-tray autostart status` on every 5 s refresh).
     let mut tray_autostart = read_tray_autostart();
+    // TASKS r95 T128: the terminal's width is asked once here and again on every tick; a
+    // pipe (and a terminal that will not answer) uses 80.
+    let mut cols = if in_place {
+        terminal_width().unwrap_or(DEFAULT_COLS)
+    } else {
+        DEFAULT_COLS
+    };
     let mut view = cli::present_view(config, socket);
     view.tray_autostart = tray_autostart;
     // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
     // the previous code read a second time inside `apply` for the firmware switch.
-    let body = page_body(&page, &view, &text, style, note.as_deref());
-    let mut height = body.len();
+    let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
+    let mut height = physical_height(&body, cols);
     draw_first(out, &body, present::PROMPT, in_place)?;
 
     loop {
@@ -128,10 +185,22 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // seconds. The stored note is only ever read while building a key's page.
                 view = cli::present_view(config, socket);
                 view.tray_autostart = tray_autostart;
-                let body = page_body(&page, &view, &text, style, None);
-                // TASKS r54: a different height cannot be refreshed in place (it would
-                // overwrite the prompt); repaint the whole page instead.
-                height = refresh_or_repaint(out, &body, height, in_place, present::PROMPT)?;
+                let new_cols = if in_place {
+                    terminal_width().unwrap_or(DEFAULT_COLS)
+                } else {
+                    DEFAULT_COLS
+                };
+                let body = page_body(&page, &view, &text, style, None, new_cols);
+                if new_cols != cols {
+                    // TASKS r95 T128: the old height belongs to the old width. Do not walk
+                    // up by it; erase the body from the prompt and redraw.
+                    repaint_from_prompt(out, height, &body, present::PROMPT, in_place)?;
+                    cols = new_cols;
+                    height = physical_height(&body, cols);
+                } else {
+                    height =
+                        refresh_or_repaint(out, &body, height, cols, in_place, present::PROMPT)?;
+                }
             }
             Event::Line(line) => {
                 // The erase height is the frame that is ON SCREEN (tracked, because the
@@ -144,6 +213,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     line.trim(),
                     &text,
                     &mut tray_autostart,
+                    cols,
                 ) {
                     Step::Exit => break,
                     Step::Stay(next_note) => note = next_note,
@@ -151,9 +221,19 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // One read per key: the action used the view we already had.
                 view = cli::present_view(config, socket);
                 view.tray_autostart = tray_autostart;
-                let body = page_body(&page, &view, &text, style, note.as_deref());
-                change_page(out, on_screen, &body, present::PROMPT, in_place)?;
-                height = body.len();
+                let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
+                // TASKS r95 T128: the prompt itself may have soft-wrapped while typing.
+                let prompt_width = (present::PROMPT.len() + present::display_width(&line)).max(1);
+                let prompt_lines = prompt_width.div_ceil(cols.max(1)).max(1);
+                change_page(
+                    out,
+                    on_screen,
+                    prompt_lines,
+                    &body,
+                    present::PROMPT,
+                    in_place,
+                )?;
+                height = physical_height(&body, cols);
             }
         }
     }
@@ -170,6 +250,7 @@ fn act(
     key: &str,
     text: &Text,
     tray_autostart: &mut Option<bool>,
+    cols: usize,
 ) -> Step {
     if key.eq_ignore_ascii_case("q") {
         return Step::Exit;
@@ -186,7 +267,7 @@ fn act(
             // system units, which need root). Only the menu shows it, so only the menu acts
             // on it; elsewhere it is just another unknown key.
             if key.eq_ignore_ascii_case("t") {
-                let (state, note) = toggle_tray_autostart(*tray_autostart, text);
+                let (state, note) = toggle_tray_autostart(*tray_autostart, text, cols);
                 *tray_autostart = state;
                 return Step::Stay(Some(note));
             }
@@ -264,28 +345,35 @@ fn page_body(
     text: &Text,
     style: Style,
     note: Option<&str>,
+    cols: usize,
 ) -> Vec<String> {
     match page {
-        Page::Menu => menu_page(view, text, style, note),
-        Page::Details => details_page(view, text, style),
+        Page::Menu => menu_page(view, text, style, note, cols),
+        Page::Details => details_page(view, text, style, cols),
     }
 }
 
 /// `Menu`: 11 lines (TASKS r57): title, blank, the status SENTENCE, blank, the three
 /// readings, blank, the two menu rows, blank. The height never moves; a note (a key hint or
 /// an error) takes the blank line before the menu.
-fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
+fn menu_page(
+    view: &View,
+    text: &Text,
+    style: Style,
+    note: Option<&str>,
+    cols: usize,
+) -> Vec<String> {
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
-        indent(&present::status_row(view, text, style)),
+        indent(&fit_line(&present::status_row(view, text, style), cols - 2)),
         String::new(),
     ];
     for row in present::readings_rows(view, text) {
         lines.push(indent(&row));
     }
-    lines.push(note.map_or_else(String::new, indent));
-    lines.extend(present::menu_lines(view, text, style));
+    lines.push(note.map_or_else(String::new, |note| indent(&fit_line(note, cols - 2))));
+    lines.extend(present::menu_lines_in(view, text, style, cols));
     lines.push(String::new());
     debug_assert_eq!(lines.len(), MENU_HEIGHT);
     lines
@@ -294,12 +382,12 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
 /// `Details` (TASKS r62): title, blank, the status sentence, blank, the labeled rows,
 /// blank, the `[D]/[Q]` row, blank. The row count varies (6 normally, 7 with a stale
 /// record, 1 when unreachable), and the run loop's tracked height handles the erase.
-fn details_page(view: &View, text: &Text, style: Style) -> Vec<String> {
+fn details_page(view: &View, text: &Text, style: Style, cols: usize) -> Vec<String> {
     let rows = present::details_page_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
-        indent(&present::status_row(view, text, style)),
+        indent(&fit_line(&present::status_row(view, text, style), cols - 2)),
         String::new(),
     ];
     for row in &rows {
@@ -336,45 +424,40 @@ fn draw_first<W: Write>(
     out.flush()
 }
 
-/// Refresh in place: save the cursor (it may be mid-typing), go to the page top, rewrite
-/// every body line with a line clear, then restore. The prompt line is not touched.
-fn refresh<W: Write>(out: &mut W, body: &[String], in_place: bool) -> std::io::Result<()> {
+/// Refresh in place: the cursor is on the prompt row (one row below the body). Save it,
+/// walk up by the OLD PHYSICAL height, clear each physical row, walk back, rewrite the body,
+/// restore. The prompt line is never touched, so a half-typed line survives.
+fn refresh<W: Write>(
+    out: &mut W,
+    body: &[String],
+    height: usize,
+    in_place: bool,
+) -> std::io::Result<()> {
     if !in_place {
         // No cursor control: appending the page again would only spam. The timer is a
         // no-op for a pipe (which never gets here in production).
         return Ok(());
     }
     write!(out, "{}", present::SAVE_CURSOR)?;
-    write!(out, "\x1b[{}F", body.len())?;
+    write!(out, "\x1b[{}F", height)?;
+    for row in 0..height {
+        write!(out, "\x1b[2K")?;
+        if row + 1 < height {
+            write!(out, "\x1b[1B")?;
+        }
+    }
+    write!(out, "\x1b[{}F", height)?;
     for line in body {
-        writeln!(out, "\x1b[2K{line}")?;
+        writeln!(out, "{line}")?;
     }
     write!(out, "{}", present::RESTORE_CURSOR)?;
     out.flush()
 }
 
-/// Refresh in place only when the height is unchanged; otherwise repaint the whole page
-/// (the prompt included), because a shorter or taller body would leave stale lines or
-/// overwrite the prompt.
-fn refresh_or_repaint<W: Write>(
-    out: &mut W,
-    body: &[String],
-    previous_height: usize,
-    in_place: bool,
-    prompt: &str,
-) -> std::io::Result<usize> {
-    if body.len() == previous_height {
-        refresh(out, body, in_place)?;
-    } else {
-        change_page(out, previous_height, body, prompt, in_place)?;
-    }
-    Ok(body.len())
-}
-
-/// A key redraw: the cursor is on the line below the prompt (Enter was pressed), so clear
-/// from the top of the page that is on screen (`old_height` body lines + the prompt) and
-/// draw the new page with its prompt.
-fn change_page<W: Write>(
+/// Erase the old body from the prompt row and redraw body + prompt in full. Used when the
+/// physical height or the terminal width changed: the old height may not describe the new
+/// frame (TASKS r95 T128).
+fn repaint_from_prompt<W: Write>(
     out: &mut W,
     old_height: usize,
     body: &[String],
@@ -382,7 +465,48 @@ fn change_page<W: Write>(
     in_place: bool,
 ) -> std::io::Result<()> {
     if in_place {
-        write!(out, "\x1b[{}F\x1b[J", old_height + 1)?;
+        write!(out, "\x1b[{}F\x1b[J", old_height)?;
+    }
+    for line in body {
+        writeln!(out, "{line}")?;
+    }
+    write!(out, "{prompt}")?;
+    out.flush()
+}
+
+/// Refresh in place only when the PHYSICAL height is unchanged; otherwise repaint the whole
+/// page (the prompt included), because a shorter or taller body would leave stale lines or
+/// overwrite the prompt.
+fn refresh_or_repaint<W: Write>(
+    out: &mut W,
+    body: &[String],
+    previous_height: usize,
+    cols: usize,
+    in_place: bool,
+    prompt: &str,
+) -> std::io::Result<usize> {
+    let height = physical_height(body, cols);
+    if height == previous_height {
+        refresh(out, body, previous_height, in_place)?;
+    } else {
+        repaint_from_prompt(out, previous_height, body, prompt, in_place)?;
+    }
+    Ok(height)
+}
+
+/// A key redraw: the cursor is on the line below the prompt (Enter was pressed), so clear
+/// from the top of the page that is on screen (`old_height` body rows + the prompt's own
+/// physical rows) and draw the new page with its prompt.
+fn change_page<W: Write>(
+    out: &mut W,
+    old_height: usize,
+    prompt_lines: usize,
+    body: &[String],
+    prompt: &str,
+    in_place: bool,
+) -> std::io::Result<()> {
+    if in_place {
+        write!(out, "\x1b[{}F\x1b[J", old_height + prompt_lines)?;
     }
     for line in body {
         writeln!(out, "{line}")?;
@@ -397,7 +521,7 @@ fn change_page<W: Write>(
 
 /// The tray binary: `SV_TRAY_BIN` (tests/drills), else the sibling of this executable, else
 /// PATH.
-fn tray_bin() -> std::path::PathBuf {
+pub(crate) fn tray_bin() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("SV_TRAY_BIN") {
         return std::path::PathBuf::from(path);
     }
@@ -448,7 +572,11 @@ fn read_tray_autostart() -> Option<bool> {
 
 /// Flip the tray's login autostart and return the new cached state + the note row.
 /// A failed command keeps the old state and shows the reason (TASKS r92 T120).
-fn toggle_tray_autostart(current: Option<bool>, text: &Text) -> (Option<bool>, String) {
+fn toggle_tray_autostart(
+    current: Option<bool>,
+    text: &Text,
+    cols: usize,
+) -> (Option<bool>, String) {
     let want = !current.unwrap_or(false);
     let verb = if want { "on" } else { "off" };
     match run_program(&tray_bin(), &["autostart", verb]) {
@@ -457,10 +585,23 @@ fn toggle_tray_autostart(current: Option<bool>, text: &Text) -> (Option<bool>, S
             let note = if want {
                 format!("{}: {}", text.tray_autostart_word, text.on_word)
             } else {
-                format!(
+                let full = format!(
                     "{}: {}{}",
                     text.tray_autostart_word, text.off_word, text.tray_autostart_off_note
-                )
+                );
+                // TASKS r95 T128: the full English note is 79 cells, too wide for 64-79;
+                // use the short tail rather than letting the line wrap.
+                if 2 + present::display_width(&full) <= cols {
+                    full
+                } else {
+                    format!(
+                        "{}: {}{}{}",
+                        text.tray_autostart_word,
+                        text.off_word,
+                        text.paren_gap,
+                        text.tray_autostart_off_short
+                    )
+                }
             };
             (state, note)
         }
@@ -973,16 +1114,29 @@ mod tests {
         let style = Style::plain();
         let view = cli::present_view(&config, &config.socket);
 
-        assert_eq!(menu_page(&view, &text, style, None).len(), MENU_HEIGHT);
         assert_eq!(
-            menu_page(&view, &text, style, Some("提示: 档位文件无效")).len(),
+            menu_page(&view, &text, style, None, DEFAULT_COLS).len(),
+            MENU_HEIGHT
+        );
+        assert_eq!(
+            menu_page(
+                &view,
+                &text,
+                style,
+                Some("提示: 档位文件无效"),
+                DEFAULT_COLS
+            )
+            .len(),
             MENU_HEIGHT
         );
         let abnormal = View {
             tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
             ..view.clone()
         };
-        assert_eq!(menu_page(&abnormal, &text, style, None).len(), MENU_HEIGHT);
+        assert_eq!(
+            menu_page(&abnormal, &text, style, None, DEFAULT_COLS).len(),
+            MENU_HEIGHT
+        );
         // TASKS r62: the page height follows its row count (the loop tracks it).
         let live = View {
             reachable: true,
@@ -990,7 +1144,7 @@ mod tests {
         };
         let rows = present::details_page_rows(&live, &text).len();
         assert_eq!(
-            details_page(&live, &text, style).len(),
+            details_page(&live, &text, style, DEFAULT_COLS).len(),
             4 + rows + 3,
             "title/status/rows/back row, no trend (r92 T120)"
         );
@@ -998,12 +1152,74 @@ mod tests {
             reachable: false,
             ..view.clone()
         };
-        let page = details_page(&dead, &text, style);
+        let page = details_page(&dead, &text, style, DEFAULT_COLS);
         assert_eq!(page.len(), 4 + 1 + 3);
         let flat = page.join("\n");
         assert!(flat.contains(text.unreachable_readings), "{flat}");
         assert!(!flat.contains(" s 前"), "{flat}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r95 T128: the refresh height is PHYSICAL rows (a long line soft-wraps).
+    #[test]
+    fn physical_height_counts_wrapped_lines() {
+        assert_eq!(physical_height(&[String::new()], 80), 1);
+        assert_eq!(physical_height(&["x".repeat(80)], 80), 1);
+        assert_eq!(physical_height(&["x".repeat(81)], 80), 2);
+        assert_eq!(physical_height(&["x".repeat(79)], 80), 1);
+        // Two lines, one wrapped: 1 + 2.
+        assert_eq!(
+            physical_height(&["短".to_owned(), "x".repeat(170)], 80),
+            1 + 3
+        );
+    }
+
+    /// TASKS r95 T128: at 64-80 columns every generated line fits, in both languages.
+    #[test]
+    fn the_pages_fit_the_supported_widths() {
+        let (config, dir) = temp_config();
+        let view = cli::present_view(&config, &config.socket);
+        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
+            let text = present::text_for(lang);
+            for cols in [64, 70, 76, 79, 80] {
+                for page in [
+                    menu_page(
+                        &view,
+                        &text,
+                        Style::plain(),
+                        Some("提示: 档位文件无效"),
+                        cols,
+                    ),
+                    menu_page(&view, &text, Style::plain(), None, cols),
+                    details_page(&view, &text, Style::plain(), cols),
+                ] {
+                    for line in &page {
+                        let width = present::display_width(&present::strip_ansi(line));
+                        assert!(width <= cols, "{lang} @ {cols}: {width} > {cols}: {line:?}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r95 T128: the compact action row fits 64 columns and still ends with `[Q]`.
+    #[test]
+    fn the_compact_action_row_fits_64_columns() {
+        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
+            let text = present::text_for(lang);
+            let view = View {
+                tray_autostart: Some(false),
+                ..View::default()
+            };
+            let row = &present::menu_lines_in(&view, &text, Style::plain(), 64)[1];
+            assert!(
+                present::display_width(row) <= 64,
+                "{lang}: {row:?} is {} cells",
+                present::display_width(row)
+            );
+            assert!(row.contains("[Q]"), "{row:?}");
+        }
     }
 
     /// TASKS r50 T35: a timeout rewrites the page body and nothing else -- the prompt (and
@@ -1056,6 +1272,7 @@ mod tests {
             &cli::present_view(&config, &config.socket),
             &text,
             Style::plain(),
+            DEFAULT_COLS,
         )
         .len();
         let out = drive_with(&config, events("d\nd\nq\n"), true);
@@ -1125,6 +1342,8 @@ mod tests {
             reachable: true,
             power_w: Some(12.3),
             t_max: Some(30.0),
+            cpu_c: Some(33),
+            temps: [("vr".to_owned(), Some(30.0))].into_iter().collect(),
             claim: "auto:cool".to_owned(),
             tier: sv_core::classify_tier(sv_core::PolicyRead::Missing),
             effective_tier: "balanced".to_owned(),
@@ -1135,12 +1354,15 @@ mod tests {
             fan_source_source: Some(sv_core::PolicySource::File),
             ..View::default()
         };
-        let page = menu_page(&view, &text, Style::plain(), None).join("\n");
+        let page = menu_page(&view, &text, Style::plain(), None, DEFAULT_COLS).join("\n");
         assert!(page.contains("功率:     12.3 W"), "{page}");
-        // TASKS r66 T81: the reading is the hottest EC part, and says so.
-        assert!(page.contains("最高部件: 30 °C"), "{page}");
-        let details = details_page(&view, &text, Style::plain()).join("\n");
-        assert!(details.contains("功率: 12.3 W"), "{details}");
+        // TASKS r95 T129: CPU and the hottest EC part are separate rows.
+        assert!(page.contains("CPU:      33 °C"), "{page}");
+        assert!(page.contains("机身最热: 供电 30 °C"), "{page}");
+        assert!(!page.contains("最高部件"), "{page}");
+        let details = details_page(&view, &text, Style::plain(), DEFAULT_COLS).join("\n");
+        assert!(details.contains("12.3 W"), "{details}");
+        assert!(details.contains("33 °C"), "{details}");
         assert!(!details.contains("数据"), "{details}");
     }
 
@@ -1160,6 +1382,7 @@ mod tests {
             &cli::present_view(&config, &config.socket),
             &text,
             Style::plain(),
+            DEFAULT_COLS,
         )
         .len();
         let refresh = out
@@ -1184,7 +1407,8 @@ mod tests {
     fn a_height_change_repaints_instead_of_refreshing() {
         let same = vec!["a".to_owned(), "b".to_owned()];
         let mut out = Vec::new();
-        let height = refresh_or_repaint(&mut out, &same, 2, true, "> ").expect("same height");
+        let height =
+            refresh_or_repaint(&mut out, &same, 2, DEFAULT_COLS, true, "> ").expect("same height");
         assert_eq!(height, 2);
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.starts_with(present::SAVE_CURSOR), "{text:?}");
@@ -1196,10 +1420,11 @@ mod tests {
 
         let taller = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let mut out = Vec::new();
-        let height = refresh_or_repaint(&mut out, &taller, 2, true, "> ").expect("height change");
+        let height = refresh_or_repaint(&mut out, &taller, 2, DEFAULT_COLS, true, "> ")
+            .expect("height change");
         assert_eq!(height, 3);
         let text = String::from_utf8(out).expect("utf8");
-        assert!(text.starts_with("\x1b[3F\x1b[J"), "{text:?}");
+        assert!(text.starts_with("\x1b[2F\x1b[J"), "{text:?}");
         assert!(
             text.ends_with("> "),
             "the page is repainted with its prompt: {text:?}"
@@ -1208,7 +1433,7 @@ mod tests {
 
         // Non-TTY: still no escape byte.
         let mut out = Vec::new();
-        refresh_or_repaint(&mut out, &taller, 2, false, "> ").expect("pipe");
+        refresh_or_repaint(&mut out, &taller, 2, DEFAULT_COLS, false, "> ").expect("pipe");
         let text = String::from_utf8(out).expect("utf8");
         assert!(!text.contains('\x1b'), "{text:?}");
     }

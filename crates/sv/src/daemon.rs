@@ -7,14 +7,12 @@
 pub use sv_core::engine::{run, Daemon, DaemonError};
 pub use sv_core::port::TempSource;
 
-use crate::sensors;
-
 /// Production temperature source: the sysfs sensors.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SysfsTemps;
 
 impl TempSource for SysfsTemps {
     fn read(&self) -> Option<i32> {
-        sensors::read_temp_c()
+        sv_client::sensors::read_temp_c()
     }
 }

@@ -243,6 +243,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             std::io::stdout().is_terminal(),
             daemon_option,
         ) {
+            // TASKS r95 T128: a terminal below 64 columns cannot show the English tier row;
+            // print ONE line and exit 2 instead of drawing a menu that wraps.
+            let cols = menu::terminal_width().unwrap_or(menu::DEFAULT_COLS);
+            if cols < menu::MIN_COLS {
+                say_err!("{}", sv_client::present::text().too_narrow(cols));
+                return Ok(ExitCode::from(cli::EXIT_USAGE));
+            }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             let style = if json || std::env::var_os("NO_COLOR").is_some() {
                 sv_client::present::Style::plain()
@@ -470,6 +477,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     let ppd = sv_client::read_active_profile();
                     object.insert("ppd_local".to_owned(), text(ppd.profile.as_deref()));
                     object.insert("ppd_local_error".to_owned(), text(ppd.error.as_deref()));
+                    // TASKS r95 T126: local CPU package temperature, additive and optional.
+                    object.insert(
+                        "cpu_c".to_owned(),
+                        sv_client::cpu_temp_c().map_or(serde_json::Value::Null, |celsius| {
+                            serde_json::Value::from(celsius)
+                        }),
+                    );
                 }
                 say!("{value}");
                 reply_outcome(&reply)?;
@@ -502,7 +516,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // TASKS S6 (F2): PPD is read here, on the unprivileged side (the executor no
             // longer observes it). One `busctl` call, 2 s timeout, failure = unknown.
             let ppd_local = sv_client::read_active_profile();
-            if let Some(text) = cli::format_status(
+            if let Some(text) = cli::format_status_with_cpu(
                 &reply,
                 state.as_ref(),
                 &intent,
@@ -511,6 +525,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 policy.auto_load,
                 policy.auto_reason.as_deref(),
                 &ppd_local,
+                sv_client::cpu_temp_c(),
             ) {
                 say!("{text}");
             }

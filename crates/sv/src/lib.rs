@@ -58,7 +58,6 @@ pub mod governor_lock;
 pub mod host;
 pub mod journal;
 pub mod menu;
-pub mod sensors;
 pub mod service;
 
 pub use client::{

@@ -231,7 +231,7 @@ pub const COMMANDS: &[Command] = &[
         args: "[--follow [--interval N]]",
         summary: "one glance: the tray's status line and the readings",
         notes: "The SAME words and layout as the tray, from the same presenter: the status \
-                sentence, then the three readings (power, temperature, fan). This is the \
+                sentence, then the four readings (power, CPU, hottest EC part, fan). This is the \
                 non-interactive form; a bare \
                 `sv` in a terminal prints this plus the menu. `--json` prints exactly \
                 {\"line\":..., \"details\":[...]} -- the tier and control are not duplicated, \
@@ -551,10 +551,38 @@ pub const COMMANDS: &[Command] = &[
 pub fn help_for(name: Option<&str>, all: bool) -> Result<String, CliError> {
     match name {
         None => Ok(if all { full_help_all() } else { full_help() }),
+        Some("sv-tray") => Ok(tray_help()),
         Some(name) => {
             let command = find(name).ok_or_else(|| unknown_command(name))?;
             Ok(command_help(command))
         }
+    }
+}
+
+/// TASKS r95 T126: `sv help sv-tray` must exit 0 even though the tray is a separate binary.
+/// The binary owns its own usage; when it cannot be found, print the one-line pointer.
+fn tray_help() -> String {
+    let fallback = || {
+        let text = sv_client::present::text();
+        if text.zh {
+            "sv-tray 是独立命令：sv-tray help（--status|--show|--hide|--quit|autostart）".to_owned()
+        } else {
+            "sv-tray is a separate command: sv-tray help \
+             (--status|--show|--hide|--quit|autostart)"
+                .to_owned()
+        }
+    };
+    if cfg!(test) {
+        return fallback();
+    }
+    let output = std::process::Command::new(crate::menu::tray_bin())
+        .arg("help")
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned(),
+        _ => fallback(),
     }
 }
 
@@ -1016,6 +1044,34 @@ pub fn format_status(
     auto_reason: Option<&str>,
     ppd_local: &sv_client::ppd::PpdRead,
 ) -> Option<String> {
+    format_status_with_cpu(
+        status,
+        state,
+        intent,
+        fan_source,
+        control,
+        auto_load,
+        auto_reason,
+        ppd_local,
+        None,
+    )
+}
+
+/// [`format_status`] with the local CPU temperature (TASKS r95 T126). Tests inject it; the
+/// binary reads `coretemp`/`TCPU` once.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn format_status_with_cpu(
+    status: &Reply,
+    state: Option<&EcState>,
+    intent: &TierRead,
+    fan_source: &FanSourceRead,
+    control: &ControlRead,
+    auto_load: Option<f64>,
+    auto_reason: Option<&str>,
+    ppd_local: &sv_client::ppd::PpdRead,
+    cpu_c: Option<i32>,
+) -> Option<String> {
     let Reply::Status {
         mode,
         authoritative,
@@ -1085,11 +1141,17 @@ pub fn format_status(
         // TASKS S4 (F7): the rate is an average since the previous sample, so say the window
         // when it is more than a governor tick's worth. `power 3.4 W (avg 240s)`.
         (Some(watts), Some(window)) if *window > 10.0 => {
-            format!("{:<LABEL$}{watts:.1} W (avg {window:.0}s)", "power")
+            format!("{:<LABEL$}{watts:.1} W (avg {window:.0} s)", "power")
         }
         (Some(watts), _) => format!("{:<LABEL$}{watts:.1} W", "power"),
         (None, _) => format!("{:<LABEL$}unavailable", "power"),
     });
+    // TASKS r95 T126: the CPU package temperature is a LOCAL sysfs read, so the line names
+    // its source; a failed read says `unavailable`, never a stale number.
+    lines.push(cpu_c.map_or_else(
+        || format!("{:<LABEL$}unavailable", "cpu"),
+        |celsius| format!("{:<LABEL$}{celsius} °C (sysfs)", "cpu"),
+    ));
     // TASKS S6 (F2): PPD is read LOCALLY (the executor no longer observes it), so the line
     // names its source. A failed read is `unknown` with no profile -- never a cached value.
     // The executor's own `ppd`/`ppd_error` stay in the wire shape but are constant `null`.
@@ -1105,7 +1167,7 @@ pub fn format_status(
         // measured power/reason (`auto: performance (load 12.3W)`-style).
         _ if intent.name() == Some("auto") => {
             let load =
-                auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1}W"));
+                auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1} W"));
             let why = auto_reason.unwrap_or("auto");
             match effective {
                 Some(tier) => format!("auto: {tier} ({why}; {load})"),
@@ -1134,7 +1196,7 @@ pub fn format_status(
 #[must_use]
 pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_client::present::View {
     let policy = sv_client::read_policy_snapshot(config);
-    match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
+    let mut view = match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
         Ok(snapshot) => {
             // PPD is read locally (busctl), exactly as `sv status` does; it is not an
             // executor request.
@@ -1147,7 +1209,10 @@ pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_cli
             error: err,
             ..sv_client::present::View::default()
         },
-    }
+    };
+    // TASKS r95 T129: CPU is local sysfs (coretemp + TCPU), not a wire field.
+    view.cpu_c = sv_client::cpu_temp_c();
+    view
 }
 
 /// The five temperatures on one line: `--` where the EC reported the register invalid.
@@ -1168,7 +1233,7 @@ fn temps_line(state: Option<&EcState>) -> String {
             .get(key)
             .copied()
             .flatten()
-            .map_or_else(|| "--".to_owned(), |celsius| format!("{celsius:.1}C"));
+            .map_or_else(|| "--".to_owned(), |celsius| format!("{celsius:.1} °C"));
         parts.push(format!("{label} {value}"));
     }
     parts.join("  ")
@@ -1268,7 +1333,7 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             if snapshot.intent.name() == "auto" {
                 let load = snapshot
                     .auto_load
-                    .map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1}W"));
+                    .map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1} W"));
                 format!(
                     "{} ({load}; {})",
                     snapshot.effective_tier.name(),
@@ -2203,10 +2268,55 @@ mod tests {
         assert_eq!(render(Some(5.0)), "power    3.4 W");
         assert_eq!(render(None), "power    3.4 W");
         // Eight minutes is an average, not an instant.
-        assert_eq!(render(Some(480.0)), "power    3.4 W (avg 480s)");
+        assert_eq!(render(Some(480.0)), "power    3.4 W (avg 480 s)");
         for window in [Some(5.0), Some(480.0)] {
             assert!(render(window).len() <= 80, "{}", render(window));
         }
+    }
+
+    /// TASKS r95 T126: a `cpu` line, and no digit glued to a unit (`1.4W`, `29.1C`, `480s`).
+    #[test]
+    fn the_status_has_a_cpu_line_and_no_glued_units() {
+        let render = |cpu| {
+            format_status_with_cpu(
+                &status_reply(),
+                None,
+                &TierRead::default(),
+                &FanSourceRead::default(),
+                &control("sv"),
+                Some(1.4),
+                Some("idle"),
+                &sv_client::ppd::PpdRead::default(),
+                cpu,
+            )
+            .expect("status renders")
+        };
+        assert!(
+            render(Some(33)).contains("cpu      33 °C (sysfs)"),
+            "{}",
+            render(Some(33))
+        );
+        assert!(
+            render(None).contains("cpu      unavailable"),
+            "{}",
+            render(None)
+        );
+        for line in render(Some(33)).lines() {
+            let bytes = line.as_bytes();
+            for i in 0..bytes.len().saturating_sub(1) {
+                let glued = bytes[i].is_ascii_digit()
+                    && matches!(bytes[i + 1], b'W' | b'C' | b's')
+                    && (i + 2 == bytes.len() || bytes[i + 2] == b' ');
+                assert!(!glued, "unit glued to a number: {line:?}");
+            }
+        }
+    }
+
+    /// TASKS r95 T126: `sv help sv-tray` is a real page, not an unknown-command error.
+    #[test]
+    fn the_tray_has_a_help_entry() {
+        let help = help_for(Some("sv-tray"), false).expect("tray help");
+        assert!(help.contains("autostart"), "{help}");
     }
 
     /// The status help must name the REAL default intent (`auto` since round 33 S3), not the
@@ -3319,7 +3429,7 @@ mod tests {
             "firmware default",
             "power-saver",
             "4.3 W",
-            "skin1 33.0C",
+            "skin1 33.0 °C",
             "chg --",
             // TASKS S6: PPD is a LOCAL read now, and the line names its source.
             "ppd      unknown (busctl)",
@@ -3589,7 +3699,8 @@ mod tests {
             }
             // r94: ONE value column for every row, not just "some space after the label".
             let label = [
-                "executor", "control", "fan src", "fan", "PL", "power", "ppd", "tier", "temps",
+                "executor", "control", "fan src", "fan", "PL", "power", "cpu", "ppd", "tier",
+                "temps",
             ]
             .into_iter()
             .find(|label| line.starts_with(label))

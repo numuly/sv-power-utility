@@ -36,7 +36,10 @@ pub struct Text {
     pub record_stale: &'static str,
     /// Labels; the separator printed after a label lives in `colon` (`: `).
     pub power_label: &'static str,
-    pub temp_label: &'static str,
+    /// `CPU` (a technical name, the same in both languages).
+    pub cpu_label: &'static str,
+    /// `机身最热` / `Hottest` (the hottest EC sensor, with its part name).
+    pub hottest_label: &'static str,
     /// The PL regime words (technical, not translated): the details page's `limit:` cell.
     pub pl_vendor: &'static str,
     pub pl_cleared: &'static str,
@@ -75,8 +78,14 @@ pub struct Text {
     pub quit_short: &'static str,
     /// `托盘自启` / `Tray autostart` (the tray's LOGIN unit, TASKS r92 T120).
     pub tray_autostart_word: &'static str,
+    /// `托盘` / `Tray`: the compact action row on a 64-79 column terminal (TASKS r95 T128).
+    pub tray_word_short: &'static str,
+    /// `固件` / `Firmware`: the compact action row (TASKS r95 T128).
+    pub menu_firmware_short: &'static str,
     /// The tail of the "turned off" note: the tray keeps running until logout.
     pub tray_autostart_off_note: &'static str,
+    /// The 64-79 column short form of that tail (TASKS r95 T128).
+    pub tray_autostart_off_short: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
     /// `上限` / `Limit` (the PL pair).
@@ -109,17 +118,20 @@ pub struct Text {
     pub unreachable_readings: &'static str,
     /// `控制` / `Control` (the details page's control-mode row, TASKS r89 T111).
     pub control_label: &'static str,
+    /// `由 sv 接管` / `managed by sv` (TASKS r95 T130).
+    pub control_sv: &'static str,
+    /// `由固件管理` / `managed by firmware`.
+    pub control_firmware: &'static str,
+    /// `(模式文件缺失)` / `(mode file missing)`; `paren_gap` goes before it (T130).
+    pub mode_missing_note: &'static str,
+    /// `(模式文件无效)` / `(mode file invalid)`.
+    pub mode_invalid_note: &'static str,
     /// `电源` / `Power` (AC / battery / unknown).
     pub power_source_label: &'static str,
     /// `AC` (the power-source word; `battery` already exists).
     pub ac_word: &'static str,
     /// `EPP` (the OS-lever row: EPP personality + no_turbo).
     pub epp_label: &'static str,
-    /// Policy provenance words for the control row (`file` / `missing` / `invalid`), localized
-    /// because the terminal is bilingual.
-    pub source_file: &'static str,
-    pub source_missing: &'static str,
-    pub source_invalid: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -147,7 +159,8 @@ const EN: Text = Text {
     hot_word: "hot",
     record_stale: "record stale",
     power_label: "Power",
-    temp_label: "Hottest",
+    cpu_label: "CPU",
+    hottest_label: "Hottest",
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "firmware table (cleared)",
     fan_label: "Fan",
@@ -173,7 +186,10 @@ const EN: Text = Text {
     off_word: "off",
     quit_short: "Quit",
     tray_autostart_word: "Tray autostart",
+    tray_word_short: "Tray",
+    menu_firmware_short: "Firmware",
     tray_autostart_off_note: " (the tray keeps running; it will not start at next login)",
+    tray_autostart_off_short: "(next login only)",
     bad_choice: "unknown key",
     limit_label: "Limit",
     spp_label: "System profile",
@@ -193,12 +209,13 @@ const EN: Text = Text {
     trip_body: "the fan was handed back to cool at {}",
 
     control_label: "Control",
+    control_sv: "managed by sv",
+    control_firmware: "managed by firmware",
+    mode_missing_note: "(mode file missing)",
+    mode_invalid_note: "(mode file invalid)",
     power_source_label: "Power",
     ac_word: "AC",
     epp_label: "EPP",
-    source_file: "file",
-    source_missing: "missing",
-    source_invalid: "invalid",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -223,14 +240,16 @@ const ZH: Text = Text {
     trip_body: "风扇已交回 cool，时间 {}",
 
     control_label: "控制",
+    control_sv: "由 sv 接管",
+    control_firmware: "由固件管理",
+    mode_missing_note: "(模式文件缺失)",
+    mode_invalid_note: "(模式文件无效)",
     power_source_label: "电源",
     ac_word: "交流",
     epp_label: "EPP",
-    source_file: "文件",
-    source_missing: "缺失",
-    source_invalid: "无效",
     power_label: "功率",
-    temp_label: "最高部件",
+    cpu_label: "CPU",
+    hottest_label: "机身最热",
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "固件表(已释放)",
     fan_label: "风扇",
@@ -256,7 +275,10 @@ const ZH: Text = Text {
     off_word: "关",
     quit_short: "退出",
     tray_autostart_word: "托盘自启",
-    tray_autostart_off_note: "（本次托盘仍在运行，下次登录不启动）",
+    tray_word_short: "托盘",
+    menu_firmware_short: "固件",
+    tray_autostart_off_note: "(本次托盘仍在运行，下次登录不启动)",
+    tray_autostart_off_short: "(下次登录不启动)",
     bad_choice: "未知键",
     limit_label: "上限",
     spp_label: "系统电源档",
@@ -277,6 +299,83 @@ const ZH: Text = Text {
 };
 
 impl Text {
+    /// TASKS r95 T125: every user-facing COPY field in one slice, for the punctuation/CJK
+    /// test. The three separators (`colon`, `clause_sep`, `paren_gap`) are not copy, and
+    /// `paren_gap` is deliberately empty in Chinese; `tier_labels` is an array, not a field.
+    #[must_use]
+    pub fn copy_fields(&self) -> Vec<&'static str> {
+        vec![
+            self.manual,
+            self.firmware,
+            self.invalid,
+            self.battery,
+            self.quit,
+            self.details,
+            self.firmware_toggle,
+            self.recommended,
+            self.auto_word,
+            self.hot_word,
+            self.record_stale,
+            self.power_label,
+            self.cpu_label,
+            self.hottest_label,
+            self.pl_vendor,
+            self.pl_cleared,
+            self.fan_label,
+            self.sv_dormant,
+            self.manual_fan,
+            self.manual_tier,
+            self.idle_word,
+            self.no_power_word,
+            self.sensor_lost_word,
+            self.hint,
+            self.skin,
+            self.supply,
+            self.fan_sv,
+            self.fan_ec,
+            self.fan_released,
+            self.unknown,
+            self.quiet,
+            self.cool,
+            self.menu_firmware,
+            self.on_word,
+            self.off_word,
+            self.quit_short,
+            self.tray_autostart_word,
+            self.tray_word_short,
+            self.menu_firmware_short,
+            self.tray_autostart_off_note,
+            self.tray_autostart_off_short,
+            self.bad_choice,
+            self.limit_label,
+            self.spp_label,
+            self.record_label,
+            self.executor_label,
+            self.normal,
+            self.shadow,
+            self.memory_label,
+            self.charger_label,
+            self.back_word,
+            self.band_hint,
+            self.exec_unknown,
+            self.stale_word,
+            self.unreachable_readings,
+            self.control_label,
+            self.control_sv,
+            self.control_firmware,
+            self.mode_missing_note,
+            self.mode_invalid_note,
+            self.power_source_label,
+            self.ac_word,
+            self.epp_label,
+            self.tier_inert,
+            self.tier_inert_invalid,
+            self.needs_root,
+            self.trip_title,
+            self.trip_body,
+        ]
+    }
+
     /// TASKS r57: the terminal status is one complete sentence, not a chain of words.
     fn tier_word(&self, label: &str) -> String {
         if self.zh {
@@ -396,6 +495,16 @@ impl Text {
             "由固件管理，sv 已休眠"
         } else {
             "firmware in control, sv is dormant"
+        }
+    }
+
+    /// TASKS r95 T128: the one line printed instead of a menu on a terminal narrower than 64.
+    #[must_use]
+    pub fn too_narrow(&self, cols: usize) -> String {
+        if self.zh {
+            format!("终端太窄：至少 64 列（当前 {cols} 列）")
+        } else {
+            format!("terminal too narrow: at least 64 columns (now {cols})")
         }
     }
 
@@ -547,6 +656,9 @@ pub struct View {
     /// The EPP personality in force (`power`/`balance_performance`/`performance`).
     /// `None` = unknown -- the page says so instead of guessing.
     pub epp: Option<String>,
+    /// TASKS r95 T129: the CPU package temperature (coretemp + TCPU), whole °C. `None` =
+    /// unreadable; the surfaces print `-`. Read by the CLI/tray, never by the pure presenter.
+    pub cpu_c: Option<i32>,
     /// TASKS r92 T120: the TRAY's login autostart (`sv-tray autostart`, a per-user unit),
     /// read once by the menu and refreshed after a toggle. `None` = unknown.
     /// NOT the machine's `sv autostart` (system units, root).
@@ -717,150 +829,211 @@ impl View {
         }
     }
 
-    /// The details page's second column starts here (display cells from the row start).
-    const COLUMN2: usize = 24;
-
-    fn two_columns(left: &str, right: &str) -> String {
-        let pad = Self::COLUMN2.saturating_sub(display_width(left)).max(1);
-        format!("{left}{}{right}", " ".repeat(pad))
+    /// TASKS r95 T129: the CPU package temperature in whole °C, `-` when unreadable.
+    fn cpu_text(&self) -> String {
+        self.cpu_c
+            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius} °C"))
     }
 
-    /// `功率: 1.5 W，本档可设 3-17 W` (no range when no tier is in effect).
+    /// TASKS r95 T129: the hottest valid EC sensor and its user-facing part. Ties keep the
+    /// fixed order `skin1 > skin2 > vr > memory > charger1`; all invalid -> `None`.
     #[must_use]
-    pub fn power_row(&self, t: &Text) -> String {
-        let power = self
-            .power_w
-            .map_or_else(|| "-".to_owned(), |watts| format!("{watts:.1} W"));
-        let mut row = format!("{}{}{power}", t.power_label, t.colon);
-        if self.power_w.is_some() {
-            if let Some((low, high)) = self.power_band() {
-                row.push_str(&format!("{}{} {low}-{high} W", t.clause_sep, t.band_hint));
+    pub fn hottest_part(&self, t: &Text) -> Option<(&'static str, f64)> {
+        let order = [
+            ("skin1", t.skin),
+            ("skin2", t.skin),
+            ("vr", t.supply),
+            ("memory", t.memory_label),
+            ("charger1", t.charger_label),
+        ];
+        let mut best: Option<(&'static str, f64)> = None;
+        for (key, part) in order {
+            if let Some(Some(celsius)) = self.temps.get(key) {
+                if best.is_none_or(|(_, hottest)| *celsius > hottest) {
+                    best = Some((part, *celsius));
+                }
             }
         }
-        row
+        best
     }
 
-    /// `温度: 31 °C，风扇: EC 曲线(静音)`.
-    #[must_use]
-    pub fn temp_fan_row(&self, t: &Text) -> String {
-        let temp = self
-            .t_max
-            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.0} °C"));
-        format!(
-            "{}{}{temp}{}{}{}{}",
-            t.temp_label,
-            t.colon,
-            t.clause_sep,
-            t.fan_label,
-            t.colon,
-            self.fan_summary(t)
+    fn hottest_text(&self, t: &Text) -> String {
+        self.hottest_part(t).map_or_else(
+            || "-".to_owned(),
+            |(part, celsius)| format!("{part} {celsius:.0} °C"),
         )
     }
 
-    /// `皮肤: 27.8/27.2 °C      供电: 31.1 °C`.
-    #[must_use]
-    pub fn skin_supply_row(&self, t: &Text) -> String {
-        let left = format!(
-            "{}{}{}/{} °C",
-            t.skin,
-            t.colon,
-            self.temp_or_dash("skin1"),
-            self.temp_or_dash("skin2")
-        );
-        let right = format!("{}{}{} °C", t.supply, t.colon, self.temp_or_dash("vr"));
-        Self::two_columns(&left, &right)
+    /// TASKS r95 T124: the details table's left values, with no label prefix.
+    fn power_value(&self) -> String {
+        self.power_w.map_or_else(
+            || "-".to_owned(),
+            |watts| match self.power_band() {
+                Some((low, high)) => format!("{watts:.1} W ({low}-{high} W)"),
+                None => format!("{watts:.1} W"),
+            },
+        )
     }
 
-    /// `内存: 28.6 °C           充电: 28.6 °C`.
-    #[must_use]
-    pub fn memory_charger_row(&self, t: &Text) -> String {
-        let left = format!(
-            "{}{}{} °C",
-            t.memory_label,
-            t.colon,
-            self.temp_or_dash("memory")
-        );
-        let right = format!(
-            "{}{}{} °C",
-            t.charger_label,
-            t.colon,
-            self.temp_or_dash("charger1")
-        );
-        Self::two_columns(&left, &right)
+    fn fan_value(&self, t: &Text) -> String {
+        if self.reachable {
+            self.fan_summary(t)
+        } else {
+            "-".to_owned()
+        }
     }
 
-    /// `上限: 17/17 W           系统电源档: 平衡`.
-    #[must_use]
-    pub fn limits_row(&self, t: &Text) -> String {
-        // TASKS r66 T81: the regime is part of the fact. `-` for a vendor 0xFF or a confirmed
-        // hand-back reads like "no information", when it is actually a decision.
-        let limits = match (self.pl_mode.as_deref(), self.limits) {
+    /// `17/17 W`, `vendor (0xFF)`, `固件表(已释放)` or `-` (TASKS r66 T81).
+    fn limit_value(&self, t: &Text) -> String {
+        match (self.pl_mode.as_deref(), self.limits) {
             (Some("vendor"), _) => t.pl_vendor.to_owned(),
             (Some("none"), None) => t.pl_cleared.to_owned(),
             (_, Some((pl1, pl2))) => format!("{pl1}/{pl2} W"),
             (_, None) => "-".to_owned(),
-        };
-        let spp = self
-            .spp
+        }
+    }
+
+    fn spp_value(&self, t: &Text) -> String {
+        self.spp
             .as_deref()
             .map(|name| match name {
                 "power-saver" | "balanced" | "performance" => self.tier_label(name, t),
                 other => other.to_owned(),
             })
-            .unwrap_or_else(|| t.invalid.to_owned());
-        let left = format!("{}{}{limits}", t.limit_label, t.colon);
-        let right = format!("{}{}{spp}", t.spp_label, t.colon);
-        Self::two_columns(&left, &right)
+            .unwrap_or_else(|| t.invalid.to_owned())
     }
 
-    /// `控制: sv (file)` -- the control mode plus its provenance (TASKS r89 T111).
-    #[must_use]
-    pub fn control_row(&self, t: &Text) -> String {
-        let name = self.control.value.map_or(t.unknown, |mode| mode.name());
-        let source = match self.control.source {
-            PolicySource::File => t.source_file,
-            PolicySource::Missing => t.source_missing,
-            PolicySource::Invalid => t.source_invalid,
+    /// TASKS r95 T130: who manages the machine, plus the mode file's state only when it is
+    /// missing or invalid. `sv` is a product name, so it is not translated.
+    fn control_value(&self, t: &Text) -> String {
+        let managed = if self.control.name() == Some("system") {
+            t.control_firmware
+        } else {
+            t.control_sv
         };
-        format!("{}{}{name} ({source})", t.control_label, t.colon)
+        match self.control.source {
+            PolicySource::File => managed.to_owned(),
+            PolicySource::Missing => format!("{managed}{}{}", t.paren_gap, t.mode_missing_note),
+            PolicySource::Invalid => {
+                format!("{}{}{}", t.unknown, t.paren_gap, t.mode_invalid_note)
+            }
+        }
     }
 
-    /// `电源: AC|电池|未知`.
-    #[must_use]
-    pub fn power_source_row(&self, t: &Text) -> String {
-        let word = match self.on_ac {
+    fn power_source_value(&self, t: &Text) -> String {
+        match self.on_ac {
             Some(true) => t.ac_word,
             Some(false) => t.battery,
             None => t.unknown,
-        };
-        format!("{}{}{word}", t.power_source_label, t.colon)
+        }
+        .to_owned()
     }
 
-    /// `EPP: power · no_turbo=1` (unknown halves say `未知`, never a guess).
-    #[must_use]
-    pub fn lever_row(&self, t: &Text) -> String {
+    fn lever_value(&self, t: &Text) -> String {
         let epp = self.epp.as_deref().unwrap_or(t.unknown);
         let no_turbo = self
             .no_turbo
             .map_or_else(|| t.unknown.to_owned(), |value| value.to_string());
-        format!("{}{}{epp} · no_turbo={no_turbo}", t.epp_label, t.colon)
+        format!("{epp} · no_turbo={no_turbo}")
     }
 
-    /// `执行器: 正常` (or `影子` / `状态未知`).
-    #[must_use]
-    pub fn executor_row(&self, t: &Text) -> String {
-        let exec = match self.exec_mode.as_str() {
+    fn executor_value(&self, t: &Text) -> String {
+        match self.exec_mode.as_str() {
             "live" => t.normal,
             "shadow" => t.shadow,
             _ => t.exec_unknown,
-        };
-        format!("{}{}{exec}", t.executor_label, t.colon)
+        }
+        .to_owned()
     }
 
-    /// `记录: 已过期` -- only for a stale/invalid auto record.
-    #[must_use]
-    pub fn stale_record_row(&self, t: &Text) -> String {
-        format!("{}{}{}", t.record_label, t.colon, t.stale_word)
+    fn skin_value(&self) -> String {
+        format!(
+            "{}/{} °C",
+            self.temp_or_dash("skin1"),
+            self.temp_or_dash("skin2")
+        )
+    }
+
+    fn supply_value(&self) -> String {
+        format!("{} °C", self.temp_or_dash("vr"))
+    }
+
+    fn memory_value(&self) -> String {
+        format!("{} °C", self.temp_or_dash("memory"))
+    }
+
+    fn charger_value(&self) -> String {
+        format!("{} °C", self.temp_or_dash("charger1"))
+    }
+
+    /// TASKS r95 T124: the widest `label + ": "` in this language (zh 12, en 16).
+    fn label_width(t: &Text) -> usize {
+        [
+            t.power_label,
+            t.cpu_label,
+            t.fan_label,
+            t.limit_label,
+            t.control_label,
+            t.spp_label,
+            t.power_source_label,
+            t.epp_label,
+            t.executor_label,
+        ]
+        .iter()
+        .map(|label| display_width(label) + display_width(t.colon))
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// TASKS r95 T124: `COLUMN2` = the widest left cell among the four rows that have a
+    /// right column, plus two (zh 28, en 34).
+    fn column2(&self, t: &Text) -> usize {
+        // TASKS r95 T124: fixed per language (zh 28, en 34), i.e. the widest left cell of
+        // the design (`EC curve (quiet)` in English) plus two. A shorter value (a percentage
+        // fan) must not make the right-hand column jump around.
+        if t.zh {
+            28
+        } else {
+            34
+        }
+    }
+
+    /// TASKS r95 T124: the widest right-hand `label + ": "` (zh 6, en 9).
+    fn label2_width(t: &Text) -> usize {
+        if t.zh {
+            6
+        } else {
+            9
+        }
+    }
+
+    fn left_cell(t: &Text, label: &str, value: &str, column: usize) -> String {
+        // `colon` already carries its trailing space; when the label is the widest, pad is 0.
+        let pad = column.saturating_sub(display_width(label) + display_width(t.colon));
+        format!("{label}{}{}{value}", t.colon, " ".repeat(pad))
+    }
+
+    /// One details row without a right column.
+    fn detail_row(t: &Text, label: &str, value: &str) -> String {
+        Self::left_cell(t, label, value, Self::label_width(t))
+    }
+
+    /// One details row with a right column (TASKS r95 T124).
+    fn detail_row2(
+        &self,
+        t: &Text,
+        label: &str,
+        value: &str,
+        label2: &str,
+        value2: &str,
+    ) -> String {
+        let column2 = self.column2(t);
+        let label_w = Self::label_width(t);
+        let label2_w = Self::label2_width(t);
+        let left = Self::left_cell(t, label, value, label_w);
+        let pad = column2.saturating_sub(display_width(&left)).max(2);
+        let right = Self::left_cell(t, label2, value2, label2_w);
+        format!("{left}{}{right}", " ".repeat(pad))
     }
 
     /// The plain status text: the sentence plus `，注意过热` when hot (TASKS r57/r59). The
@@ -899,7 +1072,7 @@ enum State {
 
 /// The three reading VALUES (power, temperature, fan). `-` when the executor is unreachable
 /// or a value is missing; the band only with an effective tier.
-fn readings(view: &View, t: &Text) -> [String; 3] {
+fn readings(view: &View, t: &Text) -> [String; 4] {
     let power = if view.reachable {
         view.power_w.map_or_else(
             || "-".to_owned(),
@@ -911,9 +1084,13 @@ fn readings(view: &View, t: &Text) -> [String; 3] {
     } else {
         "-".to_owned()
     };
-    let temp = if view.reachable {
-        view.t_max
-            .map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.0} °C"))
+    let cpu = if view.reachable {
+        view.cpu_text()
+    } else {
+        "-".to_owned()
+    };
+    let hottest = if view.reachable {
+        view.hottest_text(t)
     } else {
         "-".to_owned()
     };
@@ -922,17 +1099,16 @@ fn readings(view: &View, t: &Text) -> [String; 3] {
     } else {
         "-".to_owned()
     };
-    [power, temp, fan]
+    [power, cpu, hottest, fan]
 }
 
-/// The three reading rows (TASKS r63): always `label: value`, with the values aligned by
-/// padding after the colon to the longest label of the language (Chinese labels are equal;
-/// English `Temp`/`Fan` gain one/two spaces). The menu page, `sv overview` and the tray's
-/// details all go through here.
+/// The four reading rows (TASKS r95 T129): always `label: value`, with the values aligned by
+/// padding after the colon to the longest label of the language. The menu page, `sv overview`
+/// and the tray's details all go through here.
 #[must_use]
 pub fn readings_rows(view: &View, t: &Text) -> Vec<String> {
-    let [power, temp, fan] = readings(view, t);
-    let labels = [t.power_label, t.temp_label, t.fan_label];
+    let [power, cpu, hottest, fan] = readings(view, t);
+    let labels = [t.power_label, t.cpu_label, t.hottest_label, t.fan_label];
     let width = labels
         .iter()
         .map(|label| display_width(label))
@@ -940,7 +1116,7 @@ pub fn readings_rows(view: &View, t: &Text) -> Vec<String> {
         .unwrap_or(0);
     labels
         .iter()
-        .zip([power, temp, fan])
+        .zip([power, cpu, hottest, fan])
         .map(|(label, value)| {
             let pad = width.saturating_sub(display_width(label));
             format!("{label}{}{}{value}", t.colon, " ".repeat(pad))
@@ -948,8 +1124,8 @@ pub fn readings_rows(view: &View, t: &Text) -> Vec<String> {
         .collect()
 }
 
-/// The tray's four rows (TASKS r58/r61): the SAME status sentence the tooltip and the
-/// terminal show, FIRST (no `状态:` label), then the readings with colons.
+/// The tray's five rows (TASKS r58/r61, r95 T129): the SAME status sentence the tooltip and
+/// the terminal show, FIRST (no `状态:` label), then the four readings with colons.
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
     let mut rows = vec![view.status_text(t)];
@@ -995,8 +1171,8 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         // prints), so the details page can show what EPP/turbo are actually doing.
         no_turbo: Some(policy.lever().0),
         epp: Some(policy.lever().1.to_owned()),
-        // The MENU fills this in after one `sv-tray autostart status` read (TASKS r92 T120);
-        // the presenter itself never spawns anything.
+        // The CLI/tray fill these in (TASKS r95 T129 / r92 T120); the presenter is pure.
+        cpu_c: None,
         tray_autostart: None,
         claim: snapshot.claim().to_owned(),
         tier: policy.tier_read(),
@@ -1204,7 +1380,7 @@ pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
     (status_row(view, t, Style::plain()), readings_rows(view, t))
 }
 
-/// The four lines `sv overview` prints: the three readings and the `状态:` row, two-space
+/// The five lines `sv overview` prints: the status sentence and the four readings, two-space
 /// indent, no title, no menu, no decorative blank lines.
 #[must_use]
 pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
@@ -1225,21 +1401,46 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
     if !view.reachable {
         return vec![t.unreachable_readings.to_owned()];
     }
+    // TASKS r95 T124: four rows with a right column (the EC sensors), then one fact per
+    // row. No `，` joins, and no separate "hottest" summary row: CPU is its own reading and
+    // every EC sensor keeps its own cell.
     let mut rows = vec![
-        view.power_row(t),
-        view.temp_fan_row(t),
-        view.skin_supply_row(t),
-        view.memory_charger_row(t),
-        view.limits_row(t),
-        // TASKS r89 T111: who owns what, where the power comes from, and what the OS lever
-        // actually does -- the three questions the page could not answer before.
-        view.control_row(t),
-        view.power_source_row(t),
-        view.lever_row(t),
-        view.executor_row(t),
+        view.detail_row2(
+            t,
+            t.power_label,
+            &view.power_value(),
+            t.skin,
+            &view.skin_value(),
+        ),
+        view.detail_row2(
+            t,
+            t.cpu_label,
+            &view.cpu_text(),
+            t.supply,
+            &view.supply_value(),
+        ),
+        view.detail_row2(
+            t,
+            t.fan_label,
+            &view.fan_value(t),
+            t.memory_label,
+            &view.memory_value(),
+        ),
+        view.detail_row2(
+            t,
+            t.limit_label,
+            &view.limit_value(t),
+            t.charger_label,
+            &view.charger_value(),
+        ),
+        View::detail_row(t, t.control_label, &view.control_value(t)),
+        View::detail_row(t, t.spp_label, &view.spp_value(t)),
+        View::detail_row(t, t.power_source_label, &view.power_source_value(t)),
+        View::detail_row(t, t.epp_label, &view.lever_value(t)),
+        View::detail_row(t, t.executor_label, &view.executor_value(t)),
     ];
     if view.auto_source == Some(PolicySource::Invalid) {
-        rows.push(view.stale_record_row(t));
+        rows.push(View::detail_row(t, t.record_label, t.stale_word));
     }
     rows
 }
@@ -1248,7 +1449,7 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
 /// row shape as the menu page (TASKS r58).
 #[must_use]
 pub fn details_menu_row(t: &Text) -> String {
-    let widths = tier_columns(t);
+    let widths = tier_columns(t, 2);
     let back = format!("[D] {}", t.back_word);
     let quit = format!("[Q] {}", t.quit_short);
     let mut row = String::from("  ");
@@ -1259,13 +1460,13 @@ pub fn details_menu_row(t: &Text) -> String {
 }
 
 /// The four tier columns' widths (the marker slot included; the last has no trailing gap).
-fn tier_columns(t: &Text) -> [usize; 4] {
-    const GAP: usize = 2;
+/// `gap` is 2 normally and 1 only when a narrow terminal needs it (TASKS r95 T128).
+fn tier_columns(t: &Text, gap: usize) -> [usize; 4] {
     let mut widths = [0usize; 4];
     for (index, label) in t.tier_labels.iter().enumerate() {
-        widths[index] = display_width(&format!("[{}] {label}", index + 1)) + 2 + GAP;
+        widths[index] = display_width(&format!("[{}] {label}", index + 1)) + 2 + gap;
     }
-    widths[3] = widths[3].saturating_sub(GAP);
+    widths[3] = widths[3].saturating_sub(gap);
     widths
 }
 
@@ -1287,9 +1488,10 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
 ///
-/// The action row is exactly (both languages, from `Text`):
-/// `[D] 详情  [T] 托盘自启(开)  [F] 由固件管理(关)  [Q] 退出`
-/// -- the ONLY tray control is that one autostart toggle (TASKS r92 T120).
+/// The action row's cells sit at fixed columns for the language (TASKS r95 T124): each cell
+/// is padded to the widest state it can show, then one two-space gap. zh puts `[F]` at 30 and
+/// `[Q]` at 50; en puts them at 41 and 69. A 64-79 column terminal switches to the short
+/// labels (`Tray (off)`, `Firmware (off)`) and the row still fits (TASKS r95 T128).
 ///
 /// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
 /// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
@@ -1297,6 +1499,12 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// reserved for every cell, whether or not it holds the mark, so the grid never moves.
 #[must_use]
 pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
+    menu_lines_in(view, t, style, 80)
+}
+
+/// [`menu_lines`] for a terminal of `width` display cells.
+#[must_use]
+pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<String> {
     // TASKS r51 T37: only a machine that `sv` actually controls has a "current" tier. Under
     // firmware (or an unreadable mode file) all four cells are dim and unmarked, exactly
     // like the tray's disabled radio.
@@ -1318,8 +1526,8 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         })
         .collect();
 
-    let widths = tier_columns(t);
-    let first = {
+    let tier_row = |gap: usize| {
+        let widths = tier_columns(t, gap);
         let mut line = String::from("  ");
         for (index, (cell, marker)) in cells.iter().enumerate() {
             let used = display_width(cell) + display_width(marker);
@@ -1341,32 +1549,85 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         }
         line.trim_end().to_owned()
     };
+    // TASKS r95 T128: the full gap first; a 1-cell gap is the only squeeze left, and the
+    // 64-column floor exists because the English row is exactly 64 with gap 2.
+    let mut first = tier_row(2);
+    if display_width(&strip_ansi(&first)) > width {
+        first = tier_row(1);
+    }
 
     let firmware_state = if view.control.name() == Some("system") {
         t.on_word
     } else {
         t.off_word
     };
-    let firmware = format!("[F] {}{}({firmware_state})", t.menu_firmware, t.paren_gap);
-    let firmware = if style.color && view.control.name() == Some("system") {
-        Ink::Accent.paint(&firmware)
-    } else {
-        firmware
-    };
-    // TASKS r92 T120: the menu is deliberately small -- four tiers, details, ONE tray
-    // autostart toggle (the tray's login unit, not the machine's `sv autostart`), the
-    // firmware switch and quit. No help page, no tray page.
     let tray_autostart = match view.tray_autostart {
         Some(true) => t.on_word,
         Some(false) => t.off_word,
         None => "?",
     };
-    let second = format!(
-        "  [D] {}  [T] {}{}({tray_autostart})  {firmware}  [Q] {}",
-        t.details, t.tray_autostart_word, t.paren_gap, t.quit_short
-    );
+    let full = action_row(view, t, style, false, firmware_state, tray_autostart);
+    let second = if display_width(&strip_ansi(&full)) <= width {
+        full
+    } else {
+        action_row(view, t, style, true, firmware_state, tray_autostart)
+    };
 
     vec![first, second.trim_end().to_owned()]
+}
+
+/// The `[D]/[T]/[F]/[Q]` row. `compact` uses the short tray/firmware words for 64-79 column
+/// terminals; the cell widths are the widest state each key can show (TASKS r95 T124/T128).
+fn action_row(
+    view: &View,
+    t: &Text,
+    style: Style,
+    compact: bool,
+    firmware_state: &str,
+    tray_state: &str,
+) -> String {
+    let tray_label = if compact {
+        t.tray_word_short
+    } else {
+        t.tray_autostart_word
+    };
+    let firmware_label = if compact {
+        t.menu_firmware_short
+    } else {
+        t.menu_firmware
+    };
+    let tray_cell = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
+    let firmware_cell = |state: &str| format!("[F] {firmware_label}{}({state})", t.paren_gap);
+    let tray_w = [t.on_word, t.off_word, "?"]
+        .iter()
+        .map(|state| display_width(&tray_cell(state)))
+        .max()
+        .unwrap_or(0);
+    let firmware_w = [t.on_word, t.off_word]
+        .iter()
+        .map(|state| display_width(&firmware_cell(state)))
+        .max()
+        .unwrap_or(0);
+
+    let details = format!("[D] {}", t.details);
+    let tray = tray_cell(tray_state);
+    let firmware = firmware_cell(firmware_state);
+    let quit = format!("[Q] {}", t.quit_short);
+    let firmware_painted = if style.color && view.control.name() == Some("system") {
+        Ink::Accent.paint(&firmware)
+    } else {
+        firmware.clone()
+    };
+
+    let mut row = String::from("  ");
+    row.push_str(&details);
+    row.push_str("  ");
+    row.push_str(&tray);
+    row.push_str(&" ".repeat(tray_w.saturating_sub(display_width(&tray)) + 2));
+    row.push_str(&firmware_painted);
+    row.push_str(&" ".repeat(firmware_w.saturating_sub(display_width(&firmware)) + 2));
+    row.push_str(&quit);
+    row.trim_end().to_owned()
 }
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.

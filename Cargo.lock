@@ -487,6 +487,7 @@ name = "sv"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "serde",
  "serde_json",
  "sv-client",

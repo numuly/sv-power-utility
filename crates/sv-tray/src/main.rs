@@ -269,7 +269,7 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
     let policy = sv_client::read_policy_snapshot(config);
     // Round 29 E3: full status + the LEAN EC state (7 reads instead of 11). An older executor
     // refuses `snapshot-lean` and the client falls back to `snapshot`.
-    match sv_client::snapshot::read_lean(&config.socket, timeout) {
+    let mut view = match sv_client::snapshot::read_lean(&config.socket, timeout) {
         // TASKS r44 T19: the words/layout come from the shared presenter; the tray only reads.
         // The tray never shows the PPD row; it reads no PPD.
         Ok(snapshot) => sv_client::present::view(&snapshot, &policy, None),
@@ -279,7 +279,11 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
             error: err,
             ..View::default()
         },
-    }
+    };
+    // TASKS r95 T129: the CPU package temperature is local sysfs, not an executor field; read
+    // it here and keep `present::view` pure.
+    view.cpu_c = sv_client::cpu_temp_c();
+    view
 }
 
 /// A complete refresh for the menu-open hook: `None` means "keep the cached view".
@@ -337,6 +341,9 @@ fn merge_carry(fresh: &mut View, cached: &View, stamps: &CarryStamps, now: Insta
             .is_some_and(|at| now.saturating_duration_since(at) < TEMP_STALE_AFTER)
     {
         fresh.t_max = cached.t_max;
+        // TASKS r95 T129: the top row names the hottest EC PART, so carry the sensor map
+        // with the scalar; carrying only `t_max` would leave the part name unknown.
+        fresh.temps = cached.temps.clone();
     }
     if fresh.power_w.is_none()
         && stamps
@@ -1950,6 +1957,7 @@ mod menu_refresh_tests {
         let last = now - Duration::from_secs(29);
         let mut cached = fresh.clone();
         cached.t_max = Some(41.5);
+        cached.temps = [("vr".to_owned(), Some(41.5))].into_iter().collect();
 
         // < 30 s: carry the value, and the carried view equals the cache, so the A1
         // "no change -> no handle update" path still sees equality.
@@ -1972,8 +1980,8 @@ mod menu_refresh_tests {
         let details = details_labels(&tray_with(within.clone(), &path));
         assert!(
             details
-                .get(2)
-                .is_some_and(|line| line.contains(&format!("{} °C", 42))),
+                .iter()
+                .any(|line| line.contains(&format!("{} °C", 42))),
             "the carried temperature must show in the details: {details:?}"
         );
         let labels = top_labels(&tray_with(within.clone(), &path));
@@ -1990,7 +1998,7 @@ mod menu_refresh_tests {
         let details = details_labels(&tray_with(stale.clone(), &path));
         assert!(
             details
-                .get(2)
+                .get(3)
                 .is_some_and(|line| line.contains("-") && !line.contains("41.5")),
             "a stale temperature must not be shown as current: {details:?}"
         );
@@ -1999,11 +2007,12 @@ mod menu_refresh_tests {
         let recovered_at = stale_at + Duration::from_secs(5);
         let mut recovered = stale;
         recovered.t_max = Some(32.0);
+        recovered.temps = [("vr".to_owned(), Some(32.0))].into_iter().collect();
         merge_carry(&mut recovered, &cached, &stamps, recovered_at);
         assert_eq!(recovered.t_max, Some(32.0));
         let details = details_labels(&tray_with(recovered, &path));
         assert!(
-            details.get(2).is_some_and(|line| line.contains("32 °C")),
+            details.get(3).is_some_and(|line| line.contains("32 °C")),
             "a real reading wins immediately: {details:?}"
         );
 
@@ -2201,7 +2210,7 @@ mod menu_refresh_tests {
             Path::new("/tmp/does-not-matter"),
         );
         let rows = details_labels(&tray);
-        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows.len(), 5, "{rows:?}");
 
         // Every child is an informative, non-clickable Standard row.
         let sub = tray
@@ -2231,7 +2240,7 @@ mod menu_refresh_tests {
             Path::new("/tmp/x"),
         );
         let rows = details_labels(&invalid);
-        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows.len(), 5, "{rows:?}");
         assert!(rows[0].contains("档位文件无效"), "{rows:?}");
     }
 
