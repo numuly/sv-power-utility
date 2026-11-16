@@ -633,10 +633,11 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks
 
-    no COMMAND       in a terminal: overview + the [1-4]/f/d/q menu. Line input
-                     only, no TUI, no raw mode, arrow keys do not work. Piped,
-                     redirected, or under systemd (stdin/stdout on /dev/null):
-                     the governor, as before.";
+    no COMMAND       in a terminal: overview + the [1-4]/t/f/d/h/q menu
+                     (t = tray page, h = help; `tray status|show|hide|quit|
+                     autostart …` is typed at the prompt). Line input only; no
+                     TUI, no raw mode, arrows do not work. Piped, redirected, or
+                     under systemd (stdin/stdout on /dev/null): the governor.";
 
 /// The glossary is part of the contract, not decoration: `fan-profile` shows a claim, and
 /// the sentence saying so must survive every future edit (guarded by a test).
@@ -889,7 +890,7 @@ fn full_help_all() -> String {
     ));
     out.push_str("\nUSAGE\n");
     out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
-    out.push_str("    sv                  in a terminal: overview + menu\n");
+    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/f/d/h/q)\n");
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");
@@ -1563,9 +1564,13 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
             .collect();
         return serde_json::Value::Object(map).to_string();
     }
+    // TASKS r90 T116: pad every key to the LONGEST key plus one space. The old fixed 24 left
+    // `fan_target_c_performance` (24 chars) glued to its value, so a `key value` parser read
+    // the line as one field.
+    let width = entries.iter().map(|(key, _)| key.len()).max().unwrap_or(0) + 1;
     entries
         .into_iter()
-        .map(|(key, value)| format!("{key:<24}{value}"))
+        .map(|(key, value)| format!("{key:<width$}{value}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2723,6 +2728,27 @@ mod tests {
         assert_eq!(value("vendor_min_busy_pct").as_deref(), Some("70"));
         assert_eq!(value("interval").as_deref(), Some("7"));
         assert!(value("socket").is_some(), "{text}");
+
+        // TASKS r90 T116: EVERY line is `key` + at least one space + value. The longest key
+        // (`fan_target_c_performance`) used to swallow its separator.
+        for line in text.lines() {
+            let key_len = line
+                .find(' ')
+                .unwrap_or_else(|| panic!("no separator in {line:?}"));
+            assert!(key_len > 0, "empty key in {line:?}");
+            assert!(
+                line.chars().nth(key_len) == Some(' '),
+                "the character after the key must be a space: {line:?}"
+            );
+        }
+        let fan_line = text
+            .lines()
+            .find(|line| line.starts_with("fan_target_c_performance"))
+            .expect("the longest key is present");
+        assert!(
+            fan_line.starts_with("fan_target_c_performance "),
+            "{fan_line:?}"
+        );
 
         let json = format_config(&config, &path, true);
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");

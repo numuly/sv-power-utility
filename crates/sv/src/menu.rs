@@ -85,9 +85,12 @@ pub fn wait_event(receiver: &Receiver<String>, tick: Duration) -> Event {
 enum Page {
     Menu,
     Details,
-    /// TASKS r89 T111: the `?` page. Fixed height, never scrolls; every key but `q` returns
-    /// to the menu WITHOUT running an action (a help page must not be a write surface).
+    /// TASKS r89 T111 / r90 T117: the `h` page. Fixed height, never scrolls; every key but
+    /// `q` returns to the menu WITHOUT running an action (a help page must not be a write
+    /// surface).
     Help,
+    /// TASKS r90 T117: the tray page -- status, show/hide/quit/autostart, all non-blocking.
+    Tray,
 }
 
 /// What a key did.
@@ -169,15 +172,41 @@ fn act(config: &GovernorConfig, view: &View, page: &mut Page, key: &str, text: &
         return Step::Stay(None);
     }
     if matches!(page, Page::Help) {
-        // TASKS r89 T111: the help page is read-only. `?` goes back; EVERY other key also
-        // goes back and does nothing -- a stray `2` here must not write a tier file.
+        // TASKS r89 T111: the help page is read-only. EVERY key goes back and does nothing --
+        // a stray `2` here must not write a tier file.
         *page = Page::Menu;
         return Step::Stay(None);
     }
+    // TASKS r90 T117: `h` (or the old `?`) opens the help page from ANY page, and only ever
+    // opens help -- it never runs an action.
+    if key.eq_ignore_ascii_case("h") || key == "?" {
+        *page = Page::Help;
+        return Step::Stay(None);
+    }
     match page {
+        Page::Tray => {
+            let note = match key.to_ascii_lowercase().as_str() {
+                // `d` returns, like the details page.
+                "d" => {
+                    *page = Page::Menu;
+                    None
+                }
+                // `s` re-reads the two status lines; the redraw does that anyway.
+                "s" => None,
+                "o" => Some(run_tray_line("tray show", text)),
+                "x" => Some(run_tray_line("tray hide", text)),
+                "u" => Some(run_tray_line("tray quit", text)),
+                // `a` only SHOWS autostart; on/off are typed (`tray autostart on|off`), the
+                // menu does not guess which one you want.
+                "a" => None,
+                // Everything else on this page is a no-op (防误触).
+                _ => None,
+            };
+            Step::Stay(note)
+        }
         Page::Menu => {
-            if key == "?" {
-                *page = Page::Help;
+            if key.eq_ignore_ascii_case("t") {
+                *page = Page::Tray;
                 return Step::Stay(None);
             }
             if key.eq_ignore_ascii_case("d") {
@@ -265,8 +294,57 @@ fn page_body(
         Page::Menu => menu_page(view, text, style, note),
         Page::Details => details_page(view, text, style, trend),
         Page::Help => help_page(text, style),
+        Page::Tray => tray_page(text, style, note),
     }
 }
+
+/// TASKS r90 T117: the `[T]` tray page. Fixed height (<= 12 lines): the tray's own status, its
+/// autostart state, one key row, one navigation row. Every action is non-blocking.
+fn tray_page(text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
+    let status = match run_program(&tray_bin(), &["--status"]) {
+        Ok(out) => compact(&out, 62),
+        Err(err) => format!("{}{err}", text.failed),
+    };
+    // `sv-tray autostart status` prints three lines (unit / login entry / app entry). The
+    // page has ONE cell for it, so join them and cut them to the width of the cell (T117).
+    let autostart = match run_program(&tray_bin(), &["autostart", "status"]) {
+        // `autostart status` prints the file paths too; the cell keeps the STATES only.
+        Ok(out) => {
+            let states = out
+                .lines()
+                .map(|line| line.split(" (").next().unwrap_or(line).to_owned())
+                .map(|line| {
+                    line.replace("login entry:", "login")
+                        .replace("app entry:", "app")
+                        .replace("unit:", "unit")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            compact(&states, 62)
+        }
+        Err(err) => format!("{}{err}", text.failed),
+    };
+    let lines = vec![
+        present::title_text(env!("CARGO_PKG_VERSION"), style),
+        String::new(),
+        indent(text.tray_word),
+        String::new(),
+        indent(&format!("[S] {}: {status}", text.tray_status_label)),
+        indent(&format!("[A] {}: {autostart}", text.tray_autostart_label)),
+        note.map_or_else(String::new, indent),
+        indent("[S] 状态  [O] 显示  [X] 隐藏  [U] 退出托盘  [A] 自启"),
+        indent(&format!(
+            "[D] {}  [H] {}  [Q] {}",
+            text.back_word, text.help_title, text.quit_short
+        )),
+        String::new(),
+    ];
+    debug_assert!(lines.len() <= TRAY_HEIGHT);
+    lines
+}
+
+/// The tray page's fixed budget (TASKS r90 T117).
+const TRAY_HEIGHT: usize = 12;
 
 /// TASKS r89 T115: the number of samples behind the trend row (5 s x 60 = 5 minutes).
 const TREND_SAMPLES: usize = 60;
@@ -298,8 +376,8 @@ fn help_page(text: &Text, style: Style) -> Vec<String> {
     }
     lines.push(String::new());
     lines.push(indent(&format!(
-        "[?] {}    [Q] {}",
-        text.back_word, text.quit_short
+        "{}    [Q] {}",
+        text.help_footer, text.quit_short
     )));
     debug_assert!(lines.len() <= HELP_HEIGHT);
     lines
@@ -525,6 +603,27 @@ fn one_line(parts: &[String]) -> String {
         out.push('…');
         out
     }
+}
+
+/// One line for a tray-page cell: `; ` between the output's lines, whitespace collapsed,
+/// then cut to `max` (TASKS r90 T117).
+fn compact(text: &str, max: usize) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.is_empty() {
+        return "-".to_owned();
+    }
+    if joined.chars().count() <= max {
+        return joined;
+    }
+    let mut out: String = joined.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn tray_running() -> bool {
@@ -883,6 +982,64 @@ mod tests {
         assert_eq!(trend.len(), TREND_SAMPLES, "the ring is capped at 60");
         assert_eq!(trend.first(), Some(&40.0), "the oldest samples are dropped");
         assert_eq!(trend.last(), Some(&99.0));
+    }
+
+    /// TASKS r90 T117: `h` (not just `?`) opens the help page, and any key there returns.
+    #[test]
+    fn the_help_key_is_h_on_every_page() {
+        let (config, dir) = temp_config();
+        let text = drive(&config, "h\n2\nq\n");
+        assert!(text.contains("Help") || text.contains("帮助"), "{text}");
+        assert!(
+            !config.intent_file.exists(),
+            "a key on the help page must not write the tier file"
+        );
+        // `h` opens it even from the details page.
+        let text = drive(&config, "d\nh\nq\n");
+        assert!(text.contains("Help") || text.contains("帮助"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r90 T117: `t` opens the tray page; its keys are the tray verbs, non-blocking;
+    /// `d` returns and any other key does nothing.
+    #[test]
+    fn the_tray_page_drives_the_tray_and_does_nothing_else() {
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let (config, dir) = temp_config();
+        let (tray, tray_log) = fake_tray(&dir);
+        std::env::set_var("SV_TRAY_BIN", &tray);
+        std::env::set_var("FAKE_TRAY_STATUS", "running");
+        let text = drive(&config, "t\ns\no\nx\nu\nz\nd\nq\n");
+        std::env::remove_var("SV_TRAY_BIN");
+        std::env::remove_var("FAKE_TRAY_STATUS");
+        assert!(text.contains("状态: running"), "the status line: {text}");
+        let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
+        for verb in ["--status", "--hide", "--quit"] {
+            assert!(
+                calls.lines().any(|line| line == verb),
+                "{verb} was not sent: {calls}"
+            );
+        }
+        // The fake says `running`, so `o` short-circuits instead of starting a second tray.
+        assert!(
+            text.contains("已在运行") || text.contains("already running"),
+            "{text}"
+        );
+        assert!(
+            !calls.lines().any(|line| line == "--show"),
+            "a running tray must not be started twice: {calls}"
+        );
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line.starts_with("autostart on") || line.starts_with("autostart off")),
+            "the tray page must not guess autostart on/off: {calls}"
+        );
+        assert!(
+            !config.intent_file.exists(),
+            "nothing on the tray page may write a tier file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pure three-way plan.

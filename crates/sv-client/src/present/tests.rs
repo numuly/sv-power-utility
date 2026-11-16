@@ -879,42 +879,49 @@ fn the_title_is_dim_only_when_coloured() {
     assert_eq!(strip_ansi(&coloured), plain);
 }
 
-/// TASKS r57: the menu's second row is `[D] [F] [Q]` -- `[D]` sits under `[1]`,
-/// `[F]` under `[2]`, and `[Q]` follows the firmware entry.
+/// TASKS r89 T111 / r90 T117: the menu's action row lists EVERY key the first screen offers --
+/// `[D]` details, `[T]` tray, `[F]` firmware, `[H]` help, `[Q]` quit -- in that order, with one
+/// fixed two-space gap, and the row stays inside 80 columns.
 #[test]
 fn the_menu_rows_are_ordered_and_aligned() {
     for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
         let t = text_for(lang);
         let lines = menu_lines(&view_at(true), &t, Style::plain());
-        let column = |line: &str, needle: &str| {
-            let at = line
+        let row = &lines[1];
+        let column = |needle: &str| {
+            let at = row
                 .find(needle)
-                .unwrap_or_else(|| panic!("{needle} missing in {line:?}"));
-            display_width(&line[..at])
+                .unwrap_or_else(|| panic!("{needle} missing in {row:?}"));
+            display_width(&row[..at])
         };
-        assert_eq!(
-            column(&lines[0], "[1]"),
-            column(&lines[1], "[D]"),
-            "{lang}: [D] must sit under [1]: {lines:?}"
-        );
-        assert_eq!(
-            column(&lines[0], "[2]"),
-            column(&lines[1], "[F]"),
-            "{lang}: [F] must sit under [2]: {lines:?}"
+        let (d, tray, f, h, q) = (
+            column("[D]"),
+            column("[T]"),
+            column("[F]"),
+            column("[H]"),
+            column("[Q]"),
         );
         assert!(
-            column(&lines[1], "[F]") < column(&lines[1], "[Q]"),
-            "{lang}: the order is D, F, Q: {lines:?}"
-        );
-        assert_eq!(
-            display_width(&lines[0]),
-            display_width(&lines[1]),
-            "{lang}: [Q]'s right edge must end on [4]'s: {lines:?}"
+            d < tray && tray < f && f < h && h < q,
+            "{lang}: order is D, T, F, H, Q: {row:?}"
         );
         assert!(
-            lines[1].ends_with(&format!("[Q] {}", t.quit_short)),
-            "{lang}: {:?}",
-            lines[1]
+            row.ends_with(&format!("[Q] {}", t.quit_short)),
+            "{lang}: {row:?}"
+        );
+        assert!(
+            row.contains(&format!("[D] {}", t.details))
+                && row.contains(&format!("[T] {}", t.tray_word))
+                && row.contains(&format!("[H] {}", t.help_title)),
+            "{lang}: {row:?}"
+        );
+        assert!(
+            display_width(row) <= 80,
+            "{lang}: the row must fit 80 columns: {row:?}"
+        );
+        assert!(
+            display_width(&lines[0]) <= 80 && lines.len() == 2,
+            "{lang}: two rows, both inside 80 columns: {lines:?}"
         );
     }
 }

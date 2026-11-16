@@ -127,6 +127,13 @@ pub struct Text {
     pub help_lines: &'static [&'static str],
     /// `需要 root: ` / `needs root: ` -- the menu's reply to a command it will not run.
     pub needs_root: &'static str,
+    /// `托盘` / `Tray` (the menu's `[T]` row and the tray page title).
+    pub tray_word: &'static str,
+    /// `帮助` / `Help` is `help_title`; this is the help page's footer line.
+    pub help_footer: &'static str,
+    /// `状态` / `status` and `自启` / `autostart` labels on the tray page.
+    pub tray_status_label: &'static str,
+    pub tray_autostart_label: &'static str,
     /// `已在运行` / `already running`.
     pub tray_already: &'static str,
     /// `失败: ` / `failed: ` before a one-line reason.
@@ -196,21 +203,25 @@ const EN: Text = Text {
     help_title: "Help",
     help_lines: &[
         "1-4   pick a tier (auto/power-saver/balanced/performance)",
+        "t     tray page: status, show, hide, quit, autostart",
         "f     hand control to the firmware, or take it back",
         "d     details (readings, limits, control, power, EPP)",
-        "?     this page (other keys here only return to the menu)",
+        "h     this page (any key here returns to the menu)",
         "q     quit",
         "tray  status | show | hide | quit | autostart on|off|status",
         "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
-        "      the menu will not run these: it prints the sudo line instead",
+        "      the menu will not run these: it prints the sudo line",
         "sudo sv pl 12                cap both power limits at 12 W",
         "sudo sv fan-profile cool     pick the quiet/cool curve",
         "sudo sv fan-speed 40         override the fan; 0 releases",
         "sudo sv restore              hand every knob back to the firmware",
         "sudo sv off | on             stop / start the stack for this boot",
-        "sudo sv autostart on|off     manage the boot-time autostart set",
     ],
     needs_root: "needs root: ",
+    tray_word: "Tray",
+    help_footer: "any key returns  ·  [Q] quit",
+    tray_status_label: "Status",
+    tray_autostart_label: "Autostart",
     tray_already: "already running",
     failed: "failed: ",
     trend_label: "Trend",
@@ -246,9 +257,10 @@ const ZH: Text = Text {
     help_title: "帮助",
     help_lines: &[
         "1-4   选择档位（自动/省电/平衡/性能）",
+        "t     托盘页：状态、显示、隐藏、退出、自启",
         "f     交给固件管理，或收回来",
         "d     详情（读数、上限、控制、电源、EPP）",
-        "?     本页（这里的其他键只回到菜单，不执行动作）",
+        "h     本页（这里的任意键都返回菜单，不执行动作）",
         "q     退出",
         "tray  status | show | hide | quit | autostart on|off|status",
         "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
@@ -258,9 +270,12 @@ const ZH: Text = Text {
         "sudo sv fan-speed 40         手动风扇；0 表示交回",
         "sudo sv restore              把风扇/PL/曲线/档位/模式都交回固件",
         "sudo sv off | on             本次开机停止 / 重新启动整套服务",
-        "sudo sv autostart on|off     管理开机自启",
     ],
     needs_root: "需要 root: ",
+    tray_word: "托盘",
+    help_footer: "任意键返回  ·  [Q] 退出",
+    tray_status_label: "状态",
+    tray_autostart_label: "自启",
     tray_already: "已在运行",
     failed: "失败: ",
     trend_label: "趋势",
@@ -1393,7 +1408,7 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         })
         .collect();
 
-    let mut widths = tier_columns(t);
+    let widths = tier_columns(t);
     let first = {
         let mut line = String::from("  ");
         for (index, (cell, marker)) in cells.iter().enumerate() {
@@ -1423,37 +1438,18 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         t.off_word
     };
     let firmware = format!("[F] {}{}({firmware_state})", t.menu_firmware, t.paren_gap);
-    let details = format!("[D] {}", t.details);
-    let quit = format!("[Q] {}", t.quit_short);
-    let firmware_width = display_width(&firmware);
-    // `[F]` spans columns 2-3: widen column 2 if it would run into `[Q]`.
-    if widths[0] + widths[1] < firmware_width + 2 {
-        widths[1] += firmware_width + 2 - (widths[0] + widths[1]);
-    }
     let firmware = if style.color && view.control.name() == Some("system") {
         Ink::Accent.paint(&firmware)
     } else {
         firmware
     };
-
-    // TASKS r58 §19.3: `[D]` under `[1]`, `[F]` under `[2]`, and `[Q]`'s RIGHT edge on the
-    // first row's right edge. If `[F]` is too long, `[Q]` shifts right (one space minimum)
-    // rather than sticking to it.
-    let mut second = String::from("  ");
-    second.push_str(&details);
-    second.push_str(&" ".repeat(widths[0].saturating_sub(display_width(&details))));
-    second.push_str(&firmware);
-    // The first row's width, computed WITHOUT the escapes: the last cell's two-space
-    // marker is trimmed, so the row ends after the label.
-    let total = 2 + widths[0] + widths[1] + widths[2] + display_width(&cells[3].0);
-    // `second` may already carry escapes (the painted firmware), so use the known pieces.
-    let used = 2 + widths[0] + firmware_width;
-    let gap = total
-        .saturating_sub(used)
-        .saturating_sub(display_width(&quit))
-        .max(1);
-    second.push_str(&" ".repeat(gap));
-    second.push_str(&quit);
+    // TASKS r90 T117: the action row now carries the tray page (`T`) and the help page (`H`)
+    // as well, so every key the menu has is visible on its first screen. A fixed two-space
+    // gap keeps the columns even; the row stays well under 80 columns.
+    let second = format!(
+        "  [D] {}  [T] {}  {firmware}  [H] {}  [Q] {}",
+        t.details, t.tray_word, t.help_title, t.quit_short
+    );
 
     vec![first, second.trim_end().to_owned()]
 }
@@ -1461,7 +1457,7 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
 #[must_use]
 pub fn bad_choice(key: &str, t: &Text) -> String {
-    format!("{} {key:?} · 1-4 / f / d / q", t.bad_choice)
+    format!("{} {key:?} · 1-4 / t / f / d / h / q", t.bad_choice)
 }
 
 #[cfg(test)]
