@@ -34,7 +34,8 @@
 //! * `sv-tray --hide`      — remember hidden and stop the running tray (or just remember it)
 //! * `sv-tray --quit`      — stop the tray; the remembered state is unchanged
 //! * `sv-tray --status`    — running / not running (hidden|visible at next login)
-//! * `sv-tray autostart on|off|status` — the per-user login entry (and the app-menu entry)
+//! * `sv-tray autostart on|off|status` — the per-user login entry (and the app-menu entry);
+//!   `off` only affects the next login, `--quit` stops the tray that is running now
 //!
 //! The hidden state lives in `$XDG_STATE_HOME/sv/tray.state` (usually
 //! `~/.local/state/sv/tray.state`): per user, no root, and independent of the system units.
@@ -1027,8 +1028,9 @@ fn app_entry() -> String {
 
 /// `sv-tray autostart on|off|status`: the per-user login entry, plus an app-menu entry.
 ///
-/// `off` removes only the login entry; the app-menu entry stays, because starting the tray by
-/// hand is exactly how a hidden icon comes back.
+/// `off` removes only the LOGIN entries and leaves the running tray alone (TASKS r93 T122);
+/// stop it with `sv-tray --quit`. The app-menu entry stays, because starting the tray by hand
+/// is exactly how a hidden icon comes back.
 /// The three per-user entry points the autostart verbs own.
 struct AutostartPaths {
     unit: PathBuf,
@@ -1047,7 +1049,9 @@ impl AutostartPaths {
 }
 
 /// `sv-tray autostart on|off|status`: the persistent user unit (TASKS r59), plus the app-menu
-/// entry. The login `.desktop` is removed on `on` so the tray cannot start twice.
+/// entry. `on` removes the old login `.desktop` so the tray cannot start twice and restarts
+/// the tray once into the unit; `off` disables the unit (`disable`, no `--now`) so the tray
+/// keeps running until `--quit`/logout (TASKS r93 T122).
 ///
 /// `run` is the `systemctl --user` runner (injected in tests); it returns stdout on success.
 fn autostart_with(
@@ -1113,7 +1117,10 @@ fn autostart_with(
             Ok(())
         }
         "off" => {
-            let _ = run(&["disable", "--now", "sv-tray"]);
+            // TASKS r93 T122: `off` is about the NEXT LOGIN only. `disable --now` also stopped
+            // the tray the user is looking at, which contradicted the menu's own note; stop the
+            // current tray with `sv-tray --quit` instead.
+            let _ = run(&["disable", "sv-tray"]);
             match std::fs::remove_file(&paths.unit) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1220,7 +1227,8 @@ USAGE
     sv-tray --status        running / why it is not (quit source+time, or login state)
     sv-tray autostart [on|off|status]
                             manage the per-user systemd unit (Restart=on-failure) and the
-                            app-menu entry; `on` removes the old login .desktop
+                            app-menu entry; `on` starts it at login, `off` makes the NEXT
+                            login skip it (the running tray is left alone: use --quit)
     sv-tray help            this text
     sv-tray --version       print the version
 ";
@@ -1630,7 +1638,8 @@ mod invocation_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `autostart off` disables and removes the unit (the app entry stays usable).
+    /// TASKS r93 T122: `autostart off` disables (no `--now`), removes the unit + login entry,
+    /// keeps the app entry, and does NOT quit the tray that is running now.
     #[test]
     fn autostart_off_removes_the_unit() {
         let dir = scratch_dir("autostart-off");
@@ -1656,8 +1665,16 @@ mod invocation_tests {
         assert!(!paths.login.exists());
         assert!(paths.app.exists(), "the app entry keeps working");
         assert!(
-            calls.iter().any(|call| call == "disable --now sv-tray"),
-            "{calls:?}"
+            calls.iter().any(|call| call == "disable sv-tray"),
+            "`off` disables the unit: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains("--now")),
+            "`off` must not stop the running tray (`disable --now`): {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call == "quit"),
+            "`off` leaves the current tray alone (`--quit` owns that): {calls:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
