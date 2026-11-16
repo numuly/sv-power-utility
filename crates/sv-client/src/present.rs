@@ -1381,6 +1381,10 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
 ///
+/// The action row is exactly (both languages, from `Text`):
+/// `[D] 详情  [T] 托盘  [F] 由固件管理(关)  [H] 帮助  [Q] 退出`
+/// -- every key the first screen has is visible on it (TASKS r90 T117).
+///
 /// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
 /// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
 /// monochrome terminal (`NO_COLOR=1`, `TERM=dumb`) still shows the selection. The slot is
