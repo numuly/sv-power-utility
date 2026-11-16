@@ -22,6 +22,8 @@ fn view_at(reachable: bool) -> View {
         // says the EC owns it; the view must carry that provenance to be honest.
         fan_source: Some(sv_core::FanSource::Released),
         fan_source_source: Some(PolicySource::File),
+        // TASKS r92 T120: the menu's one toggle shows `(开)` when the tray's login unit is on.
+        tray_autostart: Some(true),
         ..View::default()
     }
 }
@@ -879,9 +881,9 @@ fn the_title_is_dim_only_when_coloured() {
     assert_eq!(strip_ansi(&coloured), plain);
 }
 
-/// TASKS r89 T111 / r90 T117: the menu's action row lists EVERY key the first screen offers --
-/// `[D]` details, `[T]` tray, `[F]` firmware, `[H]` help, `[Q]` quit -- in that order, with one
-/// fixed two-space gap, and the row stays inside 80 columns.
+/// TASKS r92 T120: the menu's action row carries exactly the keys the first screen has --
+/// `[D]` details, `[T]` tray autostart, `[F]` firmware, `[Q]` quit -- in that order, and the
+/// row stays inside 80 columns. There is no help or tray page any more.
 #[test]
 fn the_menu_rows_are_ordered_and_aligned() {
     for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
@@ -894,16 +896,10 @@ fn the_menu_rows_are_ordered_and_aligned() {
                 .unwrap_or_else(|| panic!("{needle} missing in {row:?}"));
             display_width(&row[..at])
         };
-        let (d, tray, f, h, q) = (
-            column("[D]"),
-            column("[T]"),
-            column("[F]"),
-            column("[H]"),
-            column("[Q]"),
-        );
+        let (d, tray, f, q) = (column("[D]"), column("[T]"), column("[F]"), column("[Q]"));
         assert!(
-            d < tray && tray < f && f < h && h < q,
-            "{lang}: order is D, T, F, H, Q: {row:?}"
+            d < tray && tray < f && f < q,
+            "{lang}: order is D, T, F, Q: {row:?}"
         );
         assert!(
             row.ends_with(&format!("[Q] {}", t.quit_short)),
@@ -911,9 +907,13 @@ fn the_menu_rows_are_ordered_and_aligned() {
         );
         assert!(
             row.contains(&format!("[D] {}", t.details))
-                && row.contains(&format!("[T] {}", t.tray_word))
-                && row.contains(&format!("[H] {}", t.help_title)),
+                && row.contains(&format!("[T] {}({})", t.tray_autostart_word, t.on_word))
+                && row.contains("[F] "),
             "{lang}: {row:?}"
+        );
+        assert!(
+            !row.contains("[H]") && !row.contains("[?]"),
+            "{lang}: there is no help page any more: {row:?}"
         );
         assert!(
             display_width(row) <= 80,
@@ -924,6 +924,30 @@ fn the_menu_rows_are_ordered_and_aligned() {
             "{lang}: two rows, both inside 80 columns: {lines:?}"
         );
     }
+}
+
+/// TASKS r92 T120: the one toggle renders the three honest states.
+#[test]
+fn the_menu_tray_toggle_shows_on_off_and_unknown() {
+    let t = text_for("zh_CN.UTF-8");
+    let row = |state: Option<bool>| {
+        let view = View {
+            tray_autostart: state,
+            ..view_at(true)
+        };
+        menu_lines(&view, &t, Style::plain())[1].clone()
+    };
+    assert!(
+        row(Some(true)).contains("[T] 托盘自启(开)"),
+        "{}",
+        row(Some(true))
+    );
+    assert!(
+        row(Some(false)).contains("[T] 托盘自启(关)"),
+        "{}",
+        row(Some(false))
+    );
+    assert!(row(None).contains("[T] 托盘自启(?)"), "{}", row(None));
 }
 
 /// TASKS r58: the details page is localized (no English block), fixed at six rows.
@@ -1053,49 +1077,6 @@ fn the_language_follows_the_gettext_order() {
 fn the_title_is_the_product_plus_the_version() {
     assert_eq!(title_line("2.0.0"), "SV Power Utility · 2.0.0");
     assert_eq!(PROMPT, "> ");
-}
-
-/// TASKS r89 T115: the sparkline is normalized by the series' own min/max.
-#[test]
-fn the_sparkline_is_eight_levels_normalized_to_the_series() {
-    assert_eq!(sparkline(&[]), "");
-    // Flat: one level, and the lowest one (no invented variation).
-    assert_eq!(sparkline(&[5.0, 5.0, 5.0]), "▁▁▁");
-    // Increasing: the ramp uses every level.
-    assert_eq!(
-        sparkline(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]),
-        "▁▂▃▄▅▆▇█"
-    );
-    // Normalization is per series, not absolute: the same shape at 30-37 C.
-    assert_eq!(
-        sparkline(&[30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0]),
-        "▁▂▃▄▅▆▇█"
-    );
-    // A dip comes back down.
-    assert_eq!(sparkline(&[1.0, 3.0, 1.0]), "▁█▁");
-}
-
-/// TASKS r89 T115: the details page grows ONE row for the trend, and says `-` before there
-/// are two samples (a one-point "trend" would be a guess).
-#[test]
-fn the_trend_row_needs_two_samples() {
-    let t = text_for("zh_CN.UTF-8");
-    let view = view_at(true);
-    let none = details_page_rows_with_trend(&view, &t, None);
-    assert!(none.last().expect("row").contains("趋势: -"), "{none:?}");
-    let one = details_page_rows_with_trend(&view, &t, Some(&[30.0]));
-    assert!(one.last().expect("row").contains("趋势: -"), "{one:?}");
-    let two = details_page_rows_with_trend(&view, &t, Some(&[30.0, 31.0]));
-    assert!(two.last().expect("row").contains("趋势: ▁█"), "{two:?}");
-    // Unreachable: the page keeps its single "readings unavailable" row.
-    let dead = View {
-        reachable: false,
-        ..view_at(true)
-    };
-    assert_eq!(
-        details_page_rows_with_trend(&dead, &t, Some(&[1.0, 2.0])).len(),
-        1
-    );
 }
 
 /// TASKS r66 T81: the four claims the UI must not present as facts.

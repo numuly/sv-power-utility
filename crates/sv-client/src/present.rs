@@ -73,6 +73,10 @@ pub struct Text {
     pub off_word: &'static str,
     /// The terminal menu's `[Q]`: just quit `sv`, not the tray.
     pub quit_short: &'static str,
+    /// `托盘自启` / `Tray autostart` (the tray's LOGIN unit, TASKS r92 T120).
+    pub tray_autostart_word: &'static str,
+    /// The tail of the "turned off" note: the tray keeps running until logout.
+    pub tray_autostart_off_note: &'static str,
     /// The one-line hint for a key the menu does not know.
     pub bad_choice: &'static str,
     /// `上限` / `Limit` (the PL pair).
@@ -120,27 +124,9 @@ pub struct Text {
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
     pub tier_inert_invalid: &'static str,
-    // ---- r89 T111: the menu's help page and its own notes ----
-    /// `帮助` / `Help` (the `?` page's title).
-    pub help_title: &'static str,
-    /// The help page's body, one line per entry (fixed height; the page never scrolls).
-    pub help_lines: &'static [&'static str],
     /// `需要 root: ` / `needs root: ` -- the menu's reply to a command it will not run.
     pub needs_root: &'static str,
-    /// `托盘` / `Tray` (the menu's `[T]` row and the tray page title).
-    pub tray_word: &'static str,
-    /// `帮助` / `Help` is `help_title`; this is the help page's footer line.
-    pub help_footer: &'static str,
-    /// `状态` / `status` and `自启` / `autostart` labels on the tray page.
-    pub tray_status_label: &'static str,
-    pub tray_autostart_label: &'static str,
-    /// `已在运行` / `already running`.
-    pub tray_already: &'static str,
-    /// `失败: ` / `failed: ` before a one-line reason.
-    pub failed: &'static str,
     /// TASKS r89 T114: the desktop notification a sentinel trip raises.
-    /// `趋势` / `Trend` (the menu's in-memory sparkline, TASKS r89 T115).
-    pub trend_label: &'static str,
     pub trip_title: &'static str,
     /// The body template; `{}` is the trip time.
     pub trip_body: &'static str,
@@ -186,6 +172,8 @@ const EN: Text = Text {
     on_word: "on",
     off_word: "off",
     quit_short: "Quit",
+    tray_autostart_word: "Tray autostart",
+    tray_autostart_off_note: " (the tray keeps running; it will not start at next login)",
     bad_choice: "unknown key",
     limit_label: "Limit",
     spp_label: "System profile",
@@ -200,31 +188,7 @@ const EN: Text = Text {
     clause_sep: ", ",
     exec_unknown: "unknown",
     stale_word: "expired",
-    help_title: "Help",
-    help_lines: &[
-        "1-4   pick a tier (auto/power-saver/balanced/performance)",
-        "t     tray page: status, show, hide, quit, autostart",
-        "f     hand control to the firmware, or take it back",
-        "d     details (readings, limits, control, power, EPP)",
-        "h     this page (any key here returns to the menu)",
-        "q     quit",
-        "tray  status | show | hide | quit | autostart on|off|status",
-        "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
-        "      the menu will not run these: it prints the sudo line",
-        "sudo sv pl 12                cap both power limits at 12 W",
-        "sudo sv fan-profile cool     pick the quiet/cool curve",
-        "sudo sv fan-speed 40         override the fan; 0 releases",
-        "sudo sv restore              hand every knob back to the firmware",
-        "sudo sv off | on             stop / start the stack for this boot",
-    ],
     needs_root: "needs root: ",
-    tray_word: "Tray",
-    help_footer: "any key returns  ·  [Q] quit",
-    tray_status_label: "Status",
-    tray_autostart_label: "Autostart",
-    tray_already: "already running",
-    failed: "failed: ",
-    trend_label: "Trend",
     trip_title: "sv: thermal sentinel tripped",
     trip_body: "the fan was handed back to cool at {}",
 
@@ -254,31 +218,7 @@ const ZH: Text = Text {
     auto_word: "自动",
     hot_word: "热",
     record_stale: "记录过期",
-    help_title: "帮助",
-    help_lines: &[
-        "1-4   选择档位（自动/省电/平衡/性能）",
-        "t     托盘页：状态、显示、隐藏、退出、自启",
-        "f     交给固件管理，或收回来",
-        "d     详情（读数、上限、控制、电源、EPP）",
-        "h     本页（这里的任意键都返回菜单，不执行动作）",
-        "q     退出",
-        "tray  status | show | hide | quit | autostart on|off|status",
-        "root  pl / fan-profile / fan-speed / restore / off / on / autostart",
-        "      菜单不会代跑这些命令，只打印对应的 sudo 行",
-        "sudo sv pl 12                两个功耗上限都设到 12 W",
-        "sudo sv fan-profile cool     选 quiet/cool 曲线",
-        "sudo sv fan-speed 40         手动风扇；0 表示交回",
-        "sudo sv restore              把风扇/PL/曲线/档位/模式都交回固件",
-        "sudo sv off | on             本次开机停止 / 重新启动整套服务",
-    ],
     needs_root: "需要 root: ",
-    tray_word: "托盘",
-    help_footer: "任意键返回  ·  [Q] 退出",
-    tray_status_label: "状态",
-    tray_autostart_label: "自启",
-    tray_already: "已在运行",
-    failed: "失败: ",
-    trend_label: "趋势",
     trip_title: "sv: 温控哨兵已触发",
     trip_body: "风扇已交回 cool，时间 {}",
 
@@ -315,6 +255,8 @@ const ZH: Text = Text {
     on_word: "开",
     off_word: "关",
     quit_short: "退出",
+    tray_autostart_word: "托盘自启",
+    tray_autostart_off_note: "（本次托盘仍在运行，下次登录不启动）",
     bad_choice: "未知键",
     limit_label: "上限",
     spp_label: "系统电源档",
@@ -605,6 +547,10 @@ pub struct View {
     /// The EPP personality in force (`power`/`balance_performance`/`performance`).
     /// `None` = unknown -- the page says so instead of guessing.
     pub epp: Option<String>,
+    /// TASKS r92 T120: the TRAY's login autostart (`sv-tray autostart`, a per-user unit),
+    /// read once by the menu and refreshed after a toggle. `None` = unknown.
+    /// NOT the machine's `sv autostart` (system units, root).
+    pub tray_autostart: Option<bool>,
 }
 
 impl View {
@@ -1047,6 +993,9 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         // prints), so the details page can show what EPP/turbo are actually doing.
         no_turbo: Some(policy.lever().0),
         epp: Some(policy.lever().1.to_owned()),
+        // The MENU fills this in after one `sv-tray autostart status` read (TASKS r92 T120);
+        // the presenter itself never spawns anything.
+        tray_autostart: None,
         claim: snapshot.claim().to_owned(),
         tier: policy.tier_read(),
         effective_tier: snapshot
@@ -1293,51 +1242,6 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
     rows
 }
 
-/// TASKS r89 T115: eight block levels, lowest to highest.
-const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
-/// A one-line sparkline over `values`, normalized by their own min/max (TASKS r89 T115).
-///
-/// Empty in, empty out; a flat series is all-lowest (there is no "interesting" height to
-/// show, and inventing one would be a guess). The caller decides how many samples to keep.
-#[must_use]
-pub fn sparkline(values: &[f32]) -> String {
-    if values.is_empty() {
-        return String::new();
-    }
-    let min = values.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let span = max - min;
-    values
-        .iter()
-        .map(|value| {
-            let level = if span <= f32::EPSILON {
-                0
-            } else {
-                (((value - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
-            };
-            SPARK_BLOCKS[level]
-        })
-        .collect()
-}
-
-/// `details_page_rows` plus the menu's in-memory trend (TASKS r89 T115). The trend lives in the
-/// MENU process only: no file, no history command, and the tray has no text row to put it in.
-#[must_use]
-pub fn details_page_rows_with_trend(view: &View, t: &Text, trend: Option<&[f32]>) -> Vec<String> {
-    let mut rows = details_page_rows(view, t);
-    if view.reachable {
-        let line = match trend {
-            Some(samples) if samples.len() >= 2 => {
-                format!("{}: {} (5 min)", t.trend_label, sparkline(samples))
-            }
-            _ => format!("{}: -", t.trend_label),
-        };
-        rows.push(line);
-    }
-    rows
-}
-
 /// The details page's key row: `[D] 返回` under `[1]`, `[Q] 退出` under `[2]` -- the same
 /// row shape as the menu page (TASKS r58).
 #[must_use]
@@ -1382,8 +1286,8 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 /// §7: no second copy of `1 自动` / `2 省电` anywhere).
 ///
 /// The action row is exactly (both languages, from `Text`):
-/// `[D] 详情  [T] 托盘  [F] 由固件管理(关)  [H] 帮助  [Q] 退出`
-/// -- every key the first screen has is visible on it (TASKS r90 T117).
+/// `[D] 详情  [T] 托盘自启(开)  [F] 由固件管理(关)  [Q] 退出`
+/// -- the ONLY tray control is that one autostart toggle (TASKS r92 T120).
 ///
 /// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
 /// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
@@ -1447,12 +1351,17 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     } else {
         firmware
     };
-    // TASKS r90 T117: the action row now carries the tray page (`T`) and the help page (`H`)
-    // as well, so every key the menu has is visible on its first screen. A fixed two-space
-    // gap keeps the columns even; the row stays well under 80 columns.
+    // TASKS r92 T120: the menu is deliberately small -- four tiers, details, ONE tray
+    // autostart toggle (the tray's login unit, not the machine's `sv autostart`), the
+    // firmware switch and quit. No help page, no tray page.
+    let tray_autostart = match view.tray_autostart {
+        Some(true) => t.on_word,
+        Some(false) => t.off_word,
+        None => "?",
+    };
     let second = format!(
-        "  [D] {}  [T] {}  {firmware}  [H] {}  [Q] {}",
-        t.details, t.tray_word, t.help_title, t.quit_short
+        "  [D] {}  [T] {}({tray_autostart})  {firmware}  [Q] {}",
+        t.details, t.tray_autostart_word, t.quit_short
     );
 
     vec![first, second.trim_end().to_owned()]
@@ -1461,7 +1370,7 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
 #[must_use]
 pub fn bad_choice(key: &str, t: &Text) -> String {
-    format!("{} {key:?} · 1-4 / t / f / d / h / q", t.bad_choice)
+    format!("{} {key:?} · 1-4 / t / f / d / q", t.bad_choice)
 }
 
 #[cfg(test)]

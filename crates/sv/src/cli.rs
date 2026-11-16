@@ -633,11 +633,12 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks
 
-    no COMMAND       in a terminal: overview + the [1-4]/t/f/d/h/q menu
-                     (t = tray page, h = help; `tray status|show|hide|quit|
-                     autostart …` is typed at the prompt). Line input only; no
-                     TUI, no raw mode, arrows do not work. Piped, redirected, or
-                     under systemd (stdin/stdout on /dev/null): the governor.";
+    no COMMAND       in a terminal: overview + the [1-4]/t/f/d/q menu
+                     (t = tray autostart: start the tray at login; the per-user
+                     unit, not the machine's `sv autostart`). Line input only;
+                     no TUI, no raw mode, arrows do not work. Piped,
+                     redirected, or under systemd (stdin/stdout on /dev/null):
+                     the governor.";
 
 /// The glossary is part of the contract, not decoration: `fan-profile` shows a claim, and
 /// the sentence saying so must survive every future edit (guarded by a test).
@@ -890,7 +891,7 @@ fn full_help_all() -> String {
     ));
     out.push_str("\nUSAGE\n");
     out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
-    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/f/d/h/q)\n");
+    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/f/d/q)\n");
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");

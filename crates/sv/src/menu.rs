@@ -85,12 +85,6 @@ pub fn wait_event(receiver: &Receiver<String>, tick: Duration) -> Event {
 enum Page {
     Menu,
     Details,
-    /// TASKS r89 T111 / r90 T117: the `h` page. Fixed height, never scrolls; every key but
-    /// `q` returns to the menu WITHOUT running an action (a help page must not be a write
-    /// surface).
-    Help,
-    /// TASKS r90 T117: the tray page -- status, show/hide/quit/autostart, all non-blocking.
-    Tray,
 }
 
 /// What a key did.
@@ -115,14 +109,14 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     let text = present::text();
     let mut page = Page::Menu;
     let mut note: Option<String> = None;
-    // TASKS r89 T115: the last 60 samples (5 s x 60 = 5 min) of the hottest reading. In
-    // memory only: no file, and the tray has no text row for it.
-    let mut trend: Vec<f32> = Vec::with_capacity(TREND_SAMPLES);
+    // TASKS r92 T120: the tray's LOGIN autostart, read ONCE here and again after each `t`
+    // (the menu must not spawn `sv-tray autostart status` on every 5 s refresh).
+    let mut tray_autostart = read_tray_autostart();
     let mut view = cli::present_view(config, socket);
-    push_trend(&mut trend, &view);
+    view.tray_autostart = tray_autostart;
     // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
     // the previous code read a second time inside `apply` for the firmware switch.
-    let body = page_body(&page, &view, &text, style, note.as_deref(), &trend);
+    let body = page_body(&page, &view, &text, style, note.as_deref());
     let mut height = body.len();
     draw_first(out, &body, present::PROMPT, in_place)?;
 
@@ -133,8 +127,8 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // A refresh shows the page without the hint/error note: it has had its few
                 // seconds. The stored note is only ever read while building a key's page.
                 view = cli::present_view(config, socket);
-                push_trend(&mut trend, &view);
-                let body = page_body(&page, &view, &text, style, None, &trend);
+                view.tray_autostart = tray_autostart;
+                let body = page_body(&page, &view, &text, style, None);
                 // TASKS r54: a different height cannot be refreshed in place (it would
                 // overwrite the prompt); repaint the whole page instead.
                 height = refresh_or_repaint(out, &body, height, in_place, present::PROMPT)?;
@@ -143,14 +137,21 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // The erase height is the frame that is ON SCREEN (tracked, because the
                 // details page can grow a `记录: 已过期` row).
                 let on_screen = height;
-                match act(config, &view, &mut page, line.trim(), &text) {
+                match act(
+                    config,
+                    &view,
+                    &mut page,
+                    line.trim(),
+                    &text,
+                    &mut tray_autostart,
+                ) {
                     Step::Exit => break,
                     Step::Stay(next_note) => note = next_note,
                 }
                 // One read per key: the action used the view we already had.
                 view = cli::present_view(config, socket);
-                push_trend(&mut trend, &view);
-                let body = page_body(&page, &view, &text, style, note.as_deref(), &trend);
+                view.tray_autostart = tray_autostart;
+                let body = page_body(&page, &view, &text, style, note.as_deref());
                 change_page(out, on_screen, &body, present::PROMPT, in_place)?;
                 height = body.len();
             }
@@ -162,7 +163,14 @@ pub fn run<W: Write, F: FnMut() -> Event>(
 }
 
 /// Apply one key and switch the page when needed.
-fn act(config: &GovernorConfig, view: &View, page: &mut Page, key: &str, text: &Text) -> Step {
+fn act(
+    config: &GovernorConfig,
+    view: &View,
+    page: &mut Page,
+    key: &str,
+    text: &Text,
+    tray_autostart: &mut Option<bool>,
+) -> Step {
     if key.eq_ignore_ascii_case("q") {
         return Step::Exit;
     }
@@ -171,43 +179,16 @@ fn act(config: &GovernorConfig, view: &View, page: &mut Page, key: &str, text: &
         // redraws once, so the user sees the page react.
         return Step::Stay(None);
     }
-    if matches!(page, Page::Help) {
-        // TASKS r89 T111: the help page is read-only. EVERY key goes back and does nothing --
-        // a stray `2` here must not write a tier file.
-        *page = Page::Menu;
-        return Step::Stay(None);
-    }
-    // TASKS r90 T117: `h` (or the old `?`) opens the help page from ANY page, and only ever
-    // opens help -- it never runs an action.
-    if key.eq_ignore_ascii_case("h") || key == "?" {
-        *page = Page::Help;
-        return Step::Stay(None);
-    }
     match page {
-        Page::Tray => {
-            let note = match key.to_ascii_lowercase().as_str() {
-                // `d` returns, like the details page.
-                "d" => {
-                    *page = Page::Menu;
-                    None
-                }
-                // `s` re-reads the two status lines; the redraw does that anyway.
-                "s" => None,
-                "o" => Some(run_tray_line("tray show", text)),
-                "x" => Some(run_tray_line("tray hide", text)),
-                "u" => Some(run_tray_line("tray quit", text)),
-                // `a` only SHOWS autostart; on/off are typed (`tray autostart on|off`), the
-                // menu does not guess which one you want.
-                "a" => None,
-                // Everything else on this page is a no-op (防误触).
-                _ => None,
-            };
-            Step::Stay(note)
-        }
         Page::Menu => {
+            // TASKS r92 T120: `t` is ONE toggle -- the tray's login autostart. It runs
+            // `sv-tray autostart on|off` (per-user unit), never `sv autostart` (the machine's
+            // system units, which need root). Only the menu shows it, so only the menu acts
+            // on it; elsewhere it is just another unknown key.
             if key.eq_ignore_ascii_case("t") {
-                *page = Page::Tray;
-                return Step::Stay(None);
+                let (state, note) = toggle_tray_autostart(*tray_autostart, text);
+                *tray_autostart = state;
+                return Step::Stay(Some(note));
             }
             if key.eq_ignore_ascii_case("d") {
                 // TASKS r58: the details page is live -- no snapshot, no `数据:` age line;
@@ -228,8 +209,6 @@ fn act(config: &GovernorConfig, view: &View, page: &mut Page, key: &str, text: &
             *page = Page::Menu;
             Step::Stay(note)
         }
-        // Handled above (it always returns to the menu).
-        Page::Help => Step::Stay(None),
     }
 }
 
@@ -248,9 +227,6 @@ const ROOT_COMMANDS: &[&str] = &[
 /// The one action layer: the same functions the subcommands use.
 fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option<String> {
     let verb = key.split_whitespace().next().unwrap_or("");
-    if verb == "tray" {
-        return Some(run_tray_line(key, text));
-    }
     if ROOT_COMMANDS.contains(&verb) {
         // The `/etc/sudoers.d` line says `sudo sv …`; keep the typed text verbatim.
         return Some(format!("{}{}sudo sv {key}", text.needs_root, ""));
@@ -288,103 +264,12 @@ fn page_body(
     text: &Text,
     style: Style,
     note: Option<&str>,
-    trend: &[f32],
 ) -> Vec<String> {
     match page {
         Page::Menu => menu_page(view, text, style, note),
-        Page::Details => details_page(view, text, style, trend),
-        Page::Help => help_page(text, style),
-        Page::Tray => tray_page(text, style, note),
+        Page::Details => details_page(view, text, style),
     }
 }
-
-/// TASKS r90 T117: the `[T]` tray page. Fixed height (<= 12 lines): the tray's own status, its
-/// autostart state, one key row, one navigation row. Every action is non-blocking.
-fn tray_page(text: &Text, style: Style, note: Option<&str>) -> Vec<String> {
-    let status = match run_program(&tray_bin(), &["--status"]) {
-        Ok(out) => compact(&out, 62),
-        Err(err) => format!("{}{err}", text.failed),
-    };
-    // `sv-tray autostart status` prints three lines (unit / login entry / app entry). The
-    // page has ONE cell for it, so join them and cut them to the width of the cell (T117).
-    let autostart = match run_program(&tray_bin(), &["autostart", "status"]) {
-        // `autostart status` prints the file paths too; the cell keeps the STATES only.
-        Ok(out) => {
-            let states = out
-                .lines()
-                .map(|line| line.split(" (").next().unwrap_or(line).to_owned())
-                .map(|line| {
-                    line.replace("login entry:", "login")
-                        .replace("app entry:", "app")
-                        .replace("unit:", "unit")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            compact(&states, 62)
-        }
-        Err(err) => format!("{}{err}", text.failed),
-    };
-    let lines = vec![
-        present::title_text(env!("CARGO_PKG_VERSION"), style),
-        String::new(),
-        indent(text.tray_word),
-        String::new(),
-        indent(&format!("[S] {}: {status}", text.tray_status_label)),
-        indent(&format!("[A] {}: {autostart}", text.tray_autostart_label)),
-        note.map_or_else(String::new, indent),
-        indent("[S] 状态  [O] 显示  [X] 隐藏  [U] 退出托盘  [A] 自启"),
-        indent(&format!(
-            "[D] {}  [H] {}  [Q] {}",
-            text.back_word, text.help_title, text.quit_short
-        )),
-        String::new(),
-    ];
-    debug_assert!(lines.len() <= TRAY_HEIGHT);
-    lines
-}
-
-/// The tray page's fixed budget (TASKS r90 T117).
-const TRAY_HEIGHT: usize = 12;
-
-/// TASKS r89 T115: the number of samples behind the trend row (5 s x 60 = 5 minutes).
-const TREND_SAMPLES: usize = 60;
-
-/// Record this read's hottest temperature (only when the executor answered).
-fn push_trend(trend: &mut Vec<f32>, view: &View) {
-    if !view.reachable {
-        return;
-    }
-    if let Some(temp) = view.t_max {
-        if trend.len() == TREND_SAMPLES {
-            trend.remove(0);
-        }
-        trend.push(temp as f32);
-    }
-}
-
-/// TASKS r89 T111: the `?` page -- fixed height, <= 80 columns, never scrolls. The body comes
-/// from `Text` so both languages describe the same keys.
-fn help_page(text: &Text, style: Style) -> Vec<String> {
-    let mut lines = vec![
-        present::title_text(env!("CARGO_PKG_VERSION"), style),
-        String::new(),
-        indent(text.help_title),
-        String::new(),
-    ];
-    for line in text.help_lines {
-        lines.push(indent(line));
-    }
-    lines.push(String::new());
-    lines.push(indent(&format!(
-        "{}    [Q] {}",
-        text.help_footer, text.quit_short
-    )));
-    debug_assert!(lines.len() <= HELP_HEIGHT);
-    lines
-}
-
-/// The help page's fixed budget (`?` page, TASKS r89 T111): it must fit one screen.
-const HELP_HEIGHT: usize = 20;
 
 /// `Menu`: 11 lines (TASKS r57): title, blank, the status SENTENCE, blank, the three
 /// readings, blank, the two menu rows, blank. The height never moves; a note (a key hint or
@@ -409,8 +294,8 @@ fn menu_page(view: &View, text: &Text, style: Style, note: Option<&str>) -> Vec<
 /// `Details` (TASKS r62): title, blank, the status sentence, blank, the labeled rows,
 /// blank, the `[D]/[Q]` row, blank. The row count varies (6 normally, 7 with a stale
 /// record, 1 when unreachable), and the run loop's tracked height handles the erase.
-fn details_page(view: &View, text: &Text, style: Style, trend: &[f32]) -> Vec<String> {
-    let rows = present::details_page_rows_with_trend(view, text, Some(trend));
+fn details_page(view: &View, text: &Text, style: Style) -> Vec<String> {
+    let rows = present::details_page_rows(view, text);
     let mut lines = vec![
         present::title_text(env!("CARGO_PKG_VERSION"), style),
         String::new(),
@@ -510,29 +395,6 @@ fn change_page<W: Write>(
 // TASKS r89 T111: the tray, driven without blocking
 // ---------------------------------------------------------------------------
 
-/// Which way `tray show` should start the tray. Pure so the three paths are testable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrayShow {
-    /// `sv-tray --status` already says running: do nothing.
-    AlreadyRunning,
-    /// A persistent user unit exists: run `sv-tray --show` (it clears the remembered hide
-    /// and calls `systemctl --user start`; it returns immediately).
-    ShowViaTray,
-    /// No unit: start a TRANSIENT user unit, so nothing is written to the user's config and
-    /// the menu never spawns the blocking foreground form.
-    SystemdRun,
-}
-
-fn tray_show_plan(running: bool, unit_exists: bool) -> TrayShow {
-    if running {
-        TrayShow::AlreadyRunning
-    } else if unit_exists {
-        TrayShow::ShowViaTray
-    } else {
-        TrayShow::SystemdRun
-    }
-}
-
 /// The tray binary: `SV_TRAY_BIN` (tests/drills), else the sibling of this executable, else
 /// PATH.
 fn tray_bin() -> std::path::PathBuf {
@@ -550,25 +412,6 @@ fn tray_bin() -> std::path::PathBuf {
     std::path::PathBuf::from("sv-tray")
 }
 
-/// `SV_SYSTEMD_RUN` overrides the binary for tests/drills; production uses `systemd-run`.
-fn systemd_run_bin() -> String {
-    std::env::var("SV_SYSTEMD_RUN").unwrap_or_else(|_| "systemd-run".to_owned())
-}
-
-/// The per-user unit `sv-tray` installs for autostart (`$XDG_CONFIG_HOME`, else `~/.config`).
-fn user_unit_path() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".config"))
-        })
-        .unwrap_or_default();
-    base.join("systemd/user/sv-tray.service")
-}
-
 /// Run a program and return its trimmed stdout, or the first stderr line (one-line notes).
 fn run_program(program: &std::path::Path, args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new(program)
@@ -576,8 +419,7 @@ fn run_program(program: &std::path::Path, args: &[&str]) -> Result<String, Strin
         .output()
         .map_err(|err| err.to_string())?;
     if output.status.success() {
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok(text)
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
         let err = String::from_utf8_lossy(&output.stderr);
         Err(err.lines().next().map_or_else(
@@ -587,105 +429,43 @@ fn run_program(program: &std::path::Path, args: &[&str]) -> Result<String, Strin
     }
 }
 
-/// One line for the note row: `; ` between parts, truncated so it cannot wrap the page.
-fn one_line(parts: &[String]) -> String {
-    let joined = parts
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    const MAX: usize = 100;
-    if joined.chars().count() <= MAX {
-        joined
-    } else {
-        let mut out: String = joined.chars().take(MAX - 1).collect();
-        out.push('…');
-        out
-    }
+/// TASKS r92 T120: read the tray's login autostart ONCE. `sv-tray autostart status` prints
+/// `unit: enabled|disabled|not-installed …` first; only that word decides 开/关.
+/// `None` = the tray could not be asked (the menu then renders `(?)`).
+fn read_tray_autostart() -> Option<bool> {
+    let out = run_program(&tray_bin(), &["autostart", "status"]).ok()?;
+    let first = out.lines().next()?.trim();
+    let word = first
+        .strip_prefix("unit:")
+        .unwrap_or(first)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    // `enabled` is 开; every other word the unit reports (`disabled`, `not-installed`, …)
+    // is 关. `None` only when the tray itself could not be asked.
+    Some(word == "enabled")
 }
 
-/// One line for a tray-page cell: `; ` between the output's lines, whitespace collapsed,
-/// then cut to `max` (TASKS r90 T117).
-fn compact(text: &str, max: usize) -> String {
-    let joined = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("; ");
-    if joined.is_empty() {
-        return "-".to_owned();
+/// Flip the tray's login autostart and return the new cached state + the note row.
+/// A failed command keeps the old state and shows the reason (TASKS r92 T120).
+fn toggle_tray_autostart(current: Option<bool>, text: &Text) -> (Option<bool>, String) {
+    let want = !current.unwrap_or(false);
+    let verb = if want { "on" } else { "off" };
+    match run_program(&tray_bin(), &["autostart", verb]) {
+        Ok(_) => {
+            let state = read_tray_autostart().or(Some(want));
+            let note = if want {
+                format!("{}: {}", text.tray_autostart_word, text.on_word)
+            } else {
+                format!(
+                    "{}: {}{}",
+                    text.tray_autostart_word, text.off_word, text.tray_autostart_off_note
+                )
+            };
+            (state, note)
+        }
+        Err(err) => (current, format!("{}: {err}", text.tray_autostart_word)),
     }
-    if joined.chars().count() <= max {
-        return joined;
-    }
-    let mut out: String = joined.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-fn tray_running() -> bool {
-    run_program(&tray_bin(), &["--status"]).is_ok_and(|line| line.starts_with("running"))
-}
-
-/// Parse and run one `tray …` line (TASKS r89 T111). Never blocks: `show` either calls the
-/// non-blocking `sv-tray --show` (a unit exists) or starts a transient user unit.
-fn run_tray_line(line: &str, text: &Text) -> String {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let bin = tray_bin();
-    let note = match words.get(1).copied() {
-        None => one_line(&["tray status|show|hide|quit|autostart on|off|status".to_owned()]),
-        Some("status") => match run_program(&bin, &["--status"]) {
-            Ok(out) if !out.is_empty() => out,
-            Ok(_) => text.unknown.to_owned(),
-            Err(err) => format!("{}{err}", text.failed),
-        },
-        Some("show") => match tray_show_plan(tray_running(), user_unit_path().exists()) {
-            TrayShow::AlreadyRunning => text.tray_already.to_owned(),
-            TrayShow::ShowViaTray => match run_program(&bin, &["--show"]) {
-                Ok(out) if !out.is_empty() => out,
-                Ok(_) => "sv-tray --show".to_owned(),
-                Err(err) => format!("{}{err}", text.failed),
-            },
-            TrayShow::SystemdRun => {
-                let args = [
-                    "--user".to_owned(),
-                    "--collect".to_owned(),
-                    "--unit=sv-tray-show".to_owned(),
-                    bin.display().to_string(),
-                    "--show".to_owned(),
-                ];
-                let program = systemd_run_bin();
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                match run_program(std::path::Path::new(&program), &refs) {
-                    Ok(_) => {
-                        "systemd-run --user --collect --unit=sv-tray-show sv-tray --show".to_owned()
-                    }
-                    Err(err) => format!("{}{err}", text.failed),
-                }
-            }
-        },
-        Some("hide") => match run_program(&bin, &["--hide"]) {
-            Ok(_) => "sv-tray --hide".to_owned(),
-            Err(err) => format!("{}{err}", text.failed),
-        },
-        Some("quit") => match run_program(&bin, &["--quit"]) {
-            Ok(_) => "sv-tray --quit".to_owned(),
-            Err(err) => format!("{}{err}", text.failed),
-        },
-        Some("autostart") => match words.get(2).copied() {
-            Some(sub @ ("on" | "off" | "status")) => match run_program(&bin, &["autostart", sub]) {
-                Ok(out) if !out.is_empty() => out,
-                Ok(_) => format!("sv-tray autostart {sub}"),
-                Err(err) => format!("{}{err}", text.failed),
-            },
-            _ => format!("{}sv-tray autostart on|off|status", text.failed),
-        },
-        Some(other) => format!("{}tray {other}", text.failed),
-    };
-    one_line(&[note])
 }
 
 #[cfg(test)]
@@ -723,6 +503,23 @@ mod tests {
     }
 
     fn drive_with(config: &GovernorConfig, script: Vec<Event>, in_place: bool) -> String {
+        // Every menu run reads the tray's autostart once, and `SV_TRAY_BIN` is process-global:
+        // hold the same lock the tray tests use, and point an unset override at a path that
+        // does not exist (the read then answers `None` instead of spawning the real tray).
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let restore = std::env::var_os("SV_TRAY_BIN");
+        if restore.is_none() {
+            std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray");
+        }
+        let out = drive_unlocked(config, script, in_place);
+        if restore.is_none() {
+            std::env::remove_var("SV_TRAY_BIN");
+        }
+        out
+    }
+
+    /// The loop itself; the caller already holds [`TRAY_ENV`] and set the env it wants.
+    fn drive_unlocked(config: &GovernorConfig, script: Vec<Event>, in_place: bool) -> String {
         let mut out = Vec::new();
         let mut script = script.into_iter();
         run(
@@ -745,15 +542,32 @@ mod tests {
     /// test that touches them.
     static TRAY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A fake `sv-tray` that records its argv and answers `--status` from `FAKE_TRAY_STATUS`.
+    /// A fake `sv-tray`: records its argv, keeps the autostart state in a file (so `on` is
+    /// visible to the next `status`), and can fail on demand (`FAKE_TRAY_FAIL=1`).
     fn fake_tray(dir: &Path) -> (PathBuf, PathBuf) {
         let log = dir.join("tray.log");
+        let state = dir.join("tray-autostart.state");
         let bin = dir.join("sv-tray");
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/bash\necho \"$*\" >> {log:?}\n\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--status\" ]; then echo \"${{FAKE_TRAY_STATUS:-not running (visible at next login)}}\"; exit 0; fi\ndone\necho ok\n",
-                log = log.display()
+                "#!/bin/bash
+                 echo \"$*\" >> {log:?}
+                 if [ \"$1\" = \"autostart\" ]; then
+                   if [ -n \"${{FAKE_TRAY_FAIL:-}}\" ] && [ \"$2\" != \"status\" ]; then
+                     echo \"boom\" >&2
+                     exit 1
+                   fi
+                   case \"$2\" in
+                     status) echo \"unit: $(cat {state:?} 2>/dev/null || echo not-installed) / inactive (/tmp/x)\" ;;
+                     on|off) printf '%s' \"$([ \"$2\" = on ] && echo enabled || echo disabled)\" > {state:?} ;;
+                   esac
+                   exit 0
+                 fi
+                 echo ok
+",
+                log = log.display(),
+                state = state.display()
             ),
         )
         .expect("fake tray");
@@ -761,35 +575,6 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&bin, perms).expect("chmod");
         (bin, log)
-    }
-
-    fn fake_systemd_run(dir: &Path) -> (PathBuf, PathBuf) {
-        let log = dir.join("systemd-run.log");
-        let bin = dir.join("systemd-run");
-        std::fs::write(
-            &bin,
-            format!("#!/bin/bash\necho \"$*\" >> {log:?}\n", log = log.display()),
-        )
-        .expect("fake systemd-run");
-        let mut perms = std::fs::metadata(&bin).expect("stat").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&bin, perms).expect("chmod");
-        (bin, log)
-    }
-
-    /// TASKS r89 T111: `?` opens the help page, and a stray tier key on it only goes back.
-    #[test]
-    fn the_help_page_never_writes_and_returns_on_any_key() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "?\n2\nq\n");
-        assert!(text.contains("Help") || text.contains("帮助"), "{text}");
-        assert!(
-            !config.intent_file.exists(),
-            "a key on the help page must not write the tier file"
-        );
-        // `?` (one page change) + `2` (one more) + the initial page.
-        assert_eq!(text.matches("SV Power Utility").count(), 3, "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fake executor that answers every request with one `Status` reply, so the menu sees a
@@ -865,190 +650,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `tray show` with NO user unit must start a transient unit, never the blocking form.
+    /// TASKS r92 T120: `t` flips ONLY the tray's login autostart (`sv-tray autostart`), with
+    /// one note per direction; the menu row follows the state on the next redraw.
     #[test]
-    fn tray_show_without_a_unit_uses_systemd_run() {
+    fn t_toggles_the_tray_login_autostart() {
         let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        let (systemd_run, systemd_log) = fake_systemd_run(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
-        std::env::set_var("SV_SYSTEMD_RUN", &systemd_run);
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        let text = drive(&config, "tray show\nq\n");
-        std::env::remove_var("SV_TRAY_BIN");
-        std::env::remove_var("SV_SYSTEMD_RUN");
-        std::env::remove_var("XDG_CONFIG_HOME");
-        let ran = std::fs::read_to_string(&systemd_log).unwrap_or_default();
-        assert!(ran.contains("--unit=sv-tray-show"), "{ran}");
-        let tray_calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
-        assert!(
-            !tray_calls.lines().any(|line| line == "--show"),
-            "the blocking `sv-tray --show` must not be spawned without a unit: {tray_calls}"
-        );
-        assert!(text.contains("sv-tray-show"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// With a user unit, `sv-tray --show` is the path (it is non-blocking).
-    #[test]
-    fn tray_show_with_a_unit_calls_sv_tray_show() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        let (config, dir) = temp_config();
-        let (tray, tray_log) = fake_tray(&dir);
-        let (systemd_run, systemd_log) = fake_systemd_run(&dir);
-        let unit = dir.join("systemd/user/sv-tray.service");
-        std::fs::create_dir_all(unit.parent().expect("parent")).expect("unit dir");
-        std::fs::write(&unit, "[Unit]\n").expect("unit");
-        std::env::set_var("SV_TRAY_BIN", &tray);
-        std::env::set_var("SV_SYSTEMD_RUN", &systemd_run);
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        let _text = drive(&config, "tray show\nq\n");
-        std::env::remove_var("SV_TRAY_BIN");
-        std::env::remove_var("SV_SYSTEMD_RUN");
-        std::env::remove_var("XDG_CONFIG_HOME");
-        let tray_calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
-        assert!(
-            tray_calls.lines().any(|line| line == "--show"),
-            "with a unit the non-blocking `sv-tray --show` is used: {tray_calls}"
-        );
-        assert!(
-            !std::fs::read_to_string(&systemd_log)
-                .unwrap_or_default()
-                .contains("sv-tray-show"),
-            "a transient unit must NOT be used when the user unit exists"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `tray status` reports the tray's own line, and `already running` short-circuits show.
-    #[test]
-    fn tray_status_and_already_running() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        let (config, dir) = temp_config();
-        let (tray, _tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
-        std::env::set_var("FAKE_TRAY_STATUS", "running");
-        let text = drive(&config, "tray status\ntray show\nq\n");
-        std::env::remove_var("SV_TRAY_BIN");
-        std::env::remove_var("FAKE_TRAY_STATUS");
-        assert!(text.contains("running"), "{text}");
-        assert!(
-            text.contains("already running") || text.contains("已在运行"),
-            "show must not start a second tray: {text}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TASKS r89 T115: the details page carries the in-memory trend after a few refreshes.
-    #[test]
-    fn the_details_page_grows_a_trend_row() {
-        let (config, dir) = temp_config();
-        let server = serve_status(&config.socket);
         let text = present::text();
-        let out = drive_with(
+        let out = drive_unlocked(&config, events("t\nt\nq\n"), true);
+        std::env::remove_var("SV_TRAY_BIN");
+
+        let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
+        assert!(
+            calls.lines().any(|line| line == "autostart on"),
+            "the first `t` turns it on: {calls}"
+        );
+        assert!(
+            calls.lines().any(|line| line == "autostart off"),
+            "the second `t` turns it off: {calls}"
+        );
+        assert!(
+            !calls.contains("sv autostart") && !calls.contains("--status"),
+            "only the tray's own autostart is touched: {calls}"
+        );
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| *line == "autostart status")
+                .count(),
+            3,
+            "once at startup + once after each toggle (never per refresh): {calls}"
+        );
+        assert!(
+            out.contains(&format!("{}: {}", text.tray_autostart_word, text.on_word)),
+            "the on note: {out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{}: {}{}",
+                text.tray_autostart_word, text.off_word, text.tray_autostart_off_note
+            )),
+            "the off note: {out}"
+        );
+        // The first screen says 关 (not installed), the redraw after `t` says 开.
+        assert!(out.contains(&format!(
+            "[T] {}({})",
+            text.tray_autostart_word, text.off_word
+        )));
+        assert!(out.contains(&format!(
+            "[T] {}({})",
+            text.tray_autostart_word, text.on_word
+        )));
+        assert!(
+            !config.intent_file.exists(),
+            "the toggle must not write a tier file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r92 T120: `h`, `?` and `tray status` are no longer menu commands. `h`/`?` are
+    /// unknown keys and `tray status` is not run (the tray CLI stays, the menu does not call
+    /// it).
+    #[test]
+    fn the_old_help_and_tray_commands_are_gone() {
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let (config, dir) = temp_config();
+        let (tray, tray_log) = fake_tray(&dir);
+        std::env::set_var("SV_TRAY_BIN", &tray);
+        let text = present::text();
+        let out = drive_unlocked(&config, events("h\n?\ntray status\nq\n"), true);
+        std::env::remove_var("SV_TRAY_BIN");
+        assert!(
+            out.matches(text.bad_choice).count() >= 3,
+            "h, ? and `tray status` are all unknown keys: {out}"
+        );
+        let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
+        assert!(
+            !calls.split_whitespace().any(|word| word == "--status"),
+            "the menu must not run `tray status` any more: {calls}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r92 T120: the autostart state is read at startup and after a `t` only -- a 5 s
+    /// refresh must not spawn `sv-tray`.
+    #[test]
+    fn a_refresh_does_not_spawn_the_tray() {
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let (config, dir) = temp_config();
+        let (tray, tray_log) = fake_tray(&dir);
+        std::env::set_var("SV_TRAY_BIN", &tray);
+        let out = drive_unlocked(
             &config,
             vec![
                 Event::Timeout,
                 Event::Timeout,
-                Event::Line("d".to_owned()),
                 Event::Line("q".to_owned()),
                 Event::Eof,
             ],
             true,
         );
-        assert!(out.contains(&format!("{}:", text.trend_label)), "{out}");
-        assert!(
-            out.chars().any(|c| ('▁'..='█').contains(&c)),
-            "a sparkline block must be drawn: {out}"
+        std::env::remove_var("SV_TRAY_BIN");
+        let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| *line == "autostart status")
+                .count(),
+            1,
+            "one read at startup, none on refresh: {calls}"
         );
-        drop(server);
+        assert!(!out.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TASKS r89 T115: the ring keeps the last 60 samples (5 min at the 5 s refresh).
+    /// TASKS r92 T120: the toggle belongs to the menu page; `t` on the details page is just
+    /// an unknown key (and writes nothing).
     #[test]
-    fn the_trend_keeps_the_last_sixty_samples() {
-        let mut trend: Vec<f32> = Vec::new();
-        for value in 0..100 {
-            let mut view = View {
-                reachable: true,
-                t_max: Some(f64::from(value)),
-                ..View::default()
-            };
-            view.t_max = Some(f64::from(value));
-            push_trend(&mut trend, &view);
-        }
-        assert_eq!(trend.len(), TREND_SAMPLES, "the ring is capped at 60");
-        assert_eq!(trend.first(), Some(&40.0), "the oldest samples are dropped");
-        assert_eq!(trend.last(), Some(&99.0));
-    }
-
-    /// TASKS r90 T117: `h` (not just `?`) opens the help page, and any key there returns.
-    #[test]
-    fn the_help_key_is_h_on_every_page() {
-        let (config, dir) = temp_config();
-        let text = drive(&config, "h\n2\nq\n");
-        assert!(text.contains("Help") || text.contains("帮助"), "{text}");
-        assert!(
-            !config.intent_file.exists(),
-            "a key on the help page must not write the tier file"
-        );
-        // `h` opens it even from the details page.
-        let text = drive(&config, "d\nh\nq\n");
-        assert!(text.contains("Help") || text.contains("帮助"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TASKS r90 T117: `t` opens the tray page; its keys are the tray verbs, non-blocking;
-    /// `d` returns and any other key does nothing.
-    #[test]
-    fn the_tray_page_drives_the_tray_and_does_nothing_else() {
+    fn t_on_the_details_page_does_not_toggle() {
         let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
-        std::env::set_var("FAKE_TRAY_STATUS", "running");
-        let text = drive(&config, "t\ns\no\nx\nu\nz\nd\nq\n");
+        let text = present::text();
+        let out = drive_unlocked(&config, events("d\nt\nq\n"), true);
         std::env::remove_var("SV_TRAY_BIN");
-        std::env::remove_var("FAKE_TRAY_STATUS");
-        assert!(text.contains("状态: running"), "the status line: {text}");
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
-        for verb in ["--status", "--hide", "--quit"] {
-            assert!(
-                calls.lines().any(|line| line == verb),
-                "{verb} was not sent: {calls}"
-            );
-        }
-        // The fake says `running`, so `o` short-circuits instead of starting a second tray.
-        assert!(
-            text.contains("已在运行") || text.contains("already running"),
-            "{text}"
-        );
-        assert!(
-            !calls.lines().any(|line| line == "--show"),
-            "a running tray must not be started twice: {calls}"
-        );
         assert!(
             !calls
                 .lines()
-                .any(|line| line.starts_with("autostart on") || line.starts_with("autostart off")),
-            "the tray page must not guess autostart on/off: {calls}"
+                .any(|line| line == "autostart on" || line == "autostart off"),
+            "the details page must not toggle: {calls}"
         );
-        assert!(
-            !config.intent_file.exists(),
-            "nothing on the tray page may write a tier file"
-        );
+        assert!(out.contains(text.bad_choice), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The pure three-way plan.
+    /// TASKS r92 T120: a failed toggle keeps the cached state and shows why.
     #[test]
-    fn tray_show_plan_is_three_way() {
-        assert_eq!(tray_show_plan(true, true), TrayShow::AlreadyRunning);
-        assert_eq!(tray_show_plan(true, false), TrayShow::AlreadyRunning);
-        assert_eq!(tray_show_plan(false, true), TrayShow::ShowViaTray);
-        assert_eq!(tray_show_plan(false, false), TrayShow::SystemdRun);
+    fn a_failed_tray_toggle_keeps_the_state() {
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let (config, dir) = temp_config();
+        let (tray, _tray_log) = fake_tray(&dir);
+        std::env::set_var("SV_TRAY_BIN", &tray);
+        std::env::set_var("FAKE_TRAY_FAIL", "1");
+        let text = present::text();
+        let out = drive_unlocked(&config, events("t\nq\n"), true);
+        std::env::remove_var("SV_TRAY_BIN");
+        std::env::remove_var("FAKE_TRAY_FAIL");
+        assert!(out.contains("boom"), "the reason is shown: {out}");
+        assert!(
+            out.matches(&format!(
+                "[T] {}({})",
+                text.tray_autostart_word, text.off_word
+            ))
+            .count()
+                >= 2,
+            "the row still says 关 after the failure: {out}"
+        );
+        assert!(
+            !out.contains(&format!(
+                "[T] {}({})",
+                text.tray_autostart_word, text.on_word
+            )),
+            "a failed toggle must not pretend it is on: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1215,22 +984,21 @@ mod tests {
         };
         assert_eq!(menu_page(&abnormal, &text, style, None).len(), MENU_HEIGHT);
         // TASKS r62: the page height follows its row count (the loop tracks it).
-        // TASKS r89 T115: a REACHABLE view gets one more row, the trend.
         let live = View {
             reachable: true,
             ..view.clone()
         };
         let rows = present::details_page_rows(&live, &text).len();
         assert_eq!(
-            details_page(&live, &text, style, &[]).len(),
-            4 + rows + 1 + 3,
-            "one extra trend row (r89 T115)"
+            details_page(&live, &text, style).len(),
+            4 + rows + 3,
+            "title/status/rows/back row, no trend (r92 T120)"
         );
         let dead = View {
             reachable: false,
             ..view.clone()
         };
-        let page = details_page(&dead, &text, style, &[]);
+        let page = details_page(&dead, &text, style);
         assert_eq!(page.len(), 4 + 1 + 3);
         let flat = page.join("\n");
         assert!(flat.contains(text.unreachable_readings), "{flat}");
@@ -1288,7 +1056,6 @@ mod tests {
             &cli::present_view(&config, &config.socket),
             &text,
             Style::plain(),
-            &[],
         )
         .len();
         let out = drive_with(&config, events("d\nd\nq\n"), true);
@@ -1372,7 +1139,7 @@ mod tests {
         assert!(page.contains("功率:     12.3 W"), "{page}");
         // TASKS r66 T81: the reading is the hottest EC part, and says so.
         assert!(page.contains("最高部件: 30 °C"), "{page}");
-        let details = details_page(&view, &text, Style::plain(), &[]).join("\n");
+        let details = details_page(&view, &text, Style::plain()).join("\n");
         assert!(details.contains("功率: 12.3 W"), "{details}");
         assert!(!details.contains("数据"), "{details}");
     }
@@ -1393,7 +1160,6 @@ mod tests {
             &cli::present_view(&config, &config.socket),
             &text,
             Style::plain(),
-            &[],
         )
         .len();
         let refresh = out
