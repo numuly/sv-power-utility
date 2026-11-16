@@ -95,6 +95,104 @@ const POWER_STALE_AFTER: Duration = Duration::from_secs(15);
 const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
 
 #[cfg(test)]
+mod trip_watch_tests {
+    use super::*;
+
+    /// `SV_NOTIFY_SEND` is process-global: serialize the tests that set it.
+    static NOTIFY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-trip-{name}-{}",
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        (dir.clone(), dir.join("last_trip"))
+    }
+
+    /// A fake `notify-send` that appends its arguments to a log; `FAKE_NOTIFY_FAIL=1` makes
+    /// it exit non-zero.
+    fn fake_notify(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("notify.log");
+        let bin = dir.join("notify-send");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/bash\necho \"$*\" >> {}\n[ -n \"${{FAKE_NOTIFY_FAIL:-}}\" ] && exit 1\nexit 0\n",
+                log.display()
+            ),
+        )
+        .expect("fake notify");
+        let mut perms = std::fs::metadata(&bin).expect("stat").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&bin, perms).expect("chmod");
+        (bin, log)
+    }
+
+    /// TASKS r89 T114: the first read is only a baseline; a change notifies exactly once.
+    #[test]
+    fn notify_only_on_a_change_after_the_baseline() {
+        let (dir, path) = scratch("baseline");
+        let (notify, log) = fake_notify(&dir);
+        let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        std::env::set_var("SV_NOTIFY_SEND", &notify);
+        let text = sv_client::present::text_for("en_US.UTF-8");
+        let mut watch = TripWatch::default();
+
+        std::fs::write(&path, "1000\n").expect("trip");
+        assert_eq!(watch.observe(&path), None, "the first read is a baseline");
+        assert!(!log.exists(), "no notification for a historical trip");
+
+        assert_eq!(watch.observe(&path), None, "same content: no repeat");
+        std::fs::write(&path, "2000\n").expect("trip");
+        let trip = watch.observe(&path).expect("a change is reported");
+        assert_eq!(trip, "2000");
+        watch.notify(&text, &trip);
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+        assert!(lines.contains("thermal sentinel tripped"), "{lines}");
+        assert!(lines.contains("2000"), "{lines}");
+
+        // The same trip again (a writer that rewrites the same time) is not announced twice.
+        assert_eq!(watch.observe(&path), None);
+        std::env::remove_var("SV_NOTIFY_SEND");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failing notifier is logged once and never retried per tick.
+    #[test]
+    fn notify_failure_is_logged_once() {
+        let (dir, path) = scratch("failure");
+        let (notify, _log) = fake_notify(&dir);
+        let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        std::env::set_var("SV_NOTIFY_SEND", &notify);
+        std::env::set_var("FAKE_NOTIFY_FAIL", "1");
+        let text = sv_client::present::text_for("en_US.UTF-8");
+        let mut watch = TripWatch::default();
+        std::fs::write(&path, "1\n").expect("trip");
+        assert_eq!(watch.observe(&path), None);
+        std::fs::write(&path, "2\n").expect("trip");
+        let trip = watch.observe(&path).expect("change");
+        watch.notify(&text, &trip);
+        assert!(watch.logged_failure, "the failure must be recorded once");
+        std::env::remove_var("SV_NOTIFY_SEND");
+        std::env::remove_var("FAKE_NOTIFY_FAIL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing trip file is not a trip.
+    #[test]
+    fn notify_ignores_a_missing_or_empty_file() {
+        let (dir, path) = scratch("missing");
+        let mut watch = TripWatch::default();
+        assert_eq!(watch.observe(&path), None);
+        std::fs::write(&path, "  \n").expect("empty trip");
+        assert_eq!(watch.observe(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -390,6 +488,68 @@ impl Tray {
     fn signal(&self, signal: Signal) {
         let _ = self.signals.send(signal);
     }
+}
+
+// ---------------------------------------------------------------------------
+// TASKS r89 T114: the sentinel's trip -> a desktop notification
+// ---------------------------------------------------------------------------
+
+/// Watch the sentinel's trip file. The tray is the only process next to the user's session,
+/// so it is the one that can raise a notification (a root service cannot reach the session
+/// bus reliably).
+///
+/// Rules: the FIRST read only records a baseline (a tray started after a trip must not
+/// replay it), identical content is never notified twice, and a failed `notify-send` is
+/// logged ONCE and then dropped -- no per-tick retry, no error dialog.
+#[derive(Debug, Default)]
+struct TripWatch {
+    last: Option<String>,
+    logged_failure: bool,
+}
+
+impl TripWatch {
+    /// Read the trip file; `Some(content)` when it CHANGED after the baseline was recorded.
+    fn observe(&mut self, path: &Path) -> Option<String> {
+        let content = std::fs::read_to_string(path).ok()?.trim().to_owned();
+        if content.is_empty() {
+            return None;
+        }
+        if self.last.as_deref() == Some(content.as_str()) {
+            return None;
+        }
+        let first = self.last.is_none();
+        self.last = Some(content.clone());
+        if first {
+            return None;
+        }
+        Some(content)
+    }
+
+    /// Raise one notification for `trip` (the "at …" part comes from the file's content).
+    fn notify(&mut self, text: &Text, trip: &str) {
+        let program = std::env::var("SV_NOTIFY_SEND").unwrap_or_else(|_| "notify-send".to_owned());
+        let body = text.trip_body.replace("{}", trip);
+        let result = std::process::Command::new(&program)
+            .arg(text.trip_title)
+            .arg(&body)
+            .status();
+        let failed = match result {
+            Ok(status) => !status.success(),
+            Err(_) => true,
+        };
+        if failed && !self.logged_failure {
+            self.logged_failure = true;
+            eprintln!("sv-tray: notify-send failed; trip {trip} was not announced");
+        }
+    }
+}
+
+/// Where the sentinel keeps `last_trip` (`SV_SENTINEL_STATE` is the drill/test override).
+fn sentinel_state_dir() -> std::path::PathBuf {
+    std::env::var_os("SV_SENTINEL_STATE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/run/sv-sentinel"))
 }
 
 fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<Tray> {
@@ -1256,6 +1416,7 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
         config.socket.display()
     );
 
+    let mut trip_watch = TripWatch::default();
     loop {
         // The icon is the process: while it is up, keep the view current every REFRESH and
         // act on the one signal that exists. A disconnected channel means the sender (and
@@ -1267,6 +1428,12 @@ fn run_at(launch: Launch, token: &Path, hidden_state: &Path) {
             }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                // TASKS r89 T114: one trip check per tick (cheap file read). The first read
+                // is only a baseline, so a fresh tray never replays an old trip.
+                if let Some(trip) = trip_watch.observe(&sentinel_state_dir().join("last_trip")) {
+                    let text = text();
+                    trip_watch.notify(&text, &trip);
+                }
                 let now = Instant::now();
                 let mut fresh = read_view(&config);
                 // One merge for every read path (T13): note what this read carried, then fill
