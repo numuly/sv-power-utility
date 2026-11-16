@@ -98,6 +98,10 @@ pub struct Report {
     /// Read-only and deliberately separate from `units`: the tray is a desktop-session item,
     /// not one of the system units `on`/`off` toggle (see `START_UNITS`).
     pub tray_login: Option<String>,
+    /// TASKS r110 T157: the tray's USER SYSTEMD UNIT (`enabled|installed|not-installed`),
+    /// read from `$XDG_CONFIG_HOME/systemd/user/`. This is the real login mechanism; the XDG
+    /// `.desktop` entry above is legacy/absent.
+    pub tray_unit: Option<String>,
 }
 
 /// Stop the stack for this boot.
@@ -244,6 +248,9 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
             let (state, line) = tray_login_state(xdg.as_deref());
             report.lines.push(line);
             report.tray_login = Some(state);
+            let (state, line) = tray_unit_state(xdg.as_deref());
+            report.lines.push(line);
+            report.tray_unit = Some(state);
         }
         "on" | "off" => {
             let action = if verb == Some("on") {
@@ -302,6 +309,33 @@ fn tray_login_state(xdg_config_home: Option<&Path>) -> (String, String) {
         None => (
             "unknown".to_owned(),
             "tray login entry: unknown (XDG_CONFIG_HOME unset; run as the desktop user)".to_owned(),
+        ),
+    }
+}
+
+/// The tray's user systemd unit: `enabled` (unit + default.target.wants link),
+/// `installed` (unit without the link) or `not-installed`. Read-only; `XDG_CONFIG_HOME` unset
+/// means unknown (we will not guess another user's home).
+fn tray_unit_state(xdg_config_home: Option<&Path>) -> (String, String) {
+    match xdg_config_home {
+        Some(dir) => {
+            let unit = dir.join("systemd/user/sv-tray.service");
+            let wants = dir.join("systemd/user/default.target.wants/sv-tray.service");
+            let state = if !unit.is_file() {
+                "not-installed"
+            } else if wants.is_symlink() || wants.is_file() {
+                "enabled"
+            } else {
+                "installed"
+            };
+            (
+                state.to_owned(),
+                format!("tray unit: {state} ({})", unit.display()),
+            )
+        }
+        None => (
+            "unknown".to_owned(),
+            "tray unit: unknown (XDG_CONFIG_HOME unset; run as the desktop user)".to_owned(),
         ),
     }
 }
@@ -771,6 +805,38 @@ mod tests {
         assert_eq!(state, "unknown");
         assert!(line.contains("XDG_CONFIG_HOME unset"), "{line}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r110 T157: the tray's real login mechanism is the USER SYSTEMD UNIT, not the
+    /// XDG `.desktop` legacy entry.
+    #[test]
+    fn tray_unit_state_reads_the_user_unit_and_its_wants_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let user = dir.join("systemd/user");
+        std::fs::create_dir_all(&user).expect("temp dir");
+        assert_eq!(tray_unit_state(Some(&dir)).0, "not-installed");
+
+        let unit = user.join("sv-tray.service");
+        std::fs::write(&unit, "[Unit]\n").expect("unit");
+        assert_eq!(tray_unit_state(Some(&dir)).0, "installed");
+
+        std::fs::create_dir_all(user.join("default.target.wants")).expect("wants");
+        std::fs::write(user.join("default.target.wants/sv-tray.service"), "").expect("link");
+        let (state, line) = tray_unit_state(Some(&dir));
+        assert_eq!(state, "enabled");
+        assert!(line.starts_with("tray unit: enabled ("), "{line}");
+
+        let (state, line) = tray_unit_state(None);
+        assert_eq!(state, "unknown");
+        assert!(line.contains("XDG_CONFIG_HOME unset"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

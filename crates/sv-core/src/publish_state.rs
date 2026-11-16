@@ -39,13 +39,16 @@ impl PublishState {
         if dry_run {
             return;
         }
+        // TASKS r110 T155: a CHANGE is published immediately; only an unchanged refresh
+        // waits for the 5 s cadence. A hot/battery flip must not wait for the next due.
+        let changed = self.last_guard != Some(outcome.allow);
         let due = self
             .last_guard_at
             .is_none_or(|at| now.saturating_since(at) >= crate::TURBO_GUARD_REFRESH_S);
-        if !due {
+        if !changed && !due {
             return;
         }
-        let flip = self.last_guard != Some(outcome.allow);
+        let flip = changed;
         match host.write_turbo_guard(
             outcome.allow,
             &outcome.reason,
@@ -267,18 +270,42 @@ mod tests {
             &mut journal,
             false,
         );
+        // A flip before the next due is published immediately (TASKS r110 T155).
         publish.publish_guard(
             &outcome(false, "battery"),
-            BootTime(110),
+            BootTime(101),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(false, "battery"),
+            BootTime(104),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(false, "battery"),
+            BootTime(106),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(true, "ok"),
+            BootTime(107),
             &host,
             &mut journal,
             false,
         );
         let writes = host.0.lock().unwrap().clone();
-        assert_eq!(writes.len(), 3, "{writes:?}");
+        assert_eq!(writes.len(), 5, "{writes:?}");
         assert_eq!(writes[0], (true, "ok".to_owned(), 100, true));
         assert_eq!(writes[1], (true, "ok".to_owned(), 105, false));
-        assert_eq!(writes[2], (false, "battery".to_owned(), 110, true));
+        assert_eq!(writes[2], (false, "battery".to_owned(), 101, true));
+        assert_eq!(writes[3], (false, "battery".to_owned(), 106, false));
+        assert_eq!(writes[4], (true, "ok".to_owned(), 107, true));
     }
 
     #[test]

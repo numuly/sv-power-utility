@@ -90,6 +90,15 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 5. 本文件 + `docs/`：登记第二写者（§2.5）。
 6. **不动**：`reassert_cool/quiet` 心跳语义、哨兵释放逻辑、`mode=system` 一次性让位。
 
+## 4. PPD/tuned 的 `no_turbo` 写入（TASKS r110 T156）
+
+`tuned` 的 `balanced`/`balanced-battery` profile 带 `boost=1`，切 profile 时会写
+`no_turbo=0`；PDD 也可能写。它不是动态调度器。`mode=system` 下 sv 只让出
+**EPP/风扇/PL**，`no_turbo` 仍由 sv 的 `sv turbo` + turbo guard 决定：
+`sv-epp.timer` 已缩到 5 s，`sv-epp.path` 的 flip/auto-tier/turbo 触发是主路径；
+`system + off`/电池在外部写 0 后会在 ≤5 s 内被写回 1。`sv` 停止时 guard 文件过期，
+同样按 deny 写回 1。
+
 ## 5. 待验证 / 未决
 
 - `7.3` 对抗写者实测：sv 的**察觉延迟 / 恢复时间 / 是否拉锯**；用于标定 §2.4 的检测去抖阈值。

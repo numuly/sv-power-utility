@@ -199,6 +199,32 @@ fi
 expect_lever 0 power-saver "system AC again -> turbo on, EPP untouched"
 printf 'sv\n' > "$SB/mode"
 
+# --- TASKS r110 T156: system owns fan/PL/EPP, sv owns turbo ---------------------------
+printf 'system\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+for turbo in auto on; do
+  printf '%s\n' "$turbo" > "$SB/turbo"
+  run_case "system + AC + turbo $turbo"
+  expect_lever 0 balance_performance "system + AC + turbo=$turbo allows boost"
+done
+printf 'off\n' > "$SB/turbo"
+run_case "system + AC + turbo off"
+expect_lever 1 balance_performance "system + AC + turbo=off pins no_turbo=1"
+printf 'on\n' > "$SB/turbo"
+run_case "system + battery + turbo on" SV_POWER_SUPPLY_DIR="$SB/power-battery"
+expect_lever 1 balance_performance "system + battery keeps turbo off"
+# PPD/tuned writes no_turbo=0 behind our back: the next run corrects it (5 s timer backstop).
+printf 'system\n' > "$SB/mode"
+printf 'off\n' > "$SB/turbo"
+reset_case
+echo "== case: PPD writes no_turbo=0 while system+off"
+if ! env bash "$SCRIPT"; then fail "system off baseline failed"; fi
+echo 0 > "$SV_NO_TURBO_PATH"
+if ! env bash "$SCRIPT"; then fail "system off correction failed"; fi
+expect_lever 1 balance_performance "next sv-epp corrects PPD's no_turbo=0"
+printf 'sv\n' > "$SB/mode"
+printf 'auto\n' > "$SB/turbo"
+
 # --- TASKS S6 (round 28): `delegated` needs the nodes to exist and agree -------------
 # A split set (one node moved after the hand-back) is not a confirmed hand-back.
 printf 'system\n' > "$SB/mode"

@@ -3,10 +3,11 @@ Description=SV EPP/turbo applier timer
 
 [Timer]
 OnBootSec=20s
-OnUnitActiveSec=30s
-# The default accuracy is 1 min, which stretched the documented 30 s applier cadence to
-# 31-90 s (measured). The udev power-change rule still fires immediately; this is the backstop.
-AccuracySec=5s
+OnUnitActiveSec=5s
+# TASKS r110 T156: PPD/tuned may write no_turbo=0 on a profile switch and it is not a
+# dynamic scheduler; the 5 s timer is the backstop that corrects it within a few seconds.
+# The path triggers (auto-tier/turbo/flip) remain the <1 s main path.
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

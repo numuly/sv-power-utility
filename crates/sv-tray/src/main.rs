@@ -1627,6 +1627,13 @@ mod invocation_tests {
         let calls = std::cell::RefCell::new(Vec::<String>::new());
         let mut run = |args: &[&str]| {
             calls.borrow_mut().push(args.join(" "));
+            if args.first() == Some(&"enable") {
+                let wants = paths.unit.parent().unwrap().join("default.target.wants");
+                std::fs::create_dir_all(&wants).unwrap();
+                let link = wants.join("sv-tray.service");
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(&paths.unit, &link).unwrap();
+            }
             Some(String::new())
         };
         let mut quit = || calls.borrow_mut().push("quit".to_owned());
@@ -1636,6 +1643,11 @@ mod invocation_tests {
         assert!(paths.unit.is_file(), "the unit is written");
         assert!(paths.app.is_file(), "the app entry is written");
         assert!(!paths.login.exists(), "the login desktop is removed");
+        let wants = paths.unit.parent().unwrap().join("default.target.wants");
+        assert!(
+            wants.join("sv-tray.service").is_symlink(),
+            "enable creates the default.target.wants link"
+        );
         assert!(
             calls.iter().any(|call| call == "daemon-reload"),
             "{calls:?}"
@@ -1664,6 +1676,15 @@ mod invocation_tests {
         let calls = std::cell::RefCell::new(Vec::<String>::new());
         let mut run = |args: &[&str]| {
             calls.borrow_mut().push(args.join(" "));
+            if args.first() == Some(&"disable") {
+                let _ = std::fs::remove_file(
+                    paths
+                        .unit
+                        .parent()
+                        .unwrap()
+                        .join("default.target.wants/sv-tray.service"),
+                );
+            }
             Some(String::new())
         };
         let mut quit = || calls.borrow_mut().push("quit".to_owned());
@@ -1672,6 +1693,15 @@ mod invocation_tests {
         let calls = calls.into_inner();
         assert!(!paths.unit.exists());
         assert!(!paths.login.exists());
+        assert!(
+            !paths
+                .unit
+                .parent()
+                .unwrap()
+                .join("default.target.wants/sv-tray.service")
+                .exists(),
+            "disable removes the wants link"
+        );
         assert!(paths.app.exists(), "the app entry keeps working");
         assert!(
             calls.iter().any(|call| call == "disable sv-tray"),

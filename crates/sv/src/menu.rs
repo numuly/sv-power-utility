@@ -580,9 +580,6 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     if view.control.source == sv_core::PolicySource::Invalid {
         return text.turbo_note_mode_invalid.to_owned();
     }
-    if view.control.name() == Some("system") {
-        return text.turbo_note_firmware.to_owned();
-    }
     if view.on_ac == Some(false) {
         return text.turbo_note_battery.to_owned();
     }
@@ -591,7 +588,7 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     }
     // TASKS r105 T145: the auto tier is sv-managed; a manual request is preserved but not
     // applied until tiers 2-4.
-    if view.tier.name() == Some("auto") {
+    if view.control.name() == Some("sv") && view.tier.name() == Some("auto") {
         return text.turbo_note_auto_tier.to_owned();
     }
     let next = view.turbo.next();
@@ -1024,10 +1021,13 @@ mod tests {
             turbo: sv_core::Turbo::Auto,
             ..View::default()
         };
+        // TASKS r110 T156: system mode now cycles and writes (only EPP/fan/PL stay firmware).
+        assert_eq!(run_turbo(&config, &firmware, &text), text.turbo_note_on);
         assert_eq!(
-            run_turbo(&config, &firmware, &text),
-            text.turbo_note_firmware
+            std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
+            "on\n"
         );
+        let _ = std::fs::remove_file(&config.turbo_file);
         let battery = View {
             control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
             on_ac: Some(false),

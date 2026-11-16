@@ -11,7 +11,9 @@
 #                 perf/balanced tier never runs flat out against the 10 W battery cap; the
 #                 tier FILE is left untouched, so plugging back in restores the user's tier.
 #   * `system` -- hand EPP back to PPD: set the neutral ONCE on the transition and then never
-#                 touch it again, so a later PPD profile change is not fought.
+#                 touch it again, so a later PPD profile change is not fought. Turbo is still
+#                 sv's: `no_turbo` follows the lever (off/on/auto) on every run, independent
+#                 of the EPP hand-back.
 set -u
 
 STATE_FILE="${SV_EPP_STATE:-/run/sv-sentinel/epp-state}"

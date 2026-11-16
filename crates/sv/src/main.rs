@@ -1048,6 +1048,9 @@ fn service_json(report: &service::Report, dry_run: bool) -> String {
     if let Some(tray_login) = &report.tray_login {
         value["tray_login"] = serde_json::json!(tray_login);
     }
+    if let Some(tray_unit) = &report.tray_unit {
+        value["tray_unit"] = serde_json::json!(tray_unit);
+    }
     value.to_string()
 }
 
@@ -1290,15 +1293,17 @@ mod tests {
             "units replace the human steps in JSON"
         );
         assert!(
-            value.get("tray_login").is_none(),
+            value.get("tray_login").is_none() && value.get("tray_unit").is_none(),
             "off/on must not grow a tray field"
         );
 
-        // Only `autostart status` fills the tray field.
+        // Only `autostart status` fills the tray fields.
         report.tray_login = Some("absent".to_owned());
+        report.tray_unit = Some("enabled".to_owned());
         let value: serde_json::Value =
             serde_json::from_str(&service_json(&report, false)).expect("valid json");
         assert_eq!(value["tray_login"], "absent");
+        assert_eq!(value["tray_unit"], "enabled");
 
         report.units = None;
         let value: serde_json::Value =

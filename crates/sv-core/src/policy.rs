@@ -541,7 +541,16 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
         // TASKS r105 T147 (owner's B): handing the lever back does not mean pinning turbo
         // off on AC. The firmware/PPD/CPU decide boost, with our PL/temperature/fan limits
         // around them; on battery the safe direction stays off.
-        ControlMode::System => (u8::from(!on_ac), "balance_performance"),
+        ControlMode::System => {
+            // TASKS r110 T156: in firmware mode sv still owns ONLY the turbo bit. `off` pins
+            // 1; auto/on allow it on AC; battery/unknown always 1. EPP stays handed back.
+            let no_turbo = match turbo {
+                Turbo::Off => 1,
+                Turbo::On | Turbo::Auto if on_ac => 0,
+                Turbo::On | Turbo::Auto => 1,
+            };
+            (no_turbo, "balance_performance")
+        }
         ControlMode::Sv if !on_ac => (1, "power"),
         ControlMode::Sv => {
             let epp = match intent {
@@ -749,7 +758,7 @@ impl PolicySnapshot {
         // TASKS r105 T145: on the auto tier sv manages turbo itself (effective tier:
         // performance unlocks, everything else keeps it off). A manual on/off request is
         // preserved in the file, but ignored until tiers 2-4.
-        let turbo = if self.intent == Intent::Auto {
+        let turbo = if self.control == ControlMode::Sv && self.intent == Intent::Auto {
             Turbo::Auto
         } else {
             self.turbo
@@ -1242,17 +1251,24 @@ mod tests {
         );
     }
 
-    /// TASKS r98 T135: the full turbo matrix. `on`/`off` apply only to AC + sv; firmware and
-    /// battery ignore them.
+    /// TASKS r98 T135 / r110 T156: the full turbo matrix. In firmware mode sv owns only the
+    /// turbo bit; sv+auto ignores the manual file; battery is always off.
     #[test]
     fn the_turbo_policy_follows_the_mode_power_and_tier() {
         use crate::config::ControlMode;
-        for turbo in [Turbo::Auto, Turbo::On, Turbo::Off] {
+        for turbo in [Turbo::Auto, Turbo::On] {
             assert_eq!(
                 epp_for(ControlMode::System, Spp::Performance, true, turbo),
                 (0, "balance_performance"),
-                "system + AC ignores turbo={turbo:?}"
+                "system + AC allows turbo={turbo:?}"
             );
+        }
+        assert_eq!(
+            epp_for(ControlMode::System, Spp::Performance, true, Turbo::Off),
+            (1, "balance_performance"),
+            "system + AC + off pins turbo off"
+        );
+        for turbo in [Turbo::Auto, Turbo::On, Turbo::Off] {
             assert_eq!(
                 epp_for(ControlMode::System, Spp::Performance, false, turbo),
                 (1, "balance_performance"),
@@ -1500,6 +1516,23 @@ mod tests {
         snapshot.effective_tier = Spp::Balanced;
         assert_eq!(snapshot.lever(), (1, "balance_performance"));
         assert_eq!(snapshot.no_turbo_guarded(), 1);
+    }
+
+    /// TASKS r110 T156: in system mode the auto tier does NOT ignore the manual turbo; only
+    /// sv + auto does.
+    #[test]
+    fn system_mode_still_uses_the_manual_turbo_on_the_auto_tier() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::System;
+        snapshot.intent = Intent::Auto;
+        snapshot.effective_tier = Spp::Performance;
+        snapshot.on_ac = Some(true);
+        snapshot.turbo = Turbo::Off;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+        snapshot.turbo = Turbo::On;
+        assert_eq!(snapshot.lever(), (0, "balance_performance"));
+        snapshot.turbo = Turbo::Auto;
+        assert_eq!(snapshot.lever(), (0, "balance_performance"));
     }
 
     /// TASKS r108 T150: an invalid/empty mode file is an error, not a valid hand-back;

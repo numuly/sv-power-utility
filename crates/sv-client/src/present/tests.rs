@@ -373,7 +373,7 @@ fn the_status_sentence_table() {
             control: classify_control(PolicyRead::Value("system".to_owned())),
             ..view_at(true)
         }),
-        "由固件管理，sv 已休眠"
+        "由固件管风扇/功耗，睿频由 sv"
     );
     assert_eq!(
         sentence(&View {
@@ -806,7 +806,7 @@ fn the_power_row_carries_the_tiers_range() {
 }
 
 /// TASKS r51/r54/r57: firmware keeps the readings, has no tier marker, and its status
-/// sentence says `由固件管理，sv 已休眠`.
+/// sentence says the firmware runs fan/PL and sv runs turbo.
 #[test]
 fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
     let t = text_for("zh_CN.UTF-8");
@@ -814,7 +814,7 @@ fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
         control: classify_control(PolicyRead::Value("system".to_owned())),
         ..view_at(true)
     };
-    assert_eq!(view.status_sentence(&t), "由固件管理，sv 已休眠");
+    assert_eq!(view.status_sentence(&t), "由固件管风扇/功耗，睿频由 sv");
     let rows = readings_rows(&view, &t);
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0], "功率:     3.0 W");
@@ -1243,7 +1243,7 @@ mod r66_claims {
         assert_eq!(tier_auto.turbo_word(&zh), "自动", "tiers 2-4 keep auto");
         assert_eq!(
             view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
-            "固件"
+            "开"
         );
         assert_eq!(
             view("sv", Some(false), sv_core::Turbo::On).turbo_word(&zh),
@@ -1278,7 +1278,7 @@ mod r66_claims {
         );
         assert_eq!(
             view("system", Some(true), sv_core::Turbo::Auto).turbo_word(&en),
-            "firmware"
+            "auto"
         );
         assert_eq!(
             view("sv", Some(false), sv_core::Turbo::Auto).turbo_word(&en),

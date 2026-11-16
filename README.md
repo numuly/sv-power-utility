@@ -128,14 +128,14 @@ sv --json pl                # {"pl1":10,"pl2":10}（固件默认时两个 null�
 sv --json fan-profile       # {"fan":"auto:quiet"}
 sv --json intent            # {"intent":"power-saver"}
 sv --json mode              # {"mode":"sv"}
-sv --json autostart status  # {"ok":true,"units":{...},"tray_login":"absent","warnings":[]}
+sv --json autostart status  # {"ok":true,"units":{...},"tray_login":"absent","tray_unit":"enabled",...}
 sv --json off --dry-run     # {"ok":true,"dry_run":true,"steps":[...],"warnings":[]}
 
 # 服务生命周期（headless / agent 友好，无交互提示）
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
                            # 与其正在跑的 oneshot → 释放风扇/PL → 最后停执行器
 sv on                      # 反向拉起（执行器先于治理器）
-sv autostart status        # 六个单元 enablement + 托盘登录项（present/absent/unknown）；on|off 整组切换
+sv autostart status        # 六个单元 enablement + 托盘 user unit（enabled/installed/not-installed）+ legacy XDG 项；on|off 整组切换
 
 # 单条命令的帮助（与命令表同源，不会漏命令）
 sv help pl
@@ -154,7 +154,7 @@ sv-tray --show             # 没在跑就显示启动；在跑则 already runnin
 sv-tray --hide             # 记住 hidden=1 并结束托盘
 sv-tray --quit             # 结束托盘进程（隐藏状态不受影响）
 sv-tray --status           # running / not running (hidden|visible at next login)
-sv-tray autostart on|off|status   # 每用户的登录项 + 应用菜单项
+sv-tray autostart on|off|status   # 每用户的 systemd unit + 应用菜单项（不是 XDG 登录项）
 ```
 
 **托盘进程只在图标显示时运行**：没有“隐藏但常驻”的状态。隐藏 = 记住

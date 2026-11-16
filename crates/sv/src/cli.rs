@@ -415,20 +415,21 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "turbo",
         args: "[auto|on|off]",
-        summary: "read or set turbo (auto|on|off; manual pin: AC+sv+tiers 2-4)",
+        summary: "read or set turbo (auto|on|off; on/off: AC, tiers 2-4 when sv)",
         notes: "Writes the policy file /var/lib/sv/turbo; `sv-epp.path` applies it in about a \
-                second, through the turbo guard. The auto tier is managed by sv (睿频(sv), \
-                turbo off unless the effective tier is performance); in tiers 2-4 `auto` \
-                follows the tier and `on`/`off` pin it only on AC + mode=sv. `on`/`off` are \
-                REFUSED (exit 4) under mode=system, on battery and on the auto tier; `auto` \
-                is always allowed. An invalid/empty mode file is NOT firmware hand-back: \
-                turbo is FORCED OFF (not even `auto` changes the lever). The guard also \
-                forces turbo off when a hard temperature line is crossed (skin 43 °C, VR \
-                52 °C, die 85 °C), a sensor is missing, the executor is unreachable, or the \
-                guard file is missing/stale/bad; it re-allows after 30 s below 40/48/78 °C. \
-                In valid mode=system the lever is no_turbo=0 on AC and 1 on battery (EPP \
-                handed back once); EPP/fan/PL still follow the tier. A manual on/off is kept \
-                when you switch to tier auto, but ignored until 2-4. `--json` prints \
+                second, through the turbo guard (the timer backstop is 5 s). In mode=system \
+                sv owns ONLY turbo: the firmware/PPD keep EPP/fan/PL, while `auto`/`on` allow \
+                boost on AC and `off` pins no_turbo=1. In mode=sv the auto tier is managed by \
+                sv (睿频(sv), turbo off unless the effective tier is performance); in tiers \
+                2-4 `auto` follows the tier and `on`/`off` pin it. `on`/`off` are REFUSED \
+                (exit 4) on battery, when the AC state is unknown, for an invalid/empty mode \
+                file and on the sv auto tier; `auto` is always allowed. An invalid mode is \
+                NOT firmware hand-back: turbo is FORCED OFF. The guard forces turbo off when \
+                a hard line is crossed (skin 43 °C, VR 52 °C, die 85 °C), a sensor is \
+                missing, the executor is unreachable, or the guard file is missing/stale/ \
+                bad; it re-allows after 30 s below 40/48/78 °C. PPD/tuned writes of \
+                no_turbo=0 are corrected within 5 s. A manual on/off is kept when you switch \
+                to the sv auto tier, but ignored until 2-4. `--json` prints \
                 {\"turbo\":\"auto|on|off\"}.",
         action: Action::Turbo,
         group: Group::Governor,
@@ -936,7 +937,7 @@ fn full_help() -> String {
     out.push_str(
         "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
     );
-    out.push_str("  turbo: auto tier = sv manages; on/off = manual pin only in tiers 2-4 on AC\n");
+    out.push_str("  turbo: system AC allows on/off; sv auto tier = sv manages; 2-4 manual on AC\n");
     out.push_str("  turbo: hot/stale guard forces off (see sv policy)\n");
     out.push_str(&command_rows(false));
     out.push('\n');
@@ -1400,7 +1401,7 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
             } else if snapshot.control == sv_core::ControlMode::System {
-                " (firmware)"
+                " (system: sv turbo)"
             } else if snapshot.on_ac == Some(false) {
                 " (battery)"
             } else if snapshot.intent == sv_core::Intent::Auto {
@@ -2014,7 +2015,7 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
             let why = if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
             } else if snapshot.control == sv_core::ControlMode::System {
-                " (firmware)"
+                " (system: sv turbo)"
             } else if snapshot.on_ac == Some(false) {
                 " (battery)"
             } else if snapshot.intent == sv_core::Intent::Auto {
@@ -2036,9 +2037,6 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
                 "mode file invalid: turbo is forced off; set the mode again",
             ));
         }
-        if snapshot.control == sv_core::ControlMode::System {
-            return Err(CliError::refused("mode=system: firmware owns the lever"));
-        }
         match snapshot.on_ac {
             Some(true) => {}
             Some(false) => {
@@ -2054,7 +2052,8 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         }
         // TASKS r105 T145: on the auto tier sv manages turbo; manual pins only apply to
         // tiers 2-4. The file keeps the request, but `on`/`off` here would be a lie.
-        if snapshot.intent == sv_core::Intent::Auto {
+        if snapshot.control == sv_core::ControlMode::Sv && snapshot.intent == sv_core::Intent::Auto
+        {
             return Err(CliError::refused(
                 "tier auto: sv manages turbo; pick tiers 2-4 to pin it",
             ));
@@ -3387,16 +3386,24 @@ mod tests {
             .unwrap()
             .starts_with("auto"));
 
-        // mode=system refuses on/off, allows auto.
+        // TASKS r110 T156: system + AC allows on/off; sv still owns the turbo bit.
         std::fs::write(&config.mode_file, "system\n").unwrap();
-        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
-        assert_eq!(err.code(), EXIT_REFUSED);
-        assert!(err.to_string().contains("firmware owns the lever"), "{err}");
-        assert!(turbo(&config, &args(&["auto"]), false)
+        assert_eq!(turbo(&config, &args(&["on"]), false).unwrap(), "on");
+        assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
+        assert!(turbo(&config, &[], false)
             .unwrap()
-            .starts_with("auto"));
+            .starts_with("on (system: sv turbo)"));
+        assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+        // System + tier auto still allows a manual pin (TASKS r110 T156).
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
+        assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
+        assert!(turbo(&config, &[], false)
+            .unwrap()
+            .starts_with("off (system: sv turbo)"));
+        std::fs::write(&config.intent_file, "balanced\n").unwrap();
 
-        // Tier auto refuses on/off even in sv mode.
+        // Tier auto refuses on/off only in sv mode.
         std::fs::write(&config.mode_file, "sv\n").unwrap();
         std::fs::write(&config.intent_file, "auto\n").unwrap();
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();

@@ -135,8 +135,6 @@ pub struct Text {
     pub epp_label: &'static str,
     /// `睿频` / `Turbo` (TASKS r98 T132).
     pub turbo_label: &'static str,
-    /// `固件` / `firmware`: the `[R]` state under `mode=system` (not translated further).
-    pub turbo_firmware: &'static str,
     /// `电池关` / `battery off`: the `[R]` state on battery.
     pub turbo_battery: &'static str,
     /// `自动` / `auto`: the `[R]` auto state (lower case in English, unlike the tier word).
@@ -149,7 +147,6 @@ pub struct Text {
     pub turbo_note_on: &'static str,
     pub turbo_note_off: &'static str,
     pub turbo_note_auto: &'static str,
-    pub turbo_note_firmware: &'static str,
     pub turbo_note_battery: &'static str,
     pub turbo_note_unknown: &'static str,
     /// `睿频: 自动档由 sv 管理(切到 2-4 再手动)` (TASKS r105 T145).
@@ -241,7 +238,6 @@ const EN: Text = Text {
     ac_word: "AC",
     epp_label: "EPP",
     turbo_label: "Turbo",
-    turbo_firmware: "firmware",
     turbo_battery: "battery off",
     turbo_auto: "auto",
     turbo_forced_off: "forced off",
@@ -249,7 +245,6 @@ const EN: Text = Text {
     turbo_note_on: "Turbo: on requested (applies in ~1 s)",
     turbo_note_off: "Turbo: off requested",
     turbo_note_auto: "Turbo: auto (follows the tier and power source)",
-    turbo_note_firmware: "Turbo: the firmware owns it in this mode",
     turbo_note_battery: "Turbo: forced off on battery, plug in first",
     turbo_note_unknown: "Turbo: state unknown, not changed",
     turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
@@ -287,7 +282,6 @@ const ZH: Text = Text {
     ac_word: "交流",
     epp_label: "EPP",
     turbo_label: "睿频",
-    turbo_firmware: "固件",
     turbo_battery: "电池关",
     turbo_auto: "自动",
     turbo_forced_off: "强制关",
@@ -295,7 +289,6 @@ const ZH: Text = Text {
     turbo_note_on: "睿频: 已请求开(约1秒生效)",
     turbo_note_off: "睿频: 已请求关",
     turbo_note_auto: "睿频: 自动(跟随档位/电源)",
-    turbo_note_firmware: "睿频: 固件管理时不接管",
     turbo_note_battery: "睿频: 电池上强制关，插电后再切",
     turbo_note_unknown: "睿频: 状态未知，未更改",
     turbo_note_auto_tier: "睿频: 自动档由 sv 管理(切到 2-4 再手动)",
@@ -422,7 +415,6 @@ impl Text {
             self.ac_word,
             self.epp_label,
             self.turbo_label,
-            self.turbo_firmware,
             self.turbo_battery,
             self.turbo_auto,
             self.turbo_sv,
@@ -430,7 +422,6 @@ impl Text {
             self.turbo_note_on,
             self.turbo_note_off,
             self.turbo_note_auto,
-            self.turbo_note_firmware,
             self.turbo_note_battery,
             self.turbo_note_unknown,
             self.turbo_note_auto_tier,
@@ -559,9 +550,9 @@ impl Text {
 
     fn firmware_sleep_sentence(&self) -> &'static str {
         if self.zh {
-            "由固件管理，sv 已休眠"
+            "由固件管风扇/功耗，睿频由 sv"
         } else {
-            "firmware in control, sv is dormant"
+            "firmware runs fan/PL, sv runs turbo"
         }
     }
 
@@ -997,9 +988,6 @@ impl View {
         if self.control.source == PolicySource::Invalid {
             return t.turbo_forced_off;
         }
-        if self.control.name() == Some("system") {
-            return t.turbo_firmware;
-        }
         if self.on_ac == Some(false) {
             return t.turbo_battery;
         }
@@ -1008,7 +996,7 @@ impl View {
         }
         // TASKS r105 T145: on the auto tier sv manages turbo; a manual on/off is preserved
         // in the file but does not label the lever.
-        if self.tier.name() == Some("auto") {
+        if self.control.name() == Some("sv") && self.tier.name() == Some("auto") {
             return t.turbo_sv;
         }
         match self.turbo {
@@ -1735,7 +1723,6 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
             turbo(t.turbo_auto),
             turbo(t.on_word),
             turbo(t.off_word),
-            turbo(t.turbo_firmware),
             turbo(t.turbo_battery),
             turbo("?"),
         ]);

@@ -9,7 +9,7 @@
 
 | 词 | 取值 | 在哪 | 是什么 |
 |---|---|---|---|
-| **控制模式** `Mode` | `system` / `sv` | `crates/sv-core/src/config.rs:106`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 治理器休眠、交还固件/PPD；`sv` = 闭环。 |
+| **控制模式** `Mode` | `system` / `sv` | `crates/sv-core/src/config.rs:106`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 风扇/PL/EPP 交还固件/PPD，**睿频仍由 sv 管**（`no_turbo` 跟随 `sv turbo`/guard）；`sv` = 闭环。 |
 | **执行器模式** `Mode` | `live` / `shadow` | `crates/sv-hw/src/executor.rs:15`；`sv status` 第一行（`executor live`）；`--json` 的 `mode` | 执行器是否真的写 EC。`shadow` = 只决策不写（调试/对拍）。 |
 
 - **别混**：`sv status` 的第一行现在叫 `executor ...`；`mode` 只留给控制模式。
@@ -57,9 +57,9 @@
 | 命令 | 管什么 |
 |---|---|
 | `sv autostart on|off|status` | 六个**系统单元**（`sv-hw`、`sv`、哨兵、`sv-epp.timer`、`sv-epp.path`、soak timer），整组切换。 |
-| `sv-tray autostart on|off|status` | 当前桌面用户的**登录项**（`$XDG_CONFIG_HOME/autostart/sv-tray.desktop`），只管托盘图标。 |
+| `sv-tray autostart on|off|status` | 当前桌面用户的 **systemd user unit**（`$XDG_CONFIG_HOME/systemd/user/sv-tray.service` + `default.target.wants`），只管托盘图标。**不是** XDG 登录项：KDE 的“自动启动”GUI 只扫描 `~/.config/autostart`，不会删它；关闭的唯一入口是 `[T]`/`sv-tray autostart off`。 |
 
-- 两者互不代管：`sv autostart off` 不会删托盘的登录项，`sv-tray autostart off` 也不会停系统单元。
+- 两者互不代管：`sv autostart off` 不会删托盘的 user unit，`sv-tray autostart off` 也不会停系统单元。
 
 ## 4. 两套客户端（C2 决定）
 
