@@ -35,6 +35,8 @@ pub const DEFAULT_INTENT_FILE: &str = "/var/lib/sv/tier";
 /// Where the "control mode" is read from each tick (TASKS A). `system` hands the fan, PL and
 /// EPP back to the firmware/PPD; `sv` runs the closed loop. Written by the tray / `sv mode`.
 pub const DEFAULT_MODE_FILE: &str = "/var/lib/sv/mode";
+/// TASKS r98 T135: the user's turbo override. Missing/invalid reads as `auto`.
+pub const DEFAULT_TURBO_FILE: &str = "/var/lib/sv/turbo";
 
 /// Where the governor publishes the read-only fan source (2026-11-07 R2). Under `/run`, which
 /// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
@@ -165,6 +167,9 @@ pub struct GovernorConfig {
     /// Where the control mode (`system`/`sv`) is read from each tick (TASKS A). Missing or
     /// empty = `system` (dormant: the firmware keeps owning the fan/PL/EPP).
     pub mode_file: PathBuf,
+    /// TASKS r98 T135: the user's turbo override (`auto|on|off`). Written by `sv turbo`/the
+    /// menu (unprivileged, the directory is group-writable), read by `sv policy`/`sv-epp`.
+    pub turbo_file: PathBuf,
     /// Where the governor publishes its read-only fan source (`continuous|manual|released|ec`)
     /// for `sv status` and the soak sampler (2026-11-07 R2). Not an INI key; tests override it
     /// so a replay cannot write the production path.
@@ -277,6 +282,7 @@ impl Default for GovernorConfig {
             socket: PathBuf::from(DEFAULT_SOCKET),
             intent_file: PathBuf::from(DEFAULT_INTENT_FILE),
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
+            turbo_file: PathBuf::from(DEFAULT_TURBO_FILE),
             fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
             auto_tier_file: PathBuf::from(crate::policy::AUTO_TIER_FILE),
             manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
@@ -396,6 +402,9 @@ impl GovernorConfig {
         }
         if let Some(v) = ini.get("governor", "mode_file") {
             cfg.mode_file = PathBuf::from(v);
+        }
+        if let Some(v) = ini.get("governor", "turbo_file") {
+            cfg.turbo_file = PathBuf::from(v);
         }
         // TASKS S7 / r42 S3: every consumer now follows these paths. `sv-tray` uses the shared
         // loader (`sv_client::config::governor_config`), and `sv-epp.sh`, the soak sampler and

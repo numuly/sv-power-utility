@@ -132,6 +132,21 @@ pub struct Text {
     pub ac_word: &'static str,
     /// `EPP` (the OS-lever row: EPP personality + no_turbo).
     pub epp_label: &'static str,
+    /// `睿频` / `Turbo` (TASKS r98 T132).
+    pub turbo_label: &'static str,
+    /// `固件` / `firmware`: the `[R]` state under `mode=system` (not translated further).
+    pub turbo_firmware: &'static str,
+    /// `电池关` / `battery off`: the `[R]` state on battery.
+    pub turbo_battery: &'static str,
+    /// `自动` / `auto`: the `[R]` auto state (lower case in English, unlike the tier word).
+    pub turbo_auto: &'static str,
+    /// `睿频: 已请求开(约1秒生效)` -- the note after `r` (TASKS r98 T134).
+    pub turbo_note_on: &'static str,
+    pub turbo_note_off: &'static str,
+    pub turbo_note_auto: &'static str,
+    pub turbo_note_firmware: &'static str,
+    pub turbo_note_battery: &'static str,
+    pub turbo_note_unknown: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -216,6 +231,16 @@ const EN: Text = Text {
     power_source_label: "Power",
     ac_word: "AC",
     epp_label: "EPP",
+    turbo_label: "Turbo",
+    turbo_firmware: "firmware",
+    turbo_battery: "battery off",
+    turbo_auto: "auto",
+    turbo_note_on: "Turbo: on requested (applies in ~1 s)",
+    turbo_note_off: "Turbo: off requested",
+    turbo_note_auto: "Turbo: auto (follows the tier and power source)",
+    turbo_note_firmware: "Turbo: the firmware owns it in this mode",
+    turbo_note_battery: "Turbo: forced off on battery, plug in first",
+    turbo_note_unknown: "Turbo: state unknown, not changed",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -247,6 +272,16 @@ const ZH: Text = Text {
     power_source_label: "电源",
     ac_word: "交流",
     epp_label: "EPP",
+    turbo_label: "睿频",
+    turbo_firmware: "固件",
+    turbo_battery: "电池关",
+    turbo_auto: "自动",
+    turbo_note_on: "睿频: 已请求开(约1秒生效)",
+    turbo_note_off: "睿频: 已请求关",
+    turbo_note_auto: "睿频: 自动(跟随档位/电源)",
+    turbo_note_firmware: "睿频: 固件管理时不接管",
+    turbo_note_battery: "睿频: 电池上强制关，插电后再切",
+    turbo_note_unknown: "睿频: 状态未知，未更改",
     power_label: "功率",
     cpu_label: "CPU",
     hottest_label: "机身最热",
@@ -368,6 +403,16 @@ impl Text {
             self.power_source_label,
             self.ac_word,
             self.epp_label,
+            self.turbo_label,
+            self.turbo_firmware,
+            self.turbo_battery,
+            self.turbo_auto,
+            self.turbo_note_on,
+            self.turbo_note_off,
+            self.turbo_note_auto,
+            self.turbo_note_firmware,
+            self.turbo_note_battery,
+            self.turbo_note_unknown,
             self.tier_inert,
             self.tier_inert_invalid,
             self.needs_root,
@@ -656,6 +701,9 @@ pub struct View {
     /// The EPP personality in force (`power`/`balance_performance`/`performance`).
     /// `None` = unknown -- the page says so instead of guessing.
     pub epp: Option<String>,
+    /// TASKS r98 T135: the user's turbo override (`auto|on|off`). `mode=system` and battery
+    /// ignore it; the menu labels those two states instead.
+    pub turbo: sv_core::Turbo,
     /// TASKS r95 T129: the CPU package temperature (coretemp + TCPU), whole °C. `None` =
     /// unreadable; the surfaces print `-`. Read by the CLI/tray, never by the pure presenter.
     pub cpu_c: Option<i32>,
@@ -920,6 +968,26 @@ impl View {
         }
     }
 
+    /// TASKS r98 T134: the `[R]` state word. The firmware/battery/unknown states win over the
+    /// policy value because the lever is not sv's to change there.
+    #[must_use]
+    pub fn turbo_word(&self, t: &Text) -> &'static str {
+        if self.control.name() == Some("system") {
+            return t.turbo_firmware;
+        }
+        if self.on_ac == Some(false) {
+            return t.turbo_battery;
+        }
+        if !self.reachable || self.on_ac.is_none() {
+            return "?";
+        }
+        match self.turbo {
+            sv_core::Turbo::Auto => t.turbo_auto,
+            sv_core::Turbo::On => t.on_word,
+            sv_core::Turbo::Off => t.off_word,
+        }
+    }
+
     fn power_source_value(&self, t: &Text) -> String {
         match self.on_ac {
             Some(true) => t.ac_word,
@@ -930,11 +998,17 @@ impl View {
     }
 
     fn lever_value(&self, t: &Text) -> String {
-        let epp = self.epp.as_deref().unwrap_or(t.unknown);
-        let no_turbo = self
-            .no_turbo
-            .map_or_else(|| t.unknown.to_owned(), |value| value.to_string());
-        format!("{epp} · no_turbo={no_turbo}")
+        self.epp.as_deref().unwrap_or(t.unknown).to_owned()
+    }
+
+    /// TASKS r98 T132: the lever's turbo half on its own row. `no_turbo=1` is off, 0 is on;
+    /// anything else (or a missing value) is unknown, never a guess.
+    fn turbo_lever_value(&self, t: &Text) -> String {
+        match self.no_turbo {
+            Some(0) => t.on_word.to_owned(),
+            Some(1) => t.off_word.to_owned(),
+            _ => t.unknown.to_owned(),
+        }
     }
 
     fn executor_value(&self, t: &Text) -> String {
@@ -977,6 +1051,7 @@ impl View {
             t.spp_label,
             t.power_source_label,
             t.epp_label,
+            t.turbo_label,
             t.executor_label,
         ]
         .iter()
@@ -1070,7 +1145,7 @@ enum State {
     },
 }
 
-/// The three reading VALUES (power, temperature, fan). `-` when the executor is unreachable
+/// The four reading VALUES (power, CPU, hottest EC part, fan). `-` when the executor is unreachable
 /// or a value is missing; the band only with an effective tier.
 fn readings(view: &View, t: &Text) -> [String; 4] {
     let power = if view.reachable {
@@ -1172,6 +1247,7 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         no_turbo: Some(policy.lever().0),
         epp: Some(policy.lever().1.to_owned()),
         // The CLI/tray fill these in (TASKS r95 T129 / r92 T120); the presenter is pure.
+        turbo: policy.turbo,
         cpu_c: None,
         tray_autostart: None,
         claim: snapshot.claim().to_owned(),
@@ -1373,7 +1449,7 @@ impl View {
     }
 }
 
-/// `sv overview`'s payload (TASKS r55): the `状态:` row and the three reading rows,
+/// `sv overview`'s payload (TASKS r55): the `状态:` row and the four reading rows,
 /// un-indented. The CLI adds the indent (or the JSON envelope).
 #[must_use]
 pub fn overview(view: &View, t: &Text) -> (String, Vec<String>) {
@@ -1437,6 +1513,7 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
         View::detail_row(t, t.spp_label, &view.spp_value(t)),
         View::detail_row(t, t.power_source_label, &view.power_source_value(t)),
         View::detail_row(t, t.epp_label, &view.lever_value(t)),
+        View::detail_row(t, t.turbo_label, &view.turbo_lever_value(t)),
         View::detail_row(t, t.executor_label, &view.executor_value(t)),
     ];
     if view.auto_source == Some(PolicySource::Invalid) {
@@ -1485,13 +1562,9 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
     })
 }
 
-/// The two menu rows, generated from the same `tier_labels` the tray's radio uses (TASKS r44
-/// §7: no second copy of `1 自动` / `2 省电` anywhere).
-///
-/// The action row's cells sit at fixed columns for the language (TASKS r95 T124): each cell
-/// is padded to the widest state it can show, then one two-space gap. zh puts `[F]` at 30 and
-/// `[Q]` at 50; en puts them at 41 and 69. A 64-79 column terminal switches to the short
-/// labels (`Tray (off)`, `Firmware (off)`) and the row still fits (TASKS r95 T128).
+/// The menu's three rows (TASKS r98 T134): the four tiers, then the 3+2 action split --
+/// `[D]/[T]/[R]` and `[F]/[Q]`. Full labels only: at 64 columns the widest English row is
+/// 57 cells, so there is no compact wording to fall back to.
 ///
 /// TASKS r45 T24 / r46 T26: both rows carry the same two-space indent as the main line and
 /// the detail rows, and the current tier gets ` ●` in a two-cell slot of its own -- so a
@@ -1550,90 +1623,68 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
         line.trim_end().to_owned()
     };
     // TASKS r95 T128: the full gap first; a 1-cell gap is the only squeeze left, and the
-    // 64-column floor exists because the English row is exactly 64 with gap 2.
+    // 64-column floor exists because the English tier row is exactly 64 with gap 2.
     let mut first = tier_row(2);
     if display_width(&strip_ansi(&first)) > width {
         first = tier_row(1);
     }
 
-    let firmware_state = if view.control.name() == Some("system") {
-        t.on_word
-    } else {
-        t.off_word
-    };
+    let state = |on: bool| if on { t.on_word } else { t.off_word };
+    let firmware_state = state(view.control.name() == Some("system"));
     let tray_autostart = match view.tray_autostart {
         Some(true) => t.on_word,
         Some(false) => t.off_word,
         None => "?",
     };
-    let full = action_row(view, t, style, false, firmware_state, tray_autostart);
-    let second = if display_width(&strip_ansi(&full)) <= width {
-        full
-    } else {
-        action_row(view, t, style, true, firmware_state, tray_autostart)
-    };
+    let turbo_state = view.turbo_word(t);
+    let top = action_row(
+        t,
+        style,
+        &[
+            format!("[D] {}", t.details),
+            format!(
+                "[T] {}{}({tray_autostart})",
+                t.tray_autostart_word, t.paren_gap
+            ),
+            format!("[R] {}{}({turbo_state})", t.turbo_label, t.paren_gap),
+        ],
+        None,
+    );
+    let bottom = action_row(
+        t,
+        style,
+        &[
+            format!("[F] {}{}({firmware_state})", t.menu_firmware, t.paren_gap),
+            format!("[Q] {}", t.quit_short),
+        ],
+        (view.control.name() == Some("system")).then_some(0),
+    );
 
-    vec![first, second.trim_end().to_owned()]
+    vec![first, top, bottom]
 }
 
-/// The `[D]/[T]/[F]/[Q]` row. `compact` uses the short tray/firmware words for 64-79 column
-/// terminals; the cell widths are the widest state each key can show (TASKS r95 T124/T128).
-fn action_row(
-    view: &View,
-    t: &Text,
-    style: Style,
-    compact: bool,
-    firmware_state: &str,
-    tray_state: &str,
-) -> String {
-    let tray_label = if compact {
-        t.tray_word_short
-    } else {
-        t.tray_autostart_word
-    };
-    let firmware_label = if compact {
-        t.menu_firmware_short
-    } else {
-        t.menu_firmware
-    };
-    let tray_cell = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
-    let firmware_cell = |state: &str| format!("[F] {firmware_label}{}({state})", t.paren_gap);
-    let tray_w = [t.on_word, t.off_word, "?"]
-        .iter()
-        .map(|state| display_width(&tray_cell(state)))
-        .max()
-        .unwrap_or(0);
-    let firmware_w = [t.on_word, t.off_word]
-        .iter()
-        .map(|state| display_width(&firmware_cell(state)))
-        .max()
-        .unwrap_or(0);
-
-    let details = format!("[D] {}", t.details);
-    let tray = tray_cell(tray_state);
-    let firmware = firmware_cell(firmware_state);
-    let quit = format!("[Q] {}", t.quit_short);
-    let firmware_painted = if style.color && view.control.name() == Some("system") {
-        Ink::Accent.paint(&firmware)
-    } else {
-        firmware.clone()
-    };
-
+/// Join action cells with two spaces. `painted` is the cell index to accent (the firmware
+/// switch when it is on); padding stays outside the paint.
+fn action_row(t: &Text, style: Style, cells: &[String], painted: Option<usize>) -> String {
+    let _ = t;
     let mut row = String::from("  ");
-    row.push_str(&details);
-    row.push_str("  ");
-    row.push_str(&tray);
-    row.push_str(&" ".repeat(tray_w.saturating_sub(display_width(&tray)) + 2));
-    row.push_str(&firmware_painted);
-    row.push_str(&" ".repeat(firmware_w.saturating_sub(display_width(&firmware)) + 2));
-    row.push_str(&quit);
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            row.push_str("  ");
+        }
+        if style.color && painted == Some(index) {
+            row.push_str(&Ink::Accent.paint(cell));
+        } else {
+            row.push_str(cell);
+        }
+    }
     row.trim_end().to_owned()
 }
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
 #[must_use]
 pub fn bad_choice(key: &str, t: &Text) -> String {
-    format!("{} {key:?} · 1-4 / t / f / d / q", t.bad_choice)
+    format!("{} {key:?} · 1-4 / t / r / f / d / q", t.bad_choice)
 }
 
 #[cfg(test)]

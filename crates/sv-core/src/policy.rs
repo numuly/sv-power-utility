@@ -489,15 +489,71 @@ pub const GRACE_S: u64 = 90;
 /// and the battery rule overrides the tier: a performance tier must not run flat out against
 /// a 10 W battery cap.
 #[must_use]
-pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool) -> (u8, &'static str) {
+/// The user's turbo override (TASKS r98 T135): `auto` follows the tier, `on`/`off` pin
+/// `no_turbo`. The policy file is `/var/lib/sv/turbo`; missing/invalid reads as `auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turbo {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Turbo {
+    /// The file/display word (`auto|on|off`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Turbo::Auto => "auto",
+            Turbo::On => "on",
+            Turbo::Off => "off",
+        }
+    }
+
+    /// Parse the policy file; `None` for anything that is not exactly `auto|on|off`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "auto" => Some(Turbo::Auto),
+            "on" => Some(Turbo::On),
+            "off" => Some(Turbo::Off),
+            _ => None,
+        }
+    }
+
+    /// The next value in the menu's `auto -> on -> off -> auto` cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            Turbo::Auto => Turbo::On,
+            Turbo::On => Turbo::Off,
+            Turbo::Off => Turbo::Auto,
+        }
+    }
+}
+
+/// The OS lever `(no_turbo, epp)` for the control mode, tier, power state and turbo policy.
+///
+/// TASKS r98 T135: a turbo override applies ONLY when sv owns the lever on AC. `mode=system`
+/// hand-back and the battery safe direction ignore it: those two paths must stay predictable.
+#[must_use]
+pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> (u8, &'static str) {
     match control {
         ControlMode::System => (1, "balance_performance"),
         ControlMode::Sv if !on_ac => (1, "power"),
-        ControlMode::Sv => match intent {
-            Spp::Performance => (0, "performance"),
-            Spp::PowerSaver => (1, "power"),
-            Spp::Balanced => (1, "balance_performance"),
-        },
+        ControlMode::Sv => {
+            let epp = match intent {
+                Spp::Performance => "performance",
+                Spp::PowerSaver => "power",
+                Spp::Balanced => "balance_performance",
+            };
+            let no_turbo = match turbo {
+                Turbo::On => 0,
+                Turbo::Off => 1,
+                // The tier's own default: only performance unlocks turbo.
+                Turbo::Auto => u8::from(intent != Spp::Performance),
+            };
+            (no_turbo, epp)
+        }
     }
 }
 
@@ -578,6 +634,9 @@ pub struct PolicySnapshot {
     pub epp_actual_no_turbo: Option<String>,
     /// The EPP consensus actually read (`mixed`/`missing` are possible).
     pub epp_actual_epp: Option<String>,
+    /// TASKS r98 T135: the user's turbo override (`/var/lib/sv/turbo`); missing/invalid is
+    /// `auto`. It is ignored by `mode=system` and on battery (the lever function decides).
+    pub turbo: Turbo,
     pub socket: PathBuf,
 }
 
@@ -679,6 +738,7 @@ impl PolicySnapshot {
             self.control,
             self.effective_tier,
             self.on_ac.unwrap_or(false),
+            self.turbo,
         )
     }
 
@@ -781,6 +841,7 @@ impl PolicySnapshot {
                     None => "unknown".to_owned(),
                 },
             ),
+            ("turbo".to_owned(), self.turbo.name().to_owned()),
             ("no_turbo".to_owned(), no_turbo.to_string()),
             ("epp".to_owned(), epp.to_owned()),
             (
@@ -807,7 +868,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 31)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 32)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -832,6 +893,7 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
         st.serialize_field("fan_source_error", &self.fan_source_error)?;
         st.serialize_field("on_ac", &self.on_ac)?;
+        st.serialize_field("turbo", self.turbo.name())?;
         st.serialize_field("no_turbo", &no_turbo)?;
         st.serialize_field("epp", epp)?;
         st.serialize_field(
@@ -1108,27 +1170,69 @@ mod tests {
     fn the_os_lever_never_runs_performance_on_battery() {
         use crate::config::ControlMode;
         assert_eq!(
-            epp_for(ControlMode::Sv, Spp::Performance, true),
+            epp_for(ControlMode::Sv, Spp::Performance, true, Turbo::Auto),
             (0, "performance")
         );
         assert_eq!(
-            epp_for(ControlMode::Sv, Spp::Performance, false),
+            epp_for(ControlMode::Sv, Spp::Performance, false, Turbo::Auto),
             (1, "power"),
             "a performance tier against a 10 W battery cap is exactly what the rule prevents"
         );
         assert_eq!(
-            epp_for(ControlMode::Sv, Spp::PowerSaver, true),
+            epp_for(ControlMode::Sv, Spp::PowerSaver, true, Turbo::Auto),
             (1, "power")
         );
         assert_eq!(
-            epp_for(ControlMode::Sv, Spp::Balanced, true),
+            epp_for(ControlMode::Sv, Spp::Balanced, true, Turbo::Auto),
             (1, "balance_performance")
         );
         assert_eq!(
-            epp_for(ControlMode::System, Spp::Performance, true),
+            epp_for(ControlMode::System, Spp::Performance, true, Turbo::Auto),
             (1, "balance_performance"),
             "system mode hands the lever back, whatever the tier says"
         );
+    }
+
+    /// TASKS r98 T135: the full turbo matrix. `on`/`off` apply only to AC + sv; firmware and
+    /// battery ignore them.
+    #[test]
+    fn the_turbo_policy_follows_the_mode_power_and_tier() {
+        use crate::config::ControlMode;
+        for turbo in [Turbo::Auto, Turbo::On, Turbo::Off] {
+            assert_eq!(
+                epp_for(ControlMode::System, Spp::Performance, true, turbo),
+                (1, "balance_performance"),
+                "system mode ignores turbo={turbo:?}"
+            );
+            assert_eq!(
+                epp_for(ControlMode::Sv, Spp::Performance, false, turbo),
+                (1, "power"),
+                "battery ignores turbo={turbo:?}"
+            );
+        }
+        // AC + sv: the tier picks EPP, turbo picks no_turbo.
+        for (intent, epp) in [
+            (Spp::PowerSaver, "power"),
+            (Spp::Balanced, "balance_performance"),
+            (Spp::Performance, "performance"),
+        ] {
+            assert_eq!(
+                epp_for(ControlMode::Sv, intent, true, Turbo::On),
+                (0, epp),
+                "turbo on unlocks no_turbo"
+            );
+            assert_eq!(
+                epp_for(ControlMode::Sv, intent, true, Turbo::Off),
+                (1, epp),
+                "turbo off pins no_turbo"
+            );
+            let auto = if intent == Spp::Performance { 0 } else { 1 };
+            assert_eq!(
+                epp_for(ControlMode::Sv, intent, true, Turbo::Auto),
+                (auto, epp),
+                "auto follows the tier"
+            );
+        }
     }
 
     #[test]
@@ -1160,6 +1264,7 @@ mod tests {
             epp_applied: Some(EppApplied::Ok),
             epp_actual_no_turbo: Some("1".to_owned()),
             epp_actual_epp: Some("performance".to_owned()),
+            turbo: Turbo::Auto,
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let kv = snapshot.kv_lines();
@@ -1190,6 +1295,7 @@ mod tests {
                 "fan_source_source",
                 "fan_source_error",
                 "on_ac",
+                "turbo",
                 "no_turbo",
                 "epp",
                 "epp_applied",
@@ -1247,6 +1353,7 @@ mod tests {
             epp_applied: None,
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
+            turbo: Turbo::Auto,
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let value = serde_json::to_value(&snapshot).expect("serialises");
@@ -1300,6 +1407,7 @@ mod tests {
             epp_applied: None,
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
+            turbo: Turbo::Auto,
             socket: PathBuf::from("/run/sv/control.sock"),
         }
     }

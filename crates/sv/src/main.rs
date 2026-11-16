@@ -664,6 +664,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             say!("{}", cli::mode(&config, &extra, json)?);
             Ok(ExitCode::from(EXIT_OK))
         }
+        Action::Turbo => {
+            say!("{}", cli::turbo(&config, &extra, json)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
         Action::Stop => {
             if !extra.is_empty() {
                 return Err(CliError::usage("off takes no arguments"));

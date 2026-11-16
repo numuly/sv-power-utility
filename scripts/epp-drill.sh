@@ -31,7 +31,9 @@ cat > "$CONFIG" <<EOF
 [governor]
 mode_file = $SB/mode
 intent_file = $SB/tier
+turbo_file = $SB/turbo
 EOF
+printf 'auto\n' > "$SB/turbo"
 
 cat > "$BIN/logger" <<'EOF'
 #!/usr/bin/env bash
@@ -242,6 +244,31 @@ expect_lever 1 power "power-saver tier"
 printf 'balanced\n' > "$SB/tier"
 run_case "sv + AC + balanced"
 expect_lever 1 balance_performance "balanced tier"
+
+# --- TASKS r98 T135: the turbo policy only overrides AC + sv -------------------------
+printf 'on\n' > "$SB/turbo"
+printf 'balanced\n' > "$SB/tier"
+run_case "sv + AC + balanced + turbo on"
+expect_lever 0 balance_performance "turbo on unlocks no_turbo"
+
+printf 'off\n' > "$SB/turbo"
+printf 'performance\n' > "$SB/tier"
+run_case "sv + AC + performance + turbo off"
+expect_lever 1 performance "turbo off pins no_turbo"
+
+printf 'on\n' > "$SB/turbo"
+printf 'performance\n' > "$SB/tier"
+run_case "sv + battery + performance + turbo on" SV_POWER_SUPPLY_DIR="$SB/power-battery"
+expect_lever 1 power "battery ignores turbo on"
+
+printf 'on\n' > "$SB/turbo"
+printf 'system\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+run_case "system + turbo on"
+expect_lever 1 balance_performance "system ignores turbo on"
+expect_applied delegated balance_performance "system hand-back with turbo on"
+printf 'sv\n' > "$SB/mode"
+printf 'auto\n' > "$SB/turbo"
 
 # --- on battery the tier is overruled ------------------------------------------------
 # `sv policy` reads the power-supply class dir; the drill points it at a stub Mains node that

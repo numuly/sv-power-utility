@@ -41,7 +41,7 @@ pub mod publish_state;
 pub mod sensor_runtime;
 pub mod skin_trust;
 
-pub use config::{parse_shipped, shipped};
+pub use config::{parse_shipped, shipped, DEFAULT_TURBO_FILE};
 pub use config::{ControlMode, GovernorConfig};
 pub use error::DaemonError;
 
@@ -76,7 +76,7 @@ pub use policy::{
     TierRead,
 };
 pub use policy::{
-    epp_for, on_battery_from, ManualFanState, PolicySnapshot, FAN_SOURCE_MAX_AGE_S,
+    epp_for, on_battery_from, ManualFanState, PolicySnapshot, Turbo, FAN_SOURCE_MAX_AGE_S,
     FAN_SOURCE_REFRESH_S, GRACE_S, HEARTBEAT_STALE_S,
 };
 pub use port::{ApplyOutcome, Clock, Host, HwClient, Journal, Telemetry, TempSource};

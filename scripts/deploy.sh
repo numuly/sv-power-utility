@@ -127,6 +127,16 @@ install -m 0755 "$ROOT/target/release/sv-tray" /usr/local/bin/sv-tray
 # Round 28 S1: record what was just installed, world-readable, so `sv doctor` can verify the
 # deployed set even when the caller has no build checkout (fedora/root both read this).
 # Only hashes and the version: no paths, no host names.
+# TASKS r98 T135: the turbo policy file. Create it once as `auto`; never overwrite the
+# owner's choice on a redeploy. The directory is group-writable by sv-ctl, so the menu and
+# `sv turbo` can rewrite it without root.
+install -d -m 0775 -o sv -g sv-ctl /var/lib/sv
+if [ ! -e /var/lib/sv/turbo ]; then
+  printf 'auto\n' > /var/lib/sv/turbo
+  chown root:sv-ctl /var/lib/sv/turbo 2>/dev/null || true
+  chmod 0664 /var/lib/sv/turbo
+fi
+
 install -d -m 0755 /usr/local/lib/sv
 manifest_tmp="$(mktemp /usr/local/lib/sv/.manifest.XXXXXX)"
 {

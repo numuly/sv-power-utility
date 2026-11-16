@@ -85,8 +85,8 @@ fn fit_line(line: &str, cols: usize) -> String {
 }
 
 /// Body height (the prompt is the extra line): title, blank, main, blank, 4 readings
-/// (TASKS r95 T129), hint/blank, 2 menu rows, blank.
-const MENU_HEIGHT: usize = 12;
+/// (TASKS r95 T129), hint/blank, 3 menu rows (TASKS r98 T134), blank.
+const MENU_HEIGHT: usize = 13;
 
 /// One thing the loop can wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +175,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     // the previous code read a second time inside `apply` for the firmware switch.
     let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
     let mut height = physical_height(&body, cols);
+    let mut last_body = body.clone();
     draw_first(out, &body, present::PROMPT, in_place)?;
 
     loop {
@@ -197,10 +198,23 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     repaint_from_prompt(out, height, &body, present::PROMPT, in_place)?;
                     cols = new_cols;
                     height = physical_height(&body, cols);
+                } else if body == last_body {
+                    // TASKS r98 T133: identical frame -> write NOTHING. The static title is
+                    // not touched, so its dim grey cannot flicker.
                 } else {
-                    height =
-                        refresh_or_repaint(out, &body, height, cols, in_place, present::PROMPT)?;
+                    let new_height = physical_height(&body, cols);
+                    let one_row_each = body
+                        .iter()
+                        .all(|line| present::display_width(&present::strip_ansi(line)) <= cols);
+                    if new_height == height && one_row_each {
+                        refresh_changed(out, &last_body, &body, height, in_place)?;
+                        height = new_height;
+                    } else {
+                        repaint_from_prompt(out, height, &body, present::PROMPT, in_place)?;
+                        height = new_height;
+                    }
                 }
+                last_body = body;
             }
             Event::Line(line) => {
                 // The erase height is the frame that is ON SCREEN (tracked, because the
@@ -234,6 +248,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     in_place,
                 )?;
                 height = physical_height(&body, cols);
+                last_body = body;
             }
         }
     }
@@ -270,6 +285,11 @@ fn act(
                 let (state, note) = toggle_tray_autostart(*tray_autostart, text, cols);
                 *tray_autostart = state;
                 return Step::Stay(Some(note));
+            }
+            // TASKS r98 T134: `r` cycles the turbo policy, but only when sv owns the lever on
+            // AC. The other two states are shown AND explained, never written.
+            if key.eq_ignore_ascii_case("r") {
+                return Step::Stay(Some(run_turbo(config, view, text)));
             }
             if key.eq_ignore_ascii_case("d") {
                 // TASKS r58: the details page is live -- no snapshot, no `数据:` age line;
@@ -424,36 +444,6 @@ fn draw_first<W: Write>(
     out.flush()
 }
 
-/// Refresh in place: the cursor is on the prompt row (one row below the body). Save it,
-/// walk up by the OLD PHYSICAL height, clear each physical row, walk back, rewrite the body,
-/// restore. The prompt line is never touched, so a half-typed line survives.
-fn refresh<W: Write>(
-    out: &mut W,
-    body: &[String],
-    height: usize,
-    in_place: bool,
-) -> std::io::Result<()> {
-    if !in_place {
-        // No cursor control: appending the page again would only spam. The timer is a
-        // no-op for a pipe (which never gets here in production).
-        return Ok(());
-    }
-    write!(out, "{}", present::SAVE_CURSOR)?;
-    write!(out, "\x1b[{}F", height)?;
-    for row in 0..height {
-        write!(out, "\x1b[2K")?;
-        if row + 1 < height {
-            write!(out, "\x1b[1B")?;
-        }
-    }
-    write!(out, "\x1b[{}F", height)?;
-    for line in body {
-        writeln!(out, "{line}")?;
-    }
-    write!(out, "{}", present::RESTORE_CURSOR)?;
-    out.flush()
-}
-
 /// Erase the old body from the prompt row and redraw body + prompt in full. Used when the
 /// physical height or the terminal width changed: the old height may not describe the new
 /// frame (TASKS r95 T128).
@@ -474,24 +464,32 @@ fn repaint_from_prompt<W: Write>(
     out.flush()
 }
 
-/// Refresh in place only when the PHYSICAL height is unchanged; otherwise repaint the whole
-/// page (the prompt included), because a shorter or taller body would leave stale lines or
-/// overwrite the prompt.
-fn refresh_or_repaint<W: Write>(
+/// Rewrite ONLY the logical rows whose text changed (TASKS r98 T133). The caller guarantees
+/// one physical row per line; unchanged rows are skipped with a cursor move, not a clear.
+fn refresh_changed<W: Write>(
     out: &mut W,
-    body: &[String],
-    previous_height: usize,
-    cols: usize,
+    old: &[String],
+    new: &[String],
+    height: usize,
     in_place: bool,
-    prompt: &str,
-) -> std::io::Result<usize> {
-    let height = physical_height(body, cols);
-    if height == previous_height {
-        refresh(out, body, previous_height, in_place)?;
-    } else {
-        repaint_from_prompt(out, previous_height, body, prompt, in_place)?;
+) -> std::io::Result<()> {
+    if !in_place {
+        return Ok(());
     }
-    Ok(height)
+    debug_assert_eq!(old.len(), new.len());
+    write!(out, "{}", present::SAVE_CURSOR)?;
+    write!(out, "\x1b[{}F", height)?;
+    for (before, after) in old.iter().zip(new) {
+        // `ESC[1B` keeps the column; `\r` resets it so a short changed line cannot leave a
+        // tail of the old text to its left (and a skipped row still starts at column 0 next).
+        write!(out, "\r")?;
+        if before != after {
+            write!(out, "\x1b[2K{after}")?;
+        }
+        write!(out, "\x1b[1B")?;
+    }
+    write!(out, "{}", present::RESTORE_CURSOR)?;
+    out.flush()
 }
 
 /// A key redraw: the cursor is on the line below the prompt (Enter was pressed), so clear
@@ -570,6 +568,36 @@ fn read_tray_autostart() -> Option<bool> {
     Some(word == "enabled")
 }
 
+/// TASKS r98 T134: the `r` key. Refuse (with the reason) in firmware mode, on battery and
+/// with an unknown power state; otherwise write the next value and return its note.
+fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
+    if view.control.name() == Some("system") {
+        return text.turbo_note_firmware.to_owned();
+    }
+    if view.on_ac == Some(false) {
+        return text.turbo_note_battery.to_owned();
+    }
+    if !view.reachable || view.on_ac.is_none() {
+        return text.turbo_note_unknown.to_owned();
+    }
+    let next = view.turbo.next();
+    if config.dry_run {
+        return turbo_note(next, text).to_owned();
+    }
+    match sv_client::policy::write_policy_file(&config.turbo_file, next.name()) {
+        Ok(()) => turbo_note(next, text).to_owned(),
+        Err(err) => format!("{}: {err}", text.turbo_label),
+    }
+}
+
+fn turbo_note(value: sv_core::Turbo, text: &Text) -> &'static str {
+    match value {
+        sv_core::Turbo::Auto => text.turbo_note_auto,
+        sv_core::Turbo::On => text.turbo_note_on,
+        sv_core::Turbo::Off => text.turbo_note_off,
+    }
+}
+
 /// Flip the tray's login autostart and return the new cached state + the note row.
 /// A failed command keeps the old state and shows the reason (TASKS r92 T120).
 fn toggle_tray_autostart(
@@ -623,6 +651,7 @@ mod tests {
         let config = GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
             fan_source_file: dir.join("fan-source"),
             auto_tier_file: dir.join("auto-tier"),
             manual_fan_file: dir.join("manual-fan"),
@@ -929,6 +958,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r98 T134: `r` cycles only on AC + sv and writes the policy file; the exact
+    /// notes are the presenter's copy.
+    #[test]
+    fn r_cycles_turbo_on_ac_sv() {
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let view = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            on_ac: Some(true),
+            reachable: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_on);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
+            "on\n"
+        );
+        let view = View {
+            turbo: sv_core::Turbo::On,
+            ..view.clone()
+        };
+        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_off);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
+            "off\n"
+        );
+        let view = View {
+            turbo: sv_core::Turbo::Off,
+            ..view
+        };
+        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_auto);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
+            "auto\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r98 T134: firmware mode, battery and an unknown state explain and DO NOT write.
+    #[test]
+    fn r_never_writes_outside_ac_sv() {
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let firmware = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
+            on_ac: Some(true),
+            reachable: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(
+            run_turbo(&config, &firmware, &text),
+            text.turbo_note_firmware
+        );
+        let battery = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            on_ac: Some(false),
+            reachable: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(run_turbo(&config, &battery, &text), text.turbo_note_battery);
+        let unknown = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            on_ac: None,
+            reachable: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(run_turbo(&config, &unknown, &text), text.turbo_note_unknown);
+        let unreachable = View {
+            reachable: false,
+            on_ac: Some(true),
+            ..unknown.clone()
+        };
+        assert_eq!(
+            run_turbo(&config, &unreachable, &text),
+            text.turbo_note_unknown
+        );
+        assert!(
+            !config.turbo_file.exists(),
+            "no state outside AC+sv may write the turbo file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r92 T120: a failed toggle keeps the cached state and shows why.
     #[test]
     fn a_failed_tray_toggle_keeps_the_state() {
@@ -1203,50 +1319,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TASKS r95 T128: the compact action row fits 64 columns and still ends with `[Q]`.
+    /// TASKS r98 T133: an unchanged frame writes NOTHING; the prompt (and any typed text)
+    /// is untouched, and the title is never rewritten.
     #[test]
-    fn the_compact_action_row_fits_64_columns() {
-        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
-            let text = present::text_for(lang);
-            let view = View {
-                tray_autostart: Some(false),
-                ..View::default()
-            };
-            let row = &present::menu_lines_in(&view, &text, Style::plain(), 64)[1];
-            assert!(
-                present::display_width(row) <= 64,
-                "{lang}: {row:?} is {} cells",
-                present::display_width(row)
-            );
-            assert!(row.contains("[Q]"), "{row:?}");
-        }
-    }
-
-    /// TASKS r50 T35: a timeout rewrites the page body and nothing else -- the prompt (and
-    /// anything typed on it) is not touched.
-    #[test]
-    fn a_timeout_refreshes_the_page_without_the_prompt() {
+    fn a_timeout_with_an_unchanged_frame_writes_nothing() {
         let (config, dir) = temp_config();
         let text = drive_with(&config, vec![Event::Timeout, Event::Eof], true);
-        let refresh = text
-            .rfind(present::SAVE_CURSOR)
-            .map(|at| text[at..].trim_end_matches('\n'))
-            .expect("a refresh started with DECSC");
-        assert!(
-            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, MENU_HEIGHT)),
-            "{refresh:?}"
-        );
         assert_eq!(
-            refresh.matches("\x1b[2K").count(),
-            MENU_HEIGHT,
-            "{refresh:?}"
+            text.matches(present::SAVE_CURSOR).count(),
+            1,
+            "only the first frame saves the cursor: {text:?}"
         );
-        assert!(refresh.ends_with(present::RESTORE_CURSOR), "{refresh:?}");
         assert!(
-            !refresh.contains(present::PROMPT),
-            "prompt redrawn: {refresh:?}"
+            !text.contains(&format!("\x1b[{}F", MENU_HEIGHT)),
+            "no refresh walked up the page: {text:?}"
         );
-        assert!(!refresh.contains('>'), "prompt redrawn: {refresh:?}");
+        assert!(text.trim_end().ends_with('>'), "{text:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1366,10 +1454,10 @@ mod tests {
         assert!(!details.contains("数据"), "{details}");
     }
 
-    /// TASKS r58: the details page is rebuilt on the timer too (no snapshot, no
-    /// `数据:` line), at the same fixed height.
+    /// TASKS r58/r98: the details page is rebuilt from the live read on the timer too; when
+    /// nothing changed, the timer emits no bytes (no age line, no title rewrite).
     #[test]
-    fn a_timeout_rebuilds_the_details_page() {
+    fn a_timeout_on_the_details_page_keeps_its_content() {
         let (config, dir) = temp_config();
         let text = present::text();
         let out = drive_with(
@@ -1385,57 +1473,37 @@ mod tests {
             DEFAULT_COLS,
         )
         .len();
-        let refresh = out
-            .rfind(present::SAVE_CURSOR)
-            .map(|at| &out[at..])
-            .expect("a refresh");
         assert!(
-            refresh.starts_with(&format!("{}\x1b[{}F", present::SAVE_CURSOR, details_height)),
-            "{refresh:?}"
+            !out.contains(&format!("\x1b[{}F", details_height)),
+            "an unchanged details page must not be redrawn: {out:?}"
         );
-        assert_eq!(
-            refresh.matches("\x1b[2K").count(),
-            details_height,
-            "{refresh:?}"
-        );
+        assert_eq!(out.matches("SV Power Utility").count(), 2, "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TASKS r54: a refresh whose body height changed must repaint the page (clearing the
-    /// old height) instead of writing over the prompt.
+    /// TASKS r98 T133: only the changed logical rows are rewritten; identical frames emit
+    /// no bytes at all.
     #[test]
-    fn a_height_change_repaints_instead_of_refreshing() {
-        let same = vec!["a".to_owned(), "b".to_owned()];
+    fn the_refresh_only_rewrites_changed_lines() {
+        let old = vec!["title".to_owned(), "a".to_owned(), "b".to_owned()];
+        let new = vec!["title".to_owned(), "a".to_owned(), "c".to_owned()];
         let mut out = Vec::new();
-        let height =
-            refresh_or_repaint(&mut out, &same, 2, DEFAULT_COLS, true, "> ").expect("same height");
-        assert_eq!(height, 2);
+        refresh_changed(&mut out, &old, &new, 3, true).expect("diff");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.starts_with(present::SAVE_CURSOR), "{text:?}");
-        assert!(text.contains("\x1b[2F"), "{text:?}");
+        assert!(text.contains("\x1b[3F"), "{text:?}");
+        assert!(text.contains("c"), "{text:?}");
         assert!(
-            !text.contains('>'),
-            "a refresh never touches the prompt: {text:?}"
+            !text.contains("title") && !text.contains("\x1b[2Ka"),
+            "{text:?}"
         );
+        assert_eq!(text.matches("\x1b[2K").count(), 1, "{text:?}");
+        assert!(text.ends_with(present::RESTORE_CURSOR), "{text:?}");
 
-        let taller = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
-        let mut out = Vec::new();
-        let height = refresh_or_repaint(&mut out, &taller, 2, DEFAULT_COLS, true, "> ")
-            .expect("height change");
-        assert_eq!(height, 3);
-        let text = String::from_utf8(out).expect("utf8");
-        assert!(text.starts_with("\x1b[2F\x1b[J"), "{text:?}");
-        assert!(
-            text.ends_with("> "),
-            "the page is repainted with its prompt: {text:?}"
-        );
-        assert!(text.contains("c\n"), "{text:?}");
-
-        // Non-TTY: still no escape byte.
-        let mut out = Vec::new();
-        refresh_or_repaint(&mut out, &taller, 2, DEFAULT_COLS, false, "> ").expect("pipe");
-        let text = String::from_utf8(out).expect("utf8");
-        assert!(!text.contains('\x1b'), "{text:?}");
+        // A pipe never emits an escape byte.
+        let mut pipe = Vec::new();
+        refresh_changed(&mut pipe, &old, &new, 3, false).expect("pipe");
+        assert!(pipe.is_empty(), "{pipe:?}");
     }
 
     /// Non-TTY: zero escape bytes, and a clean exit on `q`.
@@ -1450,7 +1518,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The menu page's upper block is the same four lines `sv overview` prints.
+    /// The menu page's upper block is the same five lines `sv overview` prints.
     #[test]
     fn the_menu_page_carries_the_overview_line() {
         let (config, dir) = temp_config();

@@ -10,6 +10,11 @@ Description=SV EPP/turbo applier path (event trigger on the auto tier)
 
 [Path]
 PathChanged=/run/sv-sentinel/auto-tier
+# TASKS r98 T135: the user's turbo override. `sv turbo` writes it via a same-directory
+# rename, so PathChanged (the event the auto-tier trigger already uses) is the reliable one;
+# PathModified stays for a direct in-place write (an editor, a hand test).
+PathChanged=/var/lib/sv/turbo
+PathModified=/var/lib/sv/turbo
 Unit=sv-epp.service
 
 [Install]

@@ -92,6 +92,11 @@ pub fn manual_fan_with_boot(path: &Path, now: u64, boot: Option<&str>) -> sv_cor
 #[must_use]
 pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
     let control = classify_control(read(&config.mode_file));
+    // TASKS r98 T135: missing/invalid = auto (the documented default), never a guessed pin.
+    let turbo = match read(&config.turbo_file) {
+        sv_core::PolicyRead::Value(raw) => sv_core::Turbo::parse(&raw).unwrap_or_default(),
+        _ => sv_core::Turbo::Auto,
+    };
     let intent = classify_tier(read(&config.intent_file));
     let now = uptime_seconds();
     let boot = boot_id();
@@ -181,6 +186,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         epp_applied,
         epp_actual_no_turbo,
         epp_actual_epp,
+        turbo,
         socket: config.socket.clone(),
     }
 }
@@ -194,6 +200,7 @@ mod tests {
         GovernorConfig {
             mode_file: dir.join("mode"),
             intent_file: dir.join("tier"),
+            turbo_file: dir.join("turbo"),
             manual_fan_file: dir.join("manual-fan"),
             fan_source_file: dir.join("fan-source"),
             auto_tier_file: dir.join("auto-tier"),

@@ -167,7 +167,7 @@ pub enum Action {
     Daemon,
     /// Send one typed request to the executor.
     Request(fn(&[String]) -> Result<Request, CliError>),
-    /// `overview`: the tray's one-line status plus the three detail rows, from one read.
+    /// `overview`: the tray's one-line status plus the four detail rows, from one read.
     Overview,
     /// `status`: the executor's view, rendered for people (two round trips).
     Status,
@@ -192,6 +192,8 @@ pub enum Action {
     Firmware,
     /// Read or write the control mode (policy intent, not a hardware write).
     Mode,
+    /// TASKS r98 T135: read or write the turbo override (`auto|on|off`).
+    Turbo,
     /// Stop the governor and the executor for this boot.
     Stop,
     /// Start them again.
@@ -249,7 +251,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         args: "",
-        summary: "show the executor's status (control, fan, limits, power)",
+        summary: "show the executor's status (control, fan, limits, power, CPU)",
         notes: "This is the executor's view, rendered for people: control mode (`system|sv`, \
                 the same axis as `sv firmware`), executor mode, the fan claim, PL, power, PPD, tier \
                 and the skin/VR/memory/charger temperatures. `--json` prints the complete reply \
@@ -262,7 +264,9 @@ pub const COMMANDS: &[Command] = &[
                 `tier` is the effective tier; `(user intent: <tier>)` is added only when the \
                 policy file differs (on battery it folds to power-saver). The temperature line \
                 needs the executor's `state` answer; when it does not come, that one line says \
-                `unavailable` and the rest still prints. `sv sensors` is the raw EC telemetry \
+                `unavailable` and the rest still prints. `cpu` is the CPU package temperature \
+                (`coretemp` + `TCPU`, whole °C, local `(sysfs)` read; `cpu_c` in JSON, `null` \
+                when unreadable). `sv sensors` is the raw EC telemetry \
                 view, not this summary. `power unavailable` right after a governor restart is \
                 normal: the RAPL rate needs two samples >= 0.5 s apart, and the \
                 governor never repeats a stale value.",
@@ -405,6 +409,19 @@ pub const COMMANDS: &[Command] = &[
                 `sv mode system|sv` stays as a hidden alias. Writes only the policy file -- \
                 it never sends the executor a command.",
         action: Action::Firmware,
+        group: Group::Governor,
+        hidden: false,
+    },
+    Command {
+        name: "turbo",
+        args: "[auto|on|off]",
+        summary: "read or set turbo (no_turbo; AC + sv only)",
+        notes: "Writes the policy file /var/lib/sv/turbo; `sv-epp.path` applies it in about a \
+                second. `auto` follows the tier (performance unlocks turbo, the rest keeps it \
+                off); `on`/`off` pin it. `on`/`off` are REFUSED (exit 4) under mode=system \
+                (the firmware owns the lever) and on battery (forced off until you plug in); \
+                `auto` is always allowed. `--json` prints {\"turbo\":\"auto|on|off\"}.",
+        action: Action::Turbo,
         group: Group::Governor,
         hidden: false,
     },
@@ -661,10 +678,10 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks
 
-    no COMMAND       in a terminal: overview + the [1-4]/t/f/d/q menu
-                     (t = tray autostart: start the tray at login; the per-user
-                     unit, not the machine's `sv autostart`). Line input only;
-                     no TUI, no raw mode, arrows do not work. Piped,
+    no COMMAND       in a terminal: overview + the [1-4]/t/r/f/d/q menu
+                     (t = tray autostart: start the tray at login, the per-user
+                     unit, not the machine's `sv autostart`; r = turbo). Line
+                     input only; no TUI, no raw mode, arrows do not work. Piped,
                      redirected, or under systemd (stdin/stdout on /dev/null):
                      the governor.";
 
@@ -686,6 +703,8 @@ const GLOSSARY: &str =
                        (power-saver/balanced/performance); 3 W is the lowest
                        settable cap, not the power draw -- an idle machine can
                        read 1.6 W. What is in force: `sv status` (`PL`).
+    cpu / cpu_c        the CPU package temperature (`coretemp` + `TCPU`).
+                       `sv status --json` carries it as `cpu_c`.
     EPP / PPD          the OS energy-performance lever and PPD.";
 
 const EXAMPLES: &str = "    sv status                     what the executor reports
@@ -740,6 +759,7 @@ fn example_args(name: &str) -> &'static str {
         "mode" => "sv",
         "tier" => "auto",
         "firmware" => "on",
+        "turbo" => "on",
         "policy" => "[--kv|--json]",
         "overview" => "[--follow]",
         "autostart" => "on",
@@ -920,7 +940,7 @@ fn full_help_all() -> String {
     ));
     out.push_str("\nUSAGE\n");
     out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
-    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/f/d/q)\n");
+    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/r/f/d/q)\n");
     out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
     out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
     out.push_str("COMMON TASKS\n");
@@ -1359,6 +1379,7 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
                 None => "unknown (treated as AC)",
             }
         ),
+        format!("turbo          {}", snapshot.turbo.name()),
         format!("OS lever       no_turbo={no_turbo} epp={epp}"),
         format!(
             "OS applied     {}",
@@ -1589,6 +1610,7 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         ("socket", config.socket.display().to_string()),
         ("intent_file", config.intent_file.display().to_string()),
         ("mode_file", config.mode_file.display().to_string()),
+        ("turbo_file", config.turbo_file.display().to_string()),
         ("dry_run", config.dry_run.to_string()),
         (
             "pl_watts",
@@ -1927,6 +1949,69 @@ pub fn set_firmware(config: &GovernorConfig, on: bool) -> Result<ControlMode, Cl
         })?;
     }
     Ok(mode)
+}
+
+/// `sv turbo [auto|on|off]` -- the user's turbo override (TASKS r98 T135).
+///
+/// With no argument it prints the policy value (`auto` for a missing/invalid file). Setting
+/// `on`/`off` is refused under `mode=system` and on battery: the firmware and the battery
+/// safe direction own the lever there. `auto` is always writable.
+///
+/// # Errors
+/// Usage for a bad value; `Refused` (exit 4) for a state that does not allow the change.
+pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<String, CliError> {
+    let snapshot = sv_client::read_policy_snapshot(config);
+    let current = snapshot.turbo;
+    let want = match args {
+        [] => None,
+        [one] => Some(
+            sv_core::Turbo::parse(one).ok_or_else(|| CliError::usage("turbo takes auto|on|off"))?,
+        ),
+        _ => {
+            return Err(CliError::usage(
+                "turbo takes at most one value: auto|on|off",
+            ))
+        }
+    };
+    let Some(want) = want else {
+        return Ok(if json {
+            serde_json::json!({ "turbo": current.name() }).to_string()
+        } else {
+            current.name().to_owned()
+        });
+    };
+    if want != sv_core::Turbo::Auto {
+        if snapshot.control == sv_core::ControlMode::System {
+            return Err(CliError::refused("mode=system: firmware owns the lever"));
+        }
+        match snapshot.on_ac {
+            Some(true) => {}
+            Some(false) => {
+                return Err(CliError::refused(
+                    "battery: the lever is forced off; plug in first",
+                ))
+            }
+            None => {
+                return Err(CliError::refused(
+                    "power state unknown: cannot change turbo safely",
+                ))
+            }
+        }
+    }
+    if config.dry_run {
+        return Ok(format_policy_dry_run(&config.turbo_file, want.name(), json));
+    }
+    sv_client::policy::write_policy_file(&config.turbo_file, want.name()).map_err(|err| {
+        CliError::error(format!(
+            "writing the turbo file {}: {err}",
+            config.turbo_file.display()
+        ))
+    })?;
+    Ok(if json {
+        serde_json::json!({ "turbo": want.name() }).to_string()
+    } else {
+        want.name().to_owned()
+    })
 }
 
 /// `sv tier [auto|power-saver|balanced|performance]` -- the primary name (TASKS r44 T20).
@@ -2595,8 +2680,8 @@ mod tests {
         assert_eq!(hidden, ["intent", "mode", "daemon", "probe"]);
         assert_eq!(
             COMMANDS.iter().filter(|command| !command.hidden).count(),
-            18,
-            "the short help has 18 visible commands (r89 added config/completions/preset)"
+            19,
+            "the short help has 19 visible commands (r98 added turbo)"
         );
         let all = full_help_all();
         assert!(all.contains("HIDDEN (still runnable)"), "{all}");
@@ -3176,8 +3261,69 @@ mod tests {
         GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
             ..GovernorConfig::default()
         }
+    }
+
+    /// TASKS r98 T135: read/write the turbo file, and refuse on/off under firmware and on
+    /// battery while `auto` stays allowed. `SV_POWER_SUPPLY_DIR` is process-global.
+    #[test]
+    fn turbo_reads_writes_and_refuses_the_two_unsafe_states() {
+        static POWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = POWER.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "sv-cli-turbo-{}",
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = temp_config(&dir);
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+
+        // AC + sv: reads auto, writes all three, json is flat.
+        let ac = dir.join("power");
+        std::fs::create_dir_all(ac.join("AC")).unwrap();
+        std::fs::write(ac.join("AC/type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("AC/online"), "1\n").unwrap();
+        let old = std::env::var_os("SV_POWER_SUPPLY_DIR");
+        std::env::set_var("SV_POWER_SUPPLY_DIR", &ac);
+        assert_eq!(turbo(&config, &[], false).unwrap(), "auto");
+        assert_eq!(
+            turbo(&config, &args(&["on"]), true).unwrap(),
+            r#"{"turbo":"on"}"#
+        );
+        assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
+        assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+
+        // mode=system refuses on/off, allows auto.
+        std::fs::write(&config.mode_file, "system\n").unwrap();
+        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("firmware owns the lever"), "{err}");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+
+        // Battery refuses on/off even in sv mode.
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(ac.join("AC/online"), "0\n").unwrap();
+        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("forced off"), "{err}");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+
+        // Unknown AC state is refused too (never guess).
+        std::fs::remove_file(ac.join("AC/online")).unwrap();
+        std::fs::write(&config.turbo_file, "auto\n").unwrap();
+        std::fs::write(ac.join("AC/online"), "garbage\n").unwrap();
+        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("power state unknown"), "{err}");
+
+        match old {
+            Some(value) => std::env::set_var("SV_POWER_SUPPLY_DIR", value),
+            None => std::env::remove_var("SV_POWER_SUPPLY_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

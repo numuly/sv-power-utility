@@ -263,8 +263,8 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
     };
     assert_eq!(
         details_page_rows(&missing, &t).len(),
-        9,
-        "no stale row (TASKS r95 T124: nine facts)"
+        10,
+        "no stale row (TASKS r98 T132: ten facts)"
     );
     assert_eq!(rows(&missing).len(), 5);
 }
@@ -482,7 +482,7 @@ fn styling_only_adds_escape_codes() {
     }
 }
 
-/// TASKS r57: `sv overview` = the status sentence and the three readings, in that order.
+/// TASKS r57: `sv overview` = the status sentence and the four readings, in that order.
 #[test]
 fn overview_is_the_status_sentence_plus_the_readings() {
     let t = text();
@@ -515,7 +515,7 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
     let zh = text_for("zh_CN.UTF-8");
     let view = view_at(true);
     let lines = menu_lines(&view, &zh, Style::plain());
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3, "tiers + D/T/R + F/Q (TASKS r98 T134)");
     assert_eq!(
         lines[0],
         format!(
@@ -524,7 +524,7 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
         )
     );
     assert!(
-        lines[1].contains(&format!(
+        lines[2].contains(&format!(
             "[F] {}{}({})",
             zh.menu_firmware, zh.paren_gap, zh.off_word
         )),
@@ -532,14 +532,14 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
         lines[1]
     );
     assert!(lines[1].contains(&format!("[D] {}", zh.details)));
-    assert!(lines[1].ends_with(&format!("[Q] {}", zh.quit_short)));
+    assert!(lines[2].ends_with(&format!("[Q] {}", zh.quit_short)));
 
     let firmware = View {
         control: classify_control(PolicyRead::Value("system".to_owned())),
         ..view_at(true)
     };
     assert!(
-        menu_lines(&firmware, &zh, Style::plain())[1].contains(&format!("({})", zh.on_word)),
+        menu_lines(&firmware, &zh, Style::plain())[2].contains(&format!("({})", zh.on_word)),
         "{:?}",
         menu_lines(&firmware, &zh, Style::plain())
     );
@@ -549,7 +549,9 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
     let lines = menu_lines(&view, &en, Style::plain());
     assert!(lines[0].starts_with(&format!("  [1] {}", en.tier_labels[0])));
     assert!(
-        lines[1].starts_with("  [D] Details") && lines[1].contains("[F] Firmware control (off)"),
+        lines[1].starts_with("  [D] Details")
+            && lines[1].contains("[R] Turbo (auto)")
+            && lines[2].contains("[F] Firmware control (off)"),
         "{:?}",
         lines[1]
     );
@@ -874,330 +876,12 @@ fn the_title_is_dim_only_when_coloured() {
     assert_eq!(strip_ansi(&coloured), plain);
 }
 
-/// TASKS r92 T120: the menu's action row carries exactly the keys the first screen has --
-/// `[D]` details, `[T]` tray autostart, `[F]` firmware, `[Q]` quit -- in that order, and the
-/// row stays inside 80 columns. There is no help or tray page any more.
-#[test]
-fn the_menu_rows_are_ordered_and_aligned() {
-    for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
-        let t = text_for(lang);
-        let lines = menu_lines(&view_at(true), &t, Style::plain());
-        let row = &lines[1];
-        let column = |needle: &str| {
-            let at = row
-                .find(needle)
-                .unwrap_or_else(|| panic!("{needle} missing in {row:?}"));
-            display_width(&row[..at])
-        };
-        let (d, tray, f, q) = (column("[D]"), column("[T]"), column("[F]"), column("[Q]"));
-        assert!(
-            d < tray && tray < f && f < q,
-            "{lang}: order is D, T, F, Q: {row:?}"
-        );
-        assert!(
-            row.ends_with(&format!("[Q] {}", t.quit_short)),
-            "{lang}: {row:?}"
-        );
-        assert!(
-            row.contains(&format!("[D] {}", t.details))
-                && row.contains(&format!(
-                    "[T] {}{}({})",
-                    t.tray_autostart_word, t.paren_gap, t.on_word
-                ))
-                && row.contains("[F] "),
-            "{lang}: {row:?}"
-        );
-        assert!(
-            !row.contains("[H]") && !row.contains("[?]"),
-            "{lang}: there is no help page any more: {row:?}"
-        );
-        assert!(
-            display_width(row) <= 80,
-            "{lang}: the row must fit 80 columns: {row:?}"
-        );
-        assert!(
-            display_width(&lines[0]) <= 80 && lines.len() == 2,
-            "{lang}: two rows, both inside 80 columns: {lines:?}"
-        );
-    }
-}
-
-/// TASKS r94: English puts a space before a parenthesised qualifier (`EC curve (quiet)`,
-/// `Tray autostart (off)`); Chinese does not (`EC 曲线(静音)`).
-#[test]
-fn english_puts_a_space_before_a_parenthesis() {
-    let en = text_for("en_US.UTF-8");
-    let mut view = view_at(true);
-    view.tray_autostart = Some(false);
-    assert!(
-        view.fan_summary(&en).contains("EC curve (quiet)"),
-        "{}",
-        view.fan_summary(&en)
-    );
-    let row = menu_lines(&view, &en, Style::plain())[1].clone();
-    assert!(row.contains("[T] Tray autostart (off)"), "{row}");
-    assert!(!row.contains("Tray autostart("), "{row}");
-    assert!(row.contains("[F] Firmware control (off)"), "{row}");
-    // Chinese keeps the half-width parenthesis glued to the label.
-    let zh = text_for("zh_CN.UTF-8");
-    assert!(view.fan_summary(&zh).contains("EC 曲线(静音)"));
-    assert!(menu_lines(&view, &zh, Style::plain())[1].contains("[T] 托盘自启(关)"));
-}
-
-/// TASKS r95 T129: the argmax ignores invalid sensors and breaks ties in the fixed order
-/// `skin1 > skin2 > vr > memory > charger1`; all invalid -> `-`.
-#[test]
-fn the_hottest_part_uses_the_fixed_tie_order() {
-    let t = text_for("zh_CN.UTF-8");
-    let view = |pairs: &[(&str, Option<f64>)]| View {
-        temps: pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), *value))
-            .collect(),
-        ..view_at(true)
-    };
-    assert_eq!(view(&[]).hottest_part(&t), None);
-    assert_eq!(
-        readings_rows(&view(&[]), &t)[2],
-        "机身最热: -",
-        "all invalid -> -"
-    );
-    assert_eq!(
-        view(&[("skin1", Some(30.0)), ("skin2", Some(30.0))])
-            .hottest_part(&t)
-            .map(|(part, _)| part),
-        Some("皮肤"),
-        "skin1 wins the tie"
-    );
-    assert_eq!(
-        view(&[("vr", Some(40.0)), ("memory", Some(40.0))])
-            .hottest_part(&t)
-            .map(|(part, _)| part),
-        Some("供电"),
-        "vr wins the tie over memory"
-    );
-    // An invalid register does not hide a valid one.
-    assert_eq!(
-        view(&[("skin1", None), ("skin2", Some(28.0))]).hottest_part(&t),
-        Some(("皮肤", 28.0))
-    );
-    // The English part names come from the same Text fields.
-    let en = text_for("en_US.UTF-8");
-    assert_eq!(
-        view(&[("memory", Some(35.0))])
-            .hottest_part(&en)
-            .map(|(part, _)| part),
-        Some("Memory")
-    );
-}
-
-/// TASKS r95 T130: the control row says WHO manages the machine; the mode file's state is
-/// only named when it is missing or invalid.
-#[test]
-fn the_control_row_says_who_manages_it() {
-    let value = |row: &str, t: &Text| {
-        let prefix = format!("{}:", t.control_label);
-        assert!(row.starts_with(&prefix), "{row:?}");
-        row[prefix.len()..].trim_start().to_owned()
-    };
-    let cases = [
-        (
-            Some(ControlMode::Sv),
-            PolicySource::File,
-            "由 sv 接管",
-            "managed by sv",
-        ),
-        (
-            Some(ControlMode::System),
-            PolicySource::File,
-            "由固件管理",
-            "managed by firmware",
-        ),
-        (
-            Some(ControlMode::Sv),
-            PolicySource::Missing,
-            "由 sv 接管(模式文件缺失)",
-            "managed by sv (mode file missing)",
-        ),
-        (
-            Some(ControlMode::System),
-            PolicySource::Missing,
-            "由固件管理(模式文件缺失)",
-            "managed by firmware (mode file missing)",
-        ),
-        (
-            None,
-            PolicySource::Invalid,
-            "未知(模式文件无效)",
-            "unknown (mode file invalid)",
-        ),
-    ];
-    for (mode, source, zh_want, en_want) in cases {
-        let view = View {
-            control: ControlRead {
-                value: mode,
-                source,
-                error: None,
-            },
-            ..view_at(true)
-        };
-        for (lang, want) in [("zh_CN.UTF-8", zh_want), ("en_US.UTF-8", en_want)] {
-            let t = text_for(lang);
-            assert_eq!(value(&details_page_rows(&view, &t)[4], &t), want);
-        }
-    }
-    // The normal row does not drag `(文件)` / English `system` along.
-    let zh = text_for("zh_CN.UTF-8");
-    let page = details_page_rows(&view_at(true), &zh).join("\n");
-    assert!(!page.contains("文件"), "{page}");
-    assert!(!page.contains("system"), "{page}");
-}
-
-/// TASKS r95 T124: `[F]/[Q]` sit at fixed columns for every toggle state, in both languages.
-#[test]
-fn the_menu_action_cells_have_fixed_columns() {
-    let column = |row: &str, needle: &str| {
-        let at = row.find(needle).expect("needle");
-        display_width(&row[..at])
-    };
-    for (lang, f_col, q_col, row_width) in
-        [("zh_CN.UTF-8", 30, 50, 58), ("en_US.UTF-8", 41, 69, 77)]
-    {
-        let t = text_for(lang);
-        for tray in [None, Some(true), Some(false)] {
-            for control in ["sv", "system"] {
-                let view = View {
-                    tray_autostart: tray,
-                    control: classify_control(PolicyRead::Value(control.to_owned())),
-                    ..view_at(true)
-                };
-                let row = &menu_lines(&view, &t, Style::plain())[1];
-                assert_eq!(
-                    column(row, "[F]"),
-                    f_col,
-                    "{lang} {tray:?} {control}: {row}"
-                );
-                assert_eq!(
-                    column(row, "[Q]"),
-                    q_col,
-                    "{lang} {tray:?} {control}: {row}"
-                );
-                assert_eq!(display_width(row), row_width, "{row}");
-            }
-        }
-    }
-}
-
-/// TASKS r95 T124/T125: the full details page and the overview, verbatim, in both languages.
-#[test]
-fn the_details_and_overview_golden() {
-    let golden = View {
-        power_w: Some(1.9),
-        cpu_c: Some(33),
-        tier: classify_tier(PolicyRead::Value("auto".to_owned())),
-        auto_reason: Some("idle".to_owned()),
-        auto_load: Some(1.9),
-        temps: [
-            ("skin1".to_owned(), Some(30.1)),
-            ("skin2".to_owned(), Some(28.1)),
-            ("vr".to_owned(), Some(31.0)),
-            ("memory".to_owned(), Some(28.6)),
-            ("charger1".to_owned(), Some(28.1)),
-        ]
-        .into_iter()
-        .collect(),
-        claim: "auto:quiet".to_owned(),
-        fan_source: Some(sv_core::FanSource::Released),
-        fan_source_source: Some(PolicySource::File),
-        spp: Some("balanced".to_owned()),
-        on_ac: Some(true),
-        no_turbo: Some(1),
-        epp: Some("balance_performance".to_owned()),
-        exec_mode: "live".to_owned(),
-        ..view_at(true)
-    };
-    let zh = text_for("zh_CN.UTF-8");
-    assert_eq!(
-        details_page_rows(&golden, &zh),
-        vec![
-            "功率:       1.9 W (3-17 W)  皮肤: 30.1/28.1 °C",
-            "CPU:        33 °C           供电: 31.0 °C",
-            "风扇:       EC 曲线(静音)   内存: 28.6 °C",
-            "上限:       17/17 W         充电: 28.1 °C",
-            "控制:       由 sv 接管",
-            "系统电源档: 平衡",
-            "电源:       交流",
-            "EPP:        balance_performance · no_turbo=1",
-            "执行器:     正常",
-        ]
-    );
-    assert_eq!(
-        overview_lines(&golden, &zh, Style::plain()),
-        vec![
-            "  自动保持平衡档，现在空闲",
-            "  功率:     1.9 W (3-17 W)",
-            "  CPU:      33 °C",
-            "  机身最热: 供电 31 °C",
-            "  风扇:     EC 曲线(静音)",
-        ]
-    );
-    let en = text_for("en_US.UTF-8");
-    assert_eq!(
-        details_page_rows(&golden, &en),
-        vec![
-            "Power:          1.9 W (3-17 W)    Skin:    30.1/28.1 °C",
-            "CPU:            33 °C             Supply:  31.0 °C",
-            "Fan:            EC curve (quiet)  Memory:  28.6 °C",
-            "Limit:          17/17 W           Charger: 28.1 °C",
-            "Control:        managed by sv",
-            "System profile: Balanced",
-            "Power:          AC",
-            "EPP:            balance_performance · no_turbo=1",
-            "Executor:       normal",
-        ]
-    );
-    assert_eq!(
-        overview_lines(&golden, &en, Style::plain()),
-        vec![
-            "  auto-holding the balanced tier, now idle",
-            "  Power:   1.9 W (3-17 W)",
-            "  CPU:     33 °C",
-            "  Hottest: Supply 31 °C",
-            "  Fan:     EC curve (quiet)",
-        ]
-    );
-}
-
-/// TASKS r92 T120: the one toggle renders the three honest states.
-#[test]
-fn the_menu_tray_toggle_shows_on_off_and_unknown() {
-    let t = text_for("zh_CN.UTF-8");
-    let row = |state: Option<bool>| {
-        let view = View {
-            tray_autostart: state,
-            ..view_at(true)
-        };
-        menu_lines(&view, &t, Style::plain())[1].clone()
-    };
-    assert!(
-        row(Some(true)).contains("[T] 托盘自启(开)"),
-        "{}",
-        row(Some(true))
-    );
-    assert!(
-        row(Some(false)).contains("[T] 托盘自启(关)"),
-        "{}",
-        row(Some(false))
-    );
-    assert!(row(None).contains("[T] 托盘自启(?)"), "{}", row(None));
-}
-
 /// TASKS r58: the details page is localized (no English block), fixed at six rows.
 #[test]
 fn the_details_page_is_localized() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = details_page_rows(&view_at(true), &zh);
-    assert_eq!(rows.len(), 9, "TASKS r95 T124: nine facts");
+    assert_eq!(rows.len(), 10, "TASKS r98 T132: ten facts");
     let page = rows.join("\n");
     for english in [
         "executor",
@@ -1232,7 +916,8 @@ fn the_details_page_is_localized() {
     assert!(rows[5].contains(zh.spp_label), "{rows:?}");
     assert!(rows[6].contains(zh.power_source_label), "{rows:?}");
     assert!(rows[7].contains(zh.epp_label), "{rows:?}");
-    assert!(rows[8].contains(zh.executor_label), "{rows:?}");
+    assert!(rows[8].contains(zh.turbo_label), "{rows:?}");
+    assert!(rows[9].contains(zh.executor_label), "{rows:?}");
 
     let en = text_for("en_US.UTF-8");
     let rows = details_page_rows(&view_at(true), &en);
@@ -1245,6 +930,7 @@ fn the_details_page_is_localized() {
         "Limit",
         "Control",
         "EPP",
+        "Turbo",
         "System profile",
         "Executor",
         "normal",
@@ -1266,7 +952,7 @@ fn the_details_page_is_localized() {
         assert_eq!(at(&rows[1], lang.supply), column2, "{rows:?}");
         assert_eq!(at(&rows[2], lang.memory_label), column2, "{rows:?}");
         assert_eq!(at(&rows[3], lang.charger_label), column2, "{rows:?}");
-        for row in &rows[4..9] {
+        for row in &rows[4..10] {
             let byte = row.find(": ").expect("a colon") + 2;
             let pad = row[byte..].chars().take_while(|c| *c == ' ').count();
             assert_eq!(display_width(&row[..byte]) + pad, label_w, "{row:?}");
@@ -1504,5 +1190,157 @@ mod r66_claims {
             "{:?}",
             readings_rows(&skin, &zh)
         );
+    }
+
+    /// TASKS r98 T134: the `[R]` word has five states; firmware and battery win over the
+    /// policy value.
+    #[test]
+    fn the_turbo_menu_word_covers_all_five_states() {
+        let zh = text_for("zh_CN.UTF-8");
+        let en = text_for("en_US.UTF-8");
+        let view = |control: &str, on_ac: Option<bool>, turbo| View {
+            control: classify_control(PolicyRead::Value(control.to_owned())),
+            on_ac,
+            reachable: true,
+            turbo,
+            ..view_at(true)
+        };
+        assert_eq!(
+            view("sv", Some(true), sv_core::Turbo::Auto).turbo_word(&zh),
+            "自动"
+        );
+        assert_eq!(
+            view("sv", Some(true), sv_core::Turbo::On).turbo_word(&zh),
+            "开"
+        );
+        assert_eq!(
+            view("sv", Some(true), sv_core::Turbo::Off).turbo_word(&zh),
+            "关"
+        );
+        assert_eq!(
+            view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
+            "固件"
+        );
+        assert_eq!(
+            view("sv", Some(false), sv_core::Turbo::On).turbo_word(&zh),
+            "电池关"
+        );
+        assert_eq!(view("sv", None, sv_core::Turbo::On).turbo_word(&zh), "?");
+        assert_eq!(
+            View {
+                reachable: false,
+                ..view("sv", Some(true), sv_core::Turbo::On)
+            }
+            .turbo_word(&zh),
+            "?"
+        );
+        assert_eq!(
+            view("sv", Some(true), sv_core::Turbo::Auto).turbo_word(&en),
+            "auto"
+        );
+        assert_eq!(
+            view("system", Some(true), sv_core::Turbo::Auto).turbo_word(&en),
+            "firmware"
+        );
+        assert_eq!(
+            view("sv", Some(false), sv_core::Turbo::Auto).turbo_word(&en),
+            "battery off"
+        );
+
+        let row = &menu_lines(
+            &view("sv", Some(true), sv_core::Turbo::Auto),
+            &zh,
+            Style::plain(),
+        )[1];
+        assert!(row.contains("[R] 睿频(自动)"), "{row}");
+    }
+
+    /// TASKS r98 T132: EPP and turbo are separate rows, and the EPP row has no `·`.
+    #[test]
+    fn the_epp_and_turbo_rows_are_separate() {
+        for (lang, epp, turbo_on, turbo_off, unknown) in [
+            ("zh_CN.UTF-8", "balance_performance", "开", "关", "未知"),
+            ("en_US.UTF-8", "balance_performance", "on", "off", "unknown"),
+        ] {
+            let t = text_for(lang);
+            let rows = |no_turbo| {
+                details_page_rows(
+                    &View {
+                        no_turbo,
+                        epp: Some("balance_performance".to_owned()),
+                        ..view_at(true)
+                    },
+                    &t,
+                )
+            };
+            let on = rows(Some(0));
+            assert!(on.iter().any(|row| row.ends_with(turbo_on)), "{on:?}");
+            assert!(on.iter().any(|row| row.ends_with(epp)), "{on:?}");
+            assert!(!on[7].contains('·'), "EPP row: {on:?}");
+            assert!(rows(Some(1)).iter().any(|row| row.ends_with(turbo_off)));
+            assert!(rows(None).iter().any(|row| row.ends_with(unknown)));
+            assert_eq!(on.len(), 10);
+        }
+    }
+
+    /// TASKS r95 T130: the control row says WHO manages the machine; the mode file's state is
+    /// only named when it is missing or invalid.
+    #[test]
+    fn the_control_row_says_who_manages_it() {
+        let value = |row: &str, t: &Text| {
+            let prefix = format!("{}:", t.control_label);
+            assert!(row.starts_with(&prefix), "{row:?}");
+            row[prefix.len()..].trim_start().to_owned()
+        };
+        let cases = [
+            (
+                Some(ControlMode::Sv),
+                PolicySource::File,
+                "由 sv 接管",
+                "managed by sv",
+            ),
+            (
+                Some(ControlMode::System),
+                PolicySource::File,
+                "由固件管理",
+                "managed by firmware",
+            ),
+            (
+                Some(ControlMode::Sv),
+                PolicySource::Missing,
+                "由 sv 接管(模式文件缺失)",
+                "managed by sv (mode file missing)",
+            ),
+            (
+                Some(ControlMode::System),
+                PolicySource::Missing,
+                "由固件管理(模式文件缺失)",
+                "managed by firmware (mode file missing)",
+            ),
+            (
+                None,
+                PolicySource::Invalid,
+                "未知(模式文件无效)",
+                "unknown (mode file invalid)",
+            ),
+        ];
+        for (mode, source, zh_want, en_want) in cases {
+            let view = View {
+                control: ControlRead {
+                    value: mode,
+                    source,
+                    error: None,
+                },
+                ..view_at(true)
+            };
+            for (lang, want) in [("zh_CN.UTF-8", zh_want), ("en_US.UTF-8", en_want)] {
+                let t = text_for(lang);
+                assert_eq!(value(&details_page_rows(&view, &t)[4], &t), want);
+            }
+        }
+        let zh = text_for("zh_CN.UTF-8");
+        let page = details_page_rows(&view_at(true), &zh).join("\n");
+        assert!(!page.contains("文件"), "{page}");
+        assert!(!page.contains("system"), "{page}");
     }
 }

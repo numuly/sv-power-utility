@@ -1,4 +1,4 @@
-//! `sv overview --follow` (TASKS r47 T29): the same four lines, re-read on an interval.
+//! `sv overview --follow` (TASKS r47 T29): the same five lines, re-read on an interval.
 //!
 //! Watch-style, not a TUI: a terminal gets the block redrawn in place (cursor up + clear
 //! line, so the screen does not scroll), a pipe gets whole blocks appended with no escape

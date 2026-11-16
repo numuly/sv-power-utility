@@ -79,7 +79,7 @@ sv --config /etc/sv.conf
 
 # 排障 CLI（说现有 JSON 协议）
 sv help                    # 一屏帮助（术语表/示例/参数语法在 sv help --all）
-sv status                  # 人话摘要：control/executor/fan claim/fan src/PL/power/ppd/tier/temps
+sv status                  # 人话摘要：control/executor/fan claim/fan src/PL/power/cpu/ppd/tier/temps
                            # ppd 由本机 `busctl` 本地读（非特权侧），行尾标 `(busctl)`；
                            # 读失败 = unknown，绝不沿用旧值（执行器不再观察 PPD，S6/F2）
                            # control 是控制方式（system|sv，与 sv mode 同轴；--json 同名字段）

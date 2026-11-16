@@ -2231,7 +2231,7 @@ mod menu_refresh_tests {
             "details are read-only (a separator is the only non-row child allowed)"
         );
 
-        // An abnormal policy file keeps the same four rows: the `状态:` row says why.
+        // An abnormal policy file keeps the same five rows: the `状态:` row says why.
         let invalid = tray_with(
             View {
                 tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
