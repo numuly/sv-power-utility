@@ -417,10 +417,16 @@ pub const COMMANDS: &[Command] = &[
         args: "[auto|on|off]",
         summary: "read or set turbo (no_turbo; AC + sv only)",
         notes: "Writes the policy file /var/lib/sv/turbo; `sv-epp.path` applies it in about a \
-                second. `auto` follows the tier (performance unlocks turbo, the rest keeps it \
-                off); `on`/`off` pin it. `on`/`off` are REFUSED (exit 4) under mode=system \
-                (the firmware owns the lever) and on battery (forced off until you plug in); \
-                `auto` is always allowed. `--json` prints {\"turbo\":\"auto|on|off\"}.",
+                second. The auto tier is managed by sv (the menu shows 睿频(sv), turbo off \
+                unless the effective tier is performance); in tiers 2-4 `auto` follows the \
+                tier (performance unlocks turbo, the rest keeps it off) and `on`/`off` pin \
+                it. `on`/`off` are REFUSED (exit 4) under mode=system (the firmware owns the \
+                lever), on battery (forced off until you plug in) and on the auto tier (pick \
+                tiers 2-4 to pin). `auto` is always allowed. In mode=system the handed-back \
+                lever is no_turbo=0 on AC and 1 on battery (EPP is handed back once); \
+                EPP/fan/PL still follow the tier. A manual on/off set in tiers 2-4 is \
+                preserved when you switch back to tier auto, but ignored until 2-4. \
+                `--json` prints {\"turbo\":\"auto|on|off\"}.",
         action: Action::Turbo,
         group: Group::Governor,
         hidden: false,

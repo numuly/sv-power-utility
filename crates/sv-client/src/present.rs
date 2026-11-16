@@ -141,6 +141,8 @@ pub struct Text {
     pub turbo_battery: &'static str,
     /// `自动` / `auto`: the `[R]` auto state (lower case in English, unlike the tier word).
     pub turbo_auto: &'static str,
+    /// `sv` (the product name; the auto tier is sv-managed, TASKS r108 T149).
+    pub turbo_sv: &'static str,
     /// `睿频: 已请求开(约1秒生效)` -- the note after `r` (TASKS r98 T134).
     pub turbo_note_on: &'static str,
     pub turbo_note_off: &'static str,
@@ -238,6 +240,7 @@ const EN: Text = Text {
     turbo_firmware: "firmware",
     turbo_battery: "battery off",
     turbo_auto: "auto",
+    turbo_sv: "sv",
     turbo_note_on: "Turbo: on requested (applies in ~1 s)",
     turbo_note_off: "Turbo: off requested",
     turbo_note_auto: "Turbo: auto (follows the tier and power source)",
@@ -280,6 +283,7 @@ const ZH: Text = Text {
     turbo_firmware: "固件",
     turbo_battery: "电池关",
     turbo_auto: "自动",
+    turbo_sv: "sv",
     turbo_note_on: "睿频: 已请求开(约1秒生效)",
     turbo_note_off: "睿频: 已请求关",
     turbo_note_auto: "睿频: 自动(跟随档位/电源)",
@@ -412,6 +416,7 @@ impl Text {
             self.turbo_firmware,
             self.turbo_battery,
             self.turbo_auto,
+            self.turbo_sv,
             self.turbo_note_on,
             self.turbo_note_off,
             self.turbo_note_auto,
@@ -990,7 +995,7 @@ impl View {
         // TASKS r105 T145: on the auto tier sv manages turbo; a manual on/off is preserved
         // in the file but does not label the lever.
         if self.tier.name() == Some("auto") {
-            return t.turbo_auto;
+            return t.turbo_sv;
         }
         match self.turbo {
             sv_core::Turbo::Auto => t.turbo_auto,

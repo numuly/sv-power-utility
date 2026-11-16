@@ -737,6 +737,11 @@ impl PolicySnapshot {
         // (`no_turbo=1`, `epp=performance`). It falls to the battery lever -- the neutral,
         // cooler one -- and the display still reports `on_ac=\"\"` (unknown), so nothing
         // claims the machine is on battery.
+        // TASKS r108 T150: an invalid/empty mode file is an ERROR, not a valid "hand it to
+        // the firmware" decision. Keep the old safe direction: turbo off, EPP balance.
+        if self.control_source == PolicySource::Invalid {
+            return (1, "balance_performance");
+        }
         // TASKS r105 T145: on the auto tier sv manages turbo itself (effective tier:
         // performance unlocks, everything else keeps it off). A manual on/off request is
         // preserved in the file, but ignored until tiers 2-4.
@@ -1431,6 +1436,30 @@ mod tests {
             turbo: Turbo::Auto,
             socket: PathBuf::from("/run/sv/control.sock"),
         }
+    }
+
+    /// TASKS r108 T150: an invalid/empty mode file is an error, not a valid hand-back;
+    /// turbo must stay off. A MISSING file is the documented `system` default and follows B.
+    #[test]
+    fn an_invalid_mode_file_keeps_turbo_off() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::System;
+        snapshot.on_ac = Some(true);
+        snapshot.control_source = PolicySource::Invalid;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+        snapshot.control_source = PolicySource::File;
+        assert_eq!(snapshot.lever(), (0, "balance_performance"));
+        snapshot.control_source = PolicySource::Missing;
+        assert_eq!(
+            snapshot.lever(),
+            (0, "balance_performance"),
+            "missing = the normal system default (T147 B)"
+        );
+        snapshot.on_ac = Some(false);
+        snapshot.control_source = PolicySource::File;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+        snapshot.control_source = PolicySource::Invalid;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
     }
 
     /// TASKS r105 T145: the auto tier ignores the manual turbo request; tiers 2-4 use it.

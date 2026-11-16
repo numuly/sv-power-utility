@@ -552,7 +552,7 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
     assert!(lines[0].starts_with(&format!("  [1] {}", en.tier_labels[0])));
     assert!(
         lines[1].starts_with("  [F] Firmware (off)")
-            && lines[1].contains("[R] Turbo (auto)")
+            && lines[1].contains("[R] Turbo (sv)")
             && lines[2].starts_with("  [D] Details")
             && lines[2].contains("[Q] Quit"),
         "{:?}",
@@ -1210,12 +1210,13 @@ mod r66_claims {
         };
         assert_eq!(
             view("sv", Some(true), sv_core::Turbo::Auto).turbo_word(&zh),
-            "自动"
+            "sv"
         );
         // The default view is the auto tier, which sv manages (TASKS r105 T145).
         assert_eq!(
             view("sv", Some(true), sv_core::Turbo::On).turbo_word(&zh),
-            "自动"
+            "sv",
+            "the auto tier is sv-managed (TASKS r108 T149)"
         );
         let balanced = view("sv", Some(true), sv_core::Turbo::On);
         let balanced = View {
@@ -1233,7 +1234,13 @@ mod r66_claims {
             turbo: sv_core::Turbo::On,
             ..balanced.clone()
         };
-        assert_eq!(auto_tier.turbo_word(&zh), "自动");
+        assert_eq!(auto_tier.turbo_word(&zh), "sv");
+        let tier_auto = View {
+            tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+            turbo: sv_core::Turbo::Auto,
+            ..balanced.clone()
+        };
+        assert_eq!(tier_auto.turbo_word(&zh), "自动", "tiers 2-4 keep auto");
         assert_eq!(
             view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
             "固件"
@@ -1273,7 +1280,7 @@ mod r66_claims {
             &zh,
             Style::plain(),
         )[1];
-        assert!(row.contains("[R] 睿频(自动)"), "{row}");
+        assert!(row.contains("[R] 睿频(sv)"), "{row}");
     }
 
     /// TASKS r98 T132: EPP and turbo are separate rows, and the EPP row has no `·`.

@@ -301,11 +301,17 @@ expect_lever 1 power "performance on battery"
 # --- invalid mode file falls back to system (the safe direction) ---------------------
 printf 's v\n' > "$SB/mode"
 run_case "invalid mode -> system fallback"
-expect_lever 0 balance_performance "invalid mode"
+expect_lever 1 balance_performance "invalid mode keeps turbo off"
 
 printf '\n' > "$SB/mode"
 run_case "empty mode -> system fallback"
-expect_lever 0 balance_performance "empty mode"
+expect_lever 1 balance_performance "empty mode keeps turbo off"
+
+# --- TASKS r108 T150: a MISSING mode file is the valid system default (AC 0) ---------
+rm -f "$SB/mode"
+run_case "missing mode -> system default"
+expect_lever 0 balance_performance "missing mode = system default"
+printf 'sv\n' > "$SB/mode"
 
 # --- a failed `sv policy` still hands back (never seizes EPP blindly) ---------------
 printf 'sv\n' > "$SB/mode"
