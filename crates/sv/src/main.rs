@@ -277,6 +277,49 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             run_daemon(config, &config_path, socket_override, heartbeat, once)
         }
+        Action::Preset => {
+            let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+            // TASKS r89 T113: no argument lists; one argument applies (fan first, then tier).
+            match extra.as_slice() {
+                [] => {
+                    say!("{}", cli::preset_list(&config, &socket, json));
+                    Ok(ExitCode::from(EXIT_OK))
+                }
+                [name] => match cli::preset_spec(name) {
+                    Some((tier, curve)) => {
+                        let dry_run = config.dry_run;
+                        say!(
+                            "{}",
+                            crate::cli::apply_preset(
+                                &config, &socket, name, tier, curve, json, dry_run
+                            )?
+                        );
+                        Ok(ExitCode::from(EXIT_OK))
+                    }
+                    None => Err(CliError::usage(format!(
+                        "preset takes quiet|cool|max, not {name:?}"
+                    ))),
+                },
+                _ => Err(CliError::usage("preset takes at most one name")),
+            }
+        }
+        Action::Config => {
+            if !extra.is_empty() {
+                return Err(CliError::usage("config takes no arguments (use --json)"));
+            }
+            // TASKS r89 T112: read-only, and it names the file it actually read.
+            say!("{}", cli::format_config(&config, &config_path, json));
+            Ok(ExitCode::from(EXIT_OK))
+        }
+        Action::Completions => {
+            let [shell] = extra.as_slice() else {
+                return Err(CliError::usage(
+                    "completions takes one shell: bash|zsh|fish",
+                ));
+            };
+            say_raw!("{}", cli::completions(shell)?);
+            Ok(ExitCode::from(EXIT_OK))
+        }
         Action::Help => {
             match extra.as_slice() {
                 [] => say_raw!("{}", cli::help_for(None, false)?),

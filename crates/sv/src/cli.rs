@@ -200,6 +200,12 @@ pub enum Action {
     Autostart,
     /// `sv restore`: hand every knob back to the firmware (idempotent).
     Restore,
+    /// `sv config [--json]`: the effective configuration, read-only (TASKS r89 T112).
+    Config,
+    /// `sv completions <bash|zsh|fish>`: a completion script on stdout (TASKS r89 T112).
+    Completions,
+    /// `sv preset quiet|cool|max`: one tier + one fan curve, in that order (TASKS r89 T113).
+    Preset,
     /// `sv help [command]`.
     Help,
 }
@@ -490,6 +496,41 @@ pub const COMMANDS: &[Command] = &[
         hidden: false,
     },
     Command {
+        name: "preset",
+        args: "[quiet|cool|max]",
+        summary: "one step to a known-good tier + curve pair",
+        notes: "quiet = balanced + quiet curve, cool = balanced + cool, max = performance + \
+                cool. The fan curve is written first (executor, needs root), then the tier \
+                file; a refused curve leaves the tier untouched. It never changes `mode` or \
+                `vendor_perf`, and it writes no custom PL. With no argument it lists the \
+                three presets and what is in force now.",
+        action: Action::Preset,
+        group: Group::Control,
+        hidden: false,
+    },
+    Command {
+        name: "config",
+        args: "[--json]",
+        summary: "print the effective configuration (read-only)",
+        notes: "Shows what the governor would use after `--config`: the socket, the policy \
+                files, dry_run, the PL settings, the vendor 0xFF knobs and the fan targets, \
+                plus the path of the file itself. Read-only: it writes nothing.",
+        action: Action::Config,
+        group: Group::Telemetry,
+        hidden: false,
+    },
+    Command {
+        name: "completions",
+        args: "<bash|zsh|fish>",
+        summary: "print a shell completion script (does not install it)",
+        notes: "Generated from this binary's own command table, so it cannot lag behind the \
+                CLI. It goes to stdout: `sv completions bash > /etc/bash_completion.d/sv`. \
+                zsh users get `_sv`; fish users get `complete -c sv` lines.",
+        action: Action::Completions,
+        group: Group::Meta,
+        hidden: false,
+    },
+    Command {
         name: "help",
         args: "[command]",
         summary: "show this help, or the help for one command",
@@ -584,35 +625,38 @@ fn edit_distance(left: &str, right: &str) -> usize {
 /// flags, parsed anywhere on the line (`sv status --socket X` must keep working).
 const OPTIONS: &str = "    -h, --help       this help; after a command, that command's help
     -V, --version    print the version
-    --json           machine-readable output (every command; default is for people)
+    --json           machine-readable output; the default is for people
     --config PATH    INI file to read (default /etc/sv.conf)
-    --socket PATH    control socket (default: [governor] socket, else /run/sv/control.sock)
+    --socket PATH    control socket (default: [governor] socket, else\n                     /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        print writes, never perform them (policy files too)
     --once           run a single tick then exit
     --max-ticks N    stop after N ticks
 
-    no COMMAND       in a terminal: overview + the [1-4]/f/d/q menu. Line input only, no
-                     TUI, no raw mode, arrow keys do not work. Piped, redirected, or under
-                     systemd (stdin/stdout on /dev/null): the governor, as before.";
+    no COMMAND       in a terminal: overview + the [1-4]/f/d/q menu. Line input
+                     only, no TUI, no raw mode, arrow keys do not work. Piped,
+                     redirected, or under systemd (stdin/stdout on /dev/null):
+                     the governor, as before.";
 
 /// The glossary is part of the contract, not decoration: `fan-profile` shows a claim, and
 /// the sentence saying so must survive every future edit (guarded by a test).
 const GLOSSARY: &str =
-    "    governor (sv)      the unprivileged control loop. Reads temperatures and sends
+    "    governor (sv)      the unprivileged control loop. Reads temperatures and
                        requests to the executor; it never touches the EC.
-    executor (sv-hw)   the privileged process and the ONLY writer of the EC registers.
-    claim              what the executor last told the EC to do. EC 0x79 (the fan curve)
-                       is write-only, so `fan-profile` shows the executor's CLAIM, not an
-                       EC read-back.
+    executor (sv-hw)   the privileged process and the ONLY writer of the EC
+                       registers.
+    claim              what the executor last told the EC to do. EC 0x79 (the
+                       fan curve) is write-only, so `fan-profile` shows the
+                       executor's CLAIM, not an EC read-back.
     mode               system|sv: who owns the fan, PL and EPP.
-    tier / intent      auto|power-saver|balanced|performance: the user's policy preset.
+    tier / intent      the user's policy preset: auto|power-saver|balanced|
+                       performance.
     PL                 package power limit (0xCA/0xCB), in watts.
     power band         the range of power LIMITS that can be set for the tier
-                       (power-saver/balanced/performance); 3 W is the lowest settable
-                       cap, not the power draw -- an idle machine can read 1.6 W.
-                       What is in force: `sv status` (`PL`).
-    EPP / PPD          the OS energy-performance lever and power-profiles-daemon.";
+                       (power-saver/balanced/performance); 3 W is the lowest
+                       settable cap, not the power draw -- an idle machine can
+                       read 1.6 W. What is in force: `sv status` (`PL`).
+    EPP / PPD          the OS energy-performance lever and PPD.";
 
 const EXAMPLES: &str = "    sv status                     what the executor reports
     sv sensors                    temperatures from the EC
@@ -620,27 +664,27 @@ const EXAMPLES: &str = "    sv status                     what the executor repo
     sv pl 10                      set PL1=PL2=10 W
     sv fan-profile                the executor's fan claim (not an EC read-back)
     sv --json tier                {\"intent\":\"balanced\"}
-    sv restore                    hand every knob back to the firmware (idempotent)
+    sv restore                    hand every knob back to the firmware
     sudo sv off                   stop the stack for this boot";
 
-const JSON_SHAPES: &str =
-    "    Default output is for people; --json is for machines. Every command honours it:
-    the switchable verbs print the executor's reply, the read-only forms print a flat
-    object, and status/sensors are JSON either way.
-      {\"reply\":\"ack\"}                        sv --json pl 12
-      {\"reply\":\"table\",\"entries\":{...}}      sv --json fan-profile list
-      {\"reply\":\"shadow\",\"planned\":[...]}     sv --json fan-speed 0 (executor in shadow mode)
-      {\"pl1\":10,\"pl2\":10}                    sv --json pl
-      {\"pl1\":null,\"pl2\":null}                sv --json pl (firmware default)
-      {\"fan\":\"auto:quiet\"}                   sv --json fan-profile
-      {\"intent\":\"balanced\"}                  sv --json tier
-      {\"firmware\":\"on\"}                      sv --json firmware
-      {\"ok\":true,\"dry_run\":false,\"steps\":[...],\"warnings\":[...]}   off/on/restore
-      {\"ok\":true,\"units\":{\"sv.service\":\"enabled\",...},\"warnings\":[...]}
-      {\"ok\":false,\"error\":\"...\"}           failures still exit non-zero
-    The two `tier` shapes are deliberate and documented separately: the READ form prints
-    `intent` (the old file name) and the WRITE form answers `tier`. Both are kept for
-    existing scripts; `--json firmware` prints `firmware`.";
+const JSON_SHAPES: &str = "    Default output is for people; --json is for machines. Every command
+    honours it: the switchable verbs print the executor's reply, the read-only
+    forms print a flat object, and status/sensors are JSON either way.
+      {\"reply\":\"ack\"}                       sv --json pl 12
+      {\"reply\":\"table\",\"entries\":{…}}      sv --json fan-profile list
+      {\"reply\":\"shadow\",\"planned\":[…]}     sv --json fan-speed 0 (shadow)
+      {\"pl1\":10,\"pl2\":10}                   sv --json pl
+      {\"pl1\":null,\"pl2\":null}               sv --json pl (no cap)
+      {\"fan\":\"auto:quiet\"}                  sv --json fan-profile
+      {\"intent\":\"balanced\"}                 sv --json tier  (read form)
+      {\"tier\":\"balanced\"}                   sv --json tier balanced (write)
+      {\"firmware\":\"on\"}                     sv --json firmware
+      {\"preset\":\"quiet\",\"tier\":…,\"curve\":…}  sv --json preset quiet
+      {\"ok\":true,\"dry_run\":false,\"steps\":…}  off/on/restore
+      {\"ok\":false,\"error\":\"…\"}            failures still exit non-zero
+    The two `tier` shapes are deliberate: the READ form prints `intent` (the old
+    file name) and the WRITE form answers `tier`. Both are kept for existing
+    scripts; `--json firmware` prints `firmware`.";
 
 /// Five things people actually type, shown on the long page (`--all`) under COMMON TASKS.
 /// The short page does not repeat them: the command table's second column already carries
@@ -668,6 +712,9 @@ fn example_args(name: &str) -> &'static str {
         "policy" => "[--kv|--json]",
         "overview" => "[--follow]",
         "autostart" => "on",
+        "config" => "[--json]",
+        "completions" => "bash",
+        "preset" => "quiet",
         "help" => "pl",
         _ => "",
     }
@@ -1347,6 +1394,278 @@ pub fn format_pl_json(limits: Option<(u8, u8)>, pl_mode: Option<&str>, known: bo
         }),
     }
     .to_string()
+}
+
+/// TASKS r89 T113: the three presets, in a fixed order. `(name, tier, curve)`.
+pub const PRESETS: [(&str, &str, sv_core::Curve); 3] = [
+    ("quiet", "balanced", sv_core::Curve::Quiet),
+    ("cool", "balanced", sv_core::Curve::Cool),
+    ("max", "performance", sv_core::Curve::Cool),
+];
+
+/// The `(tier, curve)` of one preset, or `None` for an unknown name.
+#[must_use]
+pub fn preset_spec(name: &str) -> Option<(&'static str, sv_core::Curve)> {
+    PRESETS
+        .iter()
+        .find(|(candidate, _, _)| *candidate == name)
+        .map(|(_, tier, curve)| (*tier, *curve))
+}
+
+/// The list printed by `sv preset` with no argument: the three presets and what is in force.
+#[must_use]
+pub fn preset_list(config: &GovernorConfig, socket: &std::path::Path, json: bool) -> String {
+    let policy = sv_client::read_policy_snapshot(config);
+    let claim = sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(2))
+        .ok()
+        .map(|snapshot| snapshot.claim().to_owned());
+    let tier = policy.tier_read().name().unwrap_or("?");
+    if json {
+        let presets: Vec<serde_json::Value> = PRESETS
+            .iter()
+            .map(|(name, tier, curve)| {
+                serde_json::json!({"preset": name, "tier": tier, "curve": curve.name()})
+            })
+            .collect();
+        return serde_json::json!({
+            "presets": presets,
+            "current": {"tier": tier, "fan": claim},
+        })
+        .to_string();
+    }
+    let mut out = String::from("presets (tier + fan curve):\n");
+    for (name, tier, curve) in PRESETS {
+        out.push_str(&format!("    {name:<8}{tier:<14}{}\n", curve.name()));
+    }
+    out.push_str(&format!(
+        "current: tier {tier}, fan {}\n",
+        claim.as_deref().unwrap_or("unknown")
+    ));
+    out
+}
+
+/// TASKS r89 T113: apply one preset -- the fan curve FIRST (it is the executor write and the
+/// step that can be refused), then the tier file. A refused curve leaves the tier untouched.
+pub fn apply_preset(
+    config: &GovernorConfig,
+    socket: &std::path::Path,
+    name: &str,
+    tier: &str,
+    curve: sv_core::Curve,
+    json: bool,
+    dry_run: bool,
+) -> Result<String, CliError> {
+    // Never write anything while the firmware owns the machine: the user would get a tier
+    // that has no effect, and the curve write would be a surprise.
+    let policy = sv_client::read_policy_snapshot(config);
+    let control = policy.control.name();
+    if control != "sv" {
+        return Err(CliError::error(format!(
+            "control is {control}; run: sudo sv firmware off first (nothing written)"
+        )));
+    }
+    let steps = vec![
+        format!("fan-profile {}", curve.name()),
+        format!("tier {tier}"),
+    ];
+    if !dry_run {
+        let outcome = sv_client::unix_client(socket).apply_profile(curve);
+        if !outcome.ok {
+            return Err(CliError::error(format!(
+                "fan-profile {} was refused ({}); the tier was NOT written",
+                curve.name(),
+                outcome.warnings.join("; ")
+            )));
+        }
+    }
+    if !dry_run {
+        set_tier(config, tier)?;
+    }
+    if json {
+        return Ok(serde_json::json!({
+            "preset": name,
+            "tier": tier,
+            "curve": curve.name(),
+            "dry_run": dry_run,
+            "steps": steps,
+        })
+        .to_string());
+    }
+    let mut out = String::new();
+    for step in &steps {
+        if dry_run {
+            out.push_str(&format!("would run: {step}\n"));
+        } else {
+            out.push_str(&format!("{step} -> ok\n"));
+        }
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+/// TASKS r89 T112: the effective configuration, as `key value` lines (the shell form) or a
+/// flat JSON object. Read-only: it never writes a file or touches the EC.
+///
+/// Key names match the INI where there is one (`vendor_perf`, `pl_per_tier`, …), so the output
+/// can be compared with `grep` against `/etc/sv.conf`; `config` is the path that was read.
+#[must_use]
+pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool) -> String {
+    let params = &config.params;
+    let bootstrap: Vec<String> = params.bootstrap_at.iter().map(u64::to_string).collect();
+    let entries: Vec<(&str, String)> = vec![
+        ("config", path.display().to_string()),
+        ("socket", config.socket.display().to_string()),
+        ("intent_file", config.intent_file.display().to_string()),
+        ("mode_file", config.mode_file.display().to_string()),
+        ("dry_run", config.dry_run.to_string()),
+        (
+            "pl_watts",
+            config
+                .pl_watts
+                .map_or_else(|| "none".to_owned(), |watts| watts.to_string()),
+        ),
+        ("pl_per_tier", config.pl_per_tier.to_string()),
+        ("fan_continuous", config.fan_continuous.to_string()),
+        ("vendor_perf", config.vendor_perf.to_string()),
+        (
+            "vendor_vr_fallback_c",
+            config.vendor_vr_fallback_c.to_string(),
+        ),
+        (
+            "vendor_min_busy_pct",
+            config.vendor_min_busy_pct.to_string(),
+        ),
+        ("fan_target_c", config.fan_target_c.to_string()),
+        (
+            "fan_target_c_balanced",
+            config.fan_target_c_balanced.to_string(),
+        ),
+        (
+            "fan_target_c_performance",
+            config.fan_target_c_performance.to_string(),
+        ),
+        ("fan_target_idle_c", config.fan_target_idle_c.to_string()),
+        (
+            "fan_idle_power_w",
+            format!("{:.1}", config.fan_idle_power_w),
+        ),
+        (
+            "fan_load_power_w",
+            format!("{:.1}", config.fan_load_power_w),
+        ),
+        ("gap_reset", params.gap_reset.to_string()),
+        ("interval", params.interval.to_string()),
+        ("bootstrap", bootstrap.join(",")),
+    ];
+    if json {
+        let map: serde_json::Map<String, serde_json::Value> = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value)))
+            .collect();
+        return serde_json::Value::Object(map).to_string();
+    }
+    entries
+        .into_iter()
+        .map(|(key, value)| format!("{key:<24}{value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// TASKS r89 T112: a completion script generated from [`COMMANDS`], so it cannot lag behind
+/// the CLI. Printed, never installed.
+///
+/// # Errors
+/// The shell name is not bash/zsh/fish.
+pub fn completions(shell: &str) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let visible = || COMMANDS.iter().filter(|command| !command.hidden);
+    let names = visible().map(|command| command.name).collect::<Vec<_>>();
+    let list = names.join(" ");
+    let mut out = String::new();
+    match shell {
+        "bash" => {
+            out.push_str("# generated by `sv completions bash` -- do not edit\n_sv() {\n");
+            out.push_str("    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+            out.push_str("    if [ \"$COMP_CWORD\" -eq 1 ]; then\n");
+            let _ = writeln!(
+                out,
+                "        COMPREPLY=( $(compgen -W \"{list}\" -- \"$cur\") )"
+            );
+            out.push_str("        return 0\n    fi\n");
+            out.push_str("    case \"${COMP_WORDS[1]}\" in\n");
+            for command in visible() {
+                let Some(choices) = subcommand_choices(command.name) else {
+                    continue;
+                };
+                let _ = writeln!(out, "        {})", command.name);
+                let _ = writeln!(
+                    out,
+                    "            COMPREPLY=( $(compgen -W \"{choices}\" -- \"$cur\") )"
+                );
+                out.push_str("            ;;\n");
+            }
+            out.push_str("        *) ;;\n    esac\n    return 0\n}\n");
+            out.push_str("complete -F _sv sv\n");
+        }
+        "zsh" => {
+            out.push_str("#compdef sv\n# generated by `sv completions zsh` -- do not edit\n");
+            out.push_str("_sv() {\n    _arguments -C \\\n");
+            for command in visible() {
+                let summary = command.summary.replace('\'', "");
+                let name = command.name;
+                match subcommand_choices(name) {
+                    Some(choices) => {
+                        let _ = writeln!(out, "        '{name}:{summary}:({choices})' \\");
+                    }
+                    None => {
+                        let _ = writeln!(out, "        '{name}:{summary}' \\");
+                    }
+                }
+            }
+            out.push_str("        '*::arg:->args'\n");
+            let _ = writeln!(
+                out,
+                "    case $state in\n        args) _values 'arg' {list} ;;\n    esac"
+            );
+            out.push_str("}\n_sv \"$@\"\n");
+        }
+        "fish" => {
+            out.push_str("# generated by `sv completions fish` -- do not edit\n");
+            for command in visible() {
+                let summary = command.summary.replace('"', "");
+                let _ = writeln!(
+                    out,
+                    "complete -c sv -n __fish_use_subcommand -a {} -d \"{summary}\"",
+                    command.name
+                );
+                if let Some(choices) = subcommand_choices(command.name) {
+                    let _ = writeln!(
+                        out,
+                        "complete -c sv -n \"__fish_seen_subcommand_from {}\" -a \"{choices}\"",
+                        command.name
+                    );
+                }
+            }
+        }
+        other => {
+            return Err(CliError::usage(format!(
+                "completions takes bash|zsh|fish, not {other:?}"
+            )))
+        }
+    }
+    Ok(out)
+}
+
+/// The words a shell should offer after one command name (TASKS r89 T112).
+fn subcommand_choices(name: &str) -> Option<&'static str> {
+    match name {
+        "tier" | "intent" => Some("auto power-saver balanced performance"),
+        "firmware" | "mode" => Some("on off status"),
+        "fan-profile" => Some("quiet cool list"),
+        "autostart" => Some("on off status"),
+        "preset" => Some("quiet cool max"),
+        "completions" => Some("bash zsh fish"),
+        _ => None,
+    }
 }
 
 /// `sv --json fan-profile`: the claim in a flat object.
@@ -2151,8 +2470,8 @@ mod tests {
         assert_eq!(hidden, ["intent", "mode", "daemon", "probe"]);
         assert_eq!(
             COMMANDS.iter().filter(|command| !command.hidden).count(),
-            15,
-            "the short help has 15 visible commands (13 + tier/firmware/overview - sensors is back)"
+            18,
+            "the short help has 18 visible commands (r89 added config/completions/preset)"
         );
         let all = full_help_all();
         assert!(all.contains("HIDDEN (still runnable)"), "{all}");
@@ -2373,6 +2692,235 @@ mod tests {
                 "sv pl and sv status disagree for ({limits:?}, {mode:?}, {known})"
             );
         }
+    }
+
+    /// TASKS r89 T112: `sv config` prints what the loaded file says, including its path.
+    #[test]
+    fn config_prints_the_effective_values_and_the_path() {
+        let dir =
+            std::env::temp_dir().join(format!("sv-config-{}", sv_client::policy::unique_suffix()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sv.conf");
+        std::fs::write(
+            &path,
+            "[governor]\npl_per_tier = true\nvendor_perf = true\nvendor_min_busy_pct = 70\n\
+             interval = 7\n",
+        )
+        .expect("config");
+        let config = crate::config::load(&path);
+        let text = format_config(&config, &path, false);
+        let value = |key: &str| {
+            text.lines()
+                .find(|line| line.starts_with(key) && line[key.len()..].starts_with(' '))
+                .map(|line| line[key.len()..].trim().to_owned())
+        };
+        assert_eq!(
+            value("config").as_deref(),
+            Some(path.display().to_string().as_str())
+        );
+        assert_eq!(value("pl_per_tier").as_deref(), Some("true"));
+        assert_eq!(value("vendor_perf").as_deref(), Some("true"));
+        assert_eq!(value("vendor_min_busy_pct").as_deref(), Some("70"));
+        assert_eq!(value("interval").as_deref(), Some("7"));
+        assert!(value("socket").is_some(), "{text}");
+
+        let json = format_config(&config, &path, true);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed["vendor_min_busy_pct"], "70");
+        assert_eq!(parsed["config"], path.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r89 T112: the completion script lists every visible command and is valid bash.
+    #[test]
+    fn completions_cover_every_command() {
+        let bash = completions("bash").expect("bash");
+        for command in COMMANDS.iter().filter(|command| !command.hidden) {
+            assert!(bash.contains(command.name), "{} missing", command.name);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "sv-completions-{}",
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sv.bash");
+        std::fs::write(&path, &bash).expect("write");
+        let status = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .expect("bash -n");
+        assert!(status.success(), "bash -n rejected the script:\n{bash}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(completions("zsh").expect("zsh").contains("#compdef sv"));
+        assert!(completions("fish")
+            .expect("fish")
+            .contains("complete -c sv"));
+        assert!(completions("csh").is_err());
+    }
+
+    /// TASKS r89 T113: the three presets are fixed.
+    #[test]
+    fn preset_maps_the_three_names() {
+        assert_eq!(
+            preset_spec("quiet"),
+            Some(("balanced", sv_core::Curve::Quiet))
+        );
+        assert_eq!(
+            preset_spec("cool"),
+            Some(("balanced", sv_core::Curve::Cool))
+        );
+        assert_eq!(
+            preset_spec("max"),
+            Some(("performance", sv_core::Curve::Cool))
+        );
+        assert_eq!(preset_spec("turbo"), None);
+    }
+
+    /// A fake executor for the preset tests: records requests, answers `Status` and (unless
+    /// refused) `Ack`. `probe` runs on every SetFanProfile, before answering -- that is how
+    /// the test proves the fan write comes FIRST.
+    fn serve_preset(
+        socket: &std::path::Path,
+        refuse_fan: bool,
+        probe: impl Fn() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let Ok(reader) = stream.try_clone() else {
+                    continue;
+                };
+                let mut line = String::new();
+                let _ = BufReader::new(reader).read_line(&mut line);
+                if line.contains("set-fan-profile") {
+                    probe();
+                }
+                let reply = if line.contains("set-fan-profile") && refuse_fan {
+                    r#"{"reply":"refused","note":"test refusal"}"#
+                } else if line.contains(r#""command":"status""#) {
+                    r#"{"reply":"status","mode":"live","authoritative":true,"ppd":null,"ppd_error":null,"fan":"auto:cool","profile_config":{},"limits":null,"limits_known":true,"pl_mode":"none","power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":"balanced"}"#
+                } else {
+                    r#"{"reply":"ack"}"#
+                };
+                let _ = writeln!(stream, "{reply}");
+            }
+        })
+    }
+
+    fn preset_config(dir: &std::path::Path) -> sv_core::GovernorConfig {
+        sv_core::GovernorConfig {
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            socket: dir.join("control.sock"),
+            ..sv_core::GovernorConfig::default()
+        }
+    }
+
+    /// TASKS r89 T113: the curve is written first, then the tier file; `system` refuses.
+    #[test]
+    fn preset_writes_the_curve_before_the_tier_and_refuses_under_firmware() {
+        let dir =
+            std::env::temp_dir().join(format!("sv-preset-{}", sv_client::policy::unique_suffix()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config = preset_config(&dir);
+        std::fs::write(&config.mode_file, "sv\n").expect("mode");
+        std::fs::write(&config.intent_file, "auto\n").expect("tier");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probe_path = config.intent_file.clone();
+        let log = std::sync::Arc::clone(&seen);
+        let server = serve_preset(&config.socket, false, move || {
+            // What the tier file said WHEN the fan request arrived.
+            log.lock()
+                .expect("lock")
+                .push(std::fs::read_to_string(&probe_path).unwrap_or_default());
+        });
+        apply_preset(
+            &config,
+            &config.socket,
+            "quiet",
+            "balanced",
+            sv_core::Curve::Quiet,
+            false,
+            false,
+        )
+        .expect("preset applies");
+        drop(server);
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).expect("tier"),
+            "balanced\n"
+        );
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["auto\n".to_owned()],
+            "the fan write must happen BEFORE the tier file is touched"
+        );
+
+        // `system` refuses and writes nothing.
+        std::fs::write(&config.mode_file, "system\n").expect("mode");
+        std::fs::write(&config.intent_file, "auto\n").expect("tier");
+        let err = apply_preset(
+            &config,
+            &config.socket,
+            "max",
+            "performance",
+            sv_core::Curve::Cool,
+            false,
+            false,
+        )
+        .expect_err("firmware owns the machine");
+        assert!(err.to_string().contains("sudo sv firmware off"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).expect("tier"),
+            "auto\n"
+        );
+
+        // A refused curve leaves the tier alone. (A NEW socket path: the first fake server is
+        // still accepting on the old one, and two listeners cannot share a path.)
+        std::fs::write(&config.mode_file, "sv\n").expect("mode");
+        let refused_socket = dir.join("control2.sock");
+        let server = serve_preset(&refused_socket, true, || {});
+        let err = apply_preset(
+            &config,
+            &refused_socket,
+            "max",
+            "performance",
+            sv_core::Curve::Cool,
+            false,
+            false,
+        )
+        .expect_err("the fan write is refused");
+        drop(server);
+        assert!(err.to_string().contains("was refused"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).expect("tier"),
+            "auto\n",
+            "a refused curve must not write the tier"
+        );
+
+        // Dry run: no write at all.
+        let json = apply_preset(
+            &config,
+            &config.socket,
+            "cool",
+            "balanced",
+            sv_core::Curve::Cool,
+            true,
+            true,
+        )
+        .expect("dry run");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed["preset"], "cool");
+        assert_eq!(parsed["tier"], "balanced");
+        assert_eq!(parsed["curve"], "cool");
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).expect("tier"),
+            "auto\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `--dry-run` gates on this: every request variant is classified, reads first.
