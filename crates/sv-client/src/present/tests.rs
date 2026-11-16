@@ -1250,6 +1250,16 @@ mod r66_claims {
             "电池关"
         );
         assert_eq!(view("sv", None, sv_core::Turbo::On).turbo_word(&zh), "?");
+        let invalid = View {
+            control: classify_control(PolicyRead::Value("s v".to_owned())),
+            ..view("sv", Some(true), sv_core::Turbo::On)
+        };
+        assert_eq!(invalid.turbo_word(&zh), "强制关");
+        assert_eq!(invalid.turbo_word(&en), "forced off");
+        let menu = menu_lines(&invalid, &zh, Style::plain());
+        assert!(menu[1].contains("[F] 由固件管理(无效)"), "{menu:?}");
+        assert!(menu[1].contains("[R] 睿频(强制关)"), "{menu:?}");
+        assert!(!menu[1].contains("[F] 由固件管理(开)"), "{menu:?}");
         assert_eq!(
             View {
                 reachable: false,

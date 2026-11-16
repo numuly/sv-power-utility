@@ -182,11 +182,13 @@ set_epp() {
 # `sv_core::policy::epp_for`, so sv-epp can no longer disagree with the governor.
 control=""
 no_turbo_want=""
+no_turbo_guarded=""
 epp_want=""
 while IFS='=' read -r key value; do
   case "$key" in
     control) control="$value" ;;
     no_turbo) no_turbo_want="$value" ;;
+    no_turbo_guarded) no_turbo_guarded="$value" ;;
     epp) epp_want="$value" ;;
   esac
 done < <("$SV_BIN" --config "$GOVERNOR_CONF" policy --kv 2>/dev/null)
@@ -194,6 +196,12 @@ done < <("$SV_BIN" --config "$GOVERNOR_CONF" policy --kv 2>/dev/null)
 # An unreadable policy snapshot means the governor's state cannot be established. The neutral
 # hand-back is the safe direction (EPP affects efficiency, not thermals): apply it once and say
 # so, exactly like `mode=system`.
+# TASKS r109 T151: the guard's copy wins when present; an older `sv` without it keeps the raw
+# lever (upgrade compatibility).
+if [ -n "$no_turbo_guarded" ]; then
+  no_turbo_want="$no_turbo_guarded"
+fi
+
 if [ -z "$control" ] || [ -z "$epp_want" ]; then
   log "policy read failed; assuming system (neutral hand-back)"
   control=system

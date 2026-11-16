@@ -207,6 +207,27 @@ pub trait Host: Send + Sync {
     fn cpu_busy_pct(&self) -> Option<u8> {
         None
     }
+
+    /// TASKS r109 T151: publish the turbo guard. The governor writes the main file every 5 s
+    /// and the `-flip` file only when `allow` changes (the path unit watches the flip). A
+    /// default no-op keeps every test/sim Host out of the picture; production overrides it.
+    ///
+    /// # Errors
+    /// The main or flip file could not be written. The caller journals a warning and tries to
+    /// remove the stale pair (a reader treats missing as deny).
+    #[allow(clippy::too_many_arguments)]
+    fn write_turbo_guard(
+        &self,
+        _allow: bool,
+        _reason: &str,
+        _skin: Option<i32>,
+        _vr: Option<i32>,
+        _die: Option<i32>,
+        _boot_time: u64,
+        _flip: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Where the governor's audit trail goes.

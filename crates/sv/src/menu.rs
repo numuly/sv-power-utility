@@ -577,6 +577,9 @@ fn read_tray_autostart() -> Option<bool> {
 /// TASKS r98 T134: the `r` key. Refuse (with the reason) in firmware mode, on battery and
 /// with an unknown power state; otherwise write the next value and return its note.
 fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
+    if view.control.source == sv_core::PolicySource::Invalid {
+        return text.turbo_note_mode_invalid.to_owned();
+    }
     if view.control.name() == Some("system") {
         return text.turbo_note_firmware.to_owned();
     }
@@ -1051,6 +1054,16 @@ mod tests {
         assert_eq!(
             run_turbo(&config, &auto_tier, &text),
             text.turbo_note_auto_tier
+        );
+        let invalid = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("s v".to_owned())),
+            on_ac: Some(true),
+            reachable: true,
+            ..View::default()
+        };
+        assert_eq!(
+            run_turbo(&config, &invalid, &text),
+            text.turbo_note_mode_invalid
         );
         assert_eq!(run_turbo(&config, &unknown, &text), text.turbo_note_unknown);
         let unreachable = View {

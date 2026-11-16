@@ -15,6 +15,10 @@ PathChanged=/run/sv-sentinel/auto-tier
 # PathModified stays for a direct in-place write (an editor, a hand test).
 PathChanged=/var/lib/sv/turbo
 PathModified=/var/lib/sv/turbo
+# TASKS r109 T151: the governor writes this only when the guard's allow flips, so a 5 s
+# refresh does not wake the applier.
+PathChanged=/run/sv-sentinel/turbo-guard-flip
+PathModified=/run/sv-sentinel/turbo-guard-flip
 Unit=sv-epp.service
 
 [Install]

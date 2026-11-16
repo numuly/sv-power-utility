@@ -89,7 +89,23 @@ pub fn manual_fan_with_boot(path: &Path, now: u64, boot: Option<&str>) -> sv_cor
 /// Missing files are the normal defaults, invalid ones fall back to the safe value AND carry
 /// their error, and the `*_source` fields say which of the two happened -- so a shell script
 /// can log the problem without deciding a policy of its own.
+/// TASKS r109 T151: read the governor's turbo guard. `SV_TURBO_GUARD` overrides the path for
+/// drills; production uses `/run/sv-sentinel/turbo-guard`.
 #[must_use]
+pub fn read_turbo_guard() -> (sv_core::TurboGuard, String, Option<u64>) {
+    let path = std::env::var_os("SV_TURBO_GUARD").map_or_else(
+        || std::path::PathBuf::from(sv_core::TURBO_GUARD_FILE),
+        Into::into,
+    );
+    let text = std::fs::read_to_string(path).ok();
+    let now = uptime_seconds();
+    let boot = boot_id();
+    text.map_or_else(
+        || (sv_core::TurboGuard::Missing, "missing".to_owned(), None),
+        |text| sv_core::parse_turbo_guard(&text, boot.as_deref(), now),
+    )
+}
+
 pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
     let control = classify_control(read(&config.mode_file));
     // TASKS r98 T135: missing/invalid = auto (the documented default), never a guessed pin.
@@ -142,6 +158,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         sv_core::Intent::Manual(tier) => tier,
         sv_core::Intent::Auto => auto.tier.unwrap_or(sv_core::Spp::Balanced),
     };
+    let (turbo_guard, turbo_guard_reason, _) = read_turbo_guard();
     let (epp_applied, epp_actual_no_turbo, epp_actual_epp) =
         std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .map(|text| sv_core::policy::parse_epp_applied(&text))
@@ -187,6 +204,8 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         epp_actual_no_turbo,
         epp_actual_epp,
         turbo,
+        turbo_guard,
+        turbo_guard_reason,
         socket: config.socket.clone(),
     }
 }

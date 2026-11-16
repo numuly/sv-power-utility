@@ -72,6 +72,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     handback: crate::sensor_runtime::HandbackState,
     /// The outward-facing state (round 30 S4): published fan source + heartbeat error dedup.
     publish: crate::publish_state::PublishState,
+    /// TASKS r109 T151: the turbo guard's hysteresis state.
+    guard: crate::TurboGuardState,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -154,6 +156,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             policy: crate::policy_state::PolicyState::default(),
             handback: crate::sensor_runtime::HandbackState::default(),
             publish: crate::publish_state::PublishState::default(),
+            guard: crate::TurboGuardState::default(),
         }
     }
 
@@ -224,6 +227,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                         self.journal
                             .event("no temperature sensor; fail-safe cool + release");
                     }
+                    // TASKS r109 T151: a missing temp source is a non-thermal deny.
+                    self.guard_step(None, now, None);
                     // TASKS S4: skipping the whole decision used to freeze the machine in
                     // whatever state it was in -- including quiet + 0 % duty, which is not a
                     // fail-safe. The loss itself is the emergency; act on it.
@@ -259,14 +264,27 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// One decision tick: a thin orchestrator over the 14 ordered steps (round 30 S7). Each
     /// step lives in its controller; the order below is load-bearing (task book "顺序约束").
     fn step_and_act(&mut self, t: i32, now: crate::BootTime) -> Result<(), DaemonError> {
-        // Steps 1-2: `mode=system` (dormant/hand-back/retry), or the resume out of it.
+        // TASKS r109 T151: the guard runs in EVERY mode, before the early return of system
+        // mode. In sv mode it reuses the telemetry read below; in system mode it takes one
+        // extra read-only telemetry sample (no EC writes, no hand-back).
+        let system = self.policy.mode == ControlMode::System;
+        if system {
+            let telemetry = self.hw.telemetry();
+            self.guard_step(Some(t), now, telemetry.as_ref());
+        }
         if self.system_step(now) {
             return Ok(());
         }
         // Steps 3-4: one aligned telemetry snapshot, and the reconnect re-arm.
         let Some(telemetry) = self.telemetry_step(now) else {
+            if !system {
+                self.guard_step(Some(t), now, None);
+            }
             return Ok(());
         };
+        if !system {
+            self.guard_step(Some(t), now, Some(&telemetry));
+        }
         // Round 33 S3: choose the tier from the AC load BEFORE the PL/curve steps, publish it
         // for `sv-epp`/the CLI, and react to a tier-ceiling change.
         let auto = self.policy.step_auto(
@@ -303,6 +321,34 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Step 14: PL re-assert.
         self.reassert_step(&ctx);
         Ok(())
+    }
+
+    /// TASKS r109 T151: evaluate the turbo guard and publish it. `telemetry` is `None` when the
+    /// executor did not answer; `die` is `None` when the temperature source failed.
+    fn guard_step(
+        &mut self,
+        die: Option<i32>,
+        now: crate::BootTime,
+        telemetry: Option<&Telemetry>,
+    ) {
+        let input = crate::TurboGuardInput {
+            now: now.0,
+            on_battery: self.loop_state.battery_now,
+            mode_source: self.policy.mode_source,
+            skin1: telemetry.and_then(|t| t.skin1),
+            skin2: telemetry.and_then(|t| t.skin2),
+            vr: telemetry.and_then(|t| t.vr_c),
+            die,
+            executor_ok: telemetry.is_some(),
+        };
+        let outcome = self.guard.step(input);
+        self.publish.publish_guard(
+            &outcome,
+            now,
+            &self.host,
+            &mut self.journal,
+            self.config.dry_run,
+        );
     }
 
     /// Steps 1-2. Returns true when the tick is fully handled by `system` mode.

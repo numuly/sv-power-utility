@@ -640,6 +640,10 @@ pub struct PolicySnapshot {
     /// TASKS r98 T135: the user's turbo override (`/var/lib/sv/turbo`); missing/invalid is
     /// `auto`. It is ignored by `mode=system` and on battery (the lever function decides).
     pub turbo: Turbo,
+    /// TASKS r109 T151: the published turbo guard (allow/deny/stale/missing).
+    pub turbo_guard: crate::TurboGuard,
+    /// Its reason (`ok`, `battery`, `skin 44C >= 43C`, `stale`, ...).
+    pub turbo_guard_reason: String,
     pub socket: PathBuf,
 }
 
@@ -758,6 +762,18 @@ impl PolicySnapshot {
         )
     }
 
+    /// TASKS r109 T151: the lever with the guard applied. A requested `no_turbo=0` becomes 1
+    /// unless the guard is fresh and allows turbo; a lever already 1 stays 1.
+    #[must_use]
+    pub fn no_turbo_guarded(&self) -> u8 {
+        let (no_turbo, _) = self.lever();
+        if no_turbo == 0 && !self.turbo_guard.is_allow() {
+            1
+        } else {
+            no_turbo
+        }
+    }
+
     /// One `key=value` line per field, for the shell (TASKS C1).
     ///
     /// Values never contain a newline (an error is collapsed to one line first), so
@@ -858,6 +874,15 @@ impl PolicySnapshot {
                 },
             ),
             ("turbo".to_owned(), self.turbo.name().to_owned()),
+            ("turbo_guard".to_owned(), self.turbo_guard.name().to_owned()),
+            (
+                "turbo_guard_reason".to_owned(),
+                self.turbo_guard_reason.clone(),
+            ),
+            (
+                "no_turbo_guarded".to_owned(),
+                self.no_turbo_guarded().to_string(),
+            ),
             ("no_turbo".to_owned(), no_turbo.to_string()),
             ("epp".to_owned(), epp.to_owned()),
             (
@@ -884,7 +909,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 32)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 34)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -910,6 +935,9 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("fan_source_error", &self.fan_source_error)?;
         st.serialize_field("on_ac", &self.on_ac)?;
         st.serialize_field("turbo", self.turbo.name())?;
+        st.serialize_field("turbo_guard", self.turbo_guard.name())?;
+        st.serialize_field("turbo_guard_reason", &self.turbo_guard_reason)?;
+        st.serialize_field("no_turbo_guarded", &self.no_turbo_guarded())?;
         st.serialize_field("no_turbo", &no_turbo)?;
         st.serialize_field("epp", epp)?;
         st.serialize_field(
@@ -1291,6 +1319,8 @@ mod tests {
             epp_actual_no_turbo: Some("1".to_owned()),
             epp_actual_epp: Some("performance".to_owned()),
             turbo: Turbo::Auto,
+            turbo_guard: crate::TurboGuard::Allow,
+            turbo_guard_reason: "ok".to_owned(),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let kv = snapshot.kv_lines();
@@ -1322,6 +1352,9 @@ mod tests {
                 "fan_source_error",
                 "on_ac",
                 "turbo",
+                "turbo_guard",
+                "turbo_guard_reason",
+                "no_turbo_guarded",
                 "no_turbo",
                 "epp",
                 "epp_applied",
@@ -1380,6 +1413,8 @@ mod tests {
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
             turbo: Turbo::Auto,
+            turbo_guard: crate::TurboGuard::Allow,
+            turbo_guard_reason: "ok".to_owned(),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
         };
         let value = serde_json::to_value(&snapshot).expect("serialises");
@@ -1434,8 +1469,37 @@ mod tests {
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
             turbo: Turbo::Auto,
+            turbo_guard: crate::TurboGuard::Allow,
+            turbo_guard_reason: "ok".to_owned(),
             socket: PathBuf::from("/run/sv/control.sock"),
         }
+    }
+
+    /// TASKS r109 T151: the guard only ever turns a requested 0 into 1.
+    #[test]
+    fn the_guarded_lever_only_denies() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::Sv;
+        snapshot.on_ac = Some(true);
+        snapshot.intent = Intent::Manual(Spp::Performance);
+        snapshot.effective_tier = Spp::Performance;
+        snapshot.turbo = Turbo::Auto;
+        assert_eq!(snapshot.lever(), (0, "performance"));
+        snapshot.turbo_guard = crate::TurboGuard::Allow;
+        assert_eq!(snapshot.no_turbo_guarded(), 0);
+        for guard in [
+            crate::TurboGuard::Deny("battery".to_owned()),
+            crate::TurboGuard::Stale("stale".to_owned()),
+            crate::TurboGuard::Missing,
+        ] {
+            snapshot.turbo_guard = guard;
+            assert_eq!(snapshot.no_turbo_guarded(), 1);
+        }
+        snapshot.turbo_guard = crate::TurboGuard::Allow;
+        snapshot.intent = Intent::Manual(Spp::Balanced);
+        snapshot.effective_tier = Spp::Balanced;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+        assert_eq!(snapshot.no_turbo_guarded(), 1);
     }
 
     /// TASKS r108 T150: an invalid/empty mode file is an error, not a valid hand-back;

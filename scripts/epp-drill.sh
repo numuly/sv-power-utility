@@ -66,6 +66,16 @@ export SV_EPP_APPLIED="$SB/state/epp-applied"
 # TASKS r66 T75: the script reads the governor config named by this variable; pin it to the
 # drill's config so the classifier runs against the temp mode/tier files.
 export SV_EPP_GOVERNOR_CONF="$CONFIG"
+# TASKS r109 T151: the turbo guard. Every case starts with a fresh allow record; the guard
+# cases below overwrite it explicitly.
+export SV_TURBO_GUARD="$SB/state/turbo-guard"
+DRILL_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
+write_guard() { # <allow 0|1> <reason>
+  local now
+  now="$(awk '{printf "%d", $1}' /proc/uptime)"
+  printf 'allow=%s\nreason=%s\nboottime=%s\nboot_id=%s\n' "$1" "$2" "$now" "$DRILL_BOOT_ID" \
+    > "$SV_TURBO_GUARD"
+}
 
 # The drill must not depend on the HOST's AC state (a laptop may be on battery): every AC
 # case reads a stub Mains node with online=1. The battery case overrides it per run.
@@ -86,6 +96,7 @@ done
 reset_case() {
   : > "$DRILL_LOG"
   rm -f "$SV_EPP_STATE" "$SV_EPP_APPLIED"
+  write_guard 1 ok
   echo 1 > "$SV_NO_TURBO_PATH"
   for f in $SV_EPP_GLOB; do echo balance_performance > "$f"; done
 }
@@ -330,6 +341,39 @@ if readable_applied; then
 else
   ok "0600 is detected as not readable (self-proof)"
 fi
+
+# --- TASKS r109 T151: the guard gates every request for no_turbo=0 -------------------
+printf 'sv\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+reset_case
+write_guard 0 "skin 44C >= 43C"
+echo "== case: sv + AC + performance + guard deny"
+if ! env bash "$SCRIPT"; then fail "guard deny run failed"; fi
+expect_lever 1 performance "guard deny forces no_turbo=1, EPP still performance"
+write_guard 1 ok
+reset_case
+printf 'allow=1\nreason=ok\nboottime=1\nboot_id=%s\n' "$DRILL_BOOT_ID" > "$SV_TURBO_GUARD"
+echo "== case: sv + AC + performance + guard stale"
+if ! env bash "$SCRIPT"; then fail "guard stale run failed"; fi
+expect_lever 1 performance "stale guard forces no_turbo=1"
+reset_case
+rm -f "$SV_TURBO_GUARD"
+echo "== case: sv + AC + performance + guard missing"
+if ! env bash "$SCRIPT"; then fail "guard missing run failed"; fi
+expect_lever 1 performance "missing guard forces no_turbo=1"
+write_guard 1 ok
+printf 'system\n' > "$SB/mode"
+reset_case
+rm -f "$SV_TURBO_GUARD"
+echo "== case: system + AC + guard missing"
+if ! env bash "$SCRIPT"; then fail "system guard missing run failed"; fi
+expect_lever 1 balance_performance "system AC missing guard -> 1"
+reset_case
+write_guard 1 ok
+echo "== case: system + AC + guard allow"
+if ! env bash "$SCRIPT"; then fail "system guard allow run failed"; fi
+expect_lever 0 balance_performance "system AC allow -> 0"
+printf 'sv\n' > "$SB/mode"
 
 # --- an unwritable lever must fail loudly and record it (S7) -------------------------
 # A DIRECTORY is unwritable even for root, so this works without chattr magic.

@@ -179,6 +179,64 @@ impl Host for FileHost {
         // the client crate); `sv-epp.sh` asks `sv policy`, so all three agree.
         sv_client::state::on_battery()
     }
+
+    fn write_turbo_guard(
+        &self,
+        allow: bool,
+        reason: &str,
+        skin: Option<i32>,
+        vr: Option<i32>,
+        die: Option<i32>,
+        boot_time: u64,
+        flip: bool,
+    ) -> Result<(), String> {
+        let main = std::env::var_os("SV_TURBO_GUARD").map_or_else(
+            || std::path::PathBuf::from(sv_core::TURBO_GUARD_FILE),
+            Into::into,
+        );
+        let flip_path = std::env::var_os("SV_TURBO_GUARD_FLIP").map_or_else(
+            || {
+                main.with_file_name(format!(
+                    "{}-flip",
+                    main.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("turbo-guard")
+                ))
+            },
+            Into::into,
+        );
+        let boot_id = self.boot_id().unwrap_or_default();
+        let value = |value: Option<i32>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+        let body = format!(
+            "allow={}\nreason={}\nskin={}\nvr={}\ndie={}\nboottime={boot_time}\nboot_id={boot_id}",
+            u8::from(allow),
+            reason,
+            value(skin),
+            value(vr),
+            value(die)
+        );
+        let result = sv_client::policy::write_policy_file(&main, &body)
+            .and_then(|()| {
+                if flip {
+                    let body = format!(
+                        "allow={}\nreason={}\nboottime={boot_time}\nboot_id={boot_id}",
+                        u8::from(allow),
+                        reason
+                    );
+                    sv_client::policy::write_policy_file(&flip_path, &body)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|err| format!("{}: {err}", main.display()));
+        if result.is_err() {
+            // A failed refresh must not leave the previous `allow` readable: remove both and
+            // let the reader treat missing as deny (TASKS r109 T151).
+            let _ = std::fs::remove_file(&main);
+            let _ = std::fs::remove_file(&flip_path);
+        }
+        result
+    }
 }
 
 #[cfg(test)]

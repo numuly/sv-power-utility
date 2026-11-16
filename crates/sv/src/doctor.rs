@@ -174,6 +174,10 @@ pub struct Snapshot {
     /// The OS-lever applier's own read-back (round 26 S7 / round 27 S2):
     /// `(status, no_turbo, epp)`. `None` = no record yet (the timer has not run).
     pub epp_applied: Option<(sv_core::policy::EppApplied, Option<String>, Option<String>)>,
+    /// TASKS r109 T151/T153: the published turbo guard and its age.
+    pub turbo_guard: sv_core::TurboGuard,
+    pub turbo_guard_reason: String,
+    pub turbo_guard_age: Option<u64>,
 }
 
 /// Gather the snapshot. Read-only: one status request, one `systemctl show`, file reads,
@@ -192,6 +196,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
             .then(|| PathBuf::from(DEFAULT_HEARTBEAT))
     });
     let (executor_processes, executor_shadows) = count_executor_processes();
+    let (turbo_guard, turbo_guard_reason, turbo_guard_age) = sv_client::state::read_turbo_guard();
     let executor_ppd_flag = live_executor_asks_for_ppd();
     Snapshot {
         status,
@@ -223,6 +228,9 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
                 let (status, no_turbo, epp) = sv_core::policy::parse_epp_applied(&text);
                 status.map(|status| (status, no_turbo, epp))
             }),
+        turbo_guard,
+        turbo_guard_reason,
+        turbo_guard_age,
     }
 }
 
@@ -242,7 +250,30 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_deploy(snap),
         check_versions(snap),
         check_config(snap),
+        check_turbo_guard(snap),
     ]
+}
+
+/// TASKS r109 T153: the turbo guard is a SAFETY record, not a health verdict. `deny` is the
+/// guard doing its job (hot, battery, invalid mode), so it is `ok`; only a missing/stale
+/// record is a warning (turbo is being forced off with no fresh evidence).
+fn check_turbo_guard(snap: &Snapshot) -> Check {
+    let mode = snap.control.name().unwrap_or("invalid");
+    let age = snap
+        .turbo_guard_age
+        .map_or_else(|| "-".to_owned(), |age| format!("{age}s"));
+    let core = format!(
+        "guard={} ({}), mode={mode}, age={age}",
+        snap.turbo_guard.name(),
+        snap.turbo_guard_reason
+    );
+    match snap.turbo_guard {
+        sv_core::TurboGuard::Missing | sv_core::TurboGuard::Stale(_) => warn(
+            "turbo guard",
+            format!("{core}; turbo is forced off, no fresh guard"),
+        ),
+        sv_core::TurboGuard::Allow | sv_core::TurboGuard::Deny(_) => ok("turbo guard", core),
+    }
 }
 
 /// TASKS S2 (F3): "the firmware's table governs" and "I was just restarted and do not know"
@@ -1383,6 +1414,9 @@ mod tests {
                 Some("1".to_owned()),
                 Some("power-saver".to_owned()),
             )),
+            turbo_guard: sv_core::TurboGuard::Allow,
+            turbo_guard_reason: "ok".to_owned(),
+            turbo_guard_age: Some(1),
         }
     }
 
@@ -1397,10 +1431,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 13);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (12, 0, 0));
-        assert!(render(&checks, true).ends_with("12 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (13, 0, 0));
+        assert!(render(&checks, true).ends_with("13 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -1408,7 +1442,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 13);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1554,7 +1588,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 12);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 13);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -1681,28 +1715,46 @@ mod tests {
             .contains("disabled: soak"));
     }
 
+    /// TASKS r109 T153: deny is the guard working (ok); only missing/stale is a warning.
+    #[test]
+    fn the_turbo_guard_warns_only_when_the_record_is_missing_or_stale() {
+        let mut snap = healthy();
+        snap.control = classify_control(sv_core::PolicyRead::Value("system".to_owned()));
+        snap.turbo_guard = sv_core::TurboGuard::Missing;
+        assert_eq!(level(&snap, "turbo guard"), Level::Warn);
+        snap.turbo_guard = sv_core::TurboGuard::Deny("battery".to_owned());
+        assert_eq!(level(&snap, "turbo guard"), Level::Ok);
+        snap.control = classify_control(sv_core::PolicyRead::Value("sv".to_owned()));
+        snap.turbo_guard = sv_core::TurboGuard::Deny("skin 44C >= 43C".to_owned());
+        assert_eq!(level(&snap, "turbo guard"), Level::Ok);
+        snap.turbo_guard = sv_core::TurboGuard::Stale("stale".to_owned());
+        assert_eq!(level(&snap, "turbo guard"), Level::Warn);
+        snap.turbo_guard = sv_core::TurboGuard::Allow;
+        assert_eq!(level(&snap, "turbo guard"), Level::Ok);
+    }
+
     /// The default view is "what is wrong", not "what exists": a healthy machine is one line.
     #[test]
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "12 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "13 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
         // Round 33.2: the units detail now also names the EPP path trigger, so the --all
         // view wraps it to one more line.
-        assert_eq!(render(&checks, true).lines().count(), 14);
+        assert_eq!(render(&checks, true).lines().count(), 15);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (10, 1, 1));
+        assert_eq!(counts(&checks), (11, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("10 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("11 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail

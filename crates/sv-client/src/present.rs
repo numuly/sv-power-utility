@@ -141,6 +141,8 @@ pub struct Text {
     pub turbo_battery: &'static str,
     /// `自动` / `auto`: the `[R]` auto state (lower case in English, unlike the tier word).
     pub turbo_auto: &'static str,
+    /// `强制关` / `forced off`: an invalid mode file (TASKS r109 T152).
+    pub turbo_forced_off: &'static str,
     /// `sv` (the product name; the auto tier is sv-managed, TASKS r108 T149).
     pub turbo_sv: &'static str,
     /// `睿频: 已请求开(约1秒生效)` -- the note after `r` (TASKS r98 T134).
@@ -152,6 +154,8 @@ pub struct Text {
     pub turbo_note_unknown: &'static str,
     /// `睿频: 自动档由 sv 管理(切到 2-4 再手动)` (TASKS r105 T145).
     pub turbo_note_auto_tier: &'static str,
+    /// `睿频: mode 文件无效，已强制关，先重设 mode` (TASKS r109 T152).
+    pub turbo_note_mode_invalid: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -240,6 +244,7 @@ const EN: Text = Text {
     turbo_firmware: "firmware",
     turbo_battery: "battery off",
     turbo_auto: "auto",
+    turbo_forced_off: "forced off",
     turbo_sv: "sv",
     turbo_note_on: "Turbo: on requested (applies in ~1 s)",
     turbo_note_off: "Turbo: off requested",
@@ -248,6 +253,8 @@ const EN: Text = Text {
     turbo_note_battery: "Turbo: forced off on battery, plug in first",
     turbo_note_unknown: "Turbo: state unknown, not changed",
     turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
+    turbo_note_mode_invalid:
+        "Turbo: the mode file is invalid; turbo is forced off - set the mode again",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -283,6 +290,7 @@ const ZH: Text = Text {
     turbo_firmware: "固件",
     turbo_battery: "电池关",
     turbo_auto: "自动",
+    turbo_forced_off: "强制关",
     turbo_sv: "sv",
     turbo_note_on: "睿频: 已请求开(约1秒生效)",
     turbo_note_off: "睿频: 已请求关",
@@ -291,6 +299,7 @@ const ZH: Text = Text {
     turbo_note_battery: "睿频: 电池上强制关，插电后再切",
     turbo_note_unknown: "睿频: 状态未知，未更改",
     turbo_note_auto_tier: "睿频: 自动档由 sv 管理(切到 2-4 再手动)",
+    turbo_note_mode_invalid: "睿频: mode 文件无效，已强制关，先重设 mode",
     power_label: "功率",
     cpu_label: "CPU",
     hottest_label: "机身最热",
@@ -417,6 +426,7 @@ impl Text {
             self.turbo_battery,
             self.turbo_auto,
             self.turbo_sv,
+            self.turbo_forced_off,
             self.turbo_note_on,
             self.turbo_note_off,
             self.turbo_note_auto,
@@ -424,6 +434,7 @@ impl Text {
             self.turbo_note_battery,
             self.turbo_note_unknown,
             self.turbo_note_auto_tier,
+            self.turbo_note_mode_invalid,
             self.tier_inert,
             self.tier_inert_invalid,
             self.needs_root,
@@ -983,6 +994,9 @@ impl View {
     /// policy value because the lever is not sv's to change there.
     #[must_use]
     pub fn turbo_word(&self, t: &Text) -> &'static str {
+        if self.control.source == PolicySource::Invalid {
+            return t.turbo_forced_off;
+        }
         if self.control.name() == Some("system") {
             return t.turbo_firmware;
         }
@@ -1661,7 +1675,9 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
     };
 
     let (firmware_state, tray_state) = (
-        if view.control.name() == Some("system") {
+        if view.control.source == PolicySource::Invalid {
+            t.invalid
+        } else if view.control.name() == Some("system") {
             t.on_word
         } else {
             t.off_word
@@ -1709,7 +1725,11 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
                 .max()
                 .unwrap_or(0)
         };
-        let col0 = action_max(&[fw(t.on_word), fw(t.off_word)]);
+        let col0 = if view.control.source == PolicySource::Invalid {
+            action_max(&[fw(t.invalid)])
+        } else {
+            action_max(&[fw(t.on_word), fw(t.off_word)])
+        };
         let col1 = action_max(&[tray(t.on_word), tray(t.off_word), tray("?")]);
         let col2 = action_max(&[
             turbo(t.turbo_auto),

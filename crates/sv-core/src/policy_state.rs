@@ -267,6 +267,9 @@ pub struct PolicyState {
     last_effective: Option<Spp>,
     /// The control mode, read from the mode file each tick.
     pub mode: ControlMode,
+    /// The mode file's provenance (TASKS r109 T151): `Invalid` must reach the turbo guard,
+    /// because an unreadable mode is an error even though the effective mode is `system`.
+    pub mode_source: PolicySource,
     /// The last classified control read.
     last_control: Option<(PolicySource, Option<ControlMode>, Option<String>)>,
     /// The last manual-marker classification, so an invalid marker warns once.
@@ -288,6 +291,7 @@ impl Default for PolicyState {
             auto: AutoTier::default(),
             last_effective: None,
             mode: ControlMode::default(),
+            mode_source: PolicySource::Missing,
             last_control: None,
             last_manual: None,
             manual_active: false,
@@ -401,6 +405,7 @@ impl PolicyState {
             return;
         }
         self.last_control = Some(signature);
+        self.mode_source = read.source;
         let previous = self.mode;
         match read.source {
             PolicySource::Invalid => {

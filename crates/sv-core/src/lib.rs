@@ -40,6 +40,7 @@ pub mod port;
 pub mod publish_state;
 pub mod sensor_runtime;
 pub mod skin_trust;
+pub mod turbo_guard;
 
 pub use config::{parse_shipped, shipped, DEFAULT_TURBO_FILE};
 pub use config::{ControlMode, GovernorConfig};
@@ -85,4 +86,10 @@ pub use skin_trust::{
     SkinTrust, SKIN_DEBOUNCE_TICKS, SKIN_DUTY_NONE_TICKS, SKIN_FREEZE_DIE_DELTA_C, SKIN_FREEZE_S,
     SKIN_HI_MARGIN_C, SKIN_LAG_TAU_S, SKIN_LATCH_MAX_S, SKIN_RANGE_C, SKIN_RECOVER_S,
     SKIN_SETTLE_S, VR_TOL_C,
+};
+pub use turbo_guard::{
+    parse_turbo_guard, TurboGuard, TurboGuardInput, TurboGuardOutcome, TurboGuardState,
+    TURBO_GUARD_DIE_ALLOW_C, TURBO_GUARD_DIE_DENY_C, TURBO_GUARD_FILE, TURBO_GUARD_FLIP_FILE,
+    TURBO_GUARD_MAX_AGE_S, TURBO_GUARD_RECOVER_S, TURBO_GUARD_REFRESH_S, TURBO_GUARD_SKIN_ALLOW_C,
+    TURBO_GUARD_SKIN_DENY_C, TURBO_GUARD_VR_ALLOW_C, TURBO_GUARD_VR_DENY_C,
 };

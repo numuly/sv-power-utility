@@ -20,9 +20,51 @@ pub struct PublishState {
     /// every 60 s (round 33 S3).
     last_auto_tier: Option<(crate::Spp, String)>,
     last_auto_at: Option<BootTime>,
+    /// TASKS r109 T151: the last published turbo guard `allow` (for the flip file) and when.
+    last_guard: Option<bool>,
+    last_guard_at: Option<BootTime>,
 }
 
 impl PublishState {
+    /// Publish the turbo guard (TASKS r109 T151): the main file every 5 s, the flip file only
+    /// when `allow` changes. A dry run publishes nothing.
+    pub fn publish_guard<H: Host, J: Journal>(
+        &mut self,
+        outcome: &crate::TurboGuardOutcome,
+        now: BootTime,
+        host: &H,
+        journal: &mut J,
+        dry_run: bool,
+    ) {
+        if dry_run {
+            return;
+        }
+        let due = self
+            .last_guard_at
+            .is_none_or(|at| now.saturating_since(at) >= crate::TURBO_GUARD_REFRESH_S);
+        if !due {
+            return;
+        }
+        let flip = self.last_guard != Some(outcome.allow);
+        match host.write_turbo_guard(
+            outcome.allow,
+            &outcome.reason,
+            outcome.skin,
+            outcome.vr,
+            outcome.die,
+            now.0,
+            flip,
+        ) {
+            Ok(()) => {
+                self.last_guard = Some(outcome.allow);
+                self.last_guard_at = Some(now);
+            }
+            Err(err) => {
+                journal.warn(&format!("cannot publish the turbo guard: {err}"));
+            }
+        }
+    }
+
     /// Publish the auto controller's tier for `sv-epp`/the CLI (round 33 S3).
     ///
     /// A dry run publishes nothing (a shadow run must not rewrite the policy evidence). The
@@ -114,5 +156,143 @@ impl PublishState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BootTime, ManualFan, PolicyRead};
+    use std::sync::{Arc, Mutex};
+
+    type GuardWrites = Arc<Mutex<Vec<(bool, String, u64, bool)>>>;
+
+    #[derive(Default)]
+    struct RecordingHost(GuardWrites);
+
+    impl Host for RecordingHost {
+        fn read_mode(&self) -> PolicyRead {
+            PolicyRead::Missing
+        }
+        fn read_intent(&self) -> PolicyRead {
+            PolicyRead::Missing
+        }
+        fn manual_fan(&self, _now: u64) -> ManualFan {
+            ManualFan::Inactive
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_auto_tier(
+            &self,
+            _tier: &str,
+            _load: Option<f64>,
+            _reason: &str,
+            _boot_time: u64,
+            _since: Option<u64>,
+            _entry_since: Option<u64>,
+            _exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn write_turbo_guard(
+            &self,
+            allow: bool,
+            reason: &str,
+            _skin: Option<i32>,
+            _vr: Option<i32>,
+            _die: Option<i32>,
+            boot_time: u64,
+            flip: bool,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((allow, reason.to_owned(), boot_time, flip));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct QuietJournal;
+    impl Journal for QuietJournal {
+        fn event(&self, _msg: &str) {}
+        fn warn(&self, _msg: &str) {}
+        fn fatal(&self, _msg: &str) {}
+    }
+
+    fn outcome(allow: bool, reason: &str) -> crate::TurboGuardOutcome {
+        crate::TurboGuardOutcome {
+            allow,
+            reason: reason.to_owned(),
+            skin: Some(40),
+            vr: Some(45),
+            die: Some(60),
+            recover_since: None,
+        }
+    }
+
+    #[test]
+    fn the_guard_file_is_refreshed_every_five_seconds_and_the_flip_only_on_change() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+        publish.publish_guard(
+            &outcome(true, "ok"),
+            BootTime(100),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(true, "ok"),
+            BootTime(104),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(true, "ok"),
+            BootTime(105),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish_guard(
+            &outcome(false, "battery"),
+            BootTime(110),
+            &host,
+            &mut journal,
+            false,
+        );
+        let writes = host.0.lock().unwrap().clone();
+        assert_eq!(writes.len(), 3, "{writes:?}");
+        assert_eq!(writes[0], (true, "ok".to_owned(), 100, true));
+        assert_eq!(writes[1], (true, "ok".to_owned(), 105, false));
+        assert_eq!(writes[2], (false, "battery".to_owned(), 110, true));
+    }
+
+    #[test]
+    fn a_dry_run_publishes_nothing() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+        publish.publish_guard(
+            &outcome(true, "ok"),
+            BootTime(100),
+            &host,
+            &mut journal,
+            true,
+        );
+        assert!(host.0.lock().unwrap().is_empty());
     }
 }
