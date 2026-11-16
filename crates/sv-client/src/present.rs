@@ -623,7 +623,9 @@ impl View {
                 (Some(PolicySource::File), Some(sv_core::FanSource::Continuous)) => {
                     t.fan_sv.to_owned()
                 }
-                (Some(PolicySource::File), _) => format!("{}({curve})", t.fan_ec),
+                (Some(PolicySource::File), _) => {
+                    format!("{}{}({curve})", t.fan_ec, t.paren_gap)
+                }
                 _ => t.unknown.to_owned(),
             };
         }
@@ -1360,8 +1362,8 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
         None => "?",
     };
     let second = format!(
-        "  [D] {}  [T] {}({tray_autostart})  {firmware}  [Q] {}",
-        t.details, t.tray_autostart_word, t.quit_short
+        "  [D] {}  [T] {}{}({tray_autostart})  {firmware}  [Q] {}",
+        t.details, t.tray_autostart_word, t.paren_gap, t.quit_short
     );
 
     vec![first, second.trim_end().to_owned()]

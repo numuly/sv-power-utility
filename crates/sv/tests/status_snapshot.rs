@@ -81,7 +81,7 @@ fn sv_status_sends_exactly_one_snapshot() {
     assert!(stdout.contains("executor live"), "{stdout}");
     assert!(stdout.contains("temps"), "{stdout}");
     // TASKS S4/F7: a 240 s window is an average, and the line must say so.
-    assert!(stdout.contains("power   2.5 W (avg 240s)"), "{stdout}");
+    assert!(stdout.contains("power    2.5 W (avg 240s)"), "{stdout}");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }

@@ -690,8 +690,10 @@ impl ksni::Tray for Tray {
                     .zip(t.tier_labels.iter())
                     .enumerate()
                     .map(|(i, (_, label))| {
+                        // English wants a space before the parenthesis (`Auto (recommended)`);
+                        // Chinese does not (`自动(推荐)`). Same rule as the terminal menu.
                         let text = if i == 0 {
-                            format!("{label}({})", t.recommended)
+                            format!("{label}{}({})", t.paren_gap, t.recommended)
                         } else {
                             (*label).to_owned()
                         };

@@ -907,7 +907,10 @@ fn the_menu_rows_are_ordered_and_aligned() {
         );
         assert!(
             row.contains(&format!("[D] {}", t.details))
-                && row.contains(&format!("[T] {}({})", t.tray_autostart_word, t.on_word))
+                && row.contains(&format!(
+                    "[T] {}{}({})",
+                    t.tray_autostart_word, t.paren_gap, t.on_word
+                ))
                 && row.contains("[F] "),
             "{lang}: {row:?}"
         );
@@ -924,6 +927,28 @@ fn the_menu_rows_are_ordered_and_aligned() {
             "{lang}: two rows, both inside 80 columns: {lines:?}"
         );
     }
+}
+
+/// TASKS r94: English puts a space before a parenthesised qualifier (`EC curve (quiet)`,
+/// `Tray autostart (off)`); Chinese does not (`EC 曲线(静音)`).
+#[test]
+fn english_puts_a_space_before_a_parenthesis() {
+    let en = text_for("en_US.UTF-8");
+    let mut view = view_at(true);
+    view.tray_autostart = Some(false);
+    assert!(
+        view.temp_fan_row(&en).contains("EC curve (quiet)"),
+        "{}",
+        view.temp_fan_row(&en)
+    );
+    let row = menu_lines(&view, &en, Style::plain())[1].clone();
+    assert!(row.contains("[T] Tray autostart (off)"), "{row}");
+    assert!(!row.contains("Tray autostart("), "{row}");
+    assert!(row.contains("[F] Firmware control (off)"), "{row}");
+    // Chinese keeps the half-width parenthesis glued to the label.
+    let zh = text_for("zh_CN.UTF-8");
+    assert!(view.temp_fan_row(&zh).contains("EC 曲线(静音)"));
+    assert!(menu_lines(&view, &zh, Style::plain())[1].contains("[T] 托盘自启(关)"));
 }
 
 /// TASKS r92 T120: the one toggle renders the three honest states.
