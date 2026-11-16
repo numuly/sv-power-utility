@@ -586,6 +586,11 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     if !view.reachable || view.on_ac.is_none() {
         return text.turbo_note_unknown.to_owned();
     }
+    // TASKS r105 T145: the auto tier is sv-managed; a manual request is preserved but not
+    // applied until tiers 2-4.
+    if view.tier.name() == Some("auto") {
+        return text.turbo_note_auto_tier.to_owned();
+    }
     let next = view.turbo.next();
     if config.dry_run {
         return turbo_note(next, text).to_owned();
@@ -972,6 +977,7 @@ mod tests {
         let text = present::text_for("zh_CN.UTF-8");
         let view = View {
             control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
             on_ac: Some(true),
             reachable: true,
             turbo: sv_core::Turbo::Auto,
@@ -1034,6 +1040,18 @@ mod tests {
             turbo: sv_core::Turbo::Auto,
             ..View::default()
         };
+        let auto_tier = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            on_ac: Some(true),
+            reachable: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(
+            run_turbo(&config, &auto_tier, &text),
+            text.turbo_note_auto_tier
+        );
         assert_eq!(run_turbo(&config, &unknown, &text), text.turbo_note_unknown);
         let unreachable = View {
             reachable: false,

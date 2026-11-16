@@ -926,6 +926,7 @@ fn full_help() -> String {
     out.push_str(
         "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
     );
+    out.push_str("  turbo: auto tier = sv manages; on/off = manual pin only in tiers 2-4 on AC\n");
     out.push_str(&command_rows(false));
     out.push('\n');
     out.push_str(EXIT_SUMMARY);
@@ -1382,7 +1383,19 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
                 None => "unknown (treated as AC)",
             }
         ),
-        format!("turbo          {}", snapshot.turbo.name()),
+        format!(
+            "turbo          {}{}",
+            snapshot.turbo.name(),
+            if snapshot.control == sv_core::ControlMode::System {
+                " (firmware)"
+            } else if snapshot.on_ac == Some(false) {
+                " (battery)"
+            } else if snapshot.intent == sv_core::Intent::Auto {
+                " (ignored: tier auto)"
+            } else {
+                ""
+            }
+        ),
         format!("OS lever       no_turbo={no_turbo} epp={epp}"),
         format!(
             "OS applied     {}",
@@ -1980,7 +1993,16 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         return Ok(if json {
             serde_json::json!({ "turbo": current.name() }).to_string()
         } else {
-            current.name().to_owned()
+            let why = if snapshot.control == sv_core::ControlMode::System {
+                " (firmware)"
+            } else if snapshot.on_ac == Some(false) {
+                " (battery)"
+            } else if snapshot.intent == sv_core::Intent::Auto {
+                " (sv manages: tier auto)"
+            } else {
+                ""
+            };
+            format!("{}{why}", current.name())
         });
     };
     if want != sv_core::Turbo::Auto {
@@ -1999,6 +2021,13 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
                     "power state unknown: cannot change turbo safely",
                 ))
             }
+        }
+        // TASKS r105 T145: on the auto tier sv manages turbo; manual pins only apply to
+        // tiers 2-4. The file keeps the request, but `on`/`off` here would be a lie.
+        if snapshot.intent == sv_core::Intent::Auto {
+            return Err(CliError::refused(
+                "tier auto: sv manages turbo; pick tiers 2-4 to pin it",
+            ));
         }
     }
     if config.dry_run {
@@ -2454,7 +2483,7 @@ mod tests {
     #[test]
     fn the_short_help_is_one_table_with_one_detail_column() {
         let help = full_help();
-        assert!(help.lines().count() <= 37, "{} lines", help.lines().count());
+        assert!(help.lines().count() <= 38, "{} lines", help.lines().count());
         assert!(
             !help
                 .lines()
@@ -3306,6 +3335,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = temp_config(&dir);
         std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(&config.intent_file, "balanced\n").unwrap();
 
         // AC + sv: reads auto, writes all three, json is flat.
         let ac = dir.join("power");
@@ -3330,8 +3360,16 @@ mod tests {
         assert!(err.to_string().contains("firmware owns the lever"), "{err}");
         assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
 
-        // Battery refuses on/off even in sv mode.
+        // Tier auto refuses on/off even in sv mode.
         std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
+        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("tier auto"), "{err}");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+
+        // Battery refuses on/off even in sv mode.
+        std::fs::write(&config.intent_file, "balanced\n").unwrap();
         std::fs::write(ac.join("AC/online"), "0\n").unwrap();
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);

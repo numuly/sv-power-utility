@@ -202,17 +202,26 @@ if [ -z "$control" ] || [ -z "$epp_want" ]; then
 fi
 
 if [ "$control" = system ]; then
+  # TASKS r105 T147 (owner's B): handing EPP back does not pin turbo off on AC. The lever
+  # from `sv policy` is (AC 0 / battery 1, balance_performance); EPP is written ONCE on the
+  # transition, then only `no_turbo` follows the power source so a later PPD profile is not
+  # fought.
+  if [ -z "$no_turbo_want" ]; then no_turbo_want=1; fi
   if [ "$(cat "$STATE_FILE" 2>/dev/null)" = system ]; then
-    # Already handed back: still record what the nodes actually say (S7).
-    record_applied system 1 balance_performance || exit 1
+    if ! setv "$NO_TURBO" "$no_turbo_want"; then
+      record_error system "no_turbo write did not take"
+      exit 1
+    fi
+    # Already handed back: do NOT rewrite EPP; record what the nodes actually say (S7).
+    record_applied system "$no_turbo_want" balance_performance || exit 1
     exit 0
   fi
-  if ! set_epp 1 balance_performance; then
+  if ! set_epp "$no_turbo_want" balance_performance; then
     record_error system "hand-back write did not take"
     exit 1
   fi
   state_write system || exit 1
-  record_applied system 1 balance_performance || exit 1
+  record_applied system "$no_turbo_want" balance_performance || exit 1
   logger -t sv-epp -- "mode=system: EPP handback applied (neutral once)"
   exit 0
 fi

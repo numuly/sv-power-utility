@@ -1212,14 +1212,28 @@ mod r66_claims {
             view("sv", Some(true), sv_core::Turbo::Auto).turbo_word(&zh),
             "自动"
         );
+        // The default view is the auto tier, which sv manages (TASKS r105 T145).
         assert_eq!(
             view("sv", Some(true), sv_core::Turbo::On).turbo_word(&zh),
-            "开"
+            "自动"
         );
-        assert_eq!(
-            view("sv", Some(true), sv_core::Turbo::Off).turbo_word(&zh),
-            "关"
-        );
+        let balanced = view("sv", Some(true), sv_core::Turbo::On);
+        let balanced = View {
+            tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+            ..balanced
+        };
+        assert_eq!(balanced.turbo_word(&zh), "开");
+        let off = View {
+            turbo: sv_core::Turbo::Off,
+            ..balanced.clone()
+        };
+        assert_eq!(off.turbo_word(&zh), "关");
+        let auto_tier = View {
+            tier: classify_tier(PolicyRead::Value("auto".to_owned())),
+            turbo: sv_core::Turbo::On,
+            ..balanced.clone()
+        };
+        assert_eq!(auto_tier.turbo_word(&zh), "自动");
         assert_eq!(
             view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
             "固件"
@@ -1238,7 +1252,11 @@ mod r66_claims {
             "?"
         );
         assert_eq!(
-            view("sv", Some(true), sv_core::Turbo::Auto).turbo_word(&en),
+            View {
+                tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+                ..view("sv", Some(true), sv_core::Turbo::Auto)
+            }
+            .turbo_word(&en),
             "auto"
         );
         assert_eq!(
@@ -1366,7 +1384,7 @@ mod r66_claims {
             assert_eq!(column(ftr, "[T]"), starts[1], "{lang}: {ftr}");
             assert_eq!(column(ftr, "[R]"), starts[2], "{lang}: {ftr}");
             assert_eq!(column(dq, "[D]"), starts[0], "{lang}: {dq}");
-            assert_eq!(column(dq, "[Q]"), starts[3], "{lang}: {dq}");
+            assert_eq!(column(dq, "[Q]"), starts[1], "{lang}: {dq}");
             for line in &lines {
                 assert!(
                     display_width(line) <= 83,
@@ -1432,5 +1450,43 @@ mod r66_claims {
             "{coloured:?}"
         );
         assert_eq!(strip_ansi(&coloured), hot.status_text(&t));
+    }
+
+    /// TASKS r105 T146: the details show the applier's actual EPP/turbo when the record is
+    /// ok/delegated and both values parse; otherwise the inferred lever.
+    #[test]
+    fn the_details_prefer_the_applier_actual_values() {
+        let inferred = (1, "balance_performance");
+        assert_eq!(
+            applied_lever(
+                Some(EppApplied::Ok),
+                Some("0"),
+                Some("performance"),
+                inferred
+            ),
+            (0, "performance".to_owned())
+        );
+        assert_eq!(
+            applied_lever(
+                Some(EppApplied::Delegated),
+                Some("1"),
+                Some("balance_performance"),
+                (0, "performance")
+            ),
+            (1, "balance_performance".to_owned())
+        );
+        for (applied, no, epp) in [
+            (Some(EppApplied::Error), Some("0"), Some("performance")),
+            (None, None, None),
+            (Some(EppApplied::Ok), Some("x"), Some("performance")),
+            (Some(EppApplied::Ok), Some("0"), Some("")),
+            (Some(EppApplied::Ok), None, Some("performance")),
+        ] {
+            assert_eq!(
+                applied_lever(applied, no, epp, inferred),
+                (1, "balance_performance".to_owned()),
+                "{applied:?} {no:?} {epp:?}"
+            );
+        }
     }
 }

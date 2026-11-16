@@ -151,7 +151,7 @@ expect_applied() {
 printf 'system\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 run_case "system -> neutral hand-back"
-expect_lever 1 balance_performance "system mode"
+expect_lever 0 balance_performance "system + AC lets turbo"
 # Round 27 S2: `system` hands EPP back to PPD, so the record is `delegated`, not a strict ok.
 expect_applied delegated balance_performance "system hand-back"
 expect_applied_readable
@@ -163,10 +163,30 @@ if env bash "$SCRIPT"; then
 else
   fail "a post-hand-back PPD change made sv-epp exit non-zero"
 fi
+expect_lever 0 power-saver "post-hand-back PPD change leaves EPP alone"
 expect_applied delegated power-saver "post-hand-back PPD change"
 expect_applied_readable
 [ "$(cat "$SV_EPP_STATE")" = system ] && ok "state remembered as system" \
   || fail "state file not written"
+
+# --- TASKS r105 T147: system + ACM/battery follows no_turbo, EPP once ---------------
+printf 'system\n' > "$SB/mode"
+printf 'performance\n' > "$SB/tier"
+reset_case
+echo 1 > "$SV_NO_TURBO_PATH"
+if ! env bash "$SCRIPT"; then fail "system AC enter failed"; fi
+expect_lever 0 balance_performance "system AC -> turbo allowed"
+echo power-saver > "$SB/sys/cpu0/cpufreq/energy_performance_preference"
+echo power-saver > "$SB/sys/cpu1/cpufreq/energy_performance_preference"
+if ! env SV_POWER_SUPPLY_DIR="$SB/power-battery" bash "$SCRIPT"; then
+  fail "system battery follow failed"
+fi
+expect_lever 1 power-saver "system battery -> turbo off, EPP untouched"
+if ! env SV_POWER_SUPPLY_DIR="$SB/power" bash "$SCRIPT"; then
+  fail "system AC return failed"
+fi
+expect_lever 0 power-saver "system AC again -> turbo on, EPP untouched"
+printf 'sv\n' > "$SB/mode"
 
 # --- TASKS S6 (round 28): `delegated` needs the nodes to exist and agree -------------
 # A split set (one node moved after the hand-back) is not a confirmed hand-back.
@@ -265,7 +285,7 @@ printf 'on\n' > "$SB/turbo"
 printf 'system\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 run_case "system + turbo on"
-expect_lever 1 balance_performance "system ignores turbo on"
+expect_lever 0 balance_performance "system + AC ignores turbo on"
 expect_applied delegated balance_performance "system hand-back with turbo on"
 printf 'sv\n' > "$SB/mode"
 printf 'auto\n' > "$SB/turbo"
@@ -281,11 +301,11 @@ expect_lever 1 power "performance on battery"
 # --- invalid mode file falls back to system (the safe direction) ---------------------
 printf 's v\n' > "$SB/mode"
 run_case "invalid mode -> system fallback"
-expect_lever 1 balance_performance "invalid mode"
+expect_lever 0 balance_performance "invalid mode"
 
 printf '\n' > "$SB/mode"
 run_case "empty mode -> system fallback"
-expect_lever 1 balance_performance "empty mode"
+expect_lever 0 balance_performance "empty mode"
 
 # --- a failed `sv policy` still hands back (never seizes EPP blindly) ---------------
 printf 'sv\n' > "$SB/mode"

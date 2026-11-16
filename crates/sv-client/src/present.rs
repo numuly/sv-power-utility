@@ -9,6 +9,7 @@
 
 use crate::paths::tier_index;
 use crate::Snapshot;
+use sv_core::policy::EppApplied;
 use sv_core::{ControlRead, PolicySnapshot, PolicySource, TierRead};
 
 /// UI strings, chosen from the environment so the tray follows the system language (the
@@ -147,6 +148,8 @@ pub struct Text {
     pub turbo_note_firmware: &'static str,
     pub turbo_note_battery: &'static str,
     pub turbo_note_unknown: &'static str,
+    /// `睿频: 自动档由 sv 管理(切到 2-4 再手动)` (TASKS r105 T145).
+    pub turbo_note_auto_tier: &'static str,
     /// `由固件管理时不生效` / `takes no effect under firmware` (TASKS r51).
     pub tier_inert: &'static str,
     /// `mode 文件无效时不生效` / `takes no effect while the mode file is invalid`.
@@ -241,6 +244,7 @@ const EN: Text = Text {
     turbo_note_firmware: "Turbo: the firmware owns it in this mode",
     turbo_note_battery: "Turbo: forced off on battery, plug in first",
     turbo_note_unknown: "Turbo: state unknown, not changed",
+    turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -282,6 +286,7 @@ const ZH: Text = Text {
     turbo_note_firmware: "睿频: 固件管理时不接管",
     turbo_note_battery: "睿频: 电池上强制关，插电后再切",
     turbo_note_unknown: "睿频: 状态未知，未更改",
+    turbo_note_auto_tier: "睿频: 自动档由 sv 管理(切到 2-4 再手动)",
     power_label: "功率",
     cpu_label: "CPU",
     hottest_label: "机身最热",
@@ -413,6 +418,7 @@ impl Text {
             self.turbo_note_firmware,
             self.turbo_note_battery,
             self.turbo_note_unknown,
+            self.turbo_note_auto_tier,
             self.tier_inert,
             self.tier_inert_invalid,
             self.needs_root,
@@ -981,6 +987,11 @@ impl View {
         if !self.reachable || self.on_ac.is_none() {
             return "?";
         }
+        // TASKS r105 T145: on the auto tier sv manages turbo; a manual on/off is preserved
+        // in the file but does not label the lever.
+        if self.tier.name() == Some("auto") {
+            return t.turbo_auto;
+        }
         match self.turbo {
             sv_core::Turbo::Auto => t.turbo_auto,
             sv_core::Turbo::On => t.on_word,
@@ -1234,20 +1245,44 @@ pub fn tooltip_line(view: &View, t: &Text) -> String {
     view.status_text(t)
 }
 
+/// TASKS r105 T146: the details' EPP/turbo rows show what the applier actually read back
+/// (`epp-applied`), not sv's inferred lever, whenever that record is `ok`/`delegated` and both
+/// values parse. Anything else falls back to the inferred pair.
+fn applied_lever(
+    applied: Option<EppApplied>,
+    actual_no_turbo: Option<&str>,
+    actual_epp: Option<&str>,
+    inferred: (u8, &'static str),
+) -> (u8, String) {
+    if matches!(applied, Some(EppApplied::Ok | EppApplied::Delegated)) {
+        let no_turbo = actual_no_turbo.and_then(|value| value.trim().parse::<u8>().ok());
+        let epp = actual_epp.map(str::trim).filter(|value| !value.is_empty());
+        if let (Some(no_turbo), Some(epp)) = (no_turbo, epp) {
+            return (no_turbo, epp.to_owned());
+        }
+    }
+    (inferred.0, inferred.1.to_owned())
+}
+
 /// Build the display view from the TWO existing reads (the same `Snapshot` + policy snapshot
 /// the tray already takes), plus the locally-read PPD profile (the CLI reads it; the tray
 /// passes `None` -- it never shows that row). Pure: no clock, no I/O.
 #[must_use]
 pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -> View {
+    let display_lever = applied_lever(
+        policy.epp_applied,
+        policy.epp_actual_no_turbo.as_deref(),
+        policy.epp_actual_epp.as_deref(),
+        policy.lever(),
+    );
     View {
         limits: snapshot.limits(),
         pl_mode: snapshot.pl_mode().map(str::to_owned),
         spp,
         exec_mode: snapshot.mode().to_owned(),
-        // TASKS r89 T111: the OS lever the policy snapshot implies (same fold `sv policy`
-        // prints), so the details page can show what EPP/turbo are actually doing.
-        no_turbo: Some(policy.lever().0),
-        epp: Some(policy.lever().1.to_owned()),
+        // TASKS r105 T146: prefer the applier's read-back; fall back to the inferred lever.
+        no_turbo: Some(display_lever.0),
+        epp: Some(display_lever.1),
         // The CLI/tray fill these in (TASKS r95 T129 / r92 T120); the presenter is pure.
         turbo: policy.turbo,
         cpu_c: None,
@@ -1724,7 +1759,8 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
         };
         // `starts[0]` is the two-space indent; positions are absolute from column 0.
         let ftr = place(&[(starts[0], &f), (starts[1], &tr), (starts[2], &r)]);
-        let dq = place(&[(starts[0], &d), (starts[3], &q)]);
+        // TASKS r105 T143: `[Q]` sits under `[T]` (column 2); `[4]` has no action.
+        let dq = place(&[(starts[0], &d), (starts[1], &q)]);
         (tier, ftr, dq)
     };
 

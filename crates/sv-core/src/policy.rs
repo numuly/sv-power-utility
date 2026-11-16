@@ -538,7 +538,10 @@ impl Turbo {
 #[must_use]
 pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> (u8, &'static str) {
     match control {
-        ControlMode::System => (1, "balance_performance"),
+        // TASKS r105 T147 (owner's B): handing the lever back does not mean pinning turbo
+        // off on AC. The firmware/PPD/CPU decide boost, with our PL/temperature/fan limits
+        // around them; on battery the safe direction stays off.
+        ControlMode::System => (u8::from(!on_ac), "balance_performance"),
         ControlMode::Sv if !on_ac => (1, "power"),
         ControlMode::Sv => {
             let epp = match intent {
@@ -734,11 +737,19 @@ impl PolicySnapshot {
         // (`no_turbo=1`, `epp=performance`). It falls to the battery lever -- the neutral,
         // cooler one -- and the display still reports `on_ac=\"\"` (unknown), so nothing
         // claims the machine is on battery.
+        // TASKS r105 T145: on the auto tier sv manages turbo itself (effective tier:
+        // performance unlocks, everything else keeps it off). A manual on/off request is
+        // preserved in the file, but ignored until tiers 2-4.
+        let turbo = if self.intent == Intent::Auto {
+            Turbo::Auto
+        } else {
+            self.turbo
+        };
         epp_for(
             self.control,
             self.effective_tier,
             self.on_ac.unwrap_or(false),
-            self.turbo,
+            turbo,
         )
     }
 
@@ -1188,8 +1199,13 @@ mod tests {
         );
         assert_eq!(
             epp_for(ControlMode::System, Spp::Performance, true, Turbo::Auto),
+            (0, "balance_performance"),
+            "system + AC lets the firmware decide boost (TASKS r105 T147)"
+        );
+        assert_eq!(
+            epp_for(ControlMode::System, Spp::Performance, false, Turbo::Auto),
             (1, "balance_performance"),
-            "system mode hands the lever back, whatever the tier says"
+            "system + battery stays off"
         );
     }
 
@@ -1201,8 +1217,13 @@ mod tests {
         for turbo in [Turbo::Auto, Turbo::On, Turbo::Off] {
             assert_eq!(
                 epp_for(ControlMode::System, Spp::Performance, true, turbo),
+                (0, "balance_performance"),
+                "system + AC ignores turbo={turbo:?}"
+            );
+            assert_eq!(
+                epp_for(ControlMode::System, Spp::Performance, false, turbo),
                 (1, "balance_performance"),
-                "system mode ignores turbo={turbo:?}"
+                "system + battery is off whatever turbo={turbo:?}"
             );
             assert_eq!(
                 epp_for(ControlMode::Sv, Spp::Performance, false, turbo),
@@ -1410,6 +1431,40 @@ mod tests {
             turbo: Turbo::Auto,
             socket: PathBuf::from("/run/sv/control.sock"),
         }
+    }
+
+    /// TASKS r105 T145: the auto tier ignores the manual turbo request; tiers 2-4 use it.
+    #[test]
+    fn the_auto_tier_ignores_the_manual_turbo_request() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::Sv;
+        snapshot.on_ac = Some(true);
+        snapshot.intent = Intent::Manual(Spp::Balanced);
+        snapshot.effective_tier = Spp::Balanced;
+        snapshot.turbo = Turbo::On;
+        assert_eq!(
+            snapshot.lever(),
+            (0, "balance_performance"),
+            "tier 3 + manual on pins no_turbo=0"
+        );
+        snapshot.turbo = Turbo::Off;
+        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+
+        snapshot.intent = Intent::Auto;
+        snapshot.turbo = Turbo::On;
+        assert_eq!(
+            snapshot.lever(),
+            (1, "balance_performance"),
+            "tier auto ignores the saved manual on; balanced keeps turbo off"
+        );
+        snapshot.effective_tier = Spp::Performance;
+        assert_eq!(
+            snapshot.lever(),
+            (0, "performance"),
+            "tier auto lets the effective performance tier unlock turbo"
+        );
+        snapshot.effective_tier = Spp::PowerSaver;
+        assert_eq!(snapshot.lever(), (1, "power"));
     }
 
     /// TASKS r66 T73: an unknown AC state must not produce the performance lever
