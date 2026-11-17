@@ -87,16 +87,29 @@ def ownership_conflicts(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         if r.get("fan_source") == "continuous"
         and not str(r.get("claim", "")).startswith("override:")
     ]
-    return manual_auto, manual_zero, continuous_bad
+    # TASKS r119 T208: `released`/`ec` + a POSITIVE override is the same contradiction the
+    # segment judge already reports; the summary check used to PASS it. `override:0` is the
+    # normal released shape and stays clean.
+    released_override = [
+        r
+        for r in rows
+        if r.get("fan_source") in ("released", "ec")
+        and str(r.get("claim", "")).startswith("override:")
+        and str(r.get("claim")) != "override:0"
+    ]
+    return manual_auto, manual_zero, continuous_bad, released_override
 
 
 def ownership_verdict(
-    manual_auto: list[dict], manual_zero: list[dict], continuous_bad: list[dict]
+    manual_auto: list[dict],
+    manual_zero: list[dict],
+    continuous_bad: list[dict],
+    released_override: list[dict] | tuple = (),
 ) -> bool | None:
     """PASS / FAIL / unknown (`None`) for the source-vs-claim check (round 27 S9)."""
     if manual_zero or continuous_bad:
         return False
-    if manual_auto:
+    if manual_auto or released_override:
         return None
     return True
 
@@ -278,10 +291,15 @@ def fan_load(row: dict, sample: dict) -> bool | None:
     """
     power, load_w = sample["power"], row.get("fan_load_power_w")
     skin, idle_c = sample["skin"], row.get("fan_target_idle_c")
+    high_power = power is not None and load_w is not None and power >= float(load_w)
+    # TASKS r119 T206: the hot-skin arm is OR'ed with the power arm, exactly like the
+    # governor's `gate_step`. It used to be an `elif`, so "low power but the skin is hot"
+    # (power 3 W, skin 40 C) was judged Idle and a stuck fan was missed.
+    hot_skin = skin is not None and idle_c is not None and skin > float(idle_c) + 2
     if power is not None and load_w is not None:
-        return bool(power >= float(load_w))
+        return high_power or hot_skin
     if skin is not None and idle_c is not None:
-        return bool(skin > float(idle_c) + 2)
+        return hot_skin
     return None
 
 
@@ -330,8 +348,6 @@ def _curve_status(segment: dict) -> tuple[bool | None, str]:
         return True, f"curve moved: {values}"
     claim = values[0]
     curve = claim.split(":", 1)[1] if ":" in claim else ""
-    if curve != "quiet":
-        return True, f"curve {claim} (the cooling curve): nothing to prove"
 
     judged = 0
     crossings: list[str] = []
@@ -349,18 +365,30 @@ def _curve_status(segment: dict) -> tuple[bool | None, str]:
         return None, (
             "curve row carries no skin_gate_c/die_reflex_c (pre-r118): NOT EXERCISED"
         )
+    # TASKS r119 T206: the three states, in this order. A single curve that never crossed the
+    # red line was NOT EXERCISED -- calling it PASS made an idle window (skin 32 C, one
+    # `auto:quiet` forever) read as "the governor moved the curve when called upon", which is
+    # exactly what the old "never called upon" meant. A crossing is the call: `quiet` there is
+    # a fault, `cool` is the correct answer.
     if crossings:
+        if curve == "quiet":
+            return (
+                False,
+                f"stuck curve: {claim} while the red line was crossed "
+                f"({crossings[0]}; {len(crossings)} crossing(s))",
+            )
         return (
-            False,
-            f"stuck curve: {claim} while the red line was crossed "
-            f"({crossings[0]}; {len(crossings)} crossing(s))",
+            True,
+            f"curve {claim} answered the red line ({crossings[0]}; "
+            f"{len(crossings)} crossing(s))",
         )
     skins = [sample["skin"] for sample in segment["samples"] if sample["skin"] is not None]
     dies = [sample["die"] for sample in segment["samples"] if sample["die"] is not None]
     return (
-        True,
-        f"curve {claim} stayed under the red line "
-        f"(skin peak {max(skins) if skins else '-'}, die peak {max(dies) if dies else '-'})",
+        None,
+        f"curve {claim} never crossed the red line and did not move "
+        f"(skin peak {max(skins) if skins else '-'}, die peak {max(dies) if dies else '-'}): "
+        "NOT EXERCISED",
     )
 
 
@@ -414,9 +442,9 @@ def _fan_status(segment: dict) -> tuple[bool | None, str]:
             f"({breaches[0]}; {len(breaches)} crossing(s))",
         )
     if not on_load:
-        return None, (
-            f"Idle gate in every row (duty {duty}%): 0 %/steady is the correct answer"
-        )
+        # TASKS r119 T206: say the DUTY, not a hard-coded "0 %/steady" -- a 50 % duty at Idle
+        # is not "steady is correct", it is simply not judged here.
+        return None, f"duty {duty}% at the Idle gate in every row: not judged"
     return None, f"fan steady at {duty}% on load; never crossed the action line"
 
 
@@ -623,11 +651,17 @@ def _self_test() -> int:
     )
     # Idle at 30 C with duty 0 is CORRECT, not a FAIL.
     idle30 = window_verdict([row("override:0", 30, 60, "continuous", power=3.0)])
-    # The curve is judged by its own red line: 43 >= 42 is a fault, 41.9 is not.
+    # The curve is judged by its own red line, in THREE states (TASKS r119 T206): 43 >= 42 is a
+    # fault for `quiet`; below the line NOTHING happened, so it is NOT EXERCISED (not PASS).
     curve43 = window_verdict([row("auto:quiet", 43, 60)])
     curve41 = window_verdict([row("auto:quiet", 41.9, 60)])
-    # `auto:cool` is the cooling curve; it cannot be a fault even on a hot row.
+    # `auto:cool` crossing the line is the correct answer; below it, nothing happened.
     curve_cool = window_verdict([row("auto:cool", 50, 60)])
+    curve_cool_31 = window_verdict([row("auto:cool", 31, 60)])
+    # TASKS r119 T206: low power + HOT skin is the governor's Load gate (skin > idle + 2).
+    # A zero/steady duty there is a stuck fan, not an idle one.
+    hot_low_power_duty0 = window_verdict([row("override:0", 40, 60, "continuous", power=3.0)])
+    hot_low_power_duty50 = window_verdict([row("override:50", 40, 60, "continuous", power=3.0)])
     # A pre-r118 row (no in-row targets/gate/power) cannot be judged at all.
     legacy_row = {
         key: value
@@ -683,8 +717,11 @@ def _self_test() -> int:
         and case_b[0] is None
         and idle30[0] is None
         and curve43[0] is False
-        and curve41[0] is True
+        and curve41[0] is None
         and curve_cool[0] is True
+        and curve_cool_31[0] is None
+        and hot_low_power_duty0[0] is False
+        and hot_low_power_duty50[0] is False
         and legacy[0] is None
         and moved[0] is True
         and fan_moved[0] is True
@@ -693,7 +730,7 @@ def _self_test() -> int:
         and over_cool[0] is None
         and manual[0] is None
         and released[0] is False
-        and released_idle[0] is True
+        and released_idle[0] is None
         and released_moved[0] is True
         and ec_hot[0] is False
         and released_override[0] is None
@@ -719,10 +756,15 @@ def _self_test() -> int:
         {"fan_source": "continuous", "claim": "auto:cool"},
     ]
     good_rows = [{"fan_source": "continuous", "claim": "override:35"}]
-    manual_auto, manual_zero, cont_bad = ownership_conflicts(planted_manual)
-    _, zero, _ = ownership_conflicts(planted_zero)
-    _, _, cont_bad2 = ownership_conflicts(planted_continuous)
-    good_auto, good_zero, good_cont = ownership_conflicts(good_rows)
+    # TASKS r119 T208: released/ec + a POSITIVE override is a contradiction, not a PASS.
+    planted_released = [{"fan_source": "released", "claim": "override:50"}]
+    planted_released_zero = [{"fan_source": "released", "claim": "override:0"}]
+    manual_auto, manual_zero, cont_bad, rel_bad = ownership_conflicts(planted_manual)
+    _, zero, _, _ = ownership_conflicts(planted_zero)
+    _, _, cont_bad2, _ = ownership_conflicts(planted_continuous)
+    good_auto, good_zero, good_cont, good_rel = ownership_conflicts(good_rows)
+    _, _, _, rel_bad2 = ownership_conflicts(planted_released)
+    _, _, _, rel_zero = ownership_conflicts(planted_released_zero)
     ownership_ok = (
         len(manual_auto) == 1
         and not manual_zero
@@ -732,9 +774,14 @@ def _self_test() -> int:
         and not good_auto
         and not good_zero
         and not good_cont
+        and not good_rel
+        and not rel_bad
+        and len(rel_bad2) == 1
+        and not rel_zero
         and ownership_verdict(manual_auto, manual_zero, cont_bad) is None
         and ownership_verdict([], zero, []) is False
-        and ownership_verdict(good_auto, good_zero, good_cont) is True
+        and ownership_verdict(good_auto, good_zero, good_cont, good_rel) is True
+        and ownership_verdict([], [], [], rel_bad2) is None
     )
     fp_ok = (
         manual_log_false_positive(0, 0) is True
@@ -769,6 +816,9 @@ def _self_test() -> int:
         f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
         f"A={case_a[0]} A_curve={case_a_curve[0]} B={case_b[0]} idle30={idle30[0]} "
         f"curve43={curve43[0]} curve41={curve41[0]} cool={curve_cool[0]} "
+        f"curve_cool_31={curve_cool_31[0]} "
+        f"hot_low_power_duty0={hot_low_power_duty0[0]} "
+        f"hot_low_power_duty50={hot_low_power_duty50[0]} "
         f"legacy={legacy[0]} moved={moved[0]} fan_moved={fan_moved[0]} sat={sat[0]} "
         f"over_hot={over_hot[0]} over_cool={over_cool[0]} manual={manual[0]} "
         f"released={released[0]} released_idle={released_idle[0]} "
@@ -931,12 +981,13 @@ def main() -> int:
     check("every sampling gap is accounted for by a suspend",
           len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
 
-    manual_auto, manual_zero, continuous_bad = ownership_conflicts(rows)
+    manual_auto, manual_zero, continuous_bad, released_override = ownership_conflicts(rows)
     check(
         "fan source and claim agree",
-        ownership_verdict(manual_auto, manual_zero, continuous_bad),
+        ownership_verdict(manual_auto, manual_zero, continuous_bad, released_override),
         f"{len(manual_auto)} manual+auto (unknown), {len(manual_zero)} manual+override:0, "
-        f"{len(continuous_bad)} continuous without override",
+        f"{len(continuous_bad)} continuous without override, "
+        f"{len(released_override)} released/ec+override",
     )
 
     manual_rows = sum(1 for r in rows if r.get("fan_source") == "manual")

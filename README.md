@@ -70,7 +70,7 @@ sv intent [auto|...]       # 默认 auto：AC 上 entry 13 W/5 s、exit 7 W/60 s
 sv turbo [auto|on|off]     # 睿频策略；mode=system / 电池 / 非法文件 / auto 档下写入被拒绝
                            # （拒绝理由见 `sv help turbo`；AC + 手动档可以设置）
 sv mode [sv|system]        # 控制方式；system 把风扇/PL/EPP 交还固件/PPD
-sv --dry-run --once        # 影子跑一拍：只决策、不写 EC
+sv --dry-run --once        # 影子跑一拍：只决策、不写 EC（`--once`/`--max-ticks N` 均隐含 --dry-run）
 sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、cool、mode/tier/turbo 归位
 sv restore                 # 真跑；不停服务、不改 autostart、不删配置
 sv off / sv on             # 停/起整套（off 不改 turbo；autostart 不动）

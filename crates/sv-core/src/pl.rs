@@ -115,6 +115,9 @@ pub struct PlController {
     /// TASKS r84 T107: the "staging deferred" line was already journalled for this below-gate
     /// episode (edge-triggered, never per tick).
     staging_deferred_logged: bool,
+    /// TASKS r119 T208: the "a manual fan blocks staging" line was already journalled for this
+    /// marker episode (edge-triggered, never per tick).
+    manual_block_logged: bool,
     /// TASKS r84 T107: when the current staging episode began (the 90 s timeout counts here).
     staging_since: Option<BootTime>,
     /// TASKS r84 T107: no new staging before this time (set by a timeout). Survives
@@ -153,6 +156,7 @@ impl PlController {
             last_exit_attempt: None,
             staging_gate_ticks: 0,
             staging_deferred_logged: false,
+            manual_block_logged: false,
             staging_since: None,
             staging_blocked_until: None,
         }
@@ -341,6 +345,24 @@ impl PlController {
         self.staging_since = None;
         self.staging_gate_ticks = 0;
         self.staging_deferred_logged = false;
+    }
+
+    /// TASKS r119 T208: say ONCE per marker episode that a manual fan blocks staging.
+    ///
+    /// `manual_active && want` returns before `staging_blocked(now)` is even consulted, so
+    /// nothing was journalled: the operator saw `tier performance`, `fan src manual` and a
+    /// 17/20 W cap with no explanation of why the 0xFF policy never came.
+    pub fn note_manual_block(&mut self) -> bool {
+        if self.manual_block_logged {
+            return false;
+        }
+        self.manual_block_logged = true;
+        true
+    }
+
+    /// The marker is gone: the next marker episode gets its own line.
+    pub fn clear_manual_block(&mut self) {
+        self.manual_block_logged = false;
     }
 
     /// TASKS r66 T70: whether a refused hand-back is still owed (the EC may hold 0xFF).

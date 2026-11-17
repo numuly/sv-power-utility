@@ -692,7 +692,7 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        print writes, never perform them (policy files too)
     --once           decide one tick and exit (IMPLIES --dry-run; nothing is written)
-    --max-ticks N    stop after N ticks (takes the governor lock: one REAL tick)
+    --max-ticks N    stop after N ticks (decision-only: IMPLIES --dry-run)
 
     no COMMAND       in a terminal: overview + the [1-4]/t/r/f/d/q menu
                      (t = tray autostart: start the tray at login, the per-user

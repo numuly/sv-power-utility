@@ -375,14 +375,6 @@ impl FanController {
         if latched {
             duty = self.duty;
         }
-        // OWNERSHIP.md §2.1: `_FSL` is the ownership token -- journal each acquire/release.
-        if self.duty == 0 && duty > 0 {
-            journal.event(&format!(
-                "_FSL acquired: sv now owns the fan (duty 0% -> {duty}%)"
-            ));
-        } else if self.duty > 0 && duty == 0 {
-            journal.event("_FSL released: the EC curve owns the fan again (duty -> 0%)");
-        }
         // Overriding: re-assert after any curve write (it releases `_FSL`).
         // Releasing: write at most ONCE (a per-tick `set-fan-speed 0` flips the claim to
         // `override:0` and makes the governor reconcile every tick, i.e. permanent EC churn).
@@ -424,6 +416,17 @@ impl FanController {
             journal.warn(warning);
         }
         if outcome.ok {
+            // OWNERSHIP.md §2.1: `_FSL` is the ownership token -- journal each acquire/release,
+            // and ONLY after the write landed. TASKS r119 T208: it used to run before the
+            // `input.dry_run` gate, so `sv --once` printed "_FSL acquired: sv now owns the fan"
+            // for a write it never sent (the next line said `[dry-run] would set …`).
+            if self.duty == 0 && duty > 0 {
+                journal.event(&format!(
+                    "_FSL acquired: sv now owns the fan (duty 0% -> {duty}%)"
+                ));
+            } else if self.duty > 0 && duty == 0 {
+                journal.event("_FSL released: the EC curve owns the fan again (duty -> 0%)");
+            }
             journal.event(&format!(
                 "fan duty: {}% -> {duty}% (skin={:?} die={} trusted={})",
                 self.duty, input.skin, input.die, input.trusted
@@ -564,6 +567,88 @@ mod tests {
             28
         );
         assert_eq!(load.gate(), Gate::Load);
+    }
+
+    /// TASKS r119 T208: a dry run must not claim ownership it never took. The line used to be
+    /// written before the dry-run gate ("_FSL acquired: sv now owns the fan") right before
+    /// "[dry-run] would set fan duty".
+    #[test]
+    fn a_dry_run_never_claims_the_fan() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<String>>>);
+        impl crate::port::Journal for Lines {
+            fn event(&self, msg: &str) {
+                self.0.lock().expect("lines").push(msg.to_owned());
+            }
+            fn warn(&self, msg: &str) {
+                self.0.lock().expect("lines").push(msg.to_owned());
+            }
+            fn fatal(&self, _msg: &str) {}
+        }
+
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 28,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            die_hard_wind_integral: true,
+            release_bleed_centi_pct: 500,
+        };
+        struct Hw;
+        impl crate::port::HwClient for Hw {
+            fn status(&self) -> Option<crate::StatusView> {
+                None
+            }
+            fn apply_profile(&self, _curve: crate::Curve) -> crate::ApplyOutcome {
+                crate::ApplyOutcome::default()
+            }
+            fn set_power_limits(&self, _limits: crate::PowerLimits) -> crate::ApplyOutcome {
+                crate::ApplyOutcome::default()
+            }
+        }
+
+        let mut journal = Lines::default();
+        let mut fan = FanController::default();
+        let mut hw = Hw;
+        let step = fan.step(
+            FanInput {
+                fan_continuous: true,
+                skin: Some(40.0),
+                die: 60,
+                envelope: false,
+                trusted: true,
+                applied: false,
+                manual: false,
+                now: BootTime(100),
+                untrusted_for: None,
+                reassert_cool: 300,
+                dry_run: true,
+                kick: None,
+                duty_floor: None,
+                cfg: &cfg,
+            },
+            &mut hw,
+            &mut journal,
+        );
+        assert_eq!(step, FanStep::Done);
+        let lines = journal.0.lock().expect("lines").clone();
+        assert!(
+            lines.iter().all(|line| !line.starts_with("_FSL ")),
+            "a dry run must not print an (unprefixed) ownership line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[dry-run] would set fan duty")),
+            "the dry run must say what it would do: {lines:?}"
+        );
     }
 
     fn owned(duty: u8) -> FanController {

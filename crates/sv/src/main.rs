@@ -181,6 +181,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     raw.parse()
                         .map_err(|_| CliError::usage("--max-ticks must be an integer"))?,
                 );
+                // TASKS r119 T207: `--max-ticks` is decision-only too. A cold one-tick process
+                // starts in `Gate::Load` with `release_pending`, so a WRITABLE single tick left
+                // a positive `override:5` behind while the service was stopped -- the same
+                // defect `--once` lost in r118, through the other entrance.
+                config.dry_run = true;
                 config.max_ticks = max_ticks;
                 idx += 1;
             }
@@ -1088,15 +1093,15 @@ fn print_report(report: service::Report) {
 /// Re-apply the daemon options a `--config` reload would drop (TASKS r118 T204).
 ///
 /// Parsing is one pass, and `--config` re-reads the file into the same struct; anything set
-/// before it vanishes. `--once` also implies `--dry-run` (TASKS r197), and that implication
-/// must survive the reload as well.
+/// before it vanishes. `--once` and `--max-ticks` both imply `--dry-run` (TASKS r118 T197,
+/// r119 T207), and that implication must survive the reload as well.
 fn apply_daemon_options(
     config: &mut GovernorConfig,
     dry_run: bool,
     once: bool,
     max_ticks: Option<u64>,
 ) {
-    if dry_run || once {
+    if dry_run || once || max_ticks.is_some() {
         config.dry_run = true;
     }
     if once {
@@ -1111,8 +1116,8 @@ fn apply_daemon_options(
 ///
 /// A dry run writes no state at all (`publish`/`heartbeat`/`auto-tier` are behind `dry_run`),
 /// so it may run next to the live governor. Everything else must hold the lock -- including a
-/// hypothetical `once` without `dry_run` (the CLI sets both together, and a config that somehow
-/// carried only `once` must fail CLOSED, not become a second writer).
+/// hypothetical `once`/`max_ticks` without `dry_run` (the CLI sets them together, and a config
+/// that somehow carried only the cap must fail CLOSED, not become a second writer).
 fn takes_governor_lock(config: &GovernorConfig) -> bool {
     !config.dry_run
 }
@@ -1169,7 +1174,8 @@ mod tests {
         let mut config = GovernorConfig::default();
         apply_daemon_options(&mut config, false, false, Some(7));
         assert_eq!(config.max_ticks, Some(7));
-        assert!(!config.dry_run);
+        // TASKS r119 T207: a capped run is decision-only as well.
+        assert!(config.dry_run);
         assert!(!config.once);
 
         let mut config = GovernorConfig::default();

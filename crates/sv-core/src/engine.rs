@@ -724,9 +724,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 // No EC write: staging only wrote PL caps so far, and the tier envelope
                 // re-asserts its own cap on the next interval.
                 self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            }
+            // TASKS r119 T208: ONCE per marker episode, including the steady `TierEnvelope`
+            // case -- silence here read as "0xFF should be on but is not, for no reason".
+            if self.pl.note_manual_block() {
                 self.journal.event(
-                    "vendor perf: manual fan marker set; not staging (the tier envelope keeps \
-                     the PL cap)",
+                    "vendor perf: a manual fan marker is set; not staging and not entering \
+                     0xFF (the tier envelope keeps the PL cap, the fan stays the user's)",
                 );
             }
             return;
@@ -928,6 +932,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         self.policy.manual_active = false;
         self.fan.on_manual_cleared();
+        self.pl.clear_manual_block();
     }
 
     /// Write the staging caps once and report whether the episode may advance (TASKS r41 S2).
@@ -1222,6 +1227,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             == crate::policy_state::ManualEdge::Cleared
         {
             self.fan.on_manual_cleared();
+            self.pl.clear_manual_block();
         }
     }
 
@@ -3060,6 +3066,12 @@ mod tests {
             host.0.load(Ordering::SeqCst),
             0,
             "nothing was released, so the marker must stay"
+        );
+        // TASKS r119 T208: the reason is journalled ONCE, not every tick (nor never).
+        assert_eq!(
+            journal.count("manual fan marker is set"),
+            1,
+            "the manual-block line must appear exactly once per episode"
         );
     }
 
