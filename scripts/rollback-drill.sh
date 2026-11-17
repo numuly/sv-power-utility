@@ -32,6 +32,7 @@ export PATH="$TMP/bin:$PATH"
 export SV_BACKUP="$TMP/backup"
 export SV_ROOT_PREFIX="$TMP/prefix"
 export SV_FAKE_LOG="$TMP/systemctl.log"
+export SV_SKIP_RUNNING_HASH=1
 : > "$SV_FAKE_LOG"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

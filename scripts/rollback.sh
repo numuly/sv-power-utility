@@ -214,12 +214,35 @@ rollback_v2() {
     echo "ERROR: the restored stack is not active (files are restored)." >&2
     exit 1
   fi
-  pid="$(systemctl show sv.service -p MainPID --value 2>/dev/null || true)"
+  # The rollback stops the v2 timers so they cannot fight the restore. A v2 release needs
+  # them back: leaving them disabled silently removes the sentinel/EPP/soak safety net
+  # (found by the first real production rollback, 2026-11-17 14:14).
+  for unit in sv-sentinel.timer sv-epp.timer sv-epp.path sv-soak.timer; do
+    if [ -f "/etc/systemd/system/$unit" ]; then
+      systemctl enable --now "$unit" >/dev/null 2>&1 || {
+        echo "WARN: could not re-enable $unit after the restore" >&2
+      }
+    fi
+  done
+
+  # Give the freshly started governor a moment to exec, then verify the RUNNING hash. The
+  # first real rollback read MainPID during that window and produced a false warning.
+  # The drill sets SV_SKIP_RUNNING_HASH=1 because its fake systemd has no real process.
+  pid=""
   installed="$(sha256sum "$PREFIX/usr/local/bin/sv" | awk '{print $1}')"
-  running="$(sha256sum "/proc/${pid:-0}/exe" 2>/dev/null | awk '{print $1}' || true)"
-  if [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$running" != "$installed" ]; then
-    echo "WARN: sv.service pid $pid is not running the restored binary" >&2
-    echo "      (running ${running:-unreadable}, installed $installed)" >&2
+  if [ "${SV_SKIP_RUNNING_HASH:-0}" = 1 ]; then
+    echo "(drill: running-hash check skipped)"
+  else
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pid="$(systemctl show sv.service -p MainPID --value 2>/dev/null || true)"
+      running="$(sha256sum "/proc/${pid:-0}/exe" 2>/dev/null | awk '{print $1}' || true)"
+      [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$running" = "$installed" ] && break
+      sleep 0.2
+    done
+    if [ -z "$pid" ] || [ "$pid" = "0" ] || [ "$running" != "$installed" ]; then
+      echo "WARN: sv.service pid ${pid:-unknown} is not running the restored binary" >&2
+      echo "      (running ${running:-unreadable}, installed $installed)" >&2
+    fi
   fi
   echo "rolled back to v2 release $(basename "$dir")."
 }
