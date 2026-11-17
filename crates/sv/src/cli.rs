@@ -342,7 +342,10 @@ pub const COMMANDS: &[Command] = &[
                 stops. Inside the firmware's 0xFF policy the executor leaves 0xFF before it \
                 writes the cap (a bare write is ignored there, so it used to look applied and \
                 do nothing); after an executor restart that decision follows the EC's `EPLE`, \
-                not the executor's memory.",
+                not the executor's memory. `--reset` follows the same truth: after a `sv-hw` \
+                restart it re-applies the EC's profile (0xFF stays 0xFF) instead of the \
+                executor's default `balanced`; when neither the EC nor the executor can say \
+                which profile is in force it re-asserts the curve only, never a guess.",
         action: Action::Pl,
         group: Group::Control,
         hidden: false,

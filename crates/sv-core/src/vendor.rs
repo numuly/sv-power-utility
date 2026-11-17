@@ -42,6 +42,16 @@ pub struct PlClaim<'a> {
 }
 
 impl VendorTruth {
+    /// Whether a cap write must LEAVE the 0xFF policy first (TASKS r124 T216).
+    ///
+    /// `Inside` -> yes (the firmware's policy is in force and ignores `0xCA/0xCB`); `Unknown` ->
+    /// yes (an extra `SEFM/SEPL` does not change the direction, while a silent no-op does);
+    /// `Left` -> no, the envelope already governs.
+    #[must_use]
+    pub fn must_leave(self) -> bool {
+        !matches!(self, Self::Left(_))
+    }
+
     /// The EC's `EPLE` is the truth; the claim is only a fallback when AML could not be read.
     ///
     /// `eple` is the already-parsed AML value (`0x0` = 0xFF policy still in force).
@@ -96,6 +106,36 @@ pub enum VendorDecision {
     BeginStaging,
     /// Advance the current staging episode (timeout, caps, entry).
     Stage,
+}
+
+/// What a `Reset`/`Resume` must re-apply (TASKS r124 T215).
+///
+/// `Reset`/`Resume` re-apply the executor's remembered system profile, which is
+/// `Balanced`/`None` after a bare `sv-hw` restart. The EC's `EPLE` is the truth about the
+/// 0xFF policy, so it decides here too; the executor's memory is only a fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetProfile {
+    /// Re-apply this system profile (SEFM/SEPL + the remembered cap + the curve).
+    Apply(crate::Spp),
+    /// The EC cannot say and nothing is remembered: re-assert only the curve. Guessing
+    /// `Balanced` here is what silently dropped a working 0xFF to 17/20.
+    CurveOnly,
+}
+
+/// The profile a `Reset`/`Resume` must re-apply (TASKS r124 T215).
+///
+/// * `EPLE=0` -> the firmware 0xFF policy, i.e. `Performance` (idempotent, and never the
+///   executor's default `Balanced`);
+/// * `EPLE!=0` -> what the executor remembers, or the conservative `Balanced` when it does
+///   not (the EC is already OUT of 0xFF, so this cannot overwrite a working 0xFF);
+/// * `Unknown` -> the remembered profile, else [`ResetProfile::CurveOnly`].
+#[must_use]
+pub fn reset_profile(truth: VendorTruth, remembered: Option<crate::Spp>) -> ResetProfile {
+    match truth {
+        VendorTruth::Inside => ResetProfile::Apply(crate::Spp::Performance),
+        VendorTruth::Left(_) => ResetProfile::Apply(remembered.unwrap_or(crate::Spp::Balanced)),
+        VendorTruth::Unknown => remembered.map_or(ResetProfile::CurveOnly, ResetProfile::Apply),
+    }
 }
 
 /// Everything [`decide_vendor`] needs. `order` is the order of the fields' use, not a
@@ -299,6 +339,50 @@ mod tests {
             VendorTruth::Unknown,
             "an unconfirmed claim must not fake an exit"
         );
+    }
+
+    /// TASKS r124 T215: a reset must follow the EC, not the executor's default profile.
+    #[test]
+    fn a_reset_follows_the_ec_and_never_guesses_into_0xff() {
+        use crate::Spp;
+        // The EC says 0xFF: Performance, whatever the executor remembers.
+        assert_eq!(
+            reset_profile(VendorTruth::Inside, None),
+            ResetProfile::Apply(Spp::Performance)
+        );
+        assert_eq!(
+            reset_profile(VendorTruth::Inside, Some(Spp::Balanced)),
+            ResetProfile::Apply(Spp::Performance),
+            "a stale remembered profile must not override the EC"
+        );
+        // Out of 0xFF: the remembered profile, else the conservative Balanced.
+        assert_eq!(
+            reset_profile(VendorTruth::Left("EPLE"), Some(Spp::PowerSaver)),
+            ResetProfile::Apply(Spp::PowerSaver)
+        );
+        assert_eq!(
+            reset_profile(VendorTruth::Left("claim"), None),
+            ResetProfile::Apply(Spp::Balanced)
+        );
+        // Unknown: remembered, else the curve only -- never a guessed profile.
+        assert_eq!(
+            reset_profile(VendorTruth::Unknown, Some(Spp::Performance)),
+            ResetProfile::Apply(Spp::Performance)
+        );
+        assert_eq!(
+            reset_profile(VendorTruth::Unknown, None),
+            ResetProfile::CurveOnly
+        );
+    }
+
+    /// TASKS r124 T216: the context flag means "a cap write must leave 0xFF", not "the EC is
+    /// in 0xFF" -- `Unknown` must take the leave path too.
+    #[test]
+    fn must_leave_covers_inside_and_unknown_but_not_left() {
+        assert!(VendorTruth::Inside.must_leave());
+        assert!(VendorTruth::Unknown.must_leave());
+        assert!(!VendorTruth::Left("EPLE").must_leave());
+        assert!(!VendorTruth::Left("claim").must_leave());
     }
 
     #[test]

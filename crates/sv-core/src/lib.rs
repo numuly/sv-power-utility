@@ -94,4 +94,7 @@ pub use turbo_guard::{
     TURBO_GUARD_MAX_AGE_S, TURBO_GUARD_RECOVER_S, TURBO_GUARD_REFRESH_S, TURBO_GUARD_SKIN_ALLOW_C,
     TURBO_GUARD_SKIN_DENY_C, TURBO_GUARD_VR_ALLOW_C, TURBO_GUARD_VR_DENY_C,
 };
-pub use vendor::{decide_vendor, parse_aml_hex, PlClaim, VendorDecision, VendorInput, VendorTruth};
+pub use vendor::{
+    decide_vendor, parse_aml_hex, reset_profile, PlClaim, ResetProfile, VendorDecision,
+    VendorInput, VendorTruth,
+};

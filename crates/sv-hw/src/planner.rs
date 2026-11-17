@@ -51,10 +51,15 @@ pub struct Context {
     /// Custom limits to keep in force, if any. `None` leaves `0xCA/0xCB` to the
     /// firmware (which is what upstream does).
     pub desired_limits: Option<PowerLimits>,
-    /// TASKS r121 T210: the EC is currently in the firmware's own 0xFF policy
-    /// (`SEPL(0)`), where it IGNORES `0xCA/0xCB`. A cap write must leave that policy
-    /// first or it is a silent no-op.
-    pub vendor: bool,
+    /// TASKS r121 T210 / r124 T216: a cap write must LEAVE the firmware's 0xFF policy first,
+    /// because the EC IGNORES `0xCA/0xCB` under `SEPL(0)`. This is NOT "the EC is in 0xFF":
+    /// it is TRUE for `VendorTruth::Inside` and `Unknown` (an extra SEFM/SEPL does not change
+    /// the direction) and FALSE only for `Left`. Set it from `VendorTruth::must_leave()`,
+    /// never from a bare `pl_mode` flag.
+    pub cap_must_leave_vendor: bool,
+    /// TASKS r124 T215: `Reset`/`Resume` may not guess a system profile (the EC could not say
+    /// whether it is in 0xFF and the executor remembers none). Re-assert the curve only.
+    pub curve_only: bool,
 }
 
 impl Default for Context {
@@ -63,7 +68,8 @@ impl Default for Context {
             desired_curve: Curve::Cool,
             spp: Spp::Balanced,
             desired_limits: None,
-            vendor: false,
+            cap_must_leave_vendor: false,
+            curve_only: false,
         }
     }
 }
@@ -169,10 +175,9 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
             // from the vendor policy used to be a silent no-op ("pl 15 then nothing"). Leave
             // the 0xFF policy first, re-assert the curve, then write the cap. `Fsl(0)` is
             // deliberately absent: a manual fan must survive a `pl` write (r120 T209).
-            Ok(limits) if ctx.vendor => ack(platform::leave_vendor_with_limits_actions(
-                limits,
-                ctx.desired_curve,
-            )),
+            Ok(limits) if ctx.cap_must_leave_vendor => ack(
+                platform::leave_vendor_with_limits_actions(limits, ctx.desired_curve),
+            ),
             Ok(limits) => ack(platform::power_limit_actions(limits)),
             // Refuse with a reason, and with NO actions: the privileged side must
             // not "helpfully" clamp (sv-spec §3; the deployed Python says the same
@@ -213,10 +218,20 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         // OWNERSHIP.md §2.3: pin the durable curve to `CEFM=0`; the caller re-applies its own
         // curve/limits afterwards (this op only writes `SEFM(0)` and leaves `EPLE` alone).
         Request::PinDurableCurve => ack(platform::pin_durable_curve_actions()),
-        Request::Reset | Request::Resume => ack(platform::power_mode_actions(
-            platform::mode_for(ctx.spp),
-            ctx.desired_curve,
-            ctx.desired_limits,
-        )),
+        // TASKS r124 T215: after a `sv-hw` restart the remembered profile is `Balanced`, while
+        // the EC may still be at 0xFF. The server resolves that from `EPLE`; when even the EC
+        // cannot say, `curve_only` keeps this to the curve (and the release) -- never a guessed
+        // profile that could drop a working 0xFF.
+        Request::Reset | Request::Resume => {
+            if ctx.curve_only {
+                ack(platform::fan_profile_actions(ctx.desired_curve))
+            } else {
+                ack(platform::power_mode_actions(
+                    platform::mode_for(ctx.spp),
+                    ctx.desired_curve,
+                    ctx.desired_limits,
+                ))
+            }
+        }
     }
 }

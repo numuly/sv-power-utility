@@ -556,6 +556,47 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // `EPLE` and let the SHARED truth decide (TASKS r122 T212); `pl_mode` is only the
         // fallback, and an unknown answer prefers the leave sequence (an extra SEFM/SEPL is
         // the safe direction) instead of guessing "already in the envelope".
+        // TASKS r124 T215: `Reset`/`Resume` re-apply the executor's MEMORY (`ctx.spp`,
+        // `desired_limits`), which is `Balanced`/`None` after a bare `sv-hw` restart -- so
+        // `sv pl --reset` used to drop a working 0xFF to 17/20. Ask the EC instead. The read
+        // is live-only (shadow sends nothing) and one-shot.
+        self.ctx.curve_only = false;
+        if matches!(request, Request::Reset | Request::Resume) {
+            let eple = if self.mode == RunMode::Live {
+                self.read_eple()
+            } else {
+                None
+            };
+            let truth = sv_core::VendorTruth::from_ec(
+                eple,
+                sv_core::PlClaim {
+                    mode: self.pl_mode,
+                    known: self.pl_mode.is_some(),
+                },
+            );
+            match sv_core::reset_profile(truth, self.applied_mode) {
+                sv_core::ResetProfile::Apply(spp) => {
+                    if spp != self.ctx.spp {
+                        self.journal.event(&format!(
+                            "reset: re-applying the {spp} system profile from the EC's truth, \
+                             not the executor default"
+                        ));
+                    }
+                    self.ctx.spp = spp;
+                    if spp == sv_core::Spp::Performance {
+                        // 0xFF IS the cap: a remembered custom pair does not belong to it.
+                        self.ctx.desired_limits = None;
+                    }
+                }
+                sv_core::ResetProfile::CurveOnly => {
+                    self.ctx.curve_only = true;
+                    self.journal.event(
+                        "reset: the EC cannot say whether it is in 0xFF and no profile is \
+                         remembered; re-asserting only the curve (never guessing balanced)",
+                    );
+                }
+            }
+        }
         if let Request::SetPowerLimits { pl1, pl2 } = request {
             // A request that will be REFUSED must not touch the EC at all (the refusal gate is
             // before plan/run, and a telemetry read here would break that promise).
@@ -574,7 +615,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                         known: self.pl_mode.is_some(),
                     },
                 );
-                self.ctx.vendor = !matches!(truth, sv_core::VendorTruth::Left(_));
+                self.ctx.cap_must_leave_vendor = truth.must_leave();
             }
         }
         let planned = plan(&request, &self.ctx);
@@ -648,13 +689,31 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             // exactly the firmware's own 0xFF policy (SEPL(0)); it is what the vendor perf
             // path leaves in force. With limits present the planner appends them first, so the
             // regime is `envelope`, not `vendor`.
-            if let Request::ApplySystemPowerProfile {
-                spp: sv_core::Spp::Performance,
-            } = request
+            //
+            // TASKS r124 T215: `Reset`/`Resume` re-apply the same profile sequence (now chosen
+            // from the EC's truth), so they must update the reported regime too -- otherwise a
+            // reset that restored 0xFF still reported `pl_mode: null` ("unknown") on the
+            // machine. `curve_only` wrote no profile, so it leaves the regime alone.
+            if !self.ctx.curve_only
+                && matches!(
+                    request,
+                    Request::ApplySystemPowerProfile { .. } | Request::Reset | Request::Resume
+                )
             {
-                if self.applied_limits.is_none() {
-                    self.pl_mode = Some("vendor");
-                }
+                // The request's own profile wins: `ctx.spp` is updated LATER in this handler,
+                // so reading it here would report the previous profile.
+                let spp = match request {
+                    Request::ApplySystemPowerProfile { spp } => spp,
+                    _ => self.ctx.spp,
+                };
+                self.pl_mode = if self.applied_limits.is_some() {
+                    Some("envelope")
+                } else if spp == sv_core::Spp::Performance {
+                    Some("vendor")
+                } else {
+                    // SEPL(1): the firmware's bounded eco table governs, no custom cap.
+                    Some("none")
+                };
             }
             // Remember the mode so a resume re-applies what the operator chose, not the
             // construction default.
@@ -2549,6 +2608,104 @@ mod tests {
         let mut snap = server(RunMode::Live, &[]);
         snap.handle_line(r#"{"command":"snapshot"}"#);
         assert_eq!(snap.acpi.calls.len(), 11, "the full snapshot stays 11");
+    }
+
+    /// TASKS r124 T215: `pl --reset` after a bare `sv-hw` restart used the executor's DEFAULT
+    /// profile (`Balanced`), silently dropping a working 0xFF to 17/20. The EC decides now.
+    #[test]
+    fn a_reset_after_a_restart_follows_the_ec_profile() {
+        // (1) EPLE=0x0: the EC is in 0xFF -> re-apply Performance (SEPL 0x00), no cap writes.
+        let mut s = server(RunMode::Live, &["0x0"]);
+        assert_eq!(s.pl_mode, None, "a real restart starts with no regime");
+        assert_eq!(
+            s.handle_line(r#"{"command":"reset"}"#),
+            r#"{"reply":"ack"}"#
+        );
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains(".EPLE")),
+            "the reset must read the EC: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains("SEPL 0x00")),
+            "0xFF is the performance policy: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEPL 0x01")),
+            "the executor default (Balanced/eco) must not be applied: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi
+                .calls
+                .iter()
+                .any(|call| call.contains("EC88 0xB5 0xCA")),
+            "0xFF takes no custom cap: {:?}",
+            s.acpi.calls
+        );
+        let mode = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            v["pl_mode"].as_str().map(str::to_owned)
+        };
+        assert_eq!(
+            mode(&mut s).as_deref(),
+            Some("vendor"),
+            "the reset restored the 0xFF policy and must SAY so"
+        );
+
+        // (2) EPLE=0x1: already out of 0xFF -> the eco profile (no 0xFF jump).
+        let mut s = server(RunMode::Live, &["0x1"]);
+        s.handle_line(r#"{"command":"reset"}"#);
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains("SEPL 0x01")),
+            "{:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEPL 0x00")),
+            "{:?}",
+            s.acpi.calls
+        );
+        assert_eq!(
+            mode(&mut s).as_deref(),
+            Some("none"),
+            "the eco profile governs"
+        );
+
+        // (3) The EPLE read FAILS and nothing is remembered: only the curve (a guessed
+        //     profile is what could drop a working 0xFF).
+        let mut s = server(RunMode::Live, &[]);
+        s.acpi.fail_at = Some(0);
+        s.handle_line(r#"{"command":"reset"}"#);
+        assert!(
+            s.acpi
+                .calls
+                .iter()
+                .any(|call| call.contains("EC88 0xB5 0x79")),
+            "the curve is still re-asserted: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEFM")),
+            "no guessed profile: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEPL")),
+            "no guessed profile: {:?}",
+            s.acpi.calls
+        );
+
+        // (4) `Resume` shares the same arm.
+        let mut s = server(RunMode::Live, &["0x0"]);
+        s.handle_line(r#"{"command":"resume"}"#);
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains("SEPL 0x00")),
+            "{:?}",
+            s.acpi.calls
+        );
     }
 
     /// TASKS r122 T211: after a bare `systemctl restart sv-hw` the executor's `pl_mode` is

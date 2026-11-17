@@ -250,7 +250,8 @@ fn reset_and_resume_reapply_the_current_profile() {
         spp: Spp::Performance,
         desired_curve: Curve::Quiet,
         desired_limits: Some(PowerLimits::new(5, 5).unwrap()),
-        vendor: false,
+        cap_must_leave_vendor: false,
+        curve_only: false,
     };
     for request in [Request::Reset, Request::Resume] {
         let p = plan(&request, &ctx);
@@ -284,7 +285,7 @@ fn reset_and_resume_reapply_the_current_profile() {
 fn a_cap_written_from_vendor_leaves_0xff_without_releasing_the_fan() {
     let ctx = Context {
         desired_curve: Curve::Quiet,
-        vendor: true,
+        cap_must_leave_vendor: true,
         ..Context::default()
     };
     let p = plan(&Request::SetPowerLimits { pl1: 15, pl2: 15 }, &ctx);
