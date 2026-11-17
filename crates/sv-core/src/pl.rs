@@ -118,6 +118,9 @@ pub struct PlController {
     /// TASKS r119 T208: the "a manual fan blocks staging" line was already journalled for this
     /// marker episode (edge-triggered, never per tick).
     manual_block_logged: bool,
+    /// TASKS r121 T210: the "EPLE says 0xFF but the claim does not" line was already journalled
+    /// for this vendor episode.
+    claim_mismatch_logged: bool,
     /// TASKS r84 T107: when the current staging episode began (the 90 s timeout counts here).
     staging_since: Option<BootTime>,
     /// TASKS r84 T107: no new staging before this time (set by a timeout). Survives
@@ -157,6 +160,7 @@ impl PlController {
             staging_gate_ticks: 0,
             staging_deferred_logged: false,
             manual_block_logged: false,
+            claim_mismatch_logged: false,
             staging_since: None,
             staging_blocked_until: None,
         }
@@ -294,6 +298,7 @@ impl PlController {
             self.staging_gate_ticks = 0;
             self.staging_since = None;
             self.staging_deferred_logged = false;
+            self.claim_mismatch_logged = false;
         }
     }
 
@@ -363,6 +368,15 @@ impl PlController {
     /// The marker is gone: the next marker episode gets its own line.
     pub fn clear_manual_block(&mut self) {
         self.manual_block_logged = false;
+    }
+
+    /// TASKS r121 T210: say once per vendor episode that the claim disagrees with `EPLE`.
+    pub fn note_claim_mismatch(&mut self) -> bool {
+        if self.claim_mismatch_logged {
+            return false;
+        }
+        self.claim_mismatch_logged = true;
+        true
     }
 
     /// TASKS r66 T70: whether a refused hand-back is still owed (the EC may hold 0xFF).

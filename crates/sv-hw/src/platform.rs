@@ -157,6 +157,31 @@ pub fn release_to_firmware_actions(desired_curve: Curve) -> Vec<AcpiAction> {
     ]
 }
 
+/// Write a custom cap FROM the firmware's 0xFF policy (TASKS r121 T210).
+///
+/// While `SEPL(0)` is in force the EC ignores `0xCA/0xCB`, so a bare `SetPowerLimits` is a
+/// silent no-op. This sequence leaves 0xFF first (`SEFM(0)` + `SEPL(1)`, whose REPL re-derive
+/// also rebuilds the PL table), re-asserts the durable curve, and only then writes the cap.
+/// `Fsl(0)` is NOT here on purpose: a manual fan override must survive a `pl` write (r120).
+#[must_use]
+pub fn leave_vendor_with_limits_actions(
+    limits: PowerLimits,
+    desired_curve: Curve,
+) -> Vec<AcpiAction> {
+    let mut actions = vec![
+        AcpiAction::Sefm(0x00),
+        AcpiAction::Sepl(0x01),
+        AcpiAction::Ec88 {
+            cmd: FAN_REG_CMD,
+            reg: FAN_PROFILE_REG,
+            lo: desired_curve.byte(),
+            hi: 0,
+        },
+    ];
+    actions.extend(power_limit_actions(limits));
+    actions
+}
+
 /// Write guarded custom power limits: PL1 with `EPLT`, PL2 with `0` (sv-spec §3).
 #[must_use]
 pub fn power_limit_actions(limits: PowerLimits) -> Vec<AcpiAction> {

@@ -549,6 +549,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             self.journal.event(&note);
             return (encode(&Reply::Refused { note }), false);
         }
+        // TASKS r121 T210: tell the planner whether the EC is inside the firmware's 0xFF
+        // policy. `pl_mode` is the executor's record of the LAST planned regime, which is
+        // what the EC holds; a cap write there needs the leave sequence or it is a no-op.
+        self.ctx.vendor = self.pl_mode == Some("vendor");
         let planned = plan(&request, &self.ctx);
         let execution = run(&mut self.acpi, &planned, self.mode);
         if self.log_raw_writes && self.mode == RunMode::Live {

@@ -751,6 +751,39 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
             return;
         }
+        // TASKS r121 T210: an EXTERNAL `sv pl`/`sv mode system` round trip can take the EC out
+        // of 0xFF while our mode still says `VendorPerf`; `pl.step` then writes nothing and a
+        // performance tier sits at the firmware's eco 10 W until a tier change or a restart.
+        // Reconcile against the EC (EPLE) / the executor claim -- in place, with NO EC write.
+        // Order: after the manual branch (r120's exit owns that case), before staging, and only
+        // with `want` (the `!want` exit below owns the marker/fan release).
+        if want && !self.policy.manual_active && self.pl.mode() == crate::pl::PlMode::VendorPerf {
+            match self.vendor_truth(ctx) {
+                VendorTruth::Left(source) => {
+                    self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+                    self.journal.event(&format!(
+                        "vendor perf: the EC left 0xFF ({source}); re-asserting the tier envelope"
+                    ));
+                }
+                VendorTruth::Inside => {
+                    // EPLE says 0xFF but the claim does not (an executor restart, a stale
+                    // claim): the EC is the truth -- stay, and say so once per episode.
+                    let claim = ctx
+                        .telemetry
+                        .status
+                        .pl
+                        .as_ref()
+                        .and_then(|pl| pl.mode.as_deref());
+                    if !matches!(claim, Some("vendor") | None) && self.pl.note_claim_mismatch() {
+                        self.journal.event(
+                            "vendor perf: the executor claim says the PL is not in 0xFF but \
+                             EPLE=0x0; the EC is the truth, staying",
+                        );
+                    }
+                }
+                VendorTruth::Unknown => {}
+            }
+        }
         // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
         // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
         // actuator until the fan is in position.
@@ -937,7 +970,33 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         true
     }
 
-    /// TASKS r120 T209: leave the firmware 0xFF while KEEPING the human's fan.
+    /// TASKS r121 T210: what the EC/executor says about the firmware 0xFF policy.
+    ///
+    /// The EC's `EPLE` (AML, readable) is the truth; the executor's claim is the fallback when
+    /// the `state` read failed. `Unknown` means "do not touch the mode" -- a claim we could not
+    /// read must never fake an exit (that would lose a working 0xFF and re-assert a cap the
+    /// firmware is not honouring).
+    fn vendor_truth(&self, ctx: &TickContext) -> VendorTruth {
+        if let Some(aml) = ctx.telemetry.aml.as_ref() {
+            if let Some(value) = aml.get("EPLE").and_then(|raw| parse_aml_hex(raw)) {
+                return if value == 0 {
+                    VendorTruth::Inside
+                } else {
+                    VendorTruth::Left("EPLE")
+                };
+            }
+        }
+        match ctx.telemetry.status.pl.as_ref() {
+            Some(pl) if pl.known => match pl.mode.as_deref() {
+                Some("vendor") => VendorTruth::Inside,
+                Some("none") | Some("envelope") => VendorTruth::Left("claim"),
+                _ => VendorTruth::Unknown,
+            },
+            _ => VendorTruth::Unknown,
+        }
+    }
+
+    /// TASKS r121 T210: leave the firmware 0xFF while KEEPING the human's fan.
     ///
     /// The exit sequence starts with `Fsl(0)` (`release_to_firmware_actions`), so the manual
     /// override is gone the moment the cap comes back. Immediately re-take it with the duty
@@ -1551,6 +1610,27 @@ pub fn run(
     config: GovernorConfig,
 ) -> Result<(), DaemonError> {
     Daemon::new(clock, temps, hw, journal, host, config).run()
+}
+
+/// What the EC/executor says about the firmware 0xFF policy (TASKS r121 T210).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VendorTruth {
+    /// Still inside: `EPLE=0x0`, or the executor claim says `vendor`.
+    Inside,
+    /// Confirmed out: `EPLE != 0`, or the claim says `none`/`envelope`.
+    Left(&'static str),
+    /// Neither source answered: do not touch the mode.
+    Unknown,
+}
+
+/// Parse an AML register value as written by the executor (`0x1`, `0X0`, `1`).
+fn parse_aml_hex(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    u64::from_str_radix(digits, 16).ok()
 }
 
 /// Whether the config gives the governor any PL authority (TASKS r71 T97).
@@ -2991,6 +3071,197 @@ mod tests {
         );
     }
 
+    /// A vendor-mode daemon on AC with the performance tier (TASKS r121 T210).
+    fn vendor_perf_daemon(
+        hw: &TestHw,
+        journal: &RecordingJournal,
+    ) -> Daemon<TestClock, TestTemps, TestHw, RecordingJournal, TestHost> {
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                fan_continuous: true,
+                // Production runs the per-tier envelope; without it the PL cap is `None` and
+                // the re-assert assertion would test nothing.
+                pl_per_tier: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+        daemon
+    }
+
+    /// A vendor tick context with the EC's `EPLE` and/or the executor's PL claim.
+    fn ec_ctx(now: u64, eple: Option<&str>, claim: Option<(Option<&str>, bool)>) -> TickContext {
+        let mut ctx = vendor_ctx(now);
+        if let Some(value) = eple {
+            let mut aml = BTreeMap::new();
+            aml.insert("EPLE".to_owned(), value.to_owned());
+            ctx.telemetry.aml = Some(aml);
+        }
+        if let Some((mode, known)) = claim {
+            ctx.telemetry.status = ctx
+                .telemetry
+                .status
+                .clone()
+                .with_pl(mode.map(str::to_owned), known);
+        }
+        ctx
+    }
+
+    /// TASKS r121 T210: an EXTERNAL PL change took the EC out of 0xFF (`EPLE=0x1`) while the
+    /// governor still believed `VendorPerf`. It must leave vendor WITHOUT any EC write, and the
+    /// tier envelope must be re-asserted (performance 17/20) in the same tick.
+    #[test]
+    fn an_external_pl_change_leaves_vendor_without_an_ec_write() {
+        let hw = TestHw::default();
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        let mut ctx = ec_ctx(100, Some("0x1"), Some((Some("vendor"), true)));
+
+        daemon.vendor_step(&mut ctx);
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+            0,
+            "the check must only change the internal mode, never clear the EC"
+        );
+        assert!(journal.has("the EC left 0xFF (EPLE); re-asserting the tier envelope"));
+
+        // Step 14 of the same tick re-asserts the tier cap: performance is 17/20.
+        daemon.reassert_step(&ctx);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            daemon.pl_limits(),
+            crate::PowerLimits::new(17, 20).ok(),
+            "the performance envelope must come back"
+        );
+        assert!(journal.has("pl=17/20W"));
+    }
+
+    /// `EPLE=0x0` is the EC saying "still in 0xFF": stay, and never write a PL cap.
+    #[test]
+    fn an_ec_inside_0xff_keeps_the_vendor_mode() {
+        let hw = TestHw::default();
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        let mut ctx = ec_ctx(100, Some("0x0"), Some((Some("vendor"), true)));
+
+        daemon.vendor_step(&mut ctx);
+        daemon.reassert_step(&ctx);
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            hw.inner.pl_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF means no cap to write"
+        );
+        assert_eq!(daemon.pl_limits(), None);
+    }
+
+    /// Without `EPLE` the executor's claim decides; an UNKNOWN claim (no PL view, or
+    /// `known=false`, or no mode) must leave the mode alone.
+    #[test]
+    fn a_missing_eple_falls_back_to_the_executor_claim_and_unknown_does_nothing() {
+        // claim vendor/known -> stay
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.vendor_step(&mut ec_ctx(100, None, Some((Some("vendor"), true))));
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+
+        // claim none/known -> leave
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.vendor_step(&mut ec_ctx(100, None, Some((Some("none"), true))));
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(journal.has("the EC left 0xFF (claim)"));
+
+        // no PL view -> stay
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.vendor_step(&mut ec_ctx(100, None, None));
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+
+        // known=false -> stay
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.vendor_step(&mut ec_ctx(100, None, Some((Some("none"), false))));
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::VendorPerf,
+            "an unconfirmed claim must never fake an exit"
+        );
+    }
+
+    /// `EPLE=0x0` but the claim says `none` (executor restart / stale claim): the EC wins, the
+    /// mode stays, and the mismatch is journalled ONCE.
+    #[test]
+    fn the_ec_beats_a_stale_claim_and_says_so_once() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        for at in 100..105 {
+            daemon.vendor_step(&mut ec_ctx(at, Some("0x0"), Some((Some("none"), true))));
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert_eq!(
+            journal.count("the executor claim says the PL is not in 0xFF but"),
+            1,
+            "the mismatch is an edge, not a per-tick line"
+        );
+    }
+
+    /// `want == false` (battery/system) still takes the normal exit, marker and all -- the new
+    /// check must not short-circuit the fan/PL release.
+    #[test]
+    fn a_manual_fan_with_want_false_still_takes_the_normal_exit() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(true); // battery: want == false
+        daemon.refresh_manual(100);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        daemon.vendor_step(&mut ec_ctx(100, Some("0x1"), Some((Some("vendor"), true))));
+
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "the normal exit clears it"
+        );
+    }
+
     /// TASKS r120 T209: a manual fan set AFTER the machine entered 0xFF must leave 0xFF (or
     /// the package stays uncapped at 27-33 W) and must keep the human's duty.
     #[test]
@@ -3020,7 +3291,8 @@ mod tests {
         assert!(daemon.policy.manual_active);
         daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
 
-        let mut ctx = vendor_ctx(100);
+        // The EC is in 0xFF (EPLE=0x0) and the human set 60 %: the r120 path must own this.
+        let mut ctx = ec_ctx(100, Some("0x0"), Some((Some("vendor"), true)));
         daemon.vendor_step(&mut ctx);
 
         assert_eq!(
@@ -3154,6 +3426,17 @@ mod tests {
             daemon.vendor_step(&mut ctx);
         }
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+
+        // TASKS r121 T210: the tick AFTER a normal entry must not be kicked out. The EC says
+        // `EPLE=0x0` and the executor says `vendor`, which is exactly what the real entry
+        // produces; a false exit here would drop a working 0xFF.
+        let mut steady = ec_ctx(110, Some("0x0"), Some((Some("vendor"), true)));
+        daemon.vendor_step(&mut steady);
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::VendorPerf,
+            "a healthy 0xFF must survive the reconciliation"
+        );
 
         // The VR hard line trips the episode: one eco clear + release.
         ctx.now = crate::BootTime(200);

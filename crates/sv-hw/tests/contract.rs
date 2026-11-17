@@ -250,6 +250,7 @@ fn reset_and_resume_reapply_the_current_profile() {
         spp: Spp::Performance,
         desired_curve: Curve::Quiet,
         desired_limits: Some(PowerLimits::new(5, 5).unwrap()),
+        vendor: false,
     };
     for request in [Request::Reset, Request::Resume] {
         let p = plan(&request, &ctx);
@@ -274,6 +275,54 @@ fn reset_and_resume_reapply_the_current_profile() {
             "{request:?}"
         );
     }
+}
+
+/// TASKS r121 T210: a cap written from inside the firmware's 0xFF policy must leave that
+/// policy first (`SEPL(0)` makes the EC ignore `0xCA/0xCB`), and must NOT release a manual
+/// fan: the sequence has no `Fsl(0)`.
+#[test]
+fn a_cap_written_from_vendor_leaves_0xff_without_releasing_the_fan() {
+    let ctx = Context {
+        desired_curve: Curve::Quiet,
+        vendor: true,
+        ..Context::default()
+    };
+    let p = plan(&Request::SetPowerLimits { pl1: 15, pl2: 15 }, &ctx);
+    assert_eq!(
+        p.actions,
+        vec![
+            AcpiAction::Sefm(0x00),
+            AcpiAction::Sepl(0x01),
+            AcpiAction::Ec88 {
+                cmd: 0xB5,
+                reg: 0x79,
+                lo: Curve::Quiet.byte(),
+                hi: 0,
+            },
+            AcpiAction::Ec88 {
+                cmd: 0xB5,
+                reg: 0xCA,
+                lo: 15,
+                hi: platform::PL_EPLT,
+            },
+            AcpiAction::Ec88 {
+                cmd: 0xB5,
+                reg: 0xCB,
+                lo: 15,
+                hi: 0,
+            },
+        ]
+    );
+    assert!(
+        !p.actions.contains(&AcpiAction::Fsl(0)),
+        "a `pl` write must not release a manual fan"
+    );
+    // Outside vendor the sequence is unchanged: just the two PL registers.
+    let p = plan(
+        &Request::SetPowerLimits { pl1: 15, pl2: 15 },
+        &Context::default(),
+    );
+    assert_eq!(p.actions.len(), 2);
 }
 
 // --- the guard: refuse, never clamp ------------------------------------------

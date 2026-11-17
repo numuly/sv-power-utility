@@ -51,6 +51,10 @@ pub struct Context {
     /// Custom limits to keep in force, if any. `None` leaves `0xCA/0xCB` to the
     /// firmware (which is what upstream does).
     pub desired_limits: Option<PowerLimits>,
+    /// TASKS r121 T210: the EC is currently in the firmware's own 0xFF policy
+    /// (`SEPL(0)`), where it IGNORES `0xCA/0xCB`. A cap write must leave that policy
+    /// first or it is a silent no-op.
+    pub vendor: bool,
 }
 
 impl Default for Context {
@@ -59,6 +63,7 @@ impl Default for Context {
             desired_curve: Curve::Cool,
             spp: Spp::Balanced,
             desired_limits: None,
+            vendor: false,
         }
     }
 }
@@ -160,6 +165,14 @@ pub fn plan(request: &Request, ctx: &Context) -> Plan {
         Request::ReleaseFanSpeed => ack(platform::release_fan_speed_actions()),
         Request::SetFanSpeed { value } => ack(platform::fan_speed_actions(value.get())),
         Request::SetPowerLimits { pl1, pl2 } => match PowerLimits::new(*pl1, *pl2) {
+            // TASKS r121 T210: under `SEPL(0)` the EC ignores `0xCA/0xCB`, so a cap written
+            // from the vendor policy used to be a silent no-op ("pl 15 then nothing"). Leave
+            // the 0xFF policy first, re-assert the curve, then write the cap. `Fsl(0)` is
+            // deliberately absent: a manual fan must survive a `pl` write (r120 T209).
+            Ok(limits) if ctx.vendor => ack(platform::leave_vendor_with_limits_actions(
+                limits,
+                ctx.desired_curve,
+            )),
             Ok(limits) => ack(platform::power_limit_actions(limits)),
             // Refuse with a reason, and with NO actions: the privileged side must
             // not "helpfully" clamp (sv-spec §3; the deployed Python says the same
