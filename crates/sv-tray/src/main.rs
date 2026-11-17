@@ -207,6 +207,58 @@ mod tests {
         assert_eq!(tier_index(""), 2, "no intent means balanced");
     }
 
+    /// TASKS r114 T176: the tray's turbo row shares the terminal menu's five-state rule.
+    #[test]
+    fn the_tray_turbo_row_cycles_or_says_why_not() {
+        let mut view = View {
+            reachable: true,
+            on_ac: Some(true),
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned())),
+            turbo: sv_core::Turbo::On,
+            ..View::default()
+        };
+        assert_eq!(turbo_action(&view), TurboAction::Cycle);
+
+        view.control = sv_core::classify_control(sv_core::PolicyRead::Value("nonsense".to_owned()));
+        assert_eq!(
+            turbo_action(&view),
+            TurboAction::Inert(TurboInert::ModeInvalid)
+        );
+
+        view.control = sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned()));
+        view.on_ac = Some(false);
+        assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Battery));
+
+        view.on_ac = None;
+        assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Unknown));
+        view.on_ac = Some(true);
+        view.reachable = false;
+        assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Unknown));
+
+        view.reachable = true;
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned()));
+        assert_eq!(
+            turbo_action(&view),
+            TurboAction::Inert(TurboInert::AutoTier)
+        );
+
+        // Firmware mode can still pin it (r110 T156); the label shows the current value.
+        view.control = sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned()));
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned()));
+        assert_eq!(turbo_action(&view), TurboAction::Cycle);
+        let text = sv_client::present::text();
+        assert_eq!(
+            turbo_menu_label(&view, &text),
+            format!("{}: {}", text.turbo_label, text.on_word)
+        );
+
+        // An inert label carries the reason (no transient notification in ksni).
+        view.on_ac = Some(false);
+        let label = turbo_menu_label(&view, &text);
+        assert_eq!(label, text.turbo_note_battery);
+    }
+
     #[test]
     fn a_live_instance_refuses_a_second_claim_and_releases_on_exit() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -480,6 +532,24 @@ impl Tray {
         self.set_mode(if system { "sv" } else { "system" });
     }
 
+    /// Cycle the turbo policy (TASKS r114 T176): `auto -> on -> off -> auto`. This is a
+    /// POLICY-file write like the terminal menu's `run_turbo`; it never sends an executor
+    /// request. An inert state refreshes the label (which carries the reason) and writes
+    /// nothing.
+    fn cycle_turbo(&mut self) {
+        let view = self.snapshot();
+        if let TurboAction::Cycle = turbo_action(&view) {
+            let next = view.turbo.next();
+            if let Err(err) = write_policy_file(&self.config.turbo_file, next.name()) {
+                eprintln!(
+                    "sv-tray: cannot set turbo {}: {err}",
+                    self.config.turbo_file.display()
+                );
+            }
+        }
+        self.refresh();
+    }
+
     /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
     fn set_mode(&mut self, mode: &str) {
         if let Err(err) = write_policy_file(&self.config.mode_file, mode) {
@@ -558,6 +628,63 @@ fn sentinel_state_dir() -> std::path::PathBuf {
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/run/sv-sentinel"))
+}
+
+/// Why the tray's turbo row will not change anything (TASKS r114 T176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurboInert {
+    ModeInvalid,
+    Battery,
+    Unknown,
+    AutoTier,
+}
+
+/// What a click on the tray's turbo row should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurboAction {
+    /// `auto -> on -> off -> auto`, writing only the turbo file.
+    Cycle,
+    /// Refused: show the reason in the label instead of pretending a write happened.
+    Inert(TurboInert),
+}
+
+/// The ONE rule for the tray's turbo row, shared with the terminal menu's `run_turbo`
+/// semantics: a policy-file write only, never an executor request. Five states are covered:
+/// mode invalid, battery, power unknown/unreachable, the sv+auto tier, and the cycling case.
+fn turbo_action(view: &View) -> TurboAction {
+    if view.control.source == PolicySource::Invalid {
+        return TurboAction::Inert(TurboInert::ModeInvalid);
+    }
+    if view.on_ac == Some(false) {
+        return TurboAction::Inert(TurboInert::Battery);
+    }
+    if !view.reachable || view.on_ac.is_none() {
+        return TurboAction::Inert(TurboInert::Unknown);
+    }
+    // TASKS r105 T145: with the auto tier sv manages turbo; a manual pin is inert until 2-4.
+    if view.control.name() == Some("sv") && view.tier.name() == Some("auto") {
+        return TurboAction::Inert(TurboInert::AutoTier);
+    }
+    TurboAction::Cycle
+}
+
+/// The turbo row's label. When a click is inert the LABEL carries the reason (ksni has no
+/// transient notification), so the menu never looks like it accepted a change it refused.
+fn turbo_menu_label(view: &View, t: &Text) -> String {
+    match turbo_action(view) {
+        TurboAction::Inert(TurboInert::ModeInvalid) => t.turbo_note_mode_invalid.to_owned(),
+        TurboAction::Inert(TurboInert::Battery) => t.turbo_note_battery.to_owned(),
+        TurboAction::Inert(TurboInert::Unknown) => t.turbo_note_unknown.to_owned(),
+        TurboAction::Inert(TurboInert::AutoTier) => t.turbo_note_auto_tier.to_owned(),
+        TurboAction::Cycle => {
+            let word = match view.turbo {
+                sv_core::Turbo::Auto => t.turbo_auto,
+                sv_core::Turbo::On => t.on_word,
+                sv_core::Turbo::Off => t.off_word,
+            };
+            format!("{}: {word}", t.turbo_label)
+        }
+    }
 }
 
 fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<Tray> {
@@ -710,6 +837,11 @@ impl ksni::Tray for Tray {
             }
             .into(),
             check(t.firmware_toggle, firmware),
+            item(
+                turbo_menu_label(&view, &t),
+                matches!(turbo_action(&view), TurboAction::Cycle),
+                Tray::cycle_turbo,
+            ),
             MenuItem::Separator,
             submenu(t.details, details(&view, &t)),
             item(t.quit, true, |tray| {
@@ -2208,8 +2340,8 @@ mod menu_refresh_tests {
         }
     }
 
-    /// r43 T1: the top level is the header + FOUR tiers + the firmware toggle + details + quit.
-    /// Diagnostics moved into the submenu, so the label count is bounded (design: 8).
+    /// r43 T1: the top level is FOUR tiers + the firmware toggle + turbo + details + quit.
+    /// Diagnostics moved into the submenu, so the label count is bounded (r114 T176: 8).
     #[test]
     fn the_top_level_menu_has_one_axis_and_at_most_eight_labels() {
         let tray = tray_with(view_at(true), Path::new("/tmp/does-not-matter"));
@@ -2217,8 +2349,8 @@ mod menu_refresh_tests {
         // TASKS r58 T45: no gray status row any more -- the menu starts with the radios.
         assert_eq!(
             labels.len(),
-            7,
-            "4 tiers + 1 firmware + 1 details + 1 quit: {labels:?}"
+            8,
+            "4 tiers + 1 firmware + 1 turbo + 1 details + 1 quit: {labels:?}"
         );
         assert!(
             labels[0].starts_with(text().tier_labels[0]),
@@ -2227,10 +2359,12 @@ mod menu_refresh_tests {
         assert_eq!(&labels[1..4], &text().tier_labels[1..], "one tier axis");
         assert!(labels[0].contains(text().recommended), "{labels:?}");
         assert_eq!(labels[4], text().firmware_toggle);
-        assert_eq!(labels[5], text().details);
-        assert_eq!(labels[6], text().quit);
+        // r114 T176: the turbo row shares the terminal menu's five-state rule.
+        assert!(labels[5].contains(text().turbo_label), "{labels:?}");
+        assert_eq!(labels[6], text().details);
+        assert_eq!(labels[7], text().quit);
         // The menu ITEM count (separators included) also stays inside the design's bound.
-        assert!(tray.menu().len() <= 8, "{} items", tray.menu().len());
+        assert!(tray.menu().len() <= 9, "{} items", tray.menu().len());
     }
 
     /// r43.1 (owner): the icon NEVER changes. Every state returns the same name -- the state
