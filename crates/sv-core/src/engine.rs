@@ -691,20 +691,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // describes the hardware, so drop it here instead of claiming `manual` forever.
             self.note_governor_released_manual("vendor perf trip: eco 10 W + fan release");
         }
-        // TASKS r66 T70: a hand-back that was REFUSED is still owed. The EC may hold
-        // `SEPL(0)` (0xFF), so nothing here may claim the episode is over -- nor start a new
-        // staging episode on top of a state nobody confirmed. The retry is bounded by
-        // `RETRY_BACKOFF_S`; until it lands the mode stays where it was (no PL writes in
-        // `VendorPerf`, fan still leaned).
-        if self.pl.exit_pending() {
-            self.leave_vendor_step(ctx.now);
-            return;
-        }
-        // TASKS r118 T193: a manual marker owns the fan, and EVERY staging hand-back starts
-        // with `Fsl(0)` (`platform::power_mode_actions` / `release_to_firmware_actions`), so
-        // staging would silently take the fan back while `sv status` still says `manual`.
-        // Keep the tier's PL envelope (still the VR actuator) and let the fan be the user's.
-        // The exit/hand-back above still runs: leaving 0xFF is the cool direction.
         // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
         // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
         // and never does.
@@ -713,17 +699,47 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.effective_tier(self.loop_state.battery_now),
             self.on_battery(),
         );
-        // TASKS r118 T193: a manual marker owns the fan, and EVERY staging hand-back starts
-        // with `Fsl(0)` (`platform::power_mode_actions` / `release_to_firmware_actions`), so
-        // staging would silently take the fan back while `sv status` still says `manual`.
-        // Keep the tier's PL envelope (still the VR actuator) and let the fan be the user's.
-        // `want == false` still falls through to the exit below: leaving 0xFF is the cool
-        // direction, and that release is recorded by `leave_vendor_step`.
+        // TASKS r66 T70: a hand-back that was REFUSED is still owed. The EC may hold
+        // `SEPL(0)` (0xFF), so nothing here may claim the episode is over -- nor start a new
+        // staging episode on top of a state nobody confirmed. The retry is bounded by
+        // `RETRY_BACKOFF_S`; until it lands the mode stays where it was (no PL writes in
+        // `VendorPerf`, fan still leaned).
+        //
+        // TASKS r120 T209: with a manual marker the retry must KEEP the duty -- the exit's
+        // `Fsl(0)` would otherwise drop the human's fan on top of a refused hand-back.
+        if self.pl.exit_pending() {
+            if self.policy.manual_active && want {
+                self.leave_vendor_keep_manual(ctx.now);
+            } else {
+                self.leave_vendor_step(ctx.now);
+            }
+            return;
+        }
+        // TASKS r118 T193 / r120 T209: a manual marker owns the fan, and EVERY staging
+        // hand-back starts with `Fsl(0)` (`platform::power_mode_actions` /
+        // `release_to_firmware_actions`), so staging would silently take the fan back while
+        // `sv status` still says `manual`. Keep the tier's PL envelope (still the VR actuator)
+        // and let the fan be the user's.
+        //
+        // r118 handled `Staging` and `TierEnvelope` but returned in `VendorPerf`, so a manual
+        // fan set AFTER the machine entered 0xFF left `SEPL(0)`/`EPLE=0x0` in force: the fan
+        // obeyed the human while the package ran at 27-33 W with no cap (measured). Leaving
+        // 0xFF is the fix; re-taking the duty afterwards is what makes it safe to do.
+        //
+        // `want == false` (battery/system) still falls through to the exit below: leaving 0xFF
+        // is the cool direction, and that release is recorded by `leave_vendor_step`.
         if self.policy.manual_active && want {
-            if self.pl.mode() == crate::pl::PlMode::Staging {
-                // No EC write: staging only wrote PL caps so far, and the tier envelope
-                // re-asserts its own cap on the next interval.
-                self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            match self.pl.mode() {
+                crate::pl::PlMode::VendorPerf => {
+                    self.leave_vendor_keep_manual(ctx.now);
+                    return;
+                }
+                crate::pl::PlMode::Staging => {
+                    // No EC write: staging only wrote PL caps so far, and the tier envelope
+                    // re-asserts its own cap on the next interval.
+                    self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+                }
+                crate::pl::PlMode::TierEnvelope => {}
             }
             // TASKS r119 T208: ONCE per marker episode, including the steady `TierEnvelope`
             // case -- silence here read as "0xFF should be on but is not, for no reason".
@@ -874,6 +890,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     ///
     /// Returns whether the hand-back landed (tests only; the caller ignores it).
     fn leave_vendor_step(&mut self, now: crate::BootTime) -> bool {
+        if !self.clear_vendor_to_envelope(now) {
+            return false;
+        }
+        // TASKS r118 T193: the hand-back's first action is `Fsl(0)`, so a manual marker no
+        // longer describes the fan.
+        self.note_governor_released_manual("vendor perf exit");
+        // TASKS r86 T110: the clear re-derives `0x79`, so the executor's claim is now
+        // `auto:<curve>` -- our own doing. Mark it; the fan step re-writes the duty once.
+        self.fan.note_claim_change();
+        self.journal
+            .event("vendor perf: released to firmware eco; re-asserting the tier cap");
+        true
+    }
+
+    /// Clear the custom limits and return to the tier envelope; `true` when it landed.
+    ///
+    /// Shared by the normal hand-back and the manual-fan one (TASKS r120 T209): they differ
+    /// only in what happens to the fan AFTER the clear, which is the part that must not be
+    /// duplicated. A refused clear keeps `exit_pending` and the `RETRY_BACKOFF_S` retry.
+    fn clear_vendor_to_envelope(&mut self, now: crate::BootTime) -> bool {
         if !self.pl.exit_due(now) {
             return false;
         }
@@ -898,14 +934,55 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         self.pl.clear_exit_pending();
         self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
-        // TASKS r118 T193: the hand-back's first action is `Fsl(0)`, so a manual marker no
-        // longer describes the fan.
-        self.note_governor_released_manual("vendor perf exit");
-        // TASKS r86 T110: the clear re-derives `0x79`, so the executor's claim is now
-        // `auto:<curve>` -- our own doing. Mark it; the fan step re-writes the duty once.
-        self.fan.note_claim_change();
-        self.journal
-            .event("vendor perf: released to firmware eco; re-asserting the tier cap");
+        true
+    }
+
+    /// TASKS r120 T209: leave the firmware 0xFF while KEEPING the human's fan.
+    ///
+    /// The exit sequence starts with `Fsl(0)` (`release_to_firmware_actions`), so the manual
+    /// override is gone the moment the cap comes back. Immediately re-take it with the duty
+    /// from the marker: the marker stays, `sv status` keeps saying `manual`, and the tier
+    /// envelope (17/20 on performance) is re-asserted by `reassert_step` in the same tick.
+    ///
+    /// A refused clear keeps `exit_pending` (retried, never reported as done). A clear that
+    /// landed but a re-take that was REFUSED drops the marker the same way any other governor
+    /// release does: the fan is no longer the human's, and the display says "unconfirmed".
+    fn leave_vendor_keep_manual(&mut self, now: crate::BootTime) -> bool {
+        let Some(speed) = self.policy.manual_speed() else {
+            // A marker without a usable duty cannot be honoured: take the normal exit, which
+            // clears it (the safe direction -- we never guess 0 %).
+            return self.leave_vendor_step(now);
+        };
+        if !self.clear_vendor_to_envelope(now) {
+            return false;
+        }
+        let retake = if self.config.dry_run {
+            self.journal.event(&format!(
+                "[dry-run] would leave 0xFF and re-take the manual fan at {speed}%"
+            ));
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            self.hw.set_fan_speed(speed)
+        };
+        for warning in &retake.warnings {
+            self.journal.warn(warning);
+        }
+        if !retake.ok {
+            self.journal.warn(&format!(
+                "vendor perf: the 0xFF exit landed but re-taking the manual fan at {speed}% was \
+                 REFUSED; the fan is no longer claimed as manual"
+            ));
+            self.note_governor_released_manual("vendor perf exit: the manual re-take was refused");
+            return false;
+        }
+        self.fan.note_manual_retake(speed);
+        self.journal.event(&format!(
+            "vendor perf: manual fan -> left the firmware 0xFF to keep the tier cap (fan stays \
+             at {speed}%)"
+        ));
         true
     }
 
@@ -1708,6 +1785,9 @@ mod tests {
         /// TASKS r118 T205: the ORDER of the EC writes, so a vendor episode can be asserted as
         /// a sequence and not just as a total.
         order: std::sync::Mutex<Vec<&'static str>>,
+        /// TASKS r120 T209: the duty of the last `set-fan-speed`, so "the manual fan was
+        /// re-taken" is asserted as a value, not just as a call count.
+        fan_pct: std::sync::Mutex<Option<u8>>,
     }
 
     impl HwClient for TestHw {
@@ -1751,6 +1831,7 @@ mod tests {
         }
         fn set_fan_speed(&self, pct: u8) -> ApplyOutcome {
             self.inner.fan_calls.fetch_add(1, Ordering::SeqCst);
+            *self.inner.fan_pct.lock().expect("fan pct lock") = Some(pct);
             let ok = self.inner.fan_ok.load(Ordering::SeqCst);
             if ok {
                 // A real `set-fan-speed` leaves the claim as `override:<pct>`.
@@ -2910,6 +2991,135 @@ mod tests {
         );
     }
 
+    /// TASKS r120 T209: a manual fan set AFTER the machine entered 0xFF must leave 0xFF (or
+    /// the package stays uncapped at 27-33 W) and must keep the human's duty.
+    #[test]
+    fn a_manual_fan_leaves_vendor_perf_and_keeps_its_duty() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+        // The marker (speed=60) is what the exit re-takes.
+        daemon.refresh_manual(100);
+        assert!(daemon.policy.manual_active);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::TierEnvelope,
+            "the tier envelope must be back in charge of the PL cap"
+        );
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *hw.inner.fan_pct.lock().expect("fan pct lock"),
+            Some(60),
+            "the manual duty must be re-taken after the exit"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            0,
+            "a kept manual fan must not lose its marker"
+        );
+        assert!(daemon.policy.manual_active);
+        assert!(journal.has("left the firmware 0xFF to keep the tier cap"));
+        assert!(
+            !journal.has("manual fan released by the governor"),
+            "the fan was kept, so nothing was released"
+        );
+    }
+
+    /// TASKS r120 T209: a REFUSED exit must not claim to have left 0xFF, must not re-take the
+    /// fan (that would fake ownership) and must keep the marker for the retry.
+    #[test]
+    fn a_refused_manual_vendor_exit_stays_in_0xff_and_keeps_the_marker() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(false, Ordering::SeqCst);
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+        daemon.refresh_manual(100);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(daemon.pl.exit_pending(), "the exit is still owed");
+        assert_eq!(*hw.inner.fan_pct.lock().expect("fan pct lock"), None);
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+        assert!(journal.has("exit pending"));
+    }
+
+    /// TASKS r120 T209: if the exit lands but the re-take is refused, the fan is NOT the
+    /// human's any more -- drop the marker and say so (the display has "unconfirmed").
+    #[test]
+    fn a_refused_manual_retake_drops_the_marker() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.fan_ok.store(false, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+        daemon.refresh_manual(100);
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        let mut ctx = vendor_ctx(100);
+        daemon.vendor_step(&mut ctx);
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(host.0.load(Ordering::SeqCst), 1, "the marker must go");
+        assert!(!daemon.policy.manual_active);
+        assert!(journal.has(
+            "manual fan released by the governor: vendor perf exit: the manual re-take was refused"
+        ));
+    }
+
     /// TASKS r118 T205: the whole vendor 0xFF episode as a SEQUENCE: stage caps (eco clear,
     /// tier cap), the clear that lets 0xFF land, the entry itself, then the trip's eco clear.
     /// `sv-sim` does not model vendor 0xFF, so this unit test and the machine's journal are
@@ -2978,7 +3188,7 @@ mod tests {
             PolicyRead::Value("performance".to_owned())
         }
         fn manual_fan(&self, _now: u64) -> ManualFan {
-            ManualFan::Active
+            ManualFan::Active(60)
         }
         fn clear_manual_fan(&self) -> Result<bool, String> {
             self.0.fetch_add(1, Ordering::SeqCst);

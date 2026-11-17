@@ -462,6 +462,15 @@ impl PolicyState {
         edge
     }
 
+    /// The active manual marker's duty (TASKS r120 T209).
+    ///
+    /// The governor needs it to keep the human's fan while it leaves the firmware 0xFF: the
+    /// exit's first action is `Fsl(0)`, which drops the manual override.
+    #[must_use]
+    pub fn manual_speed(&self) -> Option<u8> {
+        self.last_manual.as_ref().and_then(crate::ManualFan::speed)
+    }
+
     /// Journal the effective tier (SV-TASKS §7.2): the tier whose OS lever is actually in
     /// force. On AC it is the user's tier; on battery the lever is forced to power-saver.
     /// Journalled on transitions only.

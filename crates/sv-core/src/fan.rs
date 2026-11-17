@@ -269,6 +269,20 @@ impl FanController {
         self.fallback_until = None;
     }
 
+    /// TASKS r120 T209: the governor left 0xFF and re-took the human's duty itself.
+    ///
+    /// `manual_active` stays set, so `step` keeps returning `Done` -- this only makes the
+    /// controller's belief match the register (`PEN1`) and stops a stale `release_pending`
+    /// from writing a 0 % release later.
+    pub fn note_manual_retake(&mut self, duty: u8) {
+        self.duty = duty;
+        self.integral = 0;
+        self.release_pending = false;
+        self.refused = 0;
+        self.fallback_until = None;
+        self.claim_refresh_pending = false;
+    }
+
     /// The executor restarted: its claim reset, but the EC registers (including `_FSL`) did
     /// not. Force one release on the next duty-0 tick.
     pub fn on_reconnect(&mut self) {

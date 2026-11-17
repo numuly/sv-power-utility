@@ -638,7 +638,7 @@ impl ManualFanState {
     #[must_use]
     pub fn from_manual(read: &ManualFan) -> Self {
         match read {
-            ManualFan::Active => Self::Active,
+            ManualFan::Active(_) => Self::Active,
             ManualFan::Inactive => Self::Inactive,
             ManualFan::Invalid(_) => Self::Invalid,
         }
@@ -1082,8 +1082,10 @@ where
 /// The manual-fan marker's truth table (round 22 S4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualFan {
-    /// A valid marker from the current boot: a human owns the fan.
-    Active,
+    /// A valid marker from the current boot: a human owns the fan at this duty (the marker's
+    /// `speed=`). TASKS r120 T209: the governor needs the duty to KEEP the manual fan while it
+    /// leaves the firmware 0xFF (the exit's `Fsl(0)` would otherwise drop it).
+    Active(u8),
     /// No marker, or a marker from an earlier boot / with a future stamp.
     Inactive,
     /// The marker exists but is empty or malformed: do not own the fan, warn once.
@@ -1093,7 +1095,16 @@ pub enum ManualFan {
 impl ManualFan {
     #[must_use]
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Active)
+        matches!(self, Self::Active(_))
+    }
+
+    /// The marker's duty, `None` when nobody owns the fan.
+    #[must_use]
+    pub fn speed(&self) -> Option<u8> {
+        match self {
+            Self::Active(speed) => Some(*speed),
+            Self::Inactive | Self::Invalid(_) => None,
+        }
     }
 }
 
@@ -1117,12 +1128,15 @@ pub fn classify_manual_fan(
     }
     let mut boottime = None;
     let mut boot_id = None;
+    let mut speed = None;
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("boottime=") {
             boottime = Some(value.trim().parse::<u64>());
         } else if let Some(value) = line.strip_prefix("boot_id=") {
             let value = value.trim();
             boot_id = (!value.is_empty()).then(|| value.to_owned());
+        } else if let Some(value) = line.strip_prefix("speed=") {
+            speed = Some(value.trim().parse::<u8>());
         }
     }
     let Some(boottime) = boottime else {
@@ -1145,7 +1159,15 @@ pub fn classify_manual_fan(
             return ManualFan::Inactive;
         }
     }
-    ManualFan::Active
+    // TASKS r120 T209: the duty is what lets the governor re-take the fan after leaving 0xFF.
+    // A marker without a usable duty cannot be honoured -- treat it as invalid (the safe
+    // direction: the governor keeps the fan) instead of guessing 0 %.
+    match speed {
+        Some(Ok(speed @ 1..=100)) => ManualFan::Active(speed),
+        Some(Ok(0)) | Some(Err(_)) => ManualFan::Invalid("bad speed".to_owned()),
+        Some(Ok(_)) => ManualFan::Invalid("speed out of range".to_owned()),
+        None => ManualFan::Invalid("no speed".to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -1392,7 +1414,7 @@ mod tests {
                 Some("now"),
                 100
             ),
-            ManualFan::Active
+            ManualFan::Active(50)
         );
     }
 

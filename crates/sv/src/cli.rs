@@ -4153,7 +4153,7 @@ mod tests {
         for needle in ["source=fan-speed", "speed=50", "boottime=", "boot_id="] {
             assert!(text.contains(needle), "marker lost {needle:?}: {text}");
         }
-        assert_eq!(manual_fan_active(&path, u64::MAX), ManualFan::Active);
+        assert_eq!(manual_fan_active(&path, u64::MAX), ManualFan::Active(50));
 
         std::fs::write(
             &path,
@@ -4183,10 +4183,10 @@ mod tests {
         let boot = read_boot_id().expect("the kernel boot id");
         std::fs::write(
             &path,
-            format!("source=fan-speed\nboottime=50\nboot_id={boot}\n"),
+            format!("source=fan-speed\nspeed=45\nboottime=50\nboot_id={boot}\n"),
         )
         .unwrap();
-        assert_eq!(manual_fan_active(&path, 100), ManualFan::Active);
+        assert_eq!(manual_fan_active(&path, 100), ManualFan::Active(45));
 
         assert!(clear_manual_fan(&path).unwrap());
         assert!(!clear_manual_fan(&path).unwrap());
