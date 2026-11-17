@@ -22,6 +22,10 @@ use std::fmt;
 /// Deliberately **not** `Deserialize`: a derived impl would hand out unvalidated
 /// values, defeating the point. Responses from the executor are treated as
 /// claims (the registers are write-only anyway), so nothing needs to parse one.
+/// The lowest power limit the governor may command (the executor's safe envelope minimum,
+/// TASKS r122 T213). One name for the floor used by the envelope loop and the skin backstop.
+pub const PL_FLOOR_W: u8 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
 pub struct PowerLimits {
     pl1: u8,

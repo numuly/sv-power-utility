@@ -664,7 +664,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// without it the 0xFF is immediately overwritten by 17/20 (measured in r37).
     fn vendor_step(&mut self, ctx: &mut TickContext) {
         // TASKS r39.1: the confirmation and the trip run FIRST, so a trip this tick cannot be
-        // skipped by the staging branch below.
+        // skipped by any branch below.
         let tripped = self.pl.vendor_step(
             crate::pl::VendorSample {
                 vr: ctx.telemetry.vr_c,
@@ -699,213 +699,209 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.effective_tier(self.loop_state.battery_now),
             self.on_battery(),
         );
-        // TASKS r66 T70: a hand-back that was REFUSED is still owed. The EC may hold
-        // `SEPL(0)` (0xFF), so nothing here may claim the episode is over -- nor start a new
-        // staging episode on top of a state nobody confirmed. The retry is bounded by
-        // `RETRY_BACKOFF_S`; until it lands the mode stays where it was (no PL writes in
-        // `VendorPerf`, fan still leaned).
-        //
-        // TASKS r120 T209: with a manual marker the retry must KEEP the duty -- the exit's
-        // `Fsl(0)` would otherwise drop the human's fan on top of a refused hand-back.
-        if self.pl.exit_pending() {
-            if self.policy.manual_active && want {
-                self.leave_vendor_keep_manual(ctx.now);
-            } else {
+        let manual = if self.policy.manual_active {
+            self.policy.manual_speed()
+        } else {
+            None
+        };
+        let mode = self.pl.mode();
+        let truth = self.vendor_truth(ctx);
+        // The staging gate has SIDE EFFECTS (it advances the two-tick busy counter and
+        // journals the deferred line once), so it is only consulted when it can decide
+        // something: wanted, no manual fan, and the envelope is the current mode.
+        let staging_allowed = want
+            && manual.is_none()
+            && mode == crate::pl::PlMode::TierEnvelope
+            && self.staging_entry_allowed(ctx.now);
+        // ONE pure decision (TASKS r122 T212): the order lives in `sv_core::vendor`, not in
+        // this 100-line branch nest. Three rounds of bugs (r118/r120/r121) were order bugs.
+        let decision = crate::decide_vendor(&crate::VendorInput {
+            want,
+            manual,
+            mode,
+            exit_pending: self.pl.exit_pending(),
+            truth,
+            staging_allowed,
+        });
+        match decision {
+            crate::VendorDecision::Keep => self.note_claim_mismatch(ctx, mode, truth),
+            crate::VendorDecision::RetryExit | crate::VendorDecision::Leave => {
                 self.leave_vendor_step(ctx.now);
             }
-            return;
-        }
-        // TASKS r118 T193 / r120 T209: a manual marker owns the fan, and EVERY staging
-        // hand-back starts with `Fsl(0)` (`platform::power_mode_actions` /
-        // `release_to_firmware_actions`), so staging would silently take the fan back while
-        // `sv status` still says `manual`. Keep the tier's PL envelope (still the VR actuator)
-        // and let the fan be the user's.
-        //
-        // r118 handled `Staging` and `TierEnvelope` but returned in `VendorPerf`, so a manual
-        // fan set AFTER the machine entered 0xFF left `SEPL(0)`/`EPLE=0x0` in force: the fan
-        // obeyed the human while the package ran at 27-33 W with no cap (measured). Leaving
-        // 0xFF is the fix; re-taking the duty afterwards is what makes it safe to do.
-        //
-        // `want == false` (battery/system) still falls through to the exit below: leaving 0xFF
-        // is the cool direction, and that release is recorded by `leave_vendor_step`.
-        if self.policy.manual_active && want {
-            match self.pl.mode() {
-                crate::pl::PlMode::VendorPerf => {
-                    self.leave_vendor_keep_manual(ctx.now);
-                    return;
-                }
-                crate::pl::PlMode::Staging => {
+            crate::VendorDecision::LeaveManual(speed) => {
+                self.leave_vendor_keep_manual(ctx.now, speed);
+            }
+            crate::VendorDecision::ManualBlock => {
+                if mode == crate::pl::PlMode::Staging {
                     // No EC write: staging only wrote PL caps so far, and the tier envelope
                     // re-asserts its own cap on the next interval.
                     self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
                 }
-                crate::pl::PlMode::TierEnvelope => {}
-            }
-            // TASKS r119 T208: ONCE per marker episode, including the steady `TierEnvelope`
-            // case -- silence here read as "0xFF should be on but is not, for no reason".
-            if self.pl.note_manual_block() {
-                self.journal.event(
-                    "vendor perf: a manual fan marker is set; not staging and not entering \
-                     0xFF (the tier envelope keeps the PL cap, the fan stays the user's)",
-                );
-            }
-            return;
-        }
-        // TASKS r121 T210: an EXTERNAL `sv pl`/`sv mode system` round trip can take the EC out
-        // of 0xFF while our mode still says `VendorPerf`; `pl.step` then writes nothing and a
-        // performance tier sits at the firmware's eco 10 W until a tier change or a restart.
-        // Reconcile against the EC (EPLE) / the executor claim -- in place, with NO EC write.
-        // Order: after the manual branch (r120's exit owns that case), before staging, and only
-        // with `want` (the `!want` exit below owns the marker/fan release).
-        if want && !self.policy.manual_active && self.pl.mode() == crate::pl::PlMode::VendorPerf {
-            match self.vendor_truth(ctx) {
-                VendorTruth::Left(source) => {
-                    self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
-                    self.journal.event(&format!(
-                        "vendor perf: the EC left 0xFF ({source}); re-asserting the tier envelope"
-                    ));
+                // TASKS r119 T208: ONCE per marker episode, including the steady
+                // `TierEnvelope` case -- silence read as "0xFF should be on but is not".
+                if self.pl.note_manual_block() {
+                    self.journal.event(
+                        "vendor perf: a manual fan marker is set; not staging and not entering \
+                         0xFF (the tier envelope keeps the PL cap, the fan stays the user's)",
+                    );
                 }
-                VendorTruth::Inside => {
-                    // EPLE says 0xFF but the claim does not (an executor restart, a stale
-                    // claim): the EC is the truth -- stay, and say so once per episode.
-                    let claim = ctx
-                        .telemetry
-                        .status
-                        .pl
-                        .as_ref()
-                        .and_then(|pl| pl.mode.as_deref());
-                    if !matches!(claim, Some("vendor") | None) && self.pl.note_claim_mismatch() {
-                        self.journal.event(
-                            "vendor perf: the executor claim says the PL is not in 0xFF but \
-                             EPLE=0x0; the EC is the truth, staying",
-                        );
-                    }
-                }
-                VendorTruth::Unknown => {}
             }
-        }
-        // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
-        // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
-        // actuator until the fan is in position.
-        //
-        // TASKS r84 T107: staging is EXPENSIVE (clear to eco 10 W, write 17/20, kick the fan
-        // to 100 %). A performance-tier machine watching video (1-2 busy cores, ~13-16 W)
-        // never sustains the 90 % fan the gate needs, so it would pay that price and then sit
-        // in `Staging`. Package power cannot tell the two cases apart -- the tier envelope
-        // holds both at ~17 W -- CPU occupancy can (r84: 1/2/4/8 threads = 14/26/51/100 %).
-        if want && self.pl.mode() == crate::pl::PlMode::TierEnvelope {
-            let now = ctx.now;
-            let min_busy = self.config.vendor_min_busy_pct;
-            let busy = self.host.cpu_busy_pct();
-            let gate_ok = busy.is_some_and(|busy| busy >= min_busy);
-            if self.pl.staging_blocked(now) {
-                // A timeout said "not now"; nothing to write, nothing to journal each tick.
-            } else if min_busy == 0 {
-                // Old behaviour (`vendor_min_busy_pct = 0`): stage on the first tick with no
-                // occupancy requirement, exactly as before T107.
-                self.pl.set_mode(crate::pl::PlMode::Staging);
-                self.pl.begin_staging(now);
-                self.journal.event(
-                    "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
-                );
-            } else if self.pl.note_gate(gate_ok) {
-                self.pl.set_mode(crate::pl::PlMode::Staging);
-                self.pl.begin_staging(now);
-                self.journal.event(
-                    "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
-                );
-            } else if !gate_ok && self.pl.staging_deferred_due() {
-                // Only say "cpu X% < Y%" when that is TRUE. When the gate IS satisfied but the
-                // two-tick count is not full yet, the next tick stages -- a deferred line
-                // reading "cpu 69% < 50%" would be a lie (seen on the machine).
-                let cpu = busy.map_or_else(|| "?".to_owned(), |busy| busy.to_string());
-                self.journal.event(&format!(
-                    "vendor perf: staging deferred (cpu {cpu}% < {min_busy}%)"
-                ));
-            }
-        }
-        if want && self.pl.mode() == crate::pl::PlMode::Staging {
-            // TASKS r84 T107: a staging episode that cannot get the fan in position must not
-            // hang in `Staging` forever. Give up after 90 s, return to the tier envelope, and
-            // stay off staging for 5 minutes. NEVER force 0xFF: r38/r39 showed VR going
-            // 48 -> 57-58 when 0xFF was entered before the fan was in position.
-            if self.pl.staging_expired(ctx.now) {
-                let duty = self.fan.duty();
-                let vr = ctx
-                    .telemetry
-                    .vr_c
-                    .map_or_else(|| "?".to_owned(), |vr| format!("{vr}C"));
-                self.pl.note_staging_timeout(ctx.now);
+            crate::VendorDecision::ReconcileLeft(source) => {
+                // TASKS r121 T210: an external `sv pl`/mode round trip took the EC out of 0xFF.
+                // Only the internal loop state is stale; no EC write is owed.
                 self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
                 self.journal.event(&format!(
-                    "vendor perf: staging timed out (duty {duty}%, VR {vr}); staying at the tier \
-                     envelope"
+                    "vendor perf: the EC left 0xFF ({source}); re-asserting the tier envelope"
                 ));
-                return;
-            }
-            // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
-            // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
-            // cut the confirmation is measuring. TASKS r41 S2: both writes must LAND before
-            // the episode counts as staged, and a refusal is retried on the 60 s bound.
-            if !self.stage_caps_step(ctx.now) {
-                return;
-            }
-            if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
-                return;
-            }
-            let cleared = if self.config.dry_run {
-                crate::ApplyOutcome {
-                    ok: true,
-                    warnings: Vec::new(),
+                // r121 continued into the staging block in the same tick; keep that.
+                if self.staging_entry_allowed(ctx.now) {
+                    self.begin_staging(ctx.now);
+                    self.staging_step(ctx);
                 }
-            } else {
-                self.hw.clear_power_limits(None)
-            };
-            for warning in &cleared.warnings {
-                self.journal.warn(warning);
             }
-            if !cleared.ok {
-                self.journal
-                    .warn("vendor perf: clearing the custom limits failed; staying staged");
-                return;
+            crate::VendorDecision::BeginStaging => {
+                self.begin_staging(ctx.now);
+                self.staging_step(ctx);
             }
-            let outcome = if self.config.dry_run {
-                self.journal
-                    .event("[dry-run] would enter the vendor 0xFF performance policy");
-                crate::ApplyOutcome {
-                    ok: true,
-                    warnings: Vec::new(),
-                }
-            } else {
-                self.hw.enter_vendor_perf()
-            };
-            for warning in &outcome.warnings {
-                self.journal.warn(warning);
-            }
-            if outcome.ok {
-                self.pl.set_mode(crate::pl::PlMode::VendorPerf);
-                // TASKS r86 T110: `enter_vendor_perf()` sends
-                // `ApplySystemPowerProfile{Performance}`, and the executor answers by
-                // re-deriving the curve -- its claim becomes `auto:<curve>`, which is the SAME
-                // shape an external writer produces. Mark it as OUR change; the fan controller
-                // re-writes the duty once, so the claim names us again. (T109 did this inline
-                // here; the flag covers every call site instead.)
-                self.fan.note_claim_change();
-                self.journal.event(&format!(
-                    "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
-                    self.fan.duty()
-                ));
-            }
+            crate::VendorDecision::Stage => self.staging_step(ctx),
+        }
+    }
+
+    /// Start a staging episode (TASKS r39 S1/r84 T107): the mode, the episode clock, and the
+    /// one-line reason. The caller advances it with [`Self::staging_step`] in the same tick.
+    fn begin_staging(&mut self, now: crate::BootTime) {
+        self.pl.set_mode(crate::pl::PlMode::Staging);
+        self.pl.begin_staging(now);
+        self.journal.event(
+            "vendor perf: staging (eco -> 17/20 until the fan is in position: duty >= 90 % x5 and VR <= 48)",
+        );
+    }
+
+    /// The staging ENTRY gate, with its side effects (TASKS r84 T107).
+    ///
+    /// A timeout blocks it; `vendor_min_busy_pct = 0` is the old unconditional behaviour;
+    /// otherwise the two-tick busy count decides. The "deferred" line is journalled once per
+    /// below-gate episode -- and only when the CPU really IS below the gate (a satisfied gate
+    /// that has not counted two ticks yet would make that line a lie).
+    fn staging_entry_allowed(&mut self, now: crate::BootTime) -> bool {
+        let min_busy = self.config.vendor_min_busy_pct;
+        let busy = self.host.cpu_busy_pct();
+        let gate_ok = busy.is_some_and(|busy| busy >= min_busy);
+        if self.pl.staging_blocked(now) {
+            return false;
+        }
+        if min_busy == 0 || self.pl.note_gate(gate_ok) {
+            return true;
+        }
+        if !gate_ok && self.pl.staging_deferred_due() {
+            let cpu = busy.map_or_else(|| "?".to_owned(), |busy| busy.to_string());
+            self.journal.event(&format!(
+                "vendor perf: staging deferred (cpu {cpu}% < {min_busy}%)"
+            ));
+        }
+        false
+    }
+
+    /// Advance a staging episode (TASKS r84 T107 / r39.1): timeout, the caps, the fan-in-
+    /// position gate, then the 0xFF entry. The decision layer guarantees `mode == Staging`.
+    fn staging_step(&mut self, ctx: &mut TickContext) {
+        // TASKS r84 T107: a staging episode that cannot get the fan in position must not
+        // hang in `Staging` forever. Give up after 90 s, return to the tier envelope, and
+        // stay off staging for 5 minutes. NEVER force 0xFF: r38/r39 showed VR going
+        // 48 -> 57-58 when 0xFF was entered before the fan was in position.
+        if self.pl.staging_expired(ctx.now) {
+            let duty = self.fan.duty();
+            let vr = ctx
+                .telemetry
+                .vr_c
+                .map_or_else(|| "?".to_owned(), |vr| format!("{vr}C"));
+            self.pl.note_staging_timeout(ctx.now);
+            self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            self.journal.event(&format!(
+                "vendor perf: staging timed out (duty {duty}%, VR {vr}); staying at the tier \
+                 envelope"
+            ));
             return;
         }
-        if !want
-            && matches!(
-                self.pl.mode(),
-                crate::pl::PlMode::Staging | crate::pl::PlMode::VendorPerf
-            )
-        {
-            self.leave_vendor_step(ctx.now);
+        // TASKS r39.1 S1: eco first (the PL cut is effective there), then the tier cap --
+        // but only AFTER an eco trip's power confirmation, or the re-arm would mask the
+        // cut the confirmation is measuring. TASKS r41 S2: both writes must LAND before
+        // the episode counts as staged, and a refusal is retried on the 60 s bound.
+        if !self.stage_caps_step(ctx.now) {
+            return;
         }
+        if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
+            return;
+        }
+        let cleared = if self.config.dry_run {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            self.hw.clear_power_limits(None)
+        };
+        for warning in &cleared.warnings {
+            self.journal.warn(warning);
+        }
+        if !cleared.ok {
+            self.journal
+                .warn("vendor perf: clearing the custom limits failed; staying staged");
+            return;
+        }
+        let outcome = if self.config.dry_run {
+            self.journal
+                .event("[dry-run] would enter the vendor 0xFF performance policy");
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        } else {
+            self.hw.enter_vendor_perf()
+        };
+        for warning in &outcome.warnings {
+            self.journal.warn(warning);
+        }
+        if outcome.ok {
+            self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+            // TASKS r86 T110: `enter_vendor_perf()` sends
+            // `ApplySystemPowerProfile{Performance}`, and the executor answers by
+            // re-deriving the curve -- its claim becomes `auto:<curve>`, which is the SAME
+            // shape an external writer produces. Mark it as OUR change; the fan controller
+            // re-writes the duty once, so the claim names us again. (T109 did this inline
+            // here; the flag covers every call site instead.)
+            self.fan.note_claim_change();
+            self.journal.event(&format!(
+                "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
+                self.fan.duty()
+            ));
+        }
+    }
+
+    /// TASKS r121 T210: journal (ONCE per episode) that the EC says 0xFF but the claim does
+    /// not -- an executor restart or a stale claim. The EC is the truth, so the mode stays.
+    fn note_claim_mismatch(
+        &mut self,
+        ctx: &TickContext,
+        mode: crate::pl::PlMode,
+        truth: crate::VendorTruth,
+    ) {
+        if mode != crate::pl::PlMode::VendorPerf || truth != crate::VendorTruth::Inside {
+            return;
+        }
+        let claim = ctx
+            .telemetry
+            .status
+            .pl
+            .as_ref()
+            .and_then(|pl| pl.mode.as_deref());
+        if matches!(claim, Some("vendor") | None) || !self.pl.note_claim_mismatch() {
+            return;
+        }
+        self.journal.event(
+            "vendor perf: the executor claim says the PL is not in 0xFF but \
+             EPLE=0x0; the EC is the truth, staying",
+        );
     }
 
     /// TASKS r66 T70: hand the PL back to the firmware after a `Staging`/`VendorPerf` episode.
@@ -970,30 +966,26 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         true
     }
 
-    /// TASKS r121 T210: what the EC/executor says about the firmware 0xFF policy.
+    /// What the EC/executor says about the firmware 0xFF policy (TASKS r121/r122).
     ///
-    /// The EC's `EPLE` (AML, readable) is the truth; the executor's claim is the fallback when
-    /// the `state` read failed. `Unknown` means "do not touch the mode" -- a claim we could not
-    /// read must never fake an exit (that would lose a working 0xFF and re-assert a cap the
-    /// firmware is not honouring).
-    fn vendor_truth(&self, ctx: &TickContext) -> VendorTruth {
-        if let Some(aml) = ctx.telemetry.aml.as_ref() {
-            if let Some(value) = aml.get("EPLE").and_then(|raw| parse_aml_hex(raw)) {
-                return if value == 0 {
-                    VendorTruth::Inside
-                } else {
-                    VendorTruth::Left("EPLE")
-                };
-            }
-        }
-        match ctx.telemetry.status.pl.as_ref() {
-            Some(pl) if pl.known => match pl.mode.as_deref() {
-                Some("vendor") => VendorTruth::Inside,
-                Some("none") | Some("envelope") => VendorTruth::Left("claim"),
-                _ => VendorTruth::Unknown,
+    /// The EC's `EPLE` is the truth; the executor's claim is the fallback when AML could not
+    /// be read. The precedence itself lives in [`crate::VendorTruth::from_ec`], shared with
+    /// `sv-hw` -- two implementations of this is exactly what T212 removed.
+    fn vendor_truth(&self, ctx: &TickContext) -> crate::VendorTruth {
+        let eple = ctx
+            .telemetry
+            .aml
+            .as_ref()
+            .and_then(|aml| aml.get("EPLE"))
+            .and_then(|raw| crate::parse_aml_hex(raw));
+        let claim = ctx.telemetry.status.pl.as_ref();
+        crate::VendorTruth::from_ec(
+            eple,
+            crate::PlClaim {
+                mode: claim.and_then(|pl| pl.mode.as_deref()),
+                known: claim.is_some_and(|pl| pl.known),
             },
-            _ => VendorTruth::Unknown,
-        }
+        )
     }
 
     /// TASKS r121 T210: leave the firmware 0xFF while KEEPING the human's fan.
@@ -1006,12 +998,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// A refused clear keeps `exit_pending` (retried, never reported as done). A clear that
     /// landed but a re-take that was REFUSED drops the marker the same way any other governor
     /// release does: the fan is no longer the human's, and the display says "unconfirmed".
-    fn leave_vendor_keep_manual(&mut self, now: crate::BootTime) -> bool {
-        let Some(speed) = self.policy.manual_speed() else {
-            // A marker without a usable duty cannot be honoured: take the normal exit, which
-            // clears it (the safe direction -- we never guess 0 %).
-            return self.leave_vendor_step(now);
-        };
+    fn leave_vendor_keep_manual(&mut self, now: crate::BootTime, speed: u8) -> bool {
         if !self.clear_vendor_to_envelope(now) {
             return false;
         }
@@ -1610,27 +1597,6 @@ pub fn run(
     config: GovernorConfig,
 ) -> Result<(), DaemonError> {
     Daemon::new(clock, temps, hw, journal, host, config).run()
-}
-
-/// What the EC/executor says about the firmware 0xFF policy (TASKS r121 T210).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VendorTruth {
-    /// Still inside: `EPLE=0x0`, or the executor claim says `vendor`.
-    Inside,
-    /// Confirmed out: `EPLE != 0`, or the claim says `none`/`envelope`.
-    Left(&'static str),
-    /// Neither source answered: do not touch the mode.
-    Unknown,
-}
-
-/// Parse an AML register value as written by the executor (`0x1`, `0X0`, `1`).
-fn parse_aml_hex(raw: &str) -> Option<u64> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text);
-    u64::from_str_radix(digits, 16).ok()
 }
 
 /// Whether the config gives the governor any PL authority (TASKS r71 T97).
@@ -3528,7 +3494,10 @@ mod tests {
         );
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
         daemon.policy.mode = crate::ControlMode::Sv;
-        daemon.policy.manual_active = true;
+        // TASKS r122 T212: the decision reads the marker's DUTY, not just a bool -- set it
+        // through the real reader (ManualHost answers `Active(60)`), as the loop does.
+        daemon.refresh_manual(100);
+        assert!(daemon.policy.manual_active);
         daemon.loop_state.battery_now = Some(false);
 
         // Ten ticks with 100 % CPU (TestHost/ManualHost report busy) and a hot-enough

@@ -45,6 +45,13 @@ pub struct VendorSample {
 /// TASKS r84 T107: consecutive ticks the staging gate must be satisfied before staging starts
 /// (2 x 5 s tick = 10 s).
 pub const STAGING_BUSY_TICKS: u32 = 2;
+/// TASKS r122 T213: the fan-in-position gate for the 0xFF entry. Named instead of the
+/// `90`/`5`/`48` literals that used to live in `note_staging` -- the VR line is
+/// [`crate::VENDOR_VR_SOFT_C`] (48), the same physical line the vendor fan target leans on.
+pub const STAGING_READY_DUTY_PCT: u8 = 90;
+/// Consecutive ticks at [`STAGING_READY_DUTY_PCT`] (with VR at/below the soft line) that
+/// count as "the fan is in position".
+pub const STAGING_READY_TICKS: u32 = 5;
 
 /// TASKS r84 T107: a staging episode that cannot get the fan in position gives up after this.
 pub const STAGING_TIMEOUT_S: u64 = 90;
@@ -420,13 +427,14 @@ impl PlController {
     /// VR spike (r38: 58.15 C with the fan still at 5-30 %). The r39 shortcut ("or VR <= 46
     /// with duty >= 80 %") let 0xFF in at 80 % and VR rose to 57, so it is gone.
     pub fn note_staging(&mut self, duty: u8, vr: Option<i32>) -> bool {
-        let ready = duty >= 90 && vr.is_some_and(|v| v <= 48);
+        let ready =
+            duty >= STAGING_READY_DUTY_PCT && vr.is_some_and(|v| v <= crate::VENDOR_VR_SOFT_C);
         self.staging_ready_ticks = if ready {
             self.staging_ready_ticks.saturating_add(1)
         } else {
             0
         };
-        self.staging_ready_ticks >= 5
+        self.staging_ready_ticks >= STAGING_READY_TICKS
     }
 
     /// The vendor-mode safety net (TASKS r39.1 S1).
@@ -592,20 +600,20 @@ impl PlController {
         // no longer evidence that the cap is not coolable, so it does not gate the up step;
         // the `pl_envelope_step` room branch still requires die <= DIE_ROOM_C.
         let allow_up = rate_ok && (duty_stable || far_from_line);
-        // 3 W is the executor's safe envelope floor.
+        // The executor's safe envelope floor (TASKS r122 T213: one name, not three `3`s).
         let after_vr = crate::pl_envelope_step(
             ceiling,
             current,
             input.vr,
             Some(input.t),
-            3,
+            crate::PL_FLOOR_W,
             allow_up,
             hysteresis,
         );
         // §12.1-4: the fan is the skin's actuator, so PL's skin role is a single hard backstop
         // at the line, not a controller. A rejected (untrusted) skin passes through.
         let pl_skin = if input.envelope { None } else { input.skin };
-        let next = crate::pl_skin_backstop(after_vr, pl_skin, 3);
+        let next = crate::pl_skin_backstop(after_vr, pl_skin, crate::PL_FLOOR_W);
         self.last_duty = input.duty;
         if next > current {
             self.last_dir = Some(StepDir::Up);

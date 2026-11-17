@@ -339,7 +339,10 @@ pub const COMMANDS: &[Command] = &[
                 `--clear`) needs root or the `sv` service account (the socket's write gate). \
                 With `pl_per_tier` enabled (the production default) the governor re-asserts \
                 its own envelope every step, so a manual cap is transient until the governor \
-                stops.",
+                stops. Inside the firmware's 0xFF policy the executor leaves 0xFF before it \
+                writes the cap (a bare write is ignored there, so it used to look applied and \
+                do nothing); after an executor restart that decision follows the EC's `EPLE`, \
+                not the executor's memory.",
         action: Action::Pl,
         group: Group::Control,
         hidden: false,

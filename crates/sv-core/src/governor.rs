@@ -404,7 +404,7 @@ pub fn reassert_period(desired: Curve, t: Option<i32>, p: &Params) -> u64 {
 /// the fan is already saturated and the surface still climbs does PL assist. 42 °C was a cliff
 /// that fired while the fan was still ramping and dumped the cap to the floor (measured "hot but
 /// no fan": skin 42 -> 7 W -> 3 W), so the line moved up to the fan's own emergency point.
-pub const SKIN_BACKSTOP_C: i32 = 43;
+pub const SKIN_BACKSTOP_C: i32 = SKIN_HARD_LINE_C;
 
 /// How far the skin backstop steps the cap down per tick, in watts. Same magnitude as the VR/die
 /// hard reflex ([`pl_envelope_step`]'s `-3`), so a hot skin degrades GRACEFULLY (3 W per 20 s
@@ -439,6 +439,10 @@ pub const VR_HARD_C: i32 = 52;
 /// Die pressure / hard / room lines in °C for the envelope loop.
 pub const DIE_PRESSURE_C: i32 = 88;
 /// See [`DIE_PRESSURE_C`].
+///
+/// TASKS r122 T213: this is the PRIMARY name for the 92 °C die line; the curve's
+/// [`DIE_REFLEX_C`] is an alias of it. Same physical line, two roles (PL/vendor trip cuts the
+/// envelope, the curve pins cool) -- the values must never drift.
 pub const DIE_HARD_C: i32 = 92;
 /// See [`DIE_PRESSURE_C`].
 pub const DIE_ROOM_C: i32 = 85;
@@ -810,8 +814,9 @@ pub const fn battery_failsafe(battery: Option<bool>) -> bool {
 /// so the only remaining lever is to stop pulling power earlier (see the per-tier targets).
 pub const SKIN_HARD_LINE_C: i32 = 43;
 /// The die reflex (SKIN-THERMAL §12.1-8): at or above this package temperature the curve is
-/// pinned cool regardless of the skin.
-pub const DIE_REFLEX_C: i32 = 92;
+/// pinned cool regardless of the skin. An ALIAS of [`DIE_HARD_C`] (TASKS r122 T213): one
+/// physical line, two roles; `scripts/check-gate-lines.sh` pins the equality.
+pub const DIE_REFLEX_C: i32 = DIE_HARD_C;
 
 /// The skin-first inputs for one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

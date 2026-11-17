@@ -6,9 +6,9 @@
 //! In shadow mode the server **cannot** write, because the only write path is
 //! [`crate::executor::run`] and the mode is consulted there.
 
-use crate::acpi::Acpi;
+use crate::acpi::{Acpi, AcpiAction};
 use crate::executor::{run, state_from_readings, Execution, RunMode};
-use crate::planner::{plan, Context, ReadKind, ReplyPlan};
+use crate::planner::{plan, Context, Plan, ReadKind, ReplyPlan};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -549,10 +549,34 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             self.journal.event(&note);
             return (encode(&Reply::Refused { note }), false);
         }
-        // TASKS r121 T210: tell the planner whether the EC is inside the firmware's 0xFF
-        // policy. `pl_mode` is the executor's record of the LAST planned regime, which is
-        // what the EC holds; a cap write there needs the leave sequence or it is a no-op.
-        self.ctx.vendor = self.pl_mode == Some("vendor");
+        // TASKS r121 T210 / r122 T211: a cap write under `SEPL(0)` is a silent no-op, so the
+        // planner must know whether the EC is inside 0xFF. `pl_mode` is MEMORY: after a bare
+        // `systemctl restart sv-hw` it is empty while the EC may still be at 0xFF (measured:
+        // `pl 15` then held 15 W with EPLE=0 and never "snapped back" to 17/20). Read the EC's
+        // `EPLE` and let the SHARED truth decide (TASKS r122 T212); `pl_mode` is only the
+        // fallback, and an unknown answer prefers the leave sequence (an extra SEFM/SEPL is
+        // the safe direction) instead of guessing "already in the envelope".
+        if let Request::SetPowerLimits { pl1, pl2 } = request {
+            // A request that will be REFUSED must not touch the EC at all (the refusal gate is
+            // before plan/run, and a telemetry read here would break that promise).
+            if sv_core::PowerLimits::new(pl1, pl2).is_ok() {
+                // Shadow reads would be harmless, but "shadow sends nothing" is the stronger
+                // promise: there, the mode falls back to `pl_mode` (and unknown -> leave).
+                let eple = if self.mode == RunMode::Live {
+                    self.read_eple()
+                } else {
+                    None
+                };
+                let truth = sv_core::VendorTruth::from_ec(
+                    eple,
+                    sv_core::PlClaim {
+                        mode: self.pl_mode,
+                        known: self.pl_mode.is_some(),
+                    },
+                );
+                self.ctx.vendor = !matches!(truth, sv_core::VendorTruth::Left(_));
+            }
+        }
         let planned = plan(&request, &self.ctx);
         let execution = run(&mut self.acpi, &planned, self.mode);
         if self.log_raw_writes && self.mode == RunMode::Live {
@@ -695,6 +719,21 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         }
         let reply = self.reply_for(&planned.reply, &execution);
         (encode(&reply), false)
+    }
+
+    /// TASKS r122 T211: the EC's `EPLE` for the vendor decision, or `None` when it cannot be
+    /// read (a missing/failed AML register is UNKNOWN, never "still in 0xFF").
+    ///
+    /// One read per `set-power-limits` (writes are rare: a re-assert every 60 s at most), and
+    /// it goes through the same serialized `run` path as every other EC access.
+    fn read_eple(&mut self) -> Option<u64> {
+        let plan = Plan {
+            actions: vec![AcpiAction::EcRead("EPLE")],
+            reply: ReplyPlan::Fixed(Box::new(Reply::Ack)),
+        };
+        let execution = run(&mut self.acpi, &plan, self.mode);
+        let (_, value) = execution.readings.first()?;
+        sv_core::parse_aml_hex(value.as_ref().ok()?)
     }
 
     /// Attach the RAPL counter, opened while the process was still privileged.
@@ -1552,15 +1591,18 @@ mod tests {
     fn shadow_write_reply_carries_the_exact_payloads_and_sends_nothing() {
         let mut s = server(RunMode::Shadow, &[]);
         let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":6,"pl2":6}"#);
+        // TASKS r122 T211: shadow cannot read the EC, and an UNKNOWN regime prefers the safe
+        // leave sequence (an extra SEFM/SEPL does not change the direction), so the plan is
+        // the five-action one rather than a bare pair.
         assert_eq!(
             reply,
-            r#"{"reply":"shadow","planned":["\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCA 0x06 0x0A","\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCB 0x06 0x00"]}"#
+            r#"{"reply":"shadow","planned":["\\_SB.PC00.LPCB.EC0.SEFM 0x00","\\_SB.PC00.LPCB.EC0.SEPL 0x01","\\_SB.PC00.LPCB.EC0.EC88 0xB5 0x79 0x00 0x00","\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCA 0x06 0x0A","\\_SB.PC00.LPCB.EC0.EC88 0xB5 0xCB 0x06 0x00"]}"#
         );
         assert!(
             s.acpi.calls.is_empty(),
             "shadow must not touch the transport for writes"
         );
-        assert!(s.journal.lines()[0].contains("shadow: planned 2 write(s), none sent"));
+        assert!(s.journal.lines()[0].contains("shadow: planned 5 write(s), none sent"));
     }
 
     #[test]
@@ -2244,8 +2286,9 @@ mod tests {
         assert!(reply.contains("\"reply\":\"ack\""), "{reply}");
         assert_eq!(known(&mut s), (true, true));
         // Partial: the EC is in a state we cannot name, so `None` must not read as "no cap".
-        // Calls so far: 2 (write) + 2 (clear); fail the first action of the next write.
-        s.acpi.fail_at = Some(s.acpi.calls.len());
+        // TASKS r122 T211: a `set-power-limits` now READS `EPLE` before planning, so fail the
+        // first WRITE (the call after that read), not the read itself.
+        s.acpi.fail_at = Some(s.acpi.calls.len() + 1);
         let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":12,"pl2":12}"#);
         assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
         assert_eq!(known(&mut s), (true, false));
@@ -2506,5 +2549,63 @@ mod tests {
         let mut snap = server(RunMode::Live, &[]);
         snap.handle_line(r#"{"command":"snapshot"}"#);
         assert_eq!(snap.acpi.calls.len(), 11, "the full snapshot stays 11");
+    }
+
+    /// TASKS r122 T211: after a bare `systemctl restart sv-hw` the executor's `pl_mode` is
+    /// EMPTY while the EC may still be at `SEPL(0)`. The cap sequence must follow the EC's
+    /// `EPLE`, not the executor's memory: otherwise the cap lands in 0xFF, the EC ignores the
+    /// envelope semantics and the user's cap stays forever (measured 15 W with EPLE=0).
+    #[test]
+    fn a_cap_after_a_restart_follows_eple_not_the_empty_pl_mode() {
+        // EPLE reads 0x0: still inside the firmware 0xFF policy.
+        let mut s = server(RunMode::Live, &["0x0"]);
+        assert_eq!(s.pl_mode, None, "a real restart starts with no regime");
+        let reply = s.handle_line(r#"{"command":"set-power-limits","pl1":15,"pl2":15}"#);
+        assert_eq!(reply, r#"{"reply":"ack"}"#);
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains(".EPLE")),
+            "the decision must read the EC's EPLE: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains("SEFM 0x00")),
+            "a cap from 0xFF must leave it first: {:?}",
+            s.acpi.calls
+        );
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains("SEPL 0x01")),
+            "{:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("_FSL")),
+            "a `pl` write must not release a manual fan: {:?}",
+            s.acpi.calls
+        );
+        assert_eq!(s.pl_mode, Some("envelope"), "the EC is out of 0xFF now");
+
+        // EPLE reads 0x1: already in the envelope, only the two PL registers are written.
+        let mut s = server(RunMode::Live, &["0x1"]);
+        s.handle_line(r#"{"command":"set-power-limits","pl1":15,"pl2":15}"#);
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEFM")),
+            "{:?}",
+            s.acpi.calls
+        );
+        assert!(
+            !s.acpi.calls.iter().any(|call| call.contains("SEPL")),
+            "{:?}",
+            s.acpi.calls
+        );
+        assert_eq!(
+            s.acpi
+                .calls
+                .iter()
+                .filter(|call| call.contains("EC88 0xB5 0xCA"))
+                .count(),
+            1,
+            "{:?}",
+            s.acpi.calls
+        );
     }
 }

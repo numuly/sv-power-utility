@@ -41,6 +41,7 @@ pub mod publish_state;
 pub mod sensor_runtime;
 pub mod skin_trust;
 pub mod turbo_guard;
+pub mod vendor;
 
 pub use config::{parse_shipped, shipped, DEFAULT_TURBO_FILE};
 pub use config::{ControlMode, GovernorConfig};
@@ -65,7 +66,7 @@ pub use governor::{
 pub use ini::Ini;
 pub use model::{
     BootTime, Curve, Intent, Observed, PowerLimitError, PowerLimitField, PowerLimits, RunMode, Spp,
-    Verdict, WriteCause,
+    Verdict, WriteCause, PL_FLOOR_W,
 };
 pub use observe::{
     check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
@@ -93,3 +94,4 @@ pub use turbo_guard::{
     TURBO_GUARD_MAX_AGE_S, TURBO_GUARD_RECOVER_S, TURBO_GUARD_REFRESH_S, TURBO_GUARD_SKIN_ALLOW_C,
     TURBO_GUARD_SKIN_DENY_C, TURBO_GUARD_VR_ALLOW_C, TURBO_GUARD_VR_DENY_C,
 };
+pub use vendor::{decide_vendor, parse_aml_hex, PlClaim, VendorDecision, VendorInput, VendorTruth};
