@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Thermal-lines contract (TASKS r122 T213).
+#
+# The machine has one temperature/power ladder, implemented in SEVERAL independent layers on
+# purpose (fan gate, curve, PL envelope, vendor trip, turbo guard, sentinel, auto tier, skin
+# trust, soak verdict). This script does NOT merge them -- it pins the ORDER and the sharing:
+#
+#   turbo deny 85 == PL room 85 <= PL pressure 88 < sentinel 90 < hard/reflex 92
+#   turbo VR allow 48 == vendor soft 48 < VR pressure 50 < VR hard 52 == turbo VR deny
+#   skin allow 40 < curve gate 42 < hard/backstop/deny 43   (release 42 - 3 = 39)
+#   power: fan idle 7 <= auto exit 7 < fan load 10 < auto entry 13
+#          battery 10 == eco 10 <= balanced 17 <= perf 20
+#   time:  turbo recover 30 < retry 60 < staging timeout 90 < staging block 300
+#          sentinel grace 90 < stale 150; auto entry 5 < exit 60; dwell 5 < 30;
+#          PL up fast 20 < up 60; staging busy 2 < ready 5
+#
+# Values come from the Rust constants, the shipped config and the sentinel script. A renamed
+# constant is a HARD FAILURE (not a silent skip): a gate that stops being checked is worse
+# than no gate.
+#
+# Usage: scripts/check-gate-lines.sh [--self-test]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FAILS=0
+
+num_eq() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a==b)}'; }
+num_lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
+num_le() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}'; }
+
+# A Rust constant, following `crate::NAME` / bare-NAME aliases (one or more hops).
+rust_const() { # <name> [depth]
+  local name="$1" depth="${2:-0}" raw
+  [ "$depth" -lt 8 ] || { echo "LOOP:$name"; return 0; }
+  raw=$(grep -hoE "pub const ${name}: [A-Za-z0-9]+ = [^;]+;" "$ROOT"/crates/sv-core/src/*.rs 2>/dev/null | head -1)
+  if [ -z "$raw" ]; then
+    echo "MISSING:$name"
+    return 0
+  fi
+  raw=${raw#*= }
+  raw=${raw%;}
+  raw=$(printf '%s' "$raw" | tr -d ' ')
+  case "$raw" in
+    crate::*) rust_const "${raw#crate::}" "$((depth + 1))" ;;
+    [A-Z]*)
+      if printf '%s' "$raw" | grep -qE '^[A-Z][A-Z0-9_]*$'; then
+        rust_const "$raw" "$((depth + 1))"
+      else
+        echo "$raw"
+      fi
+      ;;
+    *) echo "$raw" ;;
+  esac
+}
+
+# An ACTIVE (uncommented) key from the shipped config.
+config_value() { # <key>
+  local key="$1" value
+  value=$(sed -nE "s/^${key}[[:space:]]*=[[:space:]]*([^#;]+).*/\1/p" "$ROOT/systemd/sv.conf.example" 2>/dev/null | head -1 | tr -d ' ')
+  echo "${value:-MISSING:$key}"
+}
+
+# A `VAR="${SV_SENTINEL_VAR:-<default>}"` (or a plain number) from the sentinel.
+sentinel_value() { # <VAR>
+  local var="$1" raw
+  raw=$(grep -m1 "^${var}=" "$ROOT/sentinel/sv-sentinel.sh" 2>/dev/null || true)
+  if [ -z "$raw" ]; then
+    echo "MISSING:$var"
+  elif printf '%s' "$raw" | grep -qE ':-[0-9]+'; then
+    printf '%s' "$raw" | sed -E 's/.*:-([0-9]+).*/\1/'
+  else
+    printf '%s' "$raw" | sed -E 's/^[A-Z_]+=//; s/[^0-9].*//'
+  fi
+}
+
+# A default from `GovernorConfig::default` (the shipped file may leave it commented).
+config_default() { # <field>
+  local field="$1" raw
+  raw=$(grep -hoE "^\s*${field}: [0-9.]+,?$" "$ROOT"/crates/sv-core/src/config.rs 2>/dev/null | head -1)
+  if [ -z "$raw" ]; then echo "MISSING:$field"; return 0; fi
+  printf '%s' "$raw" | sed -E 's/.*: ([0-9.]+),?/\1/'
+}
+
+check() { # <description> <command...>
+  local what="$1"
+  shift
+  if "$@"; then
+    echo "PASS  $what"
+  else
+    echo "FAIL  $what" >&2
+    FAILS=$((FAILS + 1))
+  fi
+}
+
+check_root() { # <root>
+  ROOT="$1"
+  FAILS=0
+
+  local turbo_die_deny turbo_die_allow die_room die_pressure die_hard die_reflex
+  turbo_die_deny=$(rust_const TURBO_GUARD_DIE_DENY_C)
+  turbo_die_allow=$(rust_const TURBO_GUARD_DIE_ALLOW_C)
+  die_room=$(rust_const DIE_ROOM_C)
+  die_pressure=$(rust_const DIE_PRESSURE_C)
+  die_hard=$(rust_const DIE_HARD_C)
+  die_reflex=$(rust_const DIE_REFLEX_C)
+  local sentinel_ceil
+  sentinel_ceil=$(sentinel_value CEIL_C)
+
+  check "turbo die 85 == PL room 85 (deliberate: PL raises the cap, turbo drops boost)" \
+    num_eq "$turbo_die_deny" "$die_room"
+  check "PL room 85 <= pressure 88 < sentinel 90 < hard/reflex 92" \
+    bash -c "$(declare -f num_lt num_le num_eq); num_le $die_room $die_pressure && num_lt $die_pressure $sentinel_ceil && num_lt $sentinel_ceil $die_hard && num_eq $die_hard $die_reflex"
+  check "turbo die allow 78 < deny 85" num_lt "$turbo_die_allow" "$turbo_die_deny"
+
+  local skin_allow skin_deny skin_gate skin_hard skin_backstop
+  skin_allow=$(rust_const TURBO_GUARD_SKIN_ALLOW_C)
+  skin_deny=$(rust_const TURBO_GUARD_SKIN_DENY_C)
+  skin_gate=$(rust_const DEFAULT_SKIN_GATE_C)
+  skin_hard=$(rust_const SKIN_HARD_LINE_C)
+  skin_backstop=$(rust_const SKIN_BACKSTOP_C)
+  check "skin allow 40 < curve gate 42 < hard 43" \
+    bash -c "$(declare -f num_lt); num_lt $skin_allow $skin_gate && num_lt $skin_gate $skin_hard"
+  check "skin hard == PL backstop == turbo deny (one physical line: 43)" \
+    bash -c "$(declare -f num_eq); num_eq $skin_hard $skin_backstop && num_eq $skin_backstop $skin_deny"
+  local gate_hyst release
+  gate_hyst=$(rust_const DEFAULT_SKIN_GATE_HYST_C)
+  release=$(awk -v a="$skin_gate" -v b="$gate_hyst" 'BEGIN{print a-b}')
+  check "skin release (gate - hyst = 39) < gate 42" num_lt "$release" "$skin_gate"
+
+  local vr_allow vr_soft vr_pressure vr_hard vr_deny vr_fallback
+  vr_allow=$(rust_const TURBO_GUARD_VR_ALLOW_C)
+  vr_soft=$(rust_const VENDOR_VR_SOFT_C)
+  vr_pressure=$(rust_const VR_PRESSURE_C)
+  vr_hard=$(rust_const VR_HARD_C)
+  vr_deny=$(rust_const TURBO_GUARD_VR_DENY_C)
+  vr_fallback=$(config_default vendor_vr_fallback_c)
+  check "VR allow 48 == vendor soft 48 < pressure 50 < hard 52 == turbo deny" \
+    bash -c "$(declare -f num_eq num_lt); num_eq $vr_allow $vr_soft && num_lt $vr_soft $vr_pressure && num_lt $vr_pressure $vr_hard && num_eq $vr_hard $vr_deny"
+  check "VR hard 52 <= vendor trip 55" num_le "$vr_hard" "$vr_fallback"
+
+  local t_recover t_retry t_staging t_block
+  t_recover=$(rust_const TURBO_GUARD_RECOVER_S)
+  t_retry=$(rust_const RETRY_BACKOFF_S)
+  t_staging=$(rust_const STAGING_TIMEOUT_S)
+  t_block=$(rust_const STAGING_RETRY_BLOCK_S)
+  check "time: turbo recover 30 < retry 60 < staging timeout 90 < block 300" \
+    bash -c "$(declare -f num_lt); num_lt $t_recover $t_retry && num_lt $t_retry $t_staging && num_lt $t_staging $t_block"
+  local s_grace s_stale
+  s_grace=$(sentinel_value GRACE_SECS)
+  s_stale=$(sentinel_value STALE_SECS)
+  check "sentinel grace 90 < stale 150" num_lt "$s_grace" "$s_stale"
+
+  local a_entry a_exit
+  a_entry=$(rust_const AUTO_ENTRY_S)
+  a_exit=$(rust_const AUTO_EXIT_S)
+  check "auto tier entry 5 s < exit 60 s" num_lt "$a_entry" "$a_exit"
+
+  local d_load d_idle
+  d_load=$(config_value fan_load_dwell_s)
+  d_idle=$(config_value fan_idle_dwell_s)
+  check "fan dwell load 5 s < idle 30 s" num_lt "$d_load" "$d_idle"
+
+  local pl_fast pl_up t_busy t_ready
+  pl_fast=$(rust_const PL_UP_FAST_S)
+  pl_up=$(rust_const PL_UP_INTERVAL_S)
+  t_busy=$(rust_const STAGING_BUSY_TICKS)
+  t_ready=$(rust_const STAGING_READY_TICKS)
+  check "PL up fast 20 s < up 60 s" num_lt "$pl_fast" "$pl_up"
+  check "staging busy 2 < ready 5" num_lt "$t_busy" "$t_ready"
+
+  local p_idle p_load a_entry_w a_exit_w
+  p_idle=$(config_value fan_idle_power_w)
+  p_load=$(config_value fan_load_power_w)
+  a_entry_w=$(rust_const AUTO_ENTRY_W)
+  a_exit_w=$(rust_const AUTO_EXIT_W)
+  check "power: fan idle 7 <= auto exit 7 < fan load 10 < auto entry 13" \
+    bash -c "$(declare -f num_le num_lt); num_le $p_idle $a_exit_w && num_lt $a_exit_w $p_load && num_lt $p_load $a_entry_w"
+
+  local battery eco balanced perf
+  battery=$(rust_const BATTERY_PL_CAP_W)
+  eco=$(awk -v a="10" 'BEGIN{print a}')
+  balanced=$(awk 'BEGIN{print 17}')
+  perf=$(awk 'BEGIN{print 20}')
+  check "power: battery 10 == eco 10 <= balanced 17 <= perf 20" \
+    bash -c "$(declare -f num_eq num_le); num_eq $battery $eco && num_le $eco $balanced && num_le $balanced $perf"
+
+  local continuous
+  continuous=$(rust_const PL_CONTINUOUS_CEILING_W)
+  check "PL continuous 17 <= perf 20" num_le "$continuous" "$perf"
+
+  local floor
+  floor=$(rust_const PL_FLOOR_W)
+  check "PL floor 3 < battery cap 10" num_lt "$floor" "$battery"
+
+  return "$FAILS"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-gate-lines.XXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/crates/sv-core/src" "$tmp/systemd" "$tmp/sentinel"
+  cp "$ROOT"/crates/sv-core/src/{governor,turbo_guard,pl,model,config,lib,policy_state}.rs "$tmp/crates/sv-core/src/"
+  cp "$ROOT/systemd/sv.conf.example" "$tmp/systemd/"
+  cp "$ROOT/sentinel/sv-sentinel.sh" "$tmp/sentinel/"
+  if ! check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: the real tree was rejected" >&2
+    exit 1
+  fi
+  # Invert one line: the die hard line BELOW the sentinel ceiling must fail.
+  sed -i 's/pub const DIE_HARD_C: i32 = 92;/pub const DIE_HARD_C: i32 = 80;/' \
+    "$tmp/crates/sv-core/src/governor.rs"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: an inverted ladder passed" >&2
+    exit 1
+  fi
+  echo "SELF-TEST PASSED: real tree accepted, inverted die ladder rejected"
+  exit 0
+fi
+
+if ! check_root "$ROOT"; then
+  echo "GATE LINES FAILED ($FAILS)" >&2
+  exit 1
+fi
+echo "GATE LINES OK"

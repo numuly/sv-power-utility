@@ -150,6 +150,11 @@ python3 "$ROOT/scripts/soak-verdict.py" --self-test
 echo "== doc truth (r116 T189)"
 "$ROOT/scripts/check-doc-truth.sh"
 
+# §T213: the thermal ladder's ORDER (turbo < PL < sentinel < hard; VR/skin/power/time), with a
+# self-test that fails on an inverted ladder. It never merges the layers, only their contract.
+echo "== thermal gate lines (r122 T213)"
+"$ROOT/scripts/check-gate-lines.sh"
+
 echo "== rollback/backup sandbox drill (r114 T166)"
 "$ROOT/scripts/rollback-drill.sh"
 
