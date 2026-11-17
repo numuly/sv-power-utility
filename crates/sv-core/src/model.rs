@@ -10,6 +10,12 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
+/// The lowest power limit the governor may command (the executor's safe envelope minimum,
+/// TASKS r122 T213). One name for the floor used by the envelope loop and the skin backstop.
+/// It is deliberately NOT `PowerLimits`' minimum: that pair is validated independently, and
+/// the two must not be conflated.
+pub const PL_FLOOR_W: u8 = 3;
+
 /// A validated custom power-limit pair, in whole watts (ROADMAP Stage A4).
 ///
 /// The envelope is the one measured on this machine (`sv-spec §3`): the
@@ -22,10 +28,6 @@ use std::fmt;
 /// Deliberately **not** `Deserialize`: a derived impl would hand out unvalidated
 /// values, defeating the point. Responses from the executor are treated as
 /// claims (the registers are write-only anyway), so nothing needs to parse one.
-/// The lowest power limit the governor may command (the executor's safe envelope minimum,
-/// TASKS r122 T213). One name for the floor used by the envelope loop and the skin backstop.
-pub const PL_FLOOR_W: u8 = 3;
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
 pub struct PowerLimits {
     pl1: u8,

@@ -22,6 +22,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# The tree being checked. `check_root` sets it from its argument; the self-test uses a temp
+# copy without clobbering `ROOT` (the real tree it copies FROM).
+TREE="$ROOT"
 FAILS=0
 
 num_eq() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a==b)}'; }
@@ -32,7 +35,7 @@ num_le() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}'; }
 rust_const() { # <name> [depth]
   local name="$1" depth="${2:-0}" raw
   [ "$depth" -lt 8 ] || { echo "LOOP:$name"; return 0; }
-  raw=$(grep -hoE "pub const ${name}: [A-Za-z0-9]+ = [^;]+;" "$ROOT"/crates/sv-core/src/*.rs 2>/dev/null | head -1)
+  raw=$(grep -hoE "pub const ${name}: [A-Za-z0-9]+ = [^;]+;" "$TREE"/crates/sv-core/src/*.rs 2>/dev/null | head -1)
   if [ -z "$raw" ]; then
     echo "MISSING:$name"
     return 0
@@ -56,14 +59,14 @@ rust_const() { # <name> [depth]
 # An ACTIVE (uncommented) key from the shipped config.
 config_value() { # <key>
   local key="$1" value
-  value=$(sed -nE "s/^${key}[[:space:]]*=[[:space:]]*([^#;]+).*/\1/p" "$ROOT/systemd/sv.conf.example" 2>/dev/null | head -1 | tr -d ' ')
+  value=$(sed -nE "s/^${key}[[:space:]]*=[[:space:]]*([^#;]+).*/\1/p" "$TREE/systemd/sv.conf.example" 2>/dev/null | head -1 | tr -d ' ')
   echo "${value:-MISSING:$key}"
 }
 
 # A `VAR="${SV_SENTINEL_VAR:-<default>}"` (or a plain number) from the sentinel.
 sentinel_value() { # <VAR>
   local var="$1" raw
-  raw=$(grep -m1 "^${var}=" "$ROOT/sentinel/sv-sentinel.sh" 2>/dev/null || true)
+  raw=$(grep -m1 "^${var}=" "$TREE/sentinel/sv-sentinel.sh" 2>/dev/null || true)
   if [ -z "$raw" ]; then
     echo "MISSING:$var"
   elif printf '%s' "$raw" | grep -qE ':-[0-9]+'; then
@@ -76,7 +79,7 @@ sentinel_value() { # <VAR>
 # A default from `GovernorConfig::default` (the shipped file may leave it commented).
 config_default() { # <field>
   local field="$1" raw
-  raw=$(grep -hoE "^\s*${field}: [0-9.]+,?$" "$ROOT"/crates/sv-core/src/config.rs 2>/dev/null | head -1)
+  raw=$(grep -hoE "^\s*${field}: [0-9.]+,?$" "$TREE"/crates/sv-core/src/config.rs 2>/dev/null | head -1)
   if [ -z "$raw" ]; then echo "MISSING:$field"; return 0; fi
   printf '%s' "$raw" | sed -E 's/.*: ([0-9.]+),?/\1/'
 }
@@ -93,7 +96,7 @@ check() { # <description> <command...>
 }
 
 check_root() { # <root>
-  ROOT="$1"
+  TREE="$1"
   FAILS=0
 
   local turbo_die_deny turbo_die_allow die_room die_pressure die_hard die_reflex
@@ -111,6 +114,10 @@ check_root() { # <root>
   check "PL room 85 <= pressure 88 < sentinel 90 < hard/reflex 92" \
     bash -c "$(declare -f num_lt num_le num_eq); num_le $die_room $die_pressure && num_lt $die_pressure $sentinel_ceil && num_lt $sentinel_ceil $die_hard && num_eq $die_hard $die_reflex"
   check "turbo die allow 78 < deny 85" num_lt "$turbo_die_allow" "$turbo_die_deny"
+
+  local skin_step
+  skin_step=$(rust_const SKIN_BACKSTOP_STEP_W)
+  check "skin backstop step 3 W (SKIN_BACKSTOP_STEP_W)" num_eq "$skin_step" 3
 
   local skin_allow skin_deny skin_gate skin_hard skin_backstop
   skin_allow=$(rust_const TURBO_GUARD_SKIN_ALLOW_C)
@@ -192,16 +199,31 @@ check_root() { # <root>
   floor=$(rust_const PL_FLOOR_W)
   check "PL floor 3 < battery cap 10" num_lt "$floor" "$battery"
 
+  # TASKS r123 T214: the document must state the SAME skin step as the code. A doc that says
+  # "-2 W" is a lie about the controller, so it is a hard failure -- not a comment to tidy
+  # later. Parsed from the one row that describes the skin hard line.
+  local doc_step
+  doc_step=$(grep -m1 '皮肤（硬线/后挡板/turbo deny）' "$TREE/docs/GATES.md" 2>/dev/null \
+    | sed -nE 's/.*下压（[-−]([0-9]+) *W.*/\1/p')
+  if [ -z "$doc_step" ]; then
+    echo "FAIL  docs/GATES.md skin row is missing its '下压（−N W…' clause" >&2
+    FAILS=$((FAILS + 1))
+  else
+    check "docs/GATES.md skin step (${doc_step} W) == SKIN_BACKSTOP_STEP_W (${skin_step} W)" \
+      num_eq "$doc_step" "$skin_step"
+  fi
+
   return "$FAILS"
 }
 
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-gate-lines.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
-  mkdir -p "$tmp/crates/sv-core/src" "$tmp/systemd" "$tmp/sentinel"
+  mkdir -p "$tmp/crates/sv-core/src" "$tmp/systemd" "$tmp/sentinel" "$tmp/docs"
   cp "$ROOT"/crates/sv-core/src/{governor,turbo_guard,pl,model,config,lib,policy_state}.rs "$tmp/crates/sv-core/src/"
-  cp "$ROOT/systemd/sv.conf.example" "$tmp/systemd/"
-  cp "$ROOT/sentinel/sv-sentinel.sh" "$tmp/sentinel/"
+  cp "$TREE/systemd/sv.conf.example" "$tmp/systemd/"
+  cp "$TREE/sentinel/sv-sentinel.sh" "$tmp/sentinel/"
+  cp "$ROOT/docs/GATES.md" "$tmp/docs/"
   if ! check_root "$tmp" >/dev/null 2>&1; then
     echo "SELF-TEST FAILED: the real tree was rejected" >&2
     exit 1
@@ -213,7 +235,24 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: an inverted ladder passed" >&2
     exit 1
   fi
-  echo "SELF-TEST PASSED: real tree accepted, inverted die ladder rejected"
+  cp "$ROOT/crates/sv-core/src/governor.rs" "$tmp/crates/sv-core/src/governor.rs"
+
+  # TASKS r123 T214: a document that states a different step must fail.
+  sed -i 's/下压（−3 W/下压（−2 W/' "$tmp/docs/GATES.md"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a wrong skin step in docs/GATES.md passed" >&2
+    exit 1
+  fi
+  cp "$ROOT/docs/GATES.md" "$tmp/docs/GATES.md"
+
+  # ... and so must a changed CODE step (the doc check compares the two).
+  sed -i 's/pub const SKIN_BACKSTOP_STEP_W: u8 = 3;/pub const SKIN_BACKSTOP_STEP_W: u8 = 2;/' \
+    "$tmp/crates/sv-core/src/governor.rs"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a changed skin step passed" >&2
+    exit 1
+  fi
+  echo "SELF-TEST PASSED: real tree accepted; inverted die ladder, doc -2 and step 2 rejected"
   exit 0
 fi
 

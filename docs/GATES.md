@@ -25,7 +25,7 @@
 | 热哨兵（die/TCPU） | 最热温度读数 | ceiling 90 °C × 3 次 | stop 治理器 + 强冷 + 释放 | 更凉 | `sentinel/sv-sentinel.sh` |
 | 曲线 + vendor trip + 皮肤后挡板（die） | die | hard/reflex 92 °C | 曲线钉 cool；trip 到 eco | 更凉 | `governor.rs`、`pl.rs` |
 | 皮肤（曲线 gate） | skin1/2（信任后） | gate 42，滞回 3（release 39） | quiet→cool | 更凉 | `governor.rs::gate_step` |
-| 皮肤（硬线/后挡板/turbo deny） | skin | 43 °C | cool + PL 有界下压（−2 W）；turbo deny | 更凉 | `governor.rs` |
+| 皮肤（硬线/后挡板/turbo deny） | skin | 43 °C | cool + PL 有界下压（−3 W，`SKIN_BACKSTOP_STEP_W`）；turbo deny | 更凉 | `governor.rs` |
 | turbo guard（skin） | skin | allow 40 / deny 43 | 放行/禁睿频 | 禁（更凉） | `turbo_guard.rs` |
 | VR（turbo guard） | VR | allow 48 / deny 52 | 放行/禁睿频 | 禁（更凉） | `turbo_guard.rs` |
 | VR（vendor 软线/包络） | VR | soft 48（风扇加压）< pressure 50（−1 W）< hard 52（−3 W） | 见上 | 更凉 | `governor.rs`、`pl.rs` |
