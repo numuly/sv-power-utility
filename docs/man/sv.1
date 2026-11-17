@@ -22,9 +22,12 @@ temperatures, the user's tier and the control mode, decides a fan curve and a po
 and asks the executor to apply them. It also provides this CLI.
 .TP
 .B sv-hw
-the privileged executor (systemd unit \fBsv-hw.service\fR). It is the \fBonly\fR writer of
-the EC registers (fan \fB0x77\fR/\fB0x79\fR, power limits \fB0xCA\fR/\fB0xCB\fR), drops
+the privileged executor (systemd unit \fBsv-hw.service\fR). It is the writer of the EC
+registers (fan \fB0x77\fR/\fB0x79\fR, power limits \fB0xCA\fR/\fB0xCB\fR), drops
 privileges after opening the mailbox, and serves \fI/run/sv/control.sock\fR.
+The ONE exception is the thermal sentinel (\fBsv-sentinel.timer\fR): after it has
+CONFIRMED the executor is stopped, it may write the EC directly to release the fan
+and pin the cool curve. No CLI, tray or script is allowed to do that.
 .PP
 The CLI sends typed requests over that socket, and reads/writes the policy files. It does not
 touch the EC itself.
@@ -60,7 +63,9 @@ usage error
 executor unreachable (is \fBsv-hw.service\fR running? did it lose the accessor lock?)
 .TP
 .B 4
-refused by the executor (a write from a peer that is neither root nor the \fBsv\fR account)
+refused by the executor: a write from a peer that is neither root nor the \fBsv\fR account,
+and also an out-of-range value, a partial/unknown request, or a request refused while the
+executor is shadowing (the reason is printed)
 .SH FILES
 .TP
 .I /etc/sv.conf

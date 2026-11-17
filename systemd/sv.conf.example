@@ -69,9 +69,11 @@ skin_gate_hyst_c = 3
 # NOTHING reads them -- the governor warns at startup.
 
 # Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 17 /
-# perf 20 W) is the CEILING for a VR/die-targeted PL loop -- VR >= 50 or die >= 88 step it
-# down by 3 W per step (NOT straight to the 3 W floor), and it returns to the ceiling when
-# VR <= 47 and die <= 85. This is the VR constraint's only actuator (the fan barely moves VR).
+# perf 20 W) is the CEILING for a VR/die-targeted PL loop. VR >= 52 or die >= 92 steps it down
+# by 3 W (graded, NOT straight to the 3 W floor); VR >= 50 or die >= 88 steps it down by 1 W;
+# it climbs back one watt at a time (60 s cadence) while VR <= 47 and die <= 85. This is the
+# VR constraint's only actuator (the fan barely moves VR). The skin backstop only presses the
+# cap DOWN (skin >= 43) -- there is no lift path.
 # Mutually exclusive with pl_watts. ENABLED here because this is what production runs
 # (TASKS C4: a fresh machine must not get a different control law than the one measured).
 pl_per_tier = true
@@ -146,7 +148,8 @@ fan_release_bleed_centi_pct = 500
 # a startup error, not a clamped surprise. The executor re-validates and refuses
 # independently, and the limits are re-sent on every curve write (they are
 # clobbered by a power-mode switch and by wake -- measured, ROADMAP §7).
-# Undo: `sv pl --reset` (re-applies the system power profile).
+# Undo: `sv pl --clear` (releases `_FSL` and re-applies the firmware power profile).
+# `sv pl --reset` is NOT the undo: it re-applies the CURRENT tier's cap, it does not drop one.
 # pl_watts = 6
 
 # TASKS r38 S1: allow the PERFORMANCE tier (AC only, effective tier = performance) to use the

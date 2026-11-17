@@ -3,7 +3,8 @@
 温度驱动的风扇 quiet/cool 治理器（Panasonic CF-SV1）—— `DESIGN.md` 的落地实现。
 
 **落地范围：完整的两进程系统。** 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）
-驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者，上游 Python `panafanpwrd` 已退役。
+驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者（唯一例外：热哨兵在**确认执行器已停止**后
+直写释放，见「安全网」一段），上游 Python `panafanpwrd` 已退役。
 
 > **现状（2026-11-17，r115）：真机常态运行，收尾/证据化仍在进行（未认证）。** 两进程系统在真机运行
 > （连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
@@ -66,7 +67,8 @@ sv status                  # 人话摘要（10 行）：control/executor/fan cla
                            # cpu/ppd/tier/temps；ppd 是本地 busctl 读，失败=unknown（不沿用旧值）
 sv policy --kv             # 策略文件唯一读取入口（mode/tier/turbo/guard/AC/EPP/实际值）
 sv intent [auto|...]       # 默认 auto：AC 上 entry 13 W/5 s、exit 7 W/60 s；电池强制省电
-sv turbo [auto|on|off]     # 睿频策略；非法文件显示 off + 原因，on/off 会被拒绝
+sv turbo [auto|on|off]     # 睿频策略；mode=system / 电池 / 非法文件 / auto 档下写入被拒绝
+                           # （拒绝理由见 `sv help turbo`；AC + 手动档可以设置）
 sv mode [sv|system]        # 控制方式；system 把风扇/PL/EPP 交还固件/PPD
 sv --dry-run --once        # 影子跑一拍：只决策、不写 EC
 sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、cool、mode/tier/turbo 归位
@@ -130,9 +132,9 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 ### 闭环功耗治理
 
 `pl_watts` 给的是**固定上限**（与 `pl_per_tier` 互斥）；生产用的是 `pl_per_tier`：档位的
-包络（10/17/20 W）是**天花板**，VR/结温把它压下、皮肤裕度把它抬起
-（`sv_core::pl_envelope_step` + `pl_skin_backstop`，纯函数、可离线单测），日志报**实际施加**
-的 PL。旧的封装闭环（`pl_target_c` → `pl_step`）**已删除**（§11 R3）。
+包络（10/17/20 W）是**天花板**，VR/结温把它压下；皮肤裕度只做**有界下压**（`skin >= 43`，
+没有抬升路径）（`sv_core::pl_envelope_step` + `pl_skin_backstop`，纯函数、可离线单测），
+日志报**实际施加**的 PL。旧的封装闭环（`pl_target_c` → `pl_step`）**已删除**（§11 R3）。
 
 ## 语言 / Languages
 
@@ -167,11 +169,14 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 覆盖（DESIGN.md §7）：
 
 - **状态机**：转移逐行测试 + `plan_action` 决策表 + 心跳周期（`crates/sv-core/src/governor.rs` 内测）。
-- **行为保持**：`cargo test -p sv-sim refactor_trace` 把 7 个场景（含 `system-handback`）的逐拍行为与
+- **行为保持**：`cargo test -p sv-sim refactor_trace` 把 11 个场景（含 `system-handback`）的逐拍行为与
   `crates/sv-sim/traces/` 比对；重构不得改变它（`UPDATE_TRACE=1` 是唯一的显式再生成入口）。
 - **协议**：claim 解析、握手、覆盖率前提、指纹、`Request` 线形/未知字段拒绝（`sv-ipc` 内测）。
 - **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。
-- **集成**：`test_loop_integration.py` 的 S1–S5 端口（`crates/sv/tests/loop_integration.rs`）。
+- **集成**：`test_loop_integration.py` 的 S1–S5 端口（`crates/sv-sim/tests/loop_integration.rs`）。
+- **不覆盖**：`sv-sim` 不建模 vendor `0xFF`（没有 Staging/VendorPerf 场景）。该路径由
+  `sv-core` 单测（`the_vendor_episode_writes_in_the_documented_order`、`manual + vendor`）
+  与真机 journal 覆盖。
 
 > `proptest` / `Kani` 不在离线依赖内（§12 待办），已用确定性的长随机游走
 > 覆盖同类不变量；接入在线 registry 后可平替。
@@ -194,7 +199,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 | B1 claim ≠ fact | `sv-core::model::Observed` 是唯一状态（写寄存器只产生 claim，从不产生 fact） |
 | B2 事件是触发器，心跳是主机制 | `reassert_period` 非对称心跳**已在生产生效**；旧的事件枚举已随 §7.0 清理删除（无人投递） |
 | B3 `override:0` → Unknown | `sv-ipc::observe::parse_observed`（见 §4 的“故意更严格”） |
-| B4 `last_write_ok` 只是提示 | `Ledger::record_write`，从不据此判定 EC 状态 |
+| B4 `last_write_ok` 只是提示 | 已由结构保证：`Observed` 是唯一状态，`record_write` 已删除 |
 | B5 结构性串行化 | 执行层仍为上游单线程 actor；治理器只读 sysfs |
 | B6 冷启动绑定 EC 生命周期 | `Bootstrap::reset` 于 `EcInitialized`/重连时重绑 |
 | B7 共享温度样本 | 影子脚手架已随 Python oracle 退役删除；现由 `sv --dry-run` 用同一 tick 的样本决策 |
@@ -207,8 +212,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 - 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线并实测**：
   1. 温度 ≥ `SV_SENTINEL_CEIL_C`（默认 90）持续 N 次；
   2. `systemctl is-active <unit>` 进入 `failed`；
-  3. **心跳超时**（`sv --heartbeat PATH` 每 tick 写；默认
-     `/run/sv-sentinel/heartbeat`，由 `sv.service` 与 tmpfiles 保证存在）。
+  3. **心跳超时**（`sv --heartbeat PATH` 每 tick 写；路径由 `sv.service` 传
+     `/run/sv-sentinel/heartbeat`，二进制默认**不写**（`heartbeat: None`），目录由 tmpfiles 保证存在）。
      心跳**内容是 `CLOCK_BOOTTIME` 秒**（同 `/proc/uptime`），故不受墙钟/NTP 跳变影响。
   触发动作：`sv fan-profile cool` + `systemctl stop sv.service`，且受**冷却**
   （`COOLDOWN_SECS`，默认 300s）抑制重复写。
@@ -240,8 +245,9 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 ## 与 DESIGN.md 的偏差（均记录在案）
 
 1. **`proptest`/`Kani` 用确定性随机游走替代**（离线依赖约束），见上。
-2. **无 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
-   `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。
+2. **治理器不用 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
+   `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。执行器 `sv-hw` 用
+   `nix` 的安全封装做 setuid/setgid（`libc` 是它的依赖），不是治理器。
 3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
 4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request`/`FanSpeed`
    无条件编译（`m4` feature 门控已移除）。
