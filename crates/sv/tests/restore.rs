@@ -115,6 +115,7 @@ fn config(dir: &Path) -> GovernorConfig {
         manual_fan_file: marker(dir),
         mode_file: dir.join("mode"),
         intent_file: dir.join("tier"),
+        turbo_file: dir.join("turbo"),
         fan_source_file: dir.join("fan-source"),
         heartbeat: None,
         ..GovernorConfig::default()
@@ -133,6 +134,10 @@ fn a_refused_release_keeps_the_manual_marker() {
         },
         _ => Reply::Ack,
     });
+    // A non-default policy makes the "policy half" observable (missing files are already
+    // `system`/`auto` and would be reported as `already`, not written).
+    std::fs::write(dir.join("mode"), "sv\n").unwrap();
+    std::fs::write(dir.join("tier"), "performance\n").unwrap();
     // A refused release is a reported failure (exit 1), not a success -- but the marker must
     // still be there, which is the whole point of the ordering.
     match service::restore(&config(&dir), &socket, false) {
@@ -144,11 +149,27 @@ fn a_refused_release_keeps_the_manual_marker() {
             "{:?}",
             report.warnings
         ),
-        Err(err) => assert!(
-            err.to_string().contains("custom PL not cleared")
-                || err.to_string().contains("hand-back did not land"),
-            "{err}"
-        ),
+        Err(err) => {
+            let message = err.to_string();
+            assert!(
+                message.contains("custom PL not cleared")
+                    || message.contains("hand-back did not land"),
+                "{err}"
+            );
+            // TASKS r114 T178: the policy half still lands, and the report says so.
+            assert!(
+                message.contains("EC half failed; policy half applied (mode/tier/turbo)"),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("mode")).unwrap().trim(),
+                "system"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("tier")).unwrap().trim(),
+                "auto"
+            );
+        }
     }
     drop(server);
     assert!(
@@ -411,9 +432,15 @@ fn restore_known_empty_with_a_refused_release_is_a_failed_step() {
         .expect_err("a refused release is a failed step, not an 'already'");
     drop(server);
     assert!(err.to_string().contains("fan release was refused"), "{err}");
-    // TASKS r68 T90: the refusal sentence is user-visible too; judge its tail exactly.
+    // TASKS r68 T90: the refusal sentence is user-visible too.
     assert!(
-        err.to_string().ends_with("so verify via `sv fan-profile`"),
+        err.to_string().contains("so verify via `sv fan-profile`"),
+        "{err}"
+    );
+    // TASKS r114 T178: and the tail says the policy half was still written.
+    assert!(
+        err.to_string()
+            .ends_with("EC half failed; policy half applied (mode/tier/turbo)"),
         "{err}"
     );
     assert!(!err.to_string().contains("  "), "{err}");

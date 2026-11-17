@@ -108,11 +108,9 @@ pub fn read_turbo_guard() -> (sv_core::TurboGuard, String, Option<u64>) {
 
 pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
     let control = classify_control(read(&config.mode_file));
-    // TASKS r98 T135: missing/invalid = auto (the documented default), never a guessed pin.
-    let turbo = match read(&config.turbo_file) {
-        sv_core::PolicyRead::Value(raw) => sv_core::Turbo::parse(&raw).unwrap_or_default(),
-        _ => sv_core::Turbo::Auto,
-    };
+    // TASKS r98 T135: missing = auto (the documented default), never a guessed pin.
+    // TASKS r114 T169: invalid is NOT auto -- it is `off` and carries the reason.
+    let turbo = sv_core::classify_turbo(read(&config.turbo_file));
     let intent = classify_tier(read(&config.intent_file));
     let now = uptime_seconds();
     let boot = boot_id();
@@ -203,7 +201,9 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         epp_applied,
         epp_actual_no_turbo,
         epp_actual_epp,
-        turbo,
+        turbo: turbo.value,
+        turbo_source: turbo.source,
+        turbo_error: turbo.error,
         turbo_guard,
         turbo_guard_reason,
         socket: config.socket.clone(),

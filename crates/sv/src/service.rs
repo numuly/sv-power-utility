@@ -524,6 +524,11 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         }
     }
 
+    // TASKS r114 T178: the policy half is still written when the EC half fails (so the
+    // governor can retry the hand-back in `system` mode), but the final error must say so.
+    // Count only FAILED policy writes; a refused hand-back leaves the files applied.
+    let mut policy_writes_failed = 0usize;
+
     // 4. Policy mode: hand the fan, PL and EPP back to the firmware / PPD.
     let mode_now =
         sv_core::classify_control(sv_client::paths::read_policy_state(&config.mode_file))
@@ -536,14 +541,17 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         let was = mode_now.as_str();
         match cli::write_policy_file(&config.mode_file, "system") {
             Ok(()) => report.lines.push(format!("wrote mode=system (was {was})")),
-            Err(err) => fail_step(
-                &mut report,
-                &mut failures,
-                format!(
-                    "writing the mode file {}: {err}",
-                    config.mode_file.display()
-                ),
-            ),
+            Err(err) => {
+                policy_writes_failed += 1;
+                fail_step(
+                    &mut report,
+                    &mut failures,
+                    format!(
+                        "writing the mode file {}: {err}",
+                        config.mode_file.display()
+                    ),
+                );
+            }
         }
     }
 
@@ -561,14 +569,17 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         let was = tier_now.as_deref().unwrap_or("unset");
         match cli::write_policy_file(&config.intent_file, Intent::Auto.name()) {
             Ok(()) => report.lines.push(format!("wrote tier=auto (was {was})")),
-            Err(err) => fail_step(
-                &mut report,
-                &mut failures,
-                format!(
-                    "writing the intent file {}: {err}",
-                    config.intent_file.display()
-                ),
-            ),
+            Err(err) => {
+                policy_writes_failed += 1;
+                fail_step(
+                    &mut report,
+                    &mut failures,
+                    format!(
+                        "writing the intent file {}: {err}",
+                        config.intent_file.display()
+                    ),
+                );
+            }
         }
     }
 
@@ -578,7 +589,20 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
     if failures.is_empty() {
         Ok(report)
     } else {
-        Err(CliError::error(failures.join("; ")))
+        let mut message = failures.join("; ");
+        // TASKS r114 T178: "failed" alone hid that mode/tier/turbo were already written and
+        // that the governor will retry the EC hand-back on its own.
+        if !(fan_released && pl_released) {
+            let policy_half = if policy_writes_failed == 0 {
+                "applied"
+            } else {
+                "partially applied"
+            };
+            message.push_str(&format!(
+                "; EC half failed; policy half {policy_half} (mode/tier/turbo)"
+            ));
+        }
+        Err(CliError::error(message))
     }
 }
 
@@ -782,17 +806,52 @@ fn verify<'a>(expected: &str, units: impl Iterator<Item = &'a str>) -> Result<()
 mod tests {
     use super::*;
 
-    /// The dry-run plan is four lines (round 30 S8 merged the fan+PL hand-back into one), and
-    /// the two policy steps say `already` when the files are already at their defaults.
-    #[test]
-    fn the_restore_plan_is_five_idempotent_lines() {
-        let dir = std::env::temp_dir().join(format!("sv-restore-plan-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let config = GovernorConfig {
+    /// A scratch tree that is unique per test *and* per run, plus a drop guard so a failing
+    /// assertion does not leave `/tmp/sv-restore-*` behind (TASKS r114 T179).
+    struct TempTree(std::path::PathBuf);
+
+    impl TempTree {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "sv-restore-{tag}-{}",
+                sv_client::policy::unique_suffix()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Every policy path points into `dir`: no test may reach the PRODUCTION files below
+    /// `/var/lib/sv` (TASKS r114 T165).
+    fn scratch_config(dir: &Path) -> GovernorConfig {
+        GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            manual_fan_file: dir.join("manual-fan"),
+            fan_source_file: dir.join("fan-source"),
+            auto_tier_file: dir.join("auto-tier"),
+            heartbeat: None,
             ..GovernorConfig::default()
-        };
+        }
+    }
+
+    /// The dry-run plan is five lines (round 30 S8 merged the fan+PL hand-back into one), and
+    /// the three policy steps say `already` when the files are already at their defaults.
+    #[test]
+    fn the_restore_plan_is_five_idempotent_lines() {
+        let tree = TempTree::new("plan");
+        let config = scratch_config(tree.path());
 
         let mut report = Report::default();
         plan_restore(&config, &mut report);
@@ -809,25 +868,43 @@ mod tests {
 
         std::fs::write(&config.mode_file, "system\n").expect("mode file");
         std::fs::write(&config.intent_file, "auto\n").expect("intent file");
+        std::fs::write(&config.turbo_file, "auto\n").expect("turbo file");
         let mut report = Report::default();
         plan_restore(&config, &mut report);
         assert_eq!(report.lines[2], "already policy mode=system");
         assert_eq!(report.lines[3], "already tier=auto");
         assert_eq!(report.lines[4], "already turbo=auto");
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// TASKS r114 T165: the plan's turbo half is decided by the scratch file alone -- missing,
+    /// `auto` and `on` are the three states a user can actually be in.
+    #[test]
+    fn the_restore_plan_reads_turbo_three_states() {
+        let tree = TempTree::new("turbo-states");
+        let config = scratch_config(tree.path());
+
+        let mut report = Report::default();
+        plan_restore(&config, &mut report);
+        assert_eq!(report.lines[4], "would write turbo=auto");
+
+        std::fs::write(&config.turbo_file, "auto\n").expect("turbo file");
+        let mut report = Report::default();
+        plan_restore(&config, &mut report);
+        assert_eq!(report.lines[4], "already turbo=auto");
+
+        std::fs::write(&config.turbo_file, "on\n").expect("turbo file");
+        let mut report = Report::default();
+        plan_restore(&config, &mut report);
+        assert_eq!(report.lines[4], "would write turbo=auto");
     }
 
     /// TASKS r112 T160: `sv restore` writes turbo=auto, and a read-only turbo file is a
     /// WARNING that leaves the mode/tier steps alone.
     #[test]
     fn restore_writes_turbo_auto_and_only_warns_when_it_cannot() {
-        let dir = std::env::temp_dir().join(format!("sv-restore-turbo-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let config = GovernorConfig {
-            turbo_file: dir.join("turbo"),
-            ..GovernorConfig::default()
-        };
+        let tree = TempTree::new("turbo");
+        let dir = tree.path();
+        let config = scratch_config(dir);
 
         std::fs::write(&config.turbo_file, "off\n").expect("turbo");
         let mut report = Report::default();
@@ -847,7 +924,7 @@ mod tests {
         std::fs::create_dir_all(&bad).expect("dir");
         let config = GovernorConfig {
             turbo_file: bad,
-            ..GovernorConfig::default()
+            ..scratch_config(dir)
         };
         let mut report = Report::default();
         hand_back_turbo(&config, &mut report);
@@ -858,7 +935,7 @@ mod tests {
             "{:?}",
             report.warnings
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        // TempTree's Drop removes the tree; no manual cleanup here (TASKS r114 T179).
     }
 
     /// The tray entry is read-only and never borrowed from root's `$HOME`.

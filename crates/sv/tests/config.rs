@@ -43,7 +43,10 @@ fn cli_overrides_file() {
     assert!(cfg.dry_run);
     assert_eq!(cfg.socket, PathBuf::from("/tmp/x.sock"));
     assert_eq!(cfg.heartbeat, Some(PathBuf::from("/tmp/hb")));
-    assert_eq!(cfg.max_ticks, Some(1));
+    // TASKS r114 T171: `--once` is its own flag; `--max-ticks` keeps the old path (the sim
+    // traces depend on its final sleep).
+    assert!(cfg.once);
+    assert_eq!(cfg.max_ticks, None);
 }
 
 #[test]
@@ -164,17 +167,26 @@ fn an_out_of_range_timing_value_is_rejected() {
     assert!(GovernorConfig::default().validate().is_ok());
 }
 
-/// TASKS r42 S3: the tray now follows the config's intent/mode paths (the shared loader), and
-/// `sv-epp.sh`, the soak sampler and the sentinel read through `sv policy`. The only remaining
-/// exception is the sentinel's emergency direct read of the MODE file (only used when
-/// `sv policy` itself fails), so only a custom `mode_file` still warns -- and it says why.
+/// TASKS r42 S3 / r114 T177: the tray and every `sv policy` consumer follow the config's
+/// paths, but `sv-epp.path` still watches the DEFAULT files. A custom path therefore loses
+/// the sub-second trigger (the 5 s timer is the backstop) and must warn -- for both the
+/// mode file (which also degrades the sentinel's emergency direct read) and intent/turbo.
 #[test]
-fn a_non_default_policy_path_only_warns_about_the_sentinel_fallback() {
+fn a_non_default_policy_path_warns_about_the_trigger_and_the_sentinel_fallback() {
     let intent = parse("[governor]\nintent_file = /tmp/sv-tier\n");
+    assert_eq!(intent.warnings.len(), 1, "{:?}", intent.warnings);
     assert!(
-        intent.warnings.is_empty(),
-        "every consumer follows intent_file now: {:?}",
+        intent.warnings[0].contains("sv-epp.path"),
+        "{:?}",
         intent.warnings
+    );
+
+    let turbo = parse("[governor]\nturbo_file = /tmp/sv-turbo\n");
+    assert_eq!(turbo.warnings.len(), 1, "{:?}", turbo.warnings);
+    assert!(
+        turbo.warnings[0].contains("sv-epp.path"),
+        "{:?}",
+        turbo.warnings
     );
 
     let mode = parse("[governor]\nmode_file = /tmp/sv-mode\n");

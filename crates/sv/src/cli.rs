@@ -395,7 +395,8 @@ pub const COMMANDS: &[Command] = &[
                 between balanced and performance from the AC load. Writes the same intent \
                 file (the old `sv intent`, same file); it never touches hardware. An empty/unreadable/bad \
                 file prints `unknown` and exits 1; `--json` prints the value object, or \
-                {\"intent\":null,\"source\":\"invalid\",\"error\":...}.",
+                {\"ok\":false,\"error\":...} on a failure (the same shape every --json \
+                failure uses).",
         action: Action::Tier,
         group: Group::Governor,
         hidden: false,
@@ -1115,8 +1116,6 @@ pub fn format_status_with_cpu(
     let Reply::Status {
         mode,
         authoritative,
-        ppd,
-        ppd_error,
         fan,
         limits,
         limits_known,
@@ -1194,8 +1193,8 @@ pub fn format_status_with_cpu(
     ));
     // TASKS S6 (F2): PPD is read LOCALLY (the executor no longer observes it), so the line
     // names its source. A failed read is `unknown` with no profile -- never a cached value.
-    // The executor's own `ppd`/`ppd_error` stay in the wire shape but are constant `null`.
-    let _ = (ppd, ppd_error);
+    // The executor's own `ppd`/`ppd_error` stay in the wire shape but are constant `null`;
+    // the human line is the LOCAL read below (TASKS r114 T170 dropped the `let _` placeholder).
     lines.push(format!("{:<LABEL$}{} (busctl)", "ppd", ppd_local.display()));
     let effective = effective_tier.as_deref();
     let tier_text = match intent.source {
@@ -1646,7 +1645,7 @@ pub fn apply_preset(
 pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool) -> String {
     let params = &config.params;
     let bootstrap: Vec<String> = params.bootstrap_at.iter().map(u64::to_string).collect();
-    let entries: Vec<(&str, String)> = vec![
+    let mut entries: Vec<(&str, String)> = vec![
         ("config", path.display().to_string()),
         ("socket", config.socket.display().to_string()),
         ("intent_file", config.intent_file.display().to_string()),
@@ -1692,6 +1691,11 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         ("interval", params.interval.to_string()),
         ("bootstrap", bootstrap.join(",")),
     ];
+    // TASKS r114 T177: `sv config` must show the parse warnings too (a non-default path
+    // loses the sv-epp.path trigger). One `warnings` row keeps the `key value` contract.
+    if !config.warnings.is_empty() {
+        entries.push(("warnings", config.warnings.join(" | ")));
+    }
     if json {
         let map: serde_json::Map<String, serde_json::Value> = entries
             .into_iter()
@@ -1916,18 +1920,6 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
                 PolicySource::Missing => ControlMode::System,
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
-                    if json {
-                        say!(
-                            "{}",
-                            serde_json::json!({
-                                "mode": null,
-                                "source": "invalid",
-                                "error": read.error,
-                            })
-                        );
-                    } else {
-                        say!("unknown");
-                    }
                     return Err(CliError::error(
                         read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
                     ));
@@ -1994,9 +1986,11 @@ pub fn set_firmware(config: &GovernorConfig, on: bool) -> Result<ControlMode, Cl
 
 /// `sv turbo [auto|on|off]` -- the user's turbo override (TASKS r98 T135).
 ///
-/// With no argument it prints the policy value (`auto` for a missing/invalid file). Setting
-/// `on`/`off` is refused under `mode=system` and on battery: the firmware and the battery
-/// safe direction own the lever there. `auto` is always writable.
+/// With no argument it prints the EFFECTIVE policy: a missing file reads as `auto`, an
+/// unreadable/unparsable one as `off (file invalid: ...)` (TASKS r114 T169). Setting
+/// `on`/`off` is refused under `mode=system`, on battery, and when the file is invalid: the
+/// firmware/battery safe direction and the error own the lever there. `auto` is always
+/// writable and is also how an invalid file is repaired.
 ///
 /// # Errors
 /// Usage for a bad value; `Refused` (exit 4) for a state that does not allow the change.
@@ -2016,7 +2010,10 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
     };
     let Some(want) = want else {
         return Ok(if json {
-            serde_json::json!({ "turbo": current.name() }).to_string()
+            turbo_json(&snapshot)
+        } else if snapshot.turbo_source == sv_core::PolicySource::Invalid {
+            let reason = snapshot.turbo_error.as_deref().unwrap_or("unknown");
+            format!("{} (file invalid: {reason})", current.name())
         } else {
             let why = if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
@@ -2040,6 +2037,11 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         });
     };
     if want != sv_core::Turbo::Auto {
+        if snapshot.turbo_source == sv_core::PolicySource::Invalid {
+            return Err(CliError::refused(
+                "turbo file invalid: the turbo policy is forced off; write `auto` to repair it",
+            ));
+        }
         if snapshot.control_source == sv_core::PolicySource::Invalid {
             return Err(CliError::refused(
                 "mode file invalid: turbo is forced off; set the mode again",
@@ -2068,7 +2070,15 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         }
     }
     if config.dry_run {
-        return Ok(format_policy_dry_run(&config.turbo_file, want.name(), json));
+        return Ok(if json {
+            let mut after = snapshot;
+            after.turbo = want;
+            after.turbo_source = sv_core::PolicySource::File;
+            after.turbo_error = None;
+            turbo_json(&after)
+        } else {
+            format_policy_dry_run(&config.turbo_file, want.name(), false)
+        });
     }
     sv_client::policy::write_policy_file(&config.turbo_file, want.name()).map_err(|err| {
         CliError::error(format!(
@@ -2077,10 +2087,24 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         ))
     })?;
     Ok(if json {
-        serde_json::json!({ "turbo": want.name() }).to_string()
+        // Report what is in force AFTER the write, not just the word we stored: with the
+        // auto tier the stored request can be inert (TASKS r114 T169).
+        turbo_json(&sv_client::read_policy_snapshot(config))
     } else {
         want.name().to_owned()
     })
+}
+
+/// The additive JSON shape for `sv turbo` (the old `turbo` key stays for compatibility).
+fn turbo_json(snapshot: &sv_core::PolicySnapshot) -> String {
+    serde_json::json!({
+        "turbo": snapshot.turbo.name(),
+        "effective": snapshot.effective_turbo().name(),
+        "source": snapshot.turbo_source.as_str(),
+        "error": snapshot.turbo_error,
+        "no_turbo_guarded": snapshot.no_turbo_guarded(),
+    })
+    .to_string()
 }
 
 /// `sv tier [auto|power-saver|balanced|performance]` -- the primary name (TASKS r44 T20).
@@ -2140,18 +2164,6 @@ pub fn firmware(config: &GovernorConfig, args: &[String], json: bool) -> Result<
                 PolicySource::Missing => ControlMode::System,
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
-                    if json {
-                        say!(
-                            "{}",
-                            serde_json::json!({
-                                "firmware": null,
-                                "source": "invalid",
-                                "error": read.error,
-                            })
-                        );
-                    } else {
-                        say!("unknown");
-                    }
                     return Err(CliError::error(
                         read.error.unwrap_or_else(|| "mode file invalid".to_owned()),
                     ));
@@ -2179,18 +2191,6 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
                 PolicySource::Missing => Intent::Auto,
                 PolicySource::File => read.effective(),
                 PolicySource::Invalid => {
-                    if json {
-                        say!(
-                            "{}",
-                            serde_json::json!({
-                                "intent": null,
-                                "source": "invalid",
-                                "error": read.error,
-                            })
-                        );
-                    } else {
-                        say!("unknown");
-                    }
                     return Err(CliError::error(
                         read.error
                             .unwrap_or_else(|| "intent file invalid".to_owned()),
@@ -3382,10 +3382,13 @@ mod tests {
         let old = std::env::var_os("SV_POWER_SUPPLY_DIR");
         std::env::set_var("SV_POWER_SUPPLY_DIR", &ac);
         assert!(turbo(&config, &[], false).unwrap().starts_with("auto"));
-        assert_eq!(
-            turbo(&config, &args(&["on"]), true).unwrap(),
-            r#"{"turbo":"on"}"#
-        );
+        let json: serde_json::Value =
+            serde_json::from_str(&turbo(&config, &args(&["on"]), true).unwrap()).unwrap();
+        assert_eq!(json["turbo"], "on");
+        assert_eq!(json["effective"], "on");
+        assert_eq!(json["source"], "file");
+        assert!(json["error"].is_null());
+        assert_eq!(json["no_turbo_guarded"], 0);
         assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
         assert!(turbo(&config, &args(&["off"]), false)
             .unwrap()
@@ -3473,6 +3476,31 @@ mod tests {
             std::fs::write(ac.join("AC/online"), "1\n").unwrap();
         }
         std::fs::write(&config.mode_file, "system\n").unwrap();
+
+        // TASKS r114 T169: an invalid turbo file is `off` (never a silent `auto`), the
+        // JSON says where it came from, and on/off are refused until `auto` repairs it.
+        std::fs::write(&config.mode_file, "system\n").unwrap();
+        std::fs::write(&config.turbo_file, "of\n").unwrap();
+        let read = turbo(&config, &[], false).unwrap();
+        assert!(read.starts_with("off (file invalid:"), "{read}");
+        let json: serde_json::Value =
+            serde_json::from_str(&turbo(&config, &[], true).unwrap()).unwrap();
+        assert_eq!(json["turbo"], "off");
+        assert_eq!(json["effective"], "off");
+        assert_eq!(json["source"], "invalid");
+        assert!(json["error"]
+            .as_str()
+            .unwrap()
+            .contains("turbo file invalid"));
+        assert_eq!(json["no_turbo_guarded"], 1);
+        let err = turbo(&config, &args(&["on"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("turbo file invalid"), "{err}");
+        assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "auto\n"
+        );
 
         // invalid mode: forced off, not "firmware".
         std::fs::write(&config.mode_file, "s v\n").unwrap();
@@ -3736,8 +3764,9 @@ mod tests {
         )
         .expect("status renders");
         let lines: Vec<&str> = text.lines().collect();
+        // `cpu` (r95) and an optional `fan src` make 10 the real maximum (TASKS r114 T170).
         assert!(
-            (5..=9).contains(&lines.len()),
+            (5..=10).contains(&lines.len()),
             "status has {} lines",
             lines.len()
         );
@@ -3967,19 +3996,46 @@ mod tests {
     }
 
     /// 2026-11-07 R2: the governor's fan source is additive and read-only.
+    /// TASKS r114 T170: with `cpu`, PPD and the five EC temperatures this is the FULL
+    /// ten-line shape the real machine prints. The old test passed no state, so the tenth
+    /// line was never exercised.
     #[test]
     fn the_status_shows_the_governor_fan_source_when_present() {
-        let text = format_status(
+        let mut state = sv_ipc::EcState::default();
+        for (key, value) in [
+            ("skin1", Some(40.0)),
+            ("skin2", Some(39.0)),
+            ("vr", Some(41.0)),
+            ("memory", Some(38.0)),
+            ("charger1", Some(35.0)),
+        ] {
+            state.temperatures_c.insert(key.to_owned(), value);
+        }
+        let text = format_status_with_cpu(
             &status_reply(),
-            None,
+            Some(&state),
             &TierRead::default(),
             &fan_source(Some("continuous")),
             &control("sv"),
             None,
             None,
             &sv_client::ppd::PpdRead::default(),
+            Some(40),
         )
         .expect("status renders");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 10, "{text}");
+        assert!(lines.iter().all(|line| line.len() <= 80), "{text}");
+        for label in [
+            "executor", "control", "fan", "fan src", "PL", "power", "cpu", "ppd", "tier", "temps",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("{label:<9}", label = label))),
+                "missing {label} in {text}"
+            );
+        }
         assert!(text.contains("fan src  continuous"), "{text}");
     }
 

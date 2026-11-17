@@ -34,12 +34,20 @@ use sv_ipc::typed::{Reply, Request};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // TASKS r114 T181: `--json` is a contract for the FAILURE path too. Detect it once,
+    // here, so every command's error leaves through the same exit: one JSON object on
+    // stdout, no human line mixed in. The dispatch arms must not print their own JSON.
+    let json = args.iter().any(|arg| arg == "--json");
     match dispatch(&args) {
         Ok(code) => code,
         Err(err) => {
-            say_err!("sv: {err}");
-            if err.code() == cli::EXIT_USAGE {
-                say_err!("sv: try `sv help` or `sv help <command>`");
+            if json {
+                say!("{}", json_error(&err));
+            } else {
+                say_err!("sv: {err}");
+                if err.code() == cli::EXIT_USAGE {
+                    say_err!("sv: try `sv help` or `sv help <command>`");
+                }
             }
             ExitCode::from(err.code())
         }
@@ -477,6 +485,20 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     let ppd = sv_client::read_active_profile();
                     object.insert("ppd_local".to_owned(), text(ppd.profile.as_deref()));
                     object.insert("ppd_local_error".to_owned(), text(ppd.error.as_deref()));
+                    // TASKS r114 T170: say WHERE `ppd_local` came from, so a script does not
+                    // have to infer "null means broken" from two fields. `ppd` stays `null`
+                    // for wire compatibility.
+                    let ppd_source = if ppd.error.is_some() {
+                        "error"
+                    } else if ppd.profile.is_some() {
+                        "local"
+                    } else {
+                        "unknown"
+                    };
+                    object.insert(
+                        "ppd_source".to_owned(),
+                        serde_json::Value::String(ppd_source.to_owned()),
+                    );
                     // TASKS r95 T126: local CPU package temperature, additive and optional.
                     object.insert(
                         "cpu_c".to_owned(),
@@ -682,10 +704,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
-                Err(err) if json => {
-                    say!("{}", json_error(&err));
-                    Ok(ExitCode::from(err.code()))
-                }
                 Err(err) => Err(err),
             }
         }
@@ -701,10 +719,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
-                }
-                Err(err) if json => {
-                    say!("{}", json_error(&err));
-                    Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
             }
@@ -722,10 +736,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     }
                     Ok(ExitCode::from(EXIT_OK))
                 }
-                Err(err) if json => {
-                    say!("{}", json_error(&err));
-                    Ok(ExitCode::from(err.code()))
-                }
                 Err(err) => Err(err),
             }
         }
@@ -742,10 +752,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         print_report(report);
                     }
                     Ok(ExitCode::from(EXIT_OK))
-                }
-                Err(err) if json => {
-                    say!("{}", json_error(&err));
-                    Ok(ExitCode::from(err.code()))
                 }
                 Err(err) => Err(err),
             }
