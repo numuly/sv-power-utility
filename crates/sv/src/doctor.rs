@@ -127,6 +127,55 @@ pub struct BinaryHash {
     pub built: Option<String>,
 }
 
+/// A running binary's identity (TASKS r114 T167). The installed file hash alone cannot tell
+/// that the PROCESS still maps the old inode: after a deploy the file is new, the running
+/// process is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningBinary {
+    /// `sv`, `sv-hw` or `sv-tray`; also names the unit to restart.
+    pub name: &'static str,
+    pub pid: u32,
+    /// `/proc/<pid>/exe`, as read (already contains ` (deleted)` when it was unlinked).
+    pub exe: String,
+    pub deleted: bool,
+    pub hash: Option<String>,
+}
+
+/// The verdict for one running binary, kept pure so it can be tested without a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningVerdict {
+    Ok,
+    Warn(String),
+}
+
+/// Compare a running process with the installed file (TASKS r114 T167).
+///
+/// `installed`/`running` are sha256 hex strings. A running process whose exe was deleted, or
+/// whose hash differs, is running OLD CODE and must be restarted; that is exactly what
+/// `sv doctor` used to miss.
+#[must_use]
+pub fn running_verdict(
+    name: &str,
+    installed: Option<&str>,
+    running: Option<&str>,
+    deleted: bool,
+) -> RunningVerdict {
+    if deleted {
+        return RunningVerdict::Warn(format!(
+            "the running {name} binary was deleted from the installed path; restart {name}"
+        ));
+    }
+    match (installed, running) {
+        (Some(installed), Some(running)) if installed == running => RunningVerdict::Ok,
+        (Some(_), Some(_)) => RunningVerdict::Warn(format!(
+            "the running {name} is not the installed binary; restart {name}"
+        )),
+        (None, _) | (_, None) => RunningVerdict::Warn(format!(
+            "cannot verify the running {name} (installed or /proc hash unreadable)"
+        )),
+    }
+}
+
 /// Everything `diagnose` needs, gathered by [`collect`]. Every field is "None = could not
 /// read", never a guess.
 #[derive(Debug, Default)]
@@ -171,6 +220,9 @@ pub struct Snapshot {
     pub executor_shadows: usize,
     /// Per-binary installed/manifest/built hashes (round 28 S1/S5).
     pub binary_hashes: Vec<BinaryHash>,
+    /// The binaries that are RUNNING, with the hash of what their `/proc/<pid>/exe` maps
+    /// (TASKS r114 T167). Empty for a stopped unit or no tray.
+    pub running: Vec<RunningBinary>,
     /// The OS-lever applier's own read-back (round 26 S7 / round 27 S2):
     /// `(status, no_turbo, epp)`. `None` = no record yet (the timer has not run).
     pub epp_applied: Option<(sv_core::policy::EppApplied, Option<String>, Option<String>)>,
@@ -222,6 +274,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         executor_shadows,
         executor_ppd_flag,
         binary_hashes: probe_hashes(),
+        running: probe_running(),
         epp_applied: std::fs::read_to_string(sv_core::policy::EPP_APPLIED_FILE)
             .ok()
             .and_then(|text| {
@@ -806,6 +859,9 @@ fn check_deploy(snap: &Snapshot) -> Check {
     let mut problems = Vec::new();
     let mut unverified = Vec::new();
     let mut manifest_notes = Vec::new();
+    // TASKS r114 T167: a deployed file is not a running process. A deleted/old exe is a
+    // warning about the RUNTIME, separate from the on-disk comparison above.
+    let mut running_notes = Vec::new();
     let mut checked = 0usize;
     for bin in &snap.binary_hashes {
         let Some(installed) = &bin.installed else {
@@ -848,6 +904,21 @@ fn check_deploy(snap: &Snapshot) -> Check {
             )),
         }
     }
+    for process in &snap.running {
+        let installed = snap
+            .binary_hashes
+            .iter()
+            .find(|bin| bin.name == process.name)
+            .and_then(|bin| bin.installed.as_deref());
+        if let RunningVerdict::Warn(reason) = running_verdict(
+            process.name,
+            installed,
+            process.hash.as_deref(),
+            process.deleted,
+        ) {
+            running_notes.push(format!("{reason} (pid {})", process.pid));
+        }
+    }
     if snap.executor_processes > 1 {
         problems.push(format!(
             "{} live sv-hw processes (single writer broken)",
@@ -877,8 +948,9 @@ fn check_deploy(snap: &Snapshot) -> Check {
             ),
         );
     }
-    if !manifest_notes.is_empty() || !shape_notes.is_empty() {
+    if !manifest_notes.is_empty() || !shape_notes.is_empty() || !running_notes.is_empty() {
         manifest_notes.extend(shape_notes);
+        manifest_notes.extend(running_notes);
         return warn("deploy", manifest_notes.join("; "));
     }
     // Round 29 S2: describe the ACTUAL number of live writers; "one executor process" was a
@@ -1048,23 +1120,13 @@ fn is_live_executor(cmdline: &[u8]) -> bool {
 
 /// Installed vs manifest vs `target/release` sha256 for the three binaries.
 fn probe_hashes() -> Vec<BinaryHash> {
-    fn sha(path: &Path) -> Option<String> {
-        let out = Command::new("sha256sum").arg(path).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .next()
-            .map(str::to_owned)
-    }
     let manifest = read_deploy_manifest();
     let build_dir = build_dir();
     ["sv", "sv-hw", "sv-tray"]
         .into_iter()
         .map(|name| {
-            let installed = sha(Path::new("/usr/local/bin").join(name).as_path());
-            let built = build_dir.as_ref().and_then(|dir| sha(&dir.join(name)));
+            let installed = sha256(&Path::new("/usr/local/bin").join(name));
+            let built = build_dir.as_ref().and_then(|dir| sha256(&dir.join(name)));
             BinaryHash {
                 name,
                 installed,
@@ -1073,6 +1135,94 @@ fn probe_hashes() -> Vec<BinaryHash> {
             }
         })
         .collect()
+}
+
+/// sha256 of a file (or of `/proc/<pid>/exe`, which works even after unlink).
+fn sha256(path: &Path) -> Option<String> {
+    let out = Command::new("sha256sum").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+/// The `MainPID` of a unit, or `None` when it is stopped/unreadable.
+fn main_pid(unit: &str) -> Option<u32> {
+    let out = Command::new("systemctl")
+        .args(["show", unit, "-p", "MainPID", "--value"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// One running process, from its `/proc/<pid>/exe`.
+fn running_binary(name: &'static str, pid: u32) -> RunningBinary {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map_or_else(|_| String::new(), |path| path.display().to_string());
+    let deleted = exe.ends_with(" (deleted)");
+    let hash = sha256(Path::new(&format!("/proc/{pid}/exe")));
+    RunningBinary {
+        name,
+        pid,
+        exe,
+        deleted,
+        hash,
+    }
+}
+
+/// The PIDs of `sv-tray` processes, the desktop user's first (TASKS r114 T167).
+///
+/// Scans `/proc/*/comm`, not `pgrep -f sv-tray`: a full command line would match the
+/// diagnostic process itself. A missing tray is normal (it is optional), so `None`.
+fn tray_pids() -> Vec<(u32, u32)> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        if comm.trim() != "sv-tray" {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        found.push((pid, meta.uid()));
+    }
+    // Prefer the desktop user's process (uid 1000), then any.
+    found.sort_by_key(|(_, uid)| u32::from(*uid != 1000));
+    found
+}
+
+/// The running set the deploy check compares against the installed files.
+fn probe_running() -> Vec<RunningBinary> {
+    let mut running = Vec::new();
+    for (name, unit) in [("sv", "sv.service"), ("sv-hw", "sv-hw.service")] {
+        if let Some(pid) = main_pid(unit) {
+            running.push(running_binary(name, pid));
+        }
+    }
+    if let Some((pid, _)) = tray_pids().first() {
+        running.push(running_binary("sv-tray", *pid));
+    }
+    running
 }
 
 /// The build checkout root's `target/release`, or `None`.
@@ -1408,6 +1558,30 @@ mod tests {
                 hash("sv", "a", Some("a"), Some("a")),
                 hash("sv-hw", "b", Some("b"), Some("b")),
                 hash("sv-tray", "c", Some("c"), Some("c")),
+            ],
+            // The running processes match the installed hashes in the healthy fixture.
+            running: vec![
+                RunningBinary {
+                    name: "sv",
+                    pid: 100,
+                    exe: "/usr/local/bin/sv".to_owned(),
+                    deleted: false,
+                    hash: Some("a".to_owned()),
+                },
+                RunningBinary {
+                    name: "sv-hw",
+                    pid: 101,
+                    exe: "/usr/local/bin/sv-hw".to_owned(),
+                    deleted: false,
+                    hash: Some("b".to_owned()),
+                },
+                RunningBinary {
+                    name: "sv-tray",
+                    pid: 200,
+                    exe: "/usr/local/bin/sv-tray".to_owned(),
+                    deleted: false,
+                    hash: Some("c".to_owned()),
+                },
             ],
             epp_applied: Some((
                 sv_core::policy::EppApplied::Ok,
@@ -1840,6 +2014,72 @@ mod tests {
         assert_eq!(level(&snap, "writer"), Level::Ok);
     }
 
+    /// TASKS r114 T167: the deploy check must notice a RUNNING process that is not the
+    /// installed file (the 07:26 tray whose exe was deleted by the 10:46 deploy).
+    #[test]
+    fn deploy_warns_about_a_running_binary_that_was_replaced_or_deleted() {
+        let mut snap = healthy();
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+
+        snap.running[2] = RunningBinary {
+            name: "sv-tray",
+            pid: 15811,
+            exe: "/usr/local/bin/sv-tray (deleted)".to_owned(),
+            deleted: true,
+            hash: Some("47feef".to_owned()),
+        };
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(check.detail.contains("sv-tray"), "{}", check.detail);
+        assert!(check.detail.contains("deleted"), "{}", check.detail);
+
+        snap.running[2].deleted = false;
+        snap.running[2].hash = Some("deadbeef".to_owned());
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("not the installed binary"),
+            "{}",
+            check.detail
+        );
+    }
+
+    /// TASKS r114 T167: the pure verdict matrix, including the unknown-hash cases that must
+    /// never be reported as `ok`.
+    #[test]
+    fn running_verdict_is_ok_only_for_a_known_match() {
+        assert_eq!(
+            running_verdict("sv", Some("abc"), Some("abc"), false),
+            RunningVerdict::Ok
+        );
+        assert!(matches!(
+            running_verdict("sv", Some("abc"), Some("def"), false),
+            RunningVerdict::Warn(_)
+        ));
+        assert!(matches!(
+            running_verdict("sv", Some("abc"), Some("abc"), true),
+            RunningVerdict::Warn(_)
+        ));
+        assert!(matches!(
+            running_verdict("sv", None, Some("abc"), false),
+            RunningVerdict::Warn(_)
+        ));
+        assert!(matches!(
+            running_verdict("sv", Some("abc"), None, false),
+            RunningVerdict::Warn(_)
+        ));
+    }
+
     /// Round 29 S2: the detail must describe the actual live count, including zero.
     #[test]
     fn deploy_detail_names_the_live_executor_count() {
@@ -1965,6 +2205,7 @@ mod tests {
     fn a_manifest_that_disagrees_with_the_build_warns() {
         let mut snap = healthy();
         snap.binary_hashes[1] = hash("sv-hw", "a", Some("b"), Some("a"));
+        snap.running[1].hash = Some("a".to_owned());
         assert_eq!(level(&snap, "deploy"), Level::Warn);
         let out = render(&diagnose(&snap), false);
         assert!(out.contains("warn  deploy"), "{out}");
