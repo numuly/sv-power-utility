@@ -47,7 +47,12 @@ fi
 
 # Capture build 1's hash BEFORE cleaning, otherwise the file is gone.
 echo "== build 2 (independent clean of the sv crate)"
-cargo clean -p sv --release >/dev/null 2>&1 || true
+# TASKS r118 T203: `cargo clean ... || true` let a FAILED clean fall through, so build 2 reused
+# build 1's artifacts and the comparison proved nothing. A clean that fails is a failed proof.
+if ! cargo clean -p sv --release >/dev/null 2>&1; then
+  echo "REPRO BUILD FAILED: cargo clean failed; build 2 would reuse build 1's output" >&2
+  exit 1
+fi
 out2="$(mktemp)"
 build > "$out2"
 sha2="$(awk '{print $1}' "$out2")"

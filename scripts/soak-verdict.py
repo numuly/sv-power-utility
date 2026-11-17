@@ -37,6 +37,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# TASKS r118 T196: one vocabulary for both soak tools; the installed copies sit side by side
+# in /usr/local/bin (`sv-soak-*` and `soak_common.py`).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak_common import CLAIM_AUTO, CLAIM_PREFIXES, claim_in_vocabulary  # noqa: E402
+
 EVID = Path("/root/sv1/ec/evidence")
 UNITS = ("sv-hw.service", "sv.service", "sv-sentinel.timer")
 MIN_HOURS = 24.0
@@ -198,8 +203,12 @@ def action_line(limits: dict, row: dict) -> int:
 
 def _row_kind(row: dict) -> tuple[str, bool]:
     """(kind, legacy) for one row: an explicit fan_source wins, else infer from the claim."""
-    source = row.get("fan_source")
     claim = row.get("claim")
+    if isinstance(claim, str) and claim == CLAIM_AUTO:
+        # Observed::Unknown: nothing was claimed (executor mid-startup, partial write), so
+        # there is no duty and no curve to judge (TASKS r118 T196).
+        return "unknown", True
+    source = row.get("fan_source")
     if isinstance(source, str) and source in ("continuous", "manual", "released", "ec"):
         return source, False
     if isinstance(claim, str) and claim.startswith("override:"):
@@ -209,11 +218,78 @@ def _row_kind(row: dict) -> tuple[str, bool]:
     return "unknown", True
 
 
-def _segments(rows: list[dict], limits: dict) -> list[dict]:
+def _sample(row: dict) -> dict:
+    """One row as a judging sample: its own skin/die/power and its own config."""
+    temps = row.get("temps_c") or {}
+    skins = [
+        float(value)
+        for value in (temps.get("skin1"), temps.get("skin2"))
+        if value is not None
+    ]
+    die = row.get("die_c")
+    return {
+        "skin": max(skins) if skins else None,
+        "die": float(die) if die is not None else None,
+        "power": row.get("power_w"),
+        "row": row,
+    }
+
+
+def fan_line(row: dict) -> int | None:
+    """The continuous fan's action line from the ROW's own config, `None` when it has none.
+
+    TASKS r118 T195: never `today's` `/etc/sv.conf`. A row from before r118 carries no
+    targets, so it cannot be judged and says so (`NOT EXERCISED`) instead of being measured
+    against constants that were not in force when it was sampled.
+    """
+    if "fan_target_c" not in row or "fan_deadband_c" not in row:
+        return None
+    if row.get("on_ac") is False:
+        target = row["fan_target_c"]
+    elif row.get("tier") == "balanced":
+        target = row.get("fan_target_c_balanced")
+    elif row.get("tier") == "performance":
+        target = row.get("fan_target_c_performance")
+    else:
+        target = row["fan_target_c"]
+    if target is None:
+        return None
+    return int(round(float(target) + float(row["fan_deadband_c"])))
+
+
+def fan_die_line(row: dict) -> int | None:
+    """The fan's die arm from the row's own config (`die_target + deadband * scale`)."""
+    if not all(key in row for key in ("fan_die_target_c", "fan_die_scale", "fan_deadband_c")):
+        return None
+    target, scale, deadband = (
+        float(row["fan_die_target_c"]),
+        float(row["fan_die_scale"]),
+        float(row["fan_deadband_c"]),
+    )
+    return int(round(target + deadband * scale))
+
+
+def fan_load(row: dict, sample: dict) -> bool | None:
+    """Is this row a LOAD tick, so a positive fan duty must follow? `None` = cannot tell.
+
+    The same rule the governor's `gate_step` applies: `power >= fan_load_power_w`, or a skin
+    that climbed past `fan_target_idle_c + 2`. A missing power reading falls back to the skin
+    test; with neither, the row cannot answer.
+    """
+    power, load_w = sample["power"], row.get("fan_load_power_w")
+    skin, idle_c = sample["skin"], row.get("fan_target_idle_c")
+    if power is not None and load_w is not None:
+        return bool(power >= float(load_w))
+    if skin is not None and idle_c is not None:
+        return bool(skin > float(idle_c) + 2)
+    return None
+
+
+def _segments(rows: list[dict]) -> list[dict]:
     """Split the window into consecutive source/claim-prefix runs (2026-11-07 R1).
 
-    Each segment carries the per-row action lines (`lines`): the tier can change without the
-    claim prefix changing, and the target in force is per row (TASKS S8/F4).
+    Each row contributes ONE sample carrying its own skin, die, power and config, so a skin
+    can never be paired with another row's action line (TASKS r118 T194).
     """
     segments: list[dict] = []
     current: dict | None = None
@@ -233,65 +309,133 @@ def _segments(rows: list[dict], limits: dict) -> list[dict]:
                 "kind": kind,
                 "legacy": legacy,
                 "claims": [],
-                "skins": [],
-                "dies": [],
-                "lines": [],
+                "samples": [],
             }
             segments.append(current)
         current["claims"].append(claim)
-        current["lines"].append(action_line(limits, row))
-        temps = row.get("temps_c") or {}
-        for name in ("skin1", "skin2"):
-            value = temps.get(name)
-            if value is not None:
-                current["skins"].append(float(value))
-        if row.get("die_c") is not None:
-            current["dies"].append(row["die_c"])
+        current["samples"].append(_sample(row))
     return segments
 
 
-def _reached(
-    skins: list[float], dies: list[int], lines: list[int], die_near: int
-) -> tuple[bool, float | None, int | None, int | None]:
-    """Did the window reach its action line, with each skin judged against ITS OWN line?
+def _curve_status(segment: dict) -> tuple[bool | None, str]:
+    """Judge a two-state curve claim (`auto:quiet` / `auto:cool`) by the RED LINE.
 
-    `lines` is one action line per row (the tier can change inside a segment), so this is a
-    per-row comparison, not "the lowest target in the window" (TASKS S8/F4).
+    TASKS r118 T194: the curve's line is the skin gate (`skin_gate_c`, 42 C) and the die reflex
+    (`die_reflex_c`, 92 C), NOT the continuous fan's target. `auto:cool` is the cooling curve:
+    it cannot be a fault. `auto:quiet` is a fault only when a row OF THE SAME SEGMENT crossed
+    the red line -- an idle machine at 30-34 C is exactly what `auto:quiet` is for.
     """
-    skin_peak = max(skins) if skins else None
-    die_peak = max(dies) if dies else None
-    breached = [line for skin, line in zip(skins, lines) if skin > line]
-    reached = bool(breached) or (die_peak is not None and die_peak > die_near)
-    # The line to quote: the tightest one actually breached, else the tightest in the segment.
-    line = min(breached) if breached else (min(lines) if lines else None)
-    return reached, skin_peak, die_peak, line
+    values = sorted(set(segment["claims"]))
+    if len(values) > 1:
+        return True, f"curve moved: {values}"
+    claim = values[0]
+    curve = claim.split(":", 1)[1] if ":" in claim else ""
+    if curve != "quiet":
+        return True, f"curve {claim} (the cooling curve): nothing to prove"
+
+    judged = 0
+    crossings: list[str] = []
+    for sample in segment["samples"]:
+        row = sample["row"]
+        gate, reflex = row.get("skin_gate_c"), row.get("die_reflex_c")
+        if gate is None and reflex is None:
+            continue
+        judged += 1
+        if gate is not None and sample["skin"] is not None and sample["skin"] >= float(gate):
+            crossings.append(f"skin {sample['skin']:g} >= {gate}")
+        if reflex is not None and sample["die"] is not None and sample["die"] >= float(reflex):
+            crossings.append(f"die {sample['die']:g} >= {reflex}")
+    if not judged:
+        return None, (
+            "curve row carries no skin_gate_c/die_reflex_c (pre-r118): NOT EXERCISED"
+        )
+    if crossings:
+        return (
+            False,
+            f"stuck curve: {claim} while the red line was crossed "
+            f"({crossings[0]}; {len(crossings)} crossing(s))",
+        )
+    skins = [sample["skin"] for sample in segment["samples"] if sample["skin"] is not None]
+    dies = [sample["die"] for sample in segment["samples"] if sample["die"] is not None]
+    return (
+        True,
+        f"curve {claim} stayed under the red line "
+        f"(skin peak {max(skins) if skins else '-'}, die peak {max(dies) if dies else '-'})",
+    )
 
 
-def _segment_status(
-    segment: dict, die_near: int
-) -> tuple[bool | None, str]:
+def _fan_status(segment: dict) -> tuple[bool | None, str]:
+    """Judge a continuous-fan claim (`override:<n>`) by the fan action line, on LOAD only.
+
+    TASKS r118 T194: duty 0 at idle is the CORRECT answer, so an Idle-gated segment is
+    `NOT EXERCISED`, never a FAIL. Each row is compared with its own line (its own tier/AC
+    target + dead band) and its own power gate; a pre-r118 row has neither and cannot be
+    judged.
+    """
+    values = sorted(set(segment["claims"]))
+    if len(values) > 1:
+        return True, f"fan duty moved: {values}"
+    claim = values[0]
+    try:
+        duty = int(claim.split(":", 1)[1])
+    except (IndexError, ValueError):
+        return None, f"{claim}: not a duty, not judged"
+    if duty >= 100:
+        return True, f"saturated at {duty}% (fan already at max)"
+
+    judged = 0
+    on_load = False
+    breaches: list[str] = []
+    for sample in segment["samples"]:
+        row = sample["row"]
+        line = fan_line(row)
+        if line is None:
+            continue
+        load = fan_load(row, sample)
+        if load is None:
+            continue
+        judged += 1
+        if not load:
+            continue
+        on_load = True
+        if sample["skin"] is not None and sample["skin"] > line:
+            breaches.append(f"skin {sample['skin']:g} > {line}")
+        die_line = fan_die_line(row)
+        if die_line is not None and sample["die"] is not None and sample["die"] > die_line:
+            breaches.append(f"die {sample['die']:g} > {die_line}")
+    if not judged:
+        return None, (
+            "no power/gate or action line in the rows (pre-r118): NOT EXERCISED"
+        )
+    if breaches:
+        return (
+            False,
+            f"stuck fan: duty {duty}% while the load crossed the action line "
+            f"({breaches[0]}; {len(breaches)} crossing(s))",
+        )
+    if not on_load:
+        return None, (
+            f"Idle gate in every row (duty {duty}%): 0 %/steady is the correct answer"
+        )
+    return None, f"fan steady at {duty}% on load; never crossed the action line"
+
+
+def _segment_status(segment: dict) -> tuple[bool | None, str]:
     kind = segment["kind"]
     claims = segment["claims"]
     values = sorted(set(claims))
-    reached, skin_peak, die_peak, action_skin = _reached(
-        segment["skins"], segment["dies"], segment["lines"], die_near
-    )
     if kind == "manual":
         return None, f"manual segment ({len(claims)} rows): user override, excluded"
-    # H2: `released`/`ec` says only that the EC owns the fan, not that the governor's curve
-    # choice was right. An `auto:*` claim in such a segment is still the curve and gets the
-    # three-state judgement; only an explicit `manual` segment is excluded.
-    if values and values[0].startswith("auto:"):
-        # Curve claims keep the three states (R1).
-        if len(values) > 1:
-            return True, f"curve moved: {values}"
-        if reached:
-            return (
-                False,
-                f"stuck curve: one claim {values} but the window reached the action line "
-                f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
-            )
-        return None, f"curve steady {values}; never called upon"
+    if kind == "unknown":
+        return (
+            None,
+            f"unknown claim/source segment ({len(claims)} rows: {values}): not judged",
+        )
+    prefix = segment["key"][1]
+    if prefix == "auto":
+        # A released/ec source says only that the EC owns the fan; the curve choice it carries
+        # is still the governor's and is judged as a curve (2026-11-07 H2).
+        return _curve_status(segment)
     if kind in ("released", "ec"):
         # A positive override under `released`/`ec` contradicts the published source. Do not
         # quietly call it idle: report it as unknown and judge nothing.
@@ -300,45 +444,25 @@ def _segment_status(
             f"{kind} segment ({len(claims)} rows) carries {values}: "
             "source and claim disagree, unknown",
         )
-    # Continuous fan (or a legacy override run): fan-mode rules.
-    duties = []
-    for claim in values:
-        try:
-            duties.append(int(claim.split(":", 1)[1]))
-        except (IndexError, ValueError):
-            continue
-    if len(values) > 1:
-        return True, f"fan duty moved: {values}"
-    duty = duties[0] if duties else None
-    if duty is not None and duty >= 100:
-        return True, f"saturated at {duty}% (fan already at max)"
-    if reached:
-        return (
-            False,
-            f"stuck fan: one duty {values} but the window reached the action line "
-            f"(skin {skin_peak} > {action_skin} or die {die_peak} > {die_near})",
-        )
-    return None, f"fan steady {values}; never called upon"
+    return _fan_status(segment)
 
 
-def window_verdict(
-    rows: list[dict], limits: dict, die_near: int
-) -> tuple[bool | None, str]:
+def window_verdict(rows: list[dict]) -> tuple[bool | None, str]:
     """Judge every segment, not the whole window as one claim set (2026-11-07 R1/R2).
 
-    Any FAIL wins; a PASS in any governor-controlled segment makes the window PASS (it was
-    exercised and did not stick); otherwise it is NOT EXERCISED. Only explicit manual segments
-    are excluded. A `released`/`ec` segment still judges its `auto:*` curve claims (H2), while
-    a positive override under those sources is reported as an inconsistent/unknown segment.
+    Any FAIL wins; a PASS in any judged segment makes the window PASS (it was exercised and
+    did not stick); otherwise it is NOT EXERCISED. Only explicit manual segments are excluded.
+    A `released`/`ec` segment still judges its `auto:*` curve claims (H2), while a positive
+    override under those sources is reported as an inconsistent/unknown segment.
     """
-    segments = _segments(rows, limits)
+    segments = _segments(rows)
     if not segments:
         return None, "no claim samples"
     statuses: list[bool | None] = []
     details: list[str] = []
     manual_rows = 0
     for segment in segments:
-        status, detail = _segment_status(segment, die_near)
+        status, detail = _segment_status(segment)
         statuses.append(status)
         details.append(detail)
         if segment["kind"] == "manual":
@@ -351,6 +475,28 @@ def window_verdict(
     if any(status is True for status in statuses):
         return True, detail
     return None, detail
+
+
+def measured_zero(rows: list[dict], key: str) -> tuple[bool | None, str]:
+    """`key` measured AND zero in every row (TASKS r118 T196).
+
+    A row where the sampler could not read the journal carries `"error"`, not `0`: a failed
+    measurement is NOT a clean one. A row without the key at all (a pre-r118 sampler) cannot
+    answer either -- both are reported, never silently turned into PASS.
+    """
+    present = [row[key] for row in rows if key in row]
+    if not present:
+        return None, f"no row measured `{key}` (pre-r118 sampler?)"
+    unmeasured = [value for value in present if not str(value).isdigit()]
+    if unmeasured:
+        return False, (
+            f"{len(unmeasured)}/{len(present)} row(s) could NOT measure `{key}` "
+            f"(got {unmeasured[0]!r}): not measured"
+        )
+    nonzero = [value for value in present if int(str(value)) != 0]
+    if nonzero:
+        return False, f"{len(nonzero)}/{len(present)} row(s) counted `{key}` = {nonzero[0]}"
+    return True, f"{len(present)}/{len(rows)} rows measured 0"
 
 
 def verdict_label(statuses: list[str]) -> str:
@@ -383,10 +529,10 @@ def load_rows(path: Path) -> tuple[list[dict], int]:
 
 
 def _self_test() -> int:
-    """Regression: a malformed line is skipped (counted), never crashes the verdict.
+    """Regression self-test: the judging rules, on synthetic rows (no machine needed).
 
-    The real trigger is the live soak log (/root/sv1/ec/evidence/soak.jsonl:418) -- 99 NUL bytes in front of a valid JSON
-    object, which `.strip()` cannot repair (the NULs are interior to the line).
+    Every row carries its OWN config (`fan_target_c`, `skin_gate_c`, ...) because the verdict
+    must judge a row by the constants in force when it was sampled (TASKS r118 T195).
     """
     import tempfile
 
@@ -412,130 +558,154 @@ def _self_test() -> int:
     picked = [row for row in utc_rows if in_window(row, since, None)]
     window_ok = len(picked) == 1 and picked[0]["at"] == "2026-01-01T00:30:00+00:00"
 
-    # TASKS S2/S4/R1/R2: per-segment judgement. An idle window is NOT EXERCISED (not stuck),
-    # one claim/duty while the window reached the action line is a real FAIL, and a moved
-    # claim/duty is PASS. The action line is strict: 35.00 / die 93 are HOLD; 35.01 / die 94
-    # are action.
-    # TASKS S8 (F4): the shipped targets (battery/power-saver 34, AC balanced/perf 32) with
-    # deadband 1, so the AC line is 33 and the battery line 35.
-    limits = {
-        "target": 34,
-        "balanced": 32,
-        "performance": 32,
-        "deadband": 1,
-        "die_target": 88,
-        "die_scale": 5,
+    # The shipped config as a row writes it (battery/power-saver 34, AC balanced/perf 28,
+    # dead band 1 => AC lines 29, battery line 35; curve red line 42 / die reflex 92).
+    cfg = {
+        "fan_target_c": 34,
+        "fan_target_c_balanced": 28,
+        "fan_target_c_performance": 28,
+        "fan_target_idle_c": 34,
+        "fan_idle_power_w": 7,
+        "fan_load_power_w": 10,
+        "fan_deadband_c": 1,
+        "fan_die_target_c": 88,
+        "fan_die_scale": 5,
+        "skin_gate_c": 42,
+        "die_reflex_c": 92,
     }
 
-    def row(claim, skin, die, source=None):
-        return {
+    def row(
+        claim,
+        skin,
+        die,
+        source=None,
+        skin2=None,
+        tier="balanced",
+        on_ac=True,
+        power=12.0,
+        **extra,
+    ):
+        sample = {
             "at": "2026-01-01T00:00:00+00:00",
             "claim": claim,
-            "temps_c": {"skin1": skin, "skin2": skin},
+            "temps_c": {"skin1": skin, "skin2": skin if skin2 is None else skin2},
             "die_c": die,
             "fan_source": source,
+            "tier": tier,
+            "on_ac": on_ac,
+            "power_w": power,
+            "auto_load": power,
         }
+        sample.update(cfg)
+        sample.update(extra)
+        return sample
 
-    idle = window_verdict([row("auto:quiet", 31.0, 37)], limits, 93)
-    skin_edge = window_verdict([row("auto:quiet", 35.0, 37)], limits, 93)
-    die_edge = window_verdict([row("auto:quiet", 31, 93)], limits, 93)
-    skin_hot = window_verdict([row("auto:quiet", 35.01, 37)], limits, 93)
-    die_hot = window_verdict([row("auto:quiet", 31, 94)], limits, 93)
-    moved = window_verdict(
-        [row("auto:quiet", 31, 37), row("auto:cool", 31, 37)], limits, 93
+    # TASKS r118 T194, case A (the pairing bug): eight calm rows and a LAST row whose skin2
+    # crosses the continuous-fan line (29) under Load. The old `zip(skins, lines)` compared
+    # that skin against an earlier row's line and printed "never called upon".
+    case_a = window_verdict(
+        [row("override:0", 26, 60, "continuous", power=3.0) for _ in range(8)]
+        + [row("override:0", 26, 60, "continuous", skin2=40, power=12.0)]
     )
-    # H2: continuous fan rules. 100% is saturation, 50% on a hot window is a real FAIL,
-    # 50% on a cool window is steady, and a manual segment is excluded.
-    sat = window_verdict([row("override:100", 36, 60, "continuous")], limits, 93)
-    over_hot = window_verdict([row("override:50", 36, 60, "continuous")], limits, 93)
-    over_cool = window_verdict([row("override:50", 31, 37, "continuous")], limits, 93)
-    manual = window_verdict([row("override:50", 36, 60, "manual")], limits, 93)
-    # H2: a released/ec segment still carries the governor's curve choice. Hot + one
-    # `auto:quiet` is stuck even though the EC owns the fan; cold is honestly idle.
-    released = window_verdict([row("auto:quiet", 36, 60, "released")], limits, 93)
-    released_idle = window_verdict([row("auto:quiet", 31, 37, "released")], limits, 93)
+    # The same shape as a CURVE: 43 crosses the skin gate (42).
+    case_a_curve = window_verdict(
+        [row("auto:quiet", 26, 60) for _ in range(8)]
+        + [row("auto:quiet", 26, 60, skin2=43)]
+    )
+    # TASKS r118 T194, case B: a battery row (its own line 35) and an AC row (line 29) used to
+    # be cross-paired into a false FAIL. Neither crosses its own line, and both are Idle by
+    # the skin gate, so the window is NOT EXERCISED -- never FAIL.
+    case_b = window_verdict(
+        [
+            row("override:0", 30, 60, "continuous", on_ac=False, tier="performance"),
+            row("override:0", 28, 60, "continuous", on_ac=True),
+        ]
+    )
+    # Idle at 30 C with duty 0 is CORRECT, not a FAIL.
+    idle30 = window_verdict([row("override:0", 30, 60, "continuous", power=3.0)])
+    # The curve is judged by its own red line: 43 >= 42 is a fault, 41.9 is not.
+    curve43 = window_verdict([row("auto:quiet", 43, 60)])
+    curve41 = window_verdict([row("auto:quiet", 41.9, 60)])
+    # `auto:cool` is the cooling curve; it cannot be a fault even on a hot row.
+    curve_cool = window_verdict([row("auto:cool", 50, 60)])
+    # A pre-r118 row (no in-row targets/gate/power) cannot be judged at all.
+    legacy_row = {
+        key: value
+        for key, value in row("override:0", 40, 60, "continuous").items()
+        if key not in {*cfg, "power_w", "auto_load"}
+    }
+    legacy = window_verdict([legacy_row])
+    # A MOVE is still a PASS, on both claim kinds.
+    moved = window_verdict([row("auto:quiet", 31, 37), row("auto:cool", 31, 37)])
+    fan_moved = window_verdict(
+        [row("override:20", 31, 37, "continuous"), row("override:30", 31, 37, "continuous")]
+    )
+    sat = window_verdict([row("override:100", 36, 60, "continuous")])
+    over_hot = window_verdict([row("override:50", 36, 60, "continuous")])
+    over_cool = window_verdict([row("override:50", 31, 37, "continuous", power=3.0)])
+    manual = window_verdict([row("override:50", 36, 60, "manual")])
+    # H2: a released/ec segment still carries the governor's curve choice.
+    released = window_verdict([row("auto:quiet", 43, 60, "released")])
+    released_idle = window_verdict([row("auto:quiet", 31, 37, "released")])
     released_moved = window_verdict(
-        [row("auto:quiet", 31, 37, "released"), row("auto:cool", 31, 37, "released")],
-        limits,
-        93,
+        [row("auto:quiet", 31, 37, "released"), row("auto:cool", 31, 37, "released")]
     )
-    ec_hot = window_verdict([row("auto:quiet", 36, 60, "ec")], limits, 93)
-    # A positive override under `released`/`ec` is not idle and not silently ignored.
-    released_override = window_verdict([row("override:50", 36, 60, "released")], limits, 93)
-    # Same source, mixed prefixes: split by prefix, the auto run still fails.
+    ec_hot = window_verdict([row("auto:quiet", 43, 60, "ec")])
+    released_override = window_verdict([row("override:50", 36, 60, "released")])
     released_mixed = window_verdict(
         [
-            row("auto:quiet", 36, 60, "released"),
+            row("auto:quiet", 43, 60, "released"),
             row("override:50", 36, 60, "released"),
-        ],
-        limits,
-        93,
+        ]
     )
-    # R1: a single auto tick must not blanket-PASS a long stuck override run.
+    # R1: a single calm auto tick must not blanket-PASS a stuck override run.
     mixed_hot = window_verdict(
         [
             row("auto:quiet", 31, 37),
-            row("override:50", 36, 60),
-            row("override:50", 36, 60),
-        ],
-        limits,
-        93,
+            row("override:50", 36, 60, "continuous"),
+            row("override:50", 36, 60, "continuous"),
+        ]
     )
     mixed_sat = window_verdict(
-        [row("auto:quiet", 31, 37), row("override:100", 36, 60)], limits, 93
+        [
+            row("auto:quiet", 31, 37),
+            row("override:100", 36, 60, "continuous"),
+        ]
     )
+    # TASKS r118 T196: a bare `auto` claim is Observed::Unknown -- not a continuous fan, not a
+    # curve, and legal vocabulary; it must not FAIL.
+    bare_auto = window_verdict([row("auto", 40, 60, "continuous")])
+    bare_auto_kind = _row_kind({"claim": "auto"})[0]
 
-    # TASKS S8 (F4): the target follows the row's own tier/AC state -- 33 is the AC line,
-    # 35 the battery/power-saver one. Old rows (no tier) and a missing config fall back to
-    # the global 34 target rather than crashing.
-    def tiered(tier, on_ac, skin):
-        tiered_row = row("auto:quiet", skin, 37)
-        tiered_row["tier"] = tier
-        tiered_row["on_ac"] = on_ac
-        return tiered_row
-
-    balanced_hot = window_verdict([tiered("balanced", True, 33.01)], limits, 93)
-    balanced_edge = window_verdict([tiered("balanced", True, 33.0)], limits, 93)
-    perf_hot = window_verdict([tiered("performance", True, 33.01)], limits, 93)
-    battery_hot = window_verdict([tiered("performance", False, 35.01)], limits, 93)
-    battery_edge = window_verdict([tiered("performance", False, 34.5)], limits, 93)
-    saver_edge = window_verdict([tiered("power-saver", True, 34.5)], limits, 93)
-    old_row_hot = window_verdict([row("auto:quiet", 35.01, 37)], limits, 93)
-    missing_keys = fan_limits(Path("/nonexistent/sv.conf"))
-    s8_ok = (
-        balanced_hot[0] is False
-        and balanced_edge[0] is None
-        and perf_hot[0] is False
-        and battery_hot[0] is False
-        and battery_edge[0] is None
-        and saver_edge[0] is None
-        and old_row_hot[0] is False
-        and missing_keys["target"] == 34
-        and missing_keys["balanced"] == 34
-        and missing_keys["performance"] == 34
-        and action_line(limits, {"tier": "balanced", "on_ac": True}) == 33
-        and action_line(limits, {"tier": "balanced", "on_ac": False}) == 35
-        and action_line(limits, {}) == 35
-    )
     tri_ok = (
-        idle[0] is None
-        and skin_edge[0] is None
-        and die_edge[0] is None
-        and skin_hot[0] is False
-        and die_hot[0] is False
+        case_a[0] is False
+        and case_a_curve[0] is False
+        and case_b[0] is None
+        and idle30[0] is None
+        and curve43[0] is False
+        and curve41[0] is True
+        and curve_cool[0] is True
+        and legacy[0] is None
         and moved[0] is True
+        and fan_moved[0] is True
         and sat[0] is True
         and over_hot[0] is False
         and over_cool[0] is None
         and manual[0] is None
         and released[0] is False
-        and released_idle[0] is None
+        and released_idle[0] is True
         and released_moved[0] is True
         and ec_hot[0] is False
         and released_override[0] is None
         and released_mixed[0] is False
         and mixed_hot[0] is False
         and mixed_sat[0] is True
+        and bare_auto[0] is None
+        and bare_auto_kind == "unknown"
+        and claim_in_vocabulary("auto")
+        and claim_in_vocabulary("auto:quiet")
+        and claim_in_vocabulary("override:35")
+        and not claim_in_vocabulary("manual:60")
     )
 
     # Round 26 S15: ownership and N1 checks must FAIL on planted bad rows.
@@ -572,7 +742,22 @@ def _self_test() -> int:
         and manual_log_false_positive(3, 2) is None
     )
 
-    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok and s8_ok
+    # TASKS r118 T195: the action line comes from the ROW, not from `/etc/sv.conf` at verdict
+    # time. The same window is judged identically whether today's config says 34 or 28.
+    row34 = row(
+        "override:0", 35, 60, "continuous", power=3.0, tier="power-saver", fan_target_c=34
+    )
+    row28 = row(
+        "override:0", 35, 60, "continuous", power=3.0, tier="power-saver", fan_target_c=28
+    )
+    row_limits_ok = (
+        fan_line(row34) == 35
+        and fan_line(row28) == 29
+        and fan_line({"fan_target_c": 34}) is None
+        and fan_line(legacy_row) is None
+    )
+
+    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok and row_limits_ok
     label_ok = (
         verdict_label(["PASS", "PASS"]) == "PASS"
         and verdict_label(["PASS", "NOT EXERCISED"]) == "INCONCLUSIVE"
@@ -582,16 +767,15 @@ def _self_test() -> int:
     print(
         f"soak-verdict self-test: {'PASS' if all_ok else 'FAIL'} "
         f"(rows={len(rows)} malformed={malformed} window_rows={len(picked)} "
-        f"idle={idle[0]} skin_edge={skin_edge[0]} die_edge={die_edge[0]} "
-        f"skin_hot={skin_hot[0]} die_hot={die_hot[0]} moved={moved[0]} "
-        f"sat={sat[0]} over_hot={over_hot[0]} over_cool={over_cool[0]} "
-        f"ownership={ownership_ok} manual_fp={fp_ok} "
-        f"manual={manual[0]} released={released[0]} released_idle={released_idle[0]} "
+        f"A={case_a[0]} A_curve={case_a_curve[0]} B={case_b[0]} idle30={idle30[0]} "
+        f"curve43={curve43[0]} curve41={curve41[0]} cool={curve_cool[0]} "
+        f"legacy={legacy[0]} moved={moved[0]} fan_moved={fan_moved[0]} sat={sat[0]} "
+        f"over_hot={over_hot[0]} over_cool={over_cool[0]} manual={manual[0]} "
+        f"released={released[0]} released_idle={released_idle[0]} "
         f"released_moved={released_moved[0]} ec_hot={ec_hot[0]} "
         f"released_override={released_override[0]} released_mixed={released_mixed[0]} "
-        f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} s8={s8_ok} "
-        f"balanced_hot={balanced_hot[0]} battery_hot={battery_hot[0]} "
-        f"perf_hot={perf_hot[0]})"
+        f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} bare_auto={bare_auto[0]} "
+        f"ownership={ownership_ok} manual_fp={fp_ok} row_limits={row_limits_ok})"
     )
     return 0 if all_ok else 1
 
@@ -644,20 +828,11 @@ def main() -> int:
     check("every sample reached the executor",
           all(r.get("reachable") for r in rows),
           f"{sum(1 for r in rows if r.get('reachable'))}/{len(rows)}")
-    jerr = [r for r in rows if "journal_errors" in r]
-    check(
-        "no journal errors",
-        bool(jerr) and all(str(r["journal_errors"]) == "0" for r in jerr),
-        f"{len(jerr)}/{len(rows)} rows measured",
-    )
+    # TASKS r118 T196: `"error"` is a FAILED measurement, never a zero.
+    check("no journal errors", *measured_zero(rows, "journal_errors"))
     # TASKS §10.2: a skin-trust false trip is safe (the fan just blows more) and leaves no
     # journal error, so it must be counted explicitly or a window can PASS while carrying one.
-    measured = [r for r in rows if "trust_lost" in r]
-    check(
-        "no skin-trust false trips",
-        bool(measured) and all(str(r["trust_lost"]) == "0" for r in measured),
-        f"{len(measured)}/{len(rows)} rows measured",
-    )
+    check("no skin-trust false trips", *measured_zero(rows, "trust_lost"))
     for unit in UNITS:
         check(f"{unit} active in every sample",
               all(r["units"].get(unit) == "active" for r in rows))
@@ -698,19 +873,21 @@ def main() -> int:
     # TASKS S2/R1/R2: judge every source/claim segment, not the whole window as one claim
     # set. A manual override is excluded; released/ec is idle; continuous uses fan rules;
     # legacy auto/override runs use the curve/fan rules by prefix.
-    limits = fan_limits()
-    # The governor HOLDS while the die error is inside the dead band: the first value that is
-    # not a HOLD is die_target + deadband * die_scale (94 with the shipped 88/1/5), not 86.
-    die_near = limits["die_target"] + limits["deadband"] * limits["die_scale"]
-    claim_ok, claim_detail = window_verdict(rows, limits, die_near)
+    #
+    # TASKS r118 T194/T195: every row brings its own skin/line pairing, its own power gate and
+    # its own config, so this call takes no "today's limits". A row that carries none (pre-r118)
+    # is NOT EXERCISED -- never measured against constants that were not in force then.
+    claim_ok, claim_detail = window_verdict(rows)
     check(
         "the governor moved the curve/fan when called upon",
         claim_ok,
         claim_detail,
     )
-    check("no claim outside the vocabulary",
-          all(str(c).startswith("auto:") or str(c).startswith("override:") for c in claims),
-          f"{sorted(claims)}")
+    check(
+        "no claim outside the vocabulary",
+        all(claim_in_vocabulary(str(c)) for c in claims),
+        f"{sorted(claims)}",
+    )
 
     temps = [r["t_max_c"] for r in rows if r.get("t_max_c") is not None]
     # Compute the stats BEFORE the f-string: its arguments are evaluated eagerly, so an empty
@@ -785,8 +962,11 @@ def main() -> int:
     # held for less than a sampling interval is invisible here, so "stuck" means "not seen to
     # move at 5-min resolution", not "never moved".
     tiers = sorted({str(r.get("tier")) for r in rows if r.get("tier")})
+    # TASKS r118 T195: this printout is TODAY's config, for reference only. The judgement
+    # above used each row's own values (`--self-test` pins that).
+    limits = fan_limits()
     print(
-        "action lines: "
+        "today's action lines (reference only; rows are judged by their own config): "
         + ", ".join(
             f"{name}={action_line(limits, sample)}C"
             for name, sample in (

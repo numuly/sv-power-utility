@@ -75,7 +75,8 @@ remove() {
 # anything; rollback.sh --v2 restores exactly this list (not just the three binaries).
 V2_FILES=(
   /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray
-  /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
+  /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive \
+  /usr/local/bin/soak_common.py
   /usr/local/lib/sv/sv-epp.sh /usr/local/lib/sv/sv-sentinel.sh
   /usr/local/lib/sv/sv-acpi-guard.sh /usr/local/lib/sv/manifest.sha256
   /usr/local/share/man/man1/sv.1
@@ -226,6 +227,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   remove /usr/local/bin/sv-soak-sample
   remove /usr/local/bin/sv-soak-verdict
   remove /usr/local/bin/sv-soak-drive
+  remove /usr/local/bin/soak_common.py
   remove /usr/local/lib/sv/sv-epp.sh
   remove /usr/local/lib/sv/sv-acpi-guard.sh
   remove /usr/local/lib/sv/manifest.sha256
@@ -322,6 +324,11 @@ done
 if [ ! -e /etc/sv.conf ]; then
   install -m 0644 "$ROOT/systemd/sv.conf.example" /etc/sv.conf
   echo "installed /etc/sv.conf (defaults; edit [governor] to tune)"
+# TASKS r118 T201: an EXISTING file is never overwritten, but a silent divergence left this
+# machine on wording that described deleted keys and a live `vendor_perf=true` that the
+# example has commented out. One NOTE, no failure, no write.
+elif ! cmp -s /etc/sv.conf "$ROOT/systemd/sv.conf.example"; then
+  echo "NOTE: /etc/sv.conf differs from the shipped example (kept; review it)"
 fi
 
 # 3b) Executor tunables. The executor reads /etc/sv-hw.conf for `run_as`; without it
@@ -378,6 +385,10 @@ fi
 install -m 0755 "$ROOT/scripts/soak-sample.py" /usr/local/bin/sv-soak-sample
 install -m 0755 "$ROOT/scripts/soak-verdict.py" /usr/local/bin/sv-soak-verdict
 install -m 0755 "$ROOT/scripts/soak-drive.py" /usr/local/bin/sv-soak-drive
+# TASKS r118 T196: the shared claim vocabulary, imported by both soak tools. It must sit in
+# the SAME directory as the installed scripts (sys.path[0]); a missing copy makes them fail
+# loudly at startup instead of silently judging with a stale list.
+install -m 0644 "$ROOT/scripts/soak_common.py" /usr/local/bin/soak_common.py
 # The sampler UNITS were never installed before, so a fresh deploy had no 5-min sampler at all
 # (SV-TASKS §7.3 audit).
 install -m 0644 "$ROOT/systemd/sv-soak.service" /etc/systemd/system/sv-soak.service
@@ -391,9 +402,11 @@ install -m 0644 "$ROOT/systemd/sv-soak.timer" /etc/systemd/system/sv-soak.timer
 #    Python executor; `sv-hw` serves `state`/`set-power-limits` natively, so installing or
 #    running them was Python-era residue (and running the pl-patch unconditionally used to
 #    abort the whole deploy under `set -e`). Drop any deployed copy.
-rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
-rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf \
-      /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
+# TASKS r118 T203: every destructive command goes through `remove()`, so `--dry-run` really is
+# inert (these two bare `rm -f` calls deleted for real while the run said "dry-run").
+remove /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
+remove /etc/systemd/system/panafanpwrd-ppd.service.d/40-state-patch-reassert.conf \
+       /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
 
 systemctl daemon-reload
 
@@ -432,7 +445,10 @@ systemctl --no-pager status sv-sentinel.timer 2>/dev/null | head -4 || true
 # A "successful deploy" that leaves the governor dormant is a trap: every unit is active but
 # nothing governs, because /var/lib/sv/mode decides and its default is `system`.
 # TASKS C2: ask the policy reader instead of parsing the file here (a fifth dialect).
-ctrl_mode="$(/usr/local/bin/sv policy --kv 2>/dev/null | sed -n 's/^control=//p')"
+# TASKS r118 T203: this ran under `set -euo pipefail`, and a failing `sv policy` (an executor
+# or socket problem -- exactly when the warning matters) aborted the deploy BEFORE the acpi
+# cache warning and the DEPLOY FAILED summary below. A failure now reads as an empty mode.
+ctrl_mode="$(/usr/local/bin/sv policy --kv 2>/dev/null | sed -n 's/^control=//p' || true)"
 if [ "$ctrl_mode" != "sv" ]; then
   echo
   echo "NOTE: control mode is '${ctrl_mode:-<missing>}' -> the governor is DORMANT and the"

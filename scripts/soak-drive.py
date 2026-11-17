@@ -38,7 +38,13 @@ from pathlib import Path
 CONF = Path("/etc/sv.conf")
 EVID = Path("/root/sv1/ec/evidence")
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer"]
-CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool|auto|override:\d+)$")
+# TASKS r118 T196: the vocabulary is NOT duplicated here. `soak_common.py` is installed next
+# to this script (`/usr/local/bin/soak_common.py`), so the same list drives both soak tools.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak_common import claim_in_vocabulary  # noqa: E402
+
+#: The two curves a bare `auto` may be paired with when a row names its state.
+CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool)$")
 HARD_LINE_C = 43.0
 TIERS = ["power-saver", "balanced", "performance"]
 INTENT = Path("/var/lib/sv/tier")
@@ -173,7 +179,7 @@ def health(sock: str) -> dict:
     row["ok"] = (
         all(v == "active" for v in row["units"].values())
         and status.get("authoritative") is True
-        and bool(CLAIM_OK.match(claim))
+        and claim_in_vocabulary(claim)
         and (t_max is None or t_max < 60.0)
     )
     row["hot"] = False
@@ -200,7 +206,24 @@ def do_load(seconds: int) -> str:
 
 
 def do_resume(seconds: int) -> str:
-    subprocess.run(["rtcwake", "-m", "mem", "-s", str(seconds)], check=False)
+    """Ask the firmware to suspend for `seconds`, and SAY whether it was armed.
+
+    TASKS r118 T203: the return code was ignored, so a missing/broken `rtcwake` still logged
+    `resume=30s` -- the soak then believed a suspend had happened when none was scheduled.
+    """
+    try:
+        proc = subprocess.run(
+            ["rtcwake", "-m", "mem", "-s", str(seconds)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        return f"resume_failed={type(err).__name__}: {err}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        reason = detail[-1] if detail else f"exit {proc.returncode}"
+        return f"resume_failed={reason}"
     return f"resume={seconds}s"
 
 

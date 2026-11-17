@@ -17,12 +17,29 @@ DIR=/run/sv-sentinel
 LOCK="$DIR/governor.lock"
 APPLIED="$DIR/epp-applied"
 GUARD="$DIR/turbo-guard"
-USER=fedora
+# TASKS r118 T203: overridable so the negative self-test can use a user that does not exist:
+#   SV_PERMS_USER=no-such-user scripts/check-runtime-perms.sh   # must FAIL, not pass
+USER="${SV_PERMS_USER:-fedora}"
 
 [ "$(id -u)" -eq 0 ] || { echo "FAIL: must run as root" >&2; exit 1; }
 [ -d "$DIR" ] || { echo "FAIL: $DIR does not exist (run systemd-tmpfiles --create)" >&2; exit 1; }
 
 fail=0
+
+# TASKS r118 T203: `test -z "$(runuser ... 2>/dev/null)"` read a FAILED runuser (unknown user,
+# cannot traverse) as empty output -- i.e. "not writable" -- and PASSED. Ask for the exit code
+# first: only a successful `find` that printed nothing proves the path is not writable.
+not_writable_by() { # <path>
+  local out rc
+  out=$(runuser -u "$USER" -- find "$1" -maxdepth 0 -writable 2>/dev/null)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "runuser -u $USER failed (rc $rc): cannot prove anything" >&2
+    return 1
+  fi
+  [ -z "$out" ]
+}
+
 check() { # <description> <command...>
   local what="$1"
   shift
@@ -40,14 +57,14 @@ check "directory is 0755 sv sv-ctl (saw $dir_mode $dir_owner $dir_group)" \
 
 # The desktop user may READ the directory and the guard, but must not be able to write --
 # without this, rename-over of the guard/heartbeat/lock is possible.
-check "$USER cannot write $DIR" test -z "$(runuser -u "$USER" -- find "$DIR" -maxdepth 0 -writable 2>/dev/null)"
+check "$USER cannot write $DIR" not_writable_by "$DIR"
 check "$USER can read $GUARD" runuser -u "$USER" -- test -r "$GUARD"
 
 read -r lock_mode lock_owner lock_group <<<"$(stat -c '%a %U %G' "$LOCK")"
 check "governor.lock is 0644 sv sv-ctl (saw $lock_mode $lock_owner $lock_group)" \
   test "$lock_mode $lock_owner $lock_group" = "644 sv sv-ctl"
 check "the sv governor can write governor.lock" runuser -u sv -- test -w "$LOCK"
-check "$USER cannot write governor.lock" test -z "$(runuser -u "$USER" -- find "$LOCK" -writable 2>/dev/null)"
+check "$USER cannot write governor.lock" not_writable_by "$LOCK"
 
 # TASKS r173: `sv-epp.sh` used to claim 0640 root:sv-ctl and silently fall back to 0644
 # (the unit has CAP_DAC_OVERRIDE, not CAP_CHOWN). The file is a diagnostic; assert the real

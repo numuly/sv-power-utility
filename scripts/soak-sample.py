@@ -48,20 +48,64 @@ def sh(cmd: str) -> str:
 #     miss it.
 # Count the union by `__CURSOR` (`sort -u` on `{"__CURSOR":...}` lines), so a line that
 # carries both is counted exactly once and a bare `logger -t sv-epp` warning is visible.
-JOURNAL_WINDOW = "-5min"
-JOURNAL_UNITS = "-u sv.service -u sv-hw.service -u sv-epp.service -u sv-sentinel.service"
-JOURNAL_TAGS = "SYSLOG_IDENTIFIER=sv-epp SYSLOG_IDENTIFIER=sv-sentinel"
+# TASKS r118 T196: `-6min`, not `-5min`. The timer is 300 s and `AccuracySec=30` can delay a
+# run, so two adjacent 5-min windows could leave a 30 s hole that hid an error. `-6min` overlaps
+# by one minute; the union is de-duplicated by `__CURSOR`, so overlap cannot double-count.
+JOURNAL_WINDOW = "-6min"
+JOURNAL_UNITS = [
+    "-u",
+    "sv.service",
+    "-u",
+    "sv-hw.service",
+    "-u",
+    "sv-epp.service",
+    "-u",
+    "sv-sentinel.service",
+]
+JOURNAL_TAGS = ["SYSLOG_IDENTIFIER=sv-epp", "SYSLOG_IDENTIFIER=sv-sentinel"]
 
 
-def journal_errors() -> str:
-    """PRIORITY<=4 lines attributable to our stack inside the soak window (unique)."""
-    query = (
-        "journalctl {matches} --since '{window}' -p warning --no-pager -o json "
-        "--output-fields=__CURSOR 2>/dev/null"
-    )
-    units = query.format(matches=JOURNAL_UNITS, window=JOURNAL_WINDOW)
-    tags = query.format(matches=JOURNAL_TAGS, window=JOURNAL_WINDOW)
-    return sh("{ " + units + "; " + tags + "; } | sort -u | wc -l")
+def journal_errors() -> int | str:
+    """PRIORITY<=4 lines attributable to our stack inside the soak window (unique).
+
+    TASKS r118 T196: a FAILED `journalctl` used to print nothing, `wc -l` said `0`, and the
+    verdict read that as "no errors". A failure is now the string `"error"`, which the verdict
+    reports as NOT MEASURED (a FAIL), never as a zero.
+    """
+    cursors: set[str] = set()
+    for matches in (JOURNAL_UNITS, JOURNAL_TAGS):
+        cmd = [
+            "journalctl",
+            *matches,
+            "--since",
+            JOURNAL_WINDOW,
+            "-p",
+            "warning",
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=__CURSOR",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return "error"
+        if proc.returncode != 0:
+            return "error"
+        cursors.update(line for line in proc.stdout.splitlines() if line.strip())
+    return len(cursors)
+
+
+def trust_lost() -> int | str:
+    """`skin trust lost` lines in the window; `"error"` when the journal cannot be read."""
+    cmd = ["journalctl", "-u", "sv.service", "--since", JOURNAL_WINDOW, "--no-pager"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if proc.returncode != 0:
+        return "error"
+    return sum(1 for line in proc.stdout.splitlines() if "skin trust lost" in line)
 
 
 def policy() -> dict:
@@ -73,6 +117,51 @@ def policy() -> dict:
         return json.loads(out)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
+
+
+def _number(raw: object) -> float | int | None:
+    """A JSON string/number from `sv config` as a number, `None` when it is not one."""
+    try:
+        value = float(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def config_targets() -> dict:
+    """The fan/curve constants in force, from `sv config --json` (TASKS r118 T195).
+
+    The verdict must judge a row by the numbers that were in force WHEN IT WAS SAMPLED: the
+    targets have been retuned (r33.1: 34 -> 28), so reading `/etc/sv.conf` at verdict time
+    silently rewrites history. One read of the same reader the governor uses; `{}` when the
+    command fails, which the verdict reports as NOT EXERCISED rather than guessing.
+    """
+    keys = (
+        "fan_target_c",
+        "fan_target_c_balanced",
+        "fan_target_c_performance",
+        "fan_target_idle_c",
+        "fan_idle_power_w",
+        "fan_load_power_w",
+        "fan_deadband_c",
+        "fan_die_target_c",
+        "fan_die_scale",
+        "skin_gate_c",
+        "die_reflex_c",
+    )
+    try:
+        out = subprocess.run(
+            [SV_BIN, "config", "--json"], capture_output=True, text=True, timeout=10
+        ).stdout
+        raw = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    row: dict = {}
+    for key in keys:
+        value = _number(raw.get(key))
+        if value is not None:
+            row[key] = value
+    return row
 
 
 def socket_of(snapshot: dict) -> str:
@@ -190,6 +279,11 @@ def main() -> int:
     row["die_c"] = die_c()
     row["on_ac"] = snapshot.get("on_ac")
     row["fan_source"] = fan_source(snapshot)
+    # TASKS r118 T195: the LOAD GATE and the action line in force. Without these a verdict
+    # cannot tell "idle, duty 0 is correct" from "load, the fan never followed".
+    row["auto_load"] = snapshot.get("auto_load")
+    row["auto_reason"] = snapshot.get("auto_reason")
+    row.update(config_targets())
     try:
         # TASKS S15 (round 26): ONE `snapshot` request, so the status and the EC state in a
         # row describe the same instant. The fallback keeps an older executor (which has no
@@ -227,6 +321,9 @@ def main() -> int:
         row["mode"] = status.get("mode")
         row["authoritative"] = status.get("authoritative")
         row["claim"] = status.get("fan")
+        # TASKS r118 T195: the measured package power, so the verdict can tell a Load row
+        # (the fan MUST follow) from an Idle one (duty 0 is the right answer).
+        row["power_w"] = status.get("power_watts")
         # TASKS S8 (F4): the tier and the AC state decide WHICH fan target was in force, so a
         # verdict can judge `stuck` against the right line (34 or 32). `ppd` is the local read
         # (TASKS S6): the executor's own field is a constant `null` now.
@@ -250,10 +347,7 @@ def main() -> int:
     row["journal_errors"] = journal_errors()
     # A trust false trip is SAFE (it only makes the fan blow more) and so produces no journal
     # error -- the verdict would otherwise PASS while carrying them (TASKS §10.2).
-    row["trust_lost"] = sh(
-        "journalctl -u sv.service --since '-6min' --no-pager "
-        "| grep -c 'skin trust lost' || true"
-    )
+    row["trust_lost"] = trust_lost()
     with jsonl.open("a") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(json.dumps(row, ensure_ascii=False))
