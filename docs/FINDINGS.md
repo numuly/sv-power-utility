@@ -1,5 +1,10 @@
 # CF-SV1 EC 逆向 — 第一轮实测结果
 
+> **时效（r116）**：这是 EC 逆向的**实测/证据记录**（2026-10-06）。文中的“待办/open”
+> （`0x00`、曲线 `0x0D+`、EPLT 语义等）属于 **EC 逆向问题**，不是当前产品任务；
+> 当前实现以 Rust 代码为准。
+
+
 - 机器：Panasonic CFSV1-2 / BIOS V2.00L23 / kernel 7.0.0-38
 - 日期：2026-10-06
 - 工具：`acpica-tools`(acpidump/iasl)、`acpi_call`、`ec_sys`(debugfs, 只读)

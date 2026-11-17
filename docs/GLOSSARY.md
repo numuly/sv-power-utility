@@ -9,8 +9,8 @@
 
 | 词 | 取值 | 在哪 | 是什么 |
 |---|---|---|---|
-| **控制模式** `Mode` | `system` / `sv` | `crates/sv-core/src/config.rs:106`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 风扇/PL/EPP 交还固件/PPD，**睿频仍由 sv 管**（`no_turbo` 跟随 `sv turbo`/guard）；`sv` = 闭环。 |
-| **执行器模式** `Mode` | `live` / `shadow` | `crates/sv-hw/src/executor.rs:15`；`sv status` 第一行（`executor live`）；`--json` 的 `mode` | 执行器是否真的写 EC。`shadow` = 只决策不写（调试/对拍）。 |
+| **控制模式** `ControlMode` | `system` / `sv` | `sv_core::ControlMode`；文件 `/var/lib/sv/mode`；CLI `sv mode` | 谁拥有风扇/PL/EPP。`system` = 风扇/PL/EPP 交还固件/PPD，**睿频仍由 sv 管**（`no_turbo` 跟随 `sv turbo`/guard）；`sv` = 闭环。 |
+| **执行器模式** | `live` / `shadow` | 执行器状态词（`sv status` 第一行 `executor live`）；`--json` 的 `mode` | 执行器是否真的写 EC。`shadow` = 只决策不写（调试/对拍）。 |
 
 - **别混**：`sv status` 的第一行现在叫 `executor ...`；`mode` 只留给控制模式。
 - `sv mode` 只认精确的 `system|sv`；`sys`/`s`/`off` 都是用法错误（故意的安全开关，不做模糊匹配）。
@@ -19,7 +19,7 @@
 
 | 名字 | 在哪 | 是什么 |
 |---|---|---|
-| `Spp` | `crates/sv-core/src/model.rs:181` | 代码里的枚举：`Performance` / `Balanced` / `PowerSaver`。 |
+| `Spp` | `sv_core::Spp`（`model` 模块） | 代码里的枚举：`Performance` / `Balanced` / `PowerSaver`。 |
 | `intent` | CLI `sv intent`；文件 `/var/lib/sv/tier` | 用户的选择，治理器每拍读：`auto`（默认，按 AC 负载切换）或钉死三档之一。 |
 | `tier` | `sv status` 的 `tier` 行；`--json` 的 `effective_tier` | 生效档位（电池上折叠成 `power-saver`）；与用户选择不同时 status 会括号注明。 |
 | `auto` | `sv intent auto`；`auto-tier` 文件 | 策略层，不是第四档：entry 13 W/5 s、exit 7 W/60 s，升档驻留 5 s / 降档驻留 60 s；电池/`mode=system`/传感器失联/无功率读数时保持当前档。 |
@@ -31,7 +31,7 @@
 
 | 名字 | 在哪 | 是什么 |
 |---|---|---|
-| `Observed` | `crates/sv-core/src/model.rs:263` | 执行器的 **claim**：`auto:<curve>` / `override:<n>`。0x79 只写不可读，所以它永远不是 EC 回读。 |
+| `Observed` | `sv_core::model::Observed` | 执行器的 **claim**：`auto:<curve>` / `override:<n>`。0x79 只写不可读，所以它永远不是 EC 回读。 |
 | `FanSource` | `crates/sv-core/src/skin_trust.rs` | 治理器发布的来源：`continuous` / `manual` / `released` / `ec`（`/run/sv-sentinel/fan-source`）。 |
 | `fan` / `fan_source` | `sv status` / `--json` | `fan` 是执行器 claim；`fan_source` 是治理器对“谁在驱动风扇”的分类。 |
 

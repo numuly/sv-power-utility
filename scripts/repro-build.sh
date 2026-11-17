@@ -16,7 +16,7 @@ cd "$ROOT"
 
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 # Strip machine-specific paths from the artifact. NOTE: this rustc wants the
-# top-level `--remap-path-prefix`, not `-C remap-path-prefix` (the latter is
+# top-level `--remap-path-prefix`, not the `-C` form (the latter is
 # rejected as "unknown codegen option").
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT=/sv"
 

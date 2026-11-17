@@ -1,5 +1,9 @@
 # CF-SV1 EC 平台规格 v1（已冻结，2026-10-06） — sv 执行层（M4）的硬件契约基线
 
+> **时效（r116）**：这是**历史规格**，记录 M4 落地前的硬件契约与当时的验证结论；
+> 当前实现以 Rust 代码和 `README.md` 为准。§7 的“待办”、§9 的“未验证”是**当时**的清单，
+> 不等于今天的任务；其中 `0x00`/曲线 `0x0D+`/窗口边界等属于 EC 逆向问题，不是产品任务。
+
 > **状态：v1（冻结，2026-10-06）**。冻结依据：审阅方第五轮已批"可以冻结"（`REVIEW §11`），
 > 条件为"补 W3 caveat + 修 X1"——**两者均已完成**（W3 caveat 见 §9 已验证段；X1 已修
 > `crates/sv-hw/{Cargo.toml,src/main.rs}` 与 `systemd/sv-hw.service`）。
@@ -197,7 +201,7 @@ EC RAM 直读（`EC89`）：`0x80`(EC34，EC 用于 PL 降额的温度)、`0x82`
 | V7 | ✅ `coldboot-probe.py` docstring 与行为统一（每次开机截断，另注"非 EC 固件 init"） |
 | V8 | ✅ 日志重命名 `boot1.log`/`boot2.log`/`accumulated.log` |
 
-**v1-candidate（2026-10-06，待审阅确认）**：T1 通过（带 caveat，3 次开机含 OS cold boot）、T3.2/T4.1/T4.3 通过、V1–V8 落实 →
+**v1-candidate（2026-10-06，历史：审阅确认前的状态）**：T1 通过（带 caveat，3 次开机含 OS cold boot）、T3.2/T4.1/T4.3 通过、V1–V8 落实 →
 本文件标 **v1-candidate**（**未冻结**，待审阅方确认 W1–W5 后转 v1），拟作 M4 Rust 执行层契约基线（见 §10）。未决项在 §9 明列。
 
 **第五轮修订（依据审阅 §10 的 W1–W5）**：
@@ -210,7 +214,7 @@ EC RAM 直读（`EC89`）：`0x80`(EC34，EC 用于 PL 降额的温度)、`0x82`
 | W4 | ✅ 措辞改为 **OS cold boot**（非 EC 硬上电复位），caveat 写入 `ANALYSIS.md`/§9 |
 | W5 | ✅ probe docstring 明注"含一次 8 线程满载测量，非纯只读" |
 
-## 9. 三态清单（v1-candidate）
+## 9. 三态清单（历史：v1-candidate 时期）
 
 **已验证（本机实测，逐条有证据）**
 - EC 访问协议：邮箱 ER04–07、`EC88(0xB5/0xC0)`、`EC44`/`EC50`/`EC89`/`A21B`。
@@ -247,7 +251,7 @@ EC RAM 直读（`EC89`）：`0x80`(EC34，EC 用于 PL 降额的温度)、`0x82`
   → 休眠**不会成功**（需 swap ≥ 镜像≈5.3 GiB 且 `resume=` 指向 swap）。本机唯一睡眠态是 `s2idle`（已测）。
   故「`S4` 未测」记为**现实不适用**，**不是待办**。若将来有人把 swap 扩到 ≥内存并启用 hibernate，届时再补测"休眠恢复后 PL/曲线/`_FSL` 是否需重发"。
 
-## 10. M4 执行层契约（v1-candidate）
+## 10. M4 执行层契约（v1 冻结；§8 的 v1-candidate 是审阅前的历史状态）
 
 给 Rust 执行层的稳定接口（对应上游 `PanasonicECPlatform`，扩展读/PL）：
 

@@ -14,15 +14,19 @@
 #   sv-sentinel.service + sv-sentinel.timer (see systemd/).
 #
 # IMPORTANT: the heartbeat check below only makes sense while the unit running
-# is the RUST governor (which writes the heartbeat). The Python governor does
-# not. `scripts/rollback.sh` therefore disables this timer; if you roll back by
-# hand, disable sv-sentinel.timer too (or the sentinel will kill the restored
-# Python governor after STALE_SECS).
+# is the deployed Rust governor (which writes the heartbeat). The historical
+# Python governor did not. `scripts/rollback.sh --python` / `--uninstall`
+# therefore disables this timer before restoring Python; the DEFAULT `--v2`
+# rollback stops it during the restore and re-enables it once sv is back (v2
+# units all use this heartbeat). If you restore the Python governor by hand, disable
+# sv-sentinel.timer too, or it will kill the restored Python governor after
+# STALE_SECS.
 #
-# In canary mode it additionally fails closed: if the governor keeps the machine
-# hotter than the Python baseline by more than SV_SENTINEL_ROLLBACK_MARGIN_C
-# for ROLLBACK_STREAK consecutive checks, it stops the governor and (if
-# SV_SENTINEL_FALLBACK is set) starts the fallback Python unit.
+# The optional canary margin (SV_SENTINEL_ROLLBACK_MARGIN_C / BASELINE_C) is
+# retained as a DIAGNOSTIC trip: the baseline is a historical numeric reference,
+# not a Python fallback. SV_SENTINEL_FALLBACK now names the deployed executor
+# (`sv-hw.service`, see systemd/sv-sentinel.service.d/40-fallback.conf), not a
+# Python unit.
 #
 # Direct EC fallback (the last resort, when `sv fan-profile cool` fails AND the executor is
 # confirmed stopped): release `_FSL 0` first, then pin the `cool` curve (`0x79 0x00`). The

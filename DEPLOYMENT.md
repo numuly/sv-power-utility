@@ -75,8 +75,10 @@ journalctl -u sv.service -f
 - 这不是新组、不是 polkit、也不是第二个 EC 写者：执行器仍是唯一写者，单写者锁不变。
   需要调试时用 `sudo`，不要把用户加进 `sv-ctl` 当授权。
 
-Python 版停用但保留可秒级拉起（`rollback.sh` 或直接
-`systemctl restart sv.service` 前先恢复单元）。
+**回滚语义（当前）**：默认 `sudo scripts/rollback.sh` 是 **`--v2`**——恢复上一代完整的 v2
+release（二进制/单元/脚本/配置），先 `--check` 再动手。Python 治理器已退役，本机没有
+`sv.py` 快照；`--python` 只从已验证快照恢复，缺任何一项都会**拒绝且零改动**。历史迁移过程
+（Python 版曾可秒级拉起）见本文件底部的“历史验收（2026-10-05）”。
 
 **部署后最容易踩的坑：单元全 active，但什么都没在治理。** 控制模式由
 `/var/lib/sv/mode` 决定，缺省是 `system`（治理器休眠、不写 EC、哨兵也不武装）。
@@ -87,9 +89,9 @@ sv mode          # 打印当前模式；要看到 sv
 sudo sv mode sv  # 切到闭环控制（哨兵随之武装）
 ```
 
-回滚到 Python 治理器时同理：`rollback.sh` 现在会先检查快照里是否真有
-`/usr/local/bin/sv.py` 和 Python 时代的 `sv.service`，缺任何一个就**直接拒绝、什么都不改**，
-不会再出现"打印已回滚、实际没有治理器"的状态。
+`--python` 回滚同理：`rollback.sh` 先检查快照里是否真有 `/usr/local/bin/sv.py`，以及单元
+`ExecStart` 是否真的启动 `python`；缺任何一个就**直接拒绝、什么都不改**。默认 `--v2` 则检查
+release 的文件/哈希与单元 `ExecStart=/usr/local/bin/sv`。
 
 **升级 `acpi_call-dkms` 后必须刷新修复缓存。** `sv-acpi-guard` 只能从
 `/var/lib/sv/packages/acpi_call-dkms.rpm` 恢复被升级脚本删掉的 dkms 源码；这个文件
@@ -108,7 +110,7 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 
 停用并删除旧 ppd drop-in（§11 R7）。执行层就是 `sv-hw`（唯一 EC 写者）。
 
-## 验收判据（本机实测，2026-10-05）
+## 验收判据（历史：本机实测，2026-10-05；当前门禁是 `scripts/run-all-tests.sh`）
 
 - [x] 影子期决策 100% 一致
       - 归档 3 次运行 / 76 tick（revision 51bd63b）：baseline-steady 5min（60）、
@@ -129,15 +131,16 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
       - hot→cool：Python 版观测到 `temp=50C >= 50: quiet -> cool`；Rust 版同表已对拍
       - suspend/resume：`rtcwake -m mem -s 50` → `gap 31s > 30s` + `resume: forcing desired=cool`
       - manual override：`fan-speed 60` → 治理器让位（`override:60` 保持未被抢写）12s+
-- [x] 回滚演练 **1.9s** 完成（门槛 < 60s），主进程回到 `python3 /usr/local/bin/sv.py`
+- [x] 历史回滚演练 **1.9s** 完成（Python 时代，门槛 < 60s），主进程回到
+      `python3 /usr/local/bin/sv.py`；当前默认是 `rollback.sh --v2`
 
 > **热哨兵启用与演练**：`sv-sentinel.{service,timer}` 由 `deploy.sh` 安装并 enable；
 > 脚本装到 `/usr/local/lib/sv/`；`sv.service` 带
 > `--heartbeat /run/sv-sentinel/heartbeat`。
-> **生命周期绑定（F1/F2）**：`deploy.sh` 装并启用哨兵；`rollback.sh` 与
-> `deploy.sh --uninstall` 会 **disable 哨兵并清理 `/run/sv-sentinel`**——因为哨兵
-> 只对写心跳的 Rust 治理器有意义，否则回滚后约 `STALE_SECS` 会误杀恢复的 Python
-> 治理器。
+> **生命周期绑定（F1/F2，当前语义）**：`deploy.sh` 装并启用哨兵。默认 `rollback.sh --v2`
+> 在恢复期间停 sentinel/epp/soak，恢复成功后重新 **enable**（v2 单元都用心跳）。
+> 只有 `--python` 与 `deploy.sh --uninstall` 会 **disable 哨兵并清理 `/run/sv-sentinel`**——
+> 哨兵只对写心跳的 Rust 治理器有意义，否则约 `STALE_SECS` 会误杀恢复的 Python 治理器。
 > 三条触发路径均实测：
 > - 隔离演练（`sentinel/drill.sh`，stub `sv`/`systemctl`）**逐条断言、失败退出非零**（用例数以
 drill 自己打印的为准）：
@@ -158,14 +161,16 @@ drill 自己打印的为准）：
 ## 回滚演练
 
 ```sh
-sudo scripts/deploy.sh --build            # 上 v2
-sudo scripts/rollback.sh                  # 回到 Python
-systemctl is-active sv.service
+sudo scripts/deploy.sh --build            # 上/更新 v2（先 snapshot 当前完整集）
+sudo scripts/rollback.sh --check          # 只预检上一代 release：文件/哈希/单元
+sudo scripts/rollback.sh                  # 默认 --v2：恢复上一代 v2 release
+systemctl is-active sv sv-hw sv-sentinel.timer sv-epp.timer
 journalctl -u sv.service -n 3
 ```
 
-应 < 60s 完成，且 `sv.service` 主进程回到 `python3 /usr/local/bin/sv.py`。
-**实测：1.9s。**
+应 < 60s 完成，且 `sv.service` 主进程哈希 == 恢复后的 `/usr/local/bin/sv`。
+**2026-11-17 实测：4.39s**（沙箱 drill 见 `scripts/rollback-drill.sh`；Python 回滚的
+2026-10-05 历史数据是 **1.9s** 回到 `python3 /usr/local/bin/sv.py`，已不适用当前默认）。
 
 ## systemd 加固核对
 

@@ -24,6 +24,8 @@
 
 ## 0. TL;DR
 
+> **历史**：本节及下文是 2026-10 的设计史；当前行为以代码和 `README.md` 为准。
+
 - **不要**把 sv 逐行翻译成别的语言。现有实现的真正缺陷不是 Python，而是
   **一个只写寄存器（0x79）造成的"盲重写"启发式**，和 **特权/非特权边界没有被显式建模**。
 - **语言选型：Rust 单一语言。** 明确否决 Go（无 sum type）、C/C++（安全倒退 / 无收益）、
@@ -393,7 +395,7 @@ ACPI 写路径与 D-Bus 所需调用；`ProtectSystem=strict`（它只把 `/usr`
 实测该文件是 `0660 root:root`，root 以属主写即可，**不需要 `CAP_DAC_OVERRIDE`**，
 故其 `CapabilityBoundingSet=` 可置空——**但这只在目标为 root 拥有时成立**：任何要写
 **非 root 拥有**目录的单元（如 `sv-sentinel.service` / `sv-epp.service` 写 `/run/sv-sentinel`，
-属主 `sv:panafanpwr` 0775、other 无写位）必须显式保留 `CAP_DAC_OVERRIDE`，否则 uid 0 也写不进去
+属主 `sv:sv-ctl` 0755、group/other 无写位（r114 T168；`/var/lib/sv` 仍 0775））必须显式保留 `CAP_DAC_OVERRIDE`，否则 uid 0 也写不进去
 （v2.0.3 回归；由 `scripts/check-sandbox-write.sh` 的运行时写探针在门禁里守住））；`ProtectHome`、`PrivateTmp`、
 `RestrictAddressFamilies=AF_UNIX`（system bus 是 UNIX socket，D-Bus 用不到 AF_INET）、
 `NoNewPrivileges`、`SystemCallFilter`。注意 `ProtectKernelTunables=yes` 只影响
@@ -652,7 +654,7 @@ Rust 能把上面那"唯一实质增益"做得比任何其他候选都彻底：
 
 **(c) 复现构建（让二进制像源码一样可审）**
 - 固定 rustc 版本（`rust-toolchain.toml`）、`Cargo.lock`、`cargo vendor` 离线、
-  `--offline --locked`、`SOURCE_DATE_EPOCH`、`-C remap-path-prefix`、确定性 strip。
+  `--offline --locked`、`SOURCE_DATE_EPOCH`、顶层 `--remap-path-prefix`、确定性 strip。
 - 发布**构建脚本 + 校验和**；任何人可重建比对 sha256 ⇒ 二进制与源码等价可审。
 - 对照：CPython 本身也是带 `unsafe` 的 C 解释器 + C 扩展，**这里其实接近平局**。
 

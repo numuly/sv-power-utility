@@ -1,4 +1,9 @@
-# SV — 路线与现状（索引，2026-10-13 重整）
+# SV — 路线与阶段证据（2026-10-13 重整）
+
+> **时效（2026-11-17，r116）**：本文件是**历史 + 阶段证据**（2026-10 到 2026-11-09 的轮次、窗口与实验），
+> **不是当前状态说明**。当前使用/现状看 `README.md`；当前任务看 `/root/sv1/tasks/TASKS.md`；
+> 代码与现场永远优先于本文。下文的历史数字（如 entry 30 s、doctor 八项）是**当时**的值，不要当现状。
+
 
 ## 冻结声明（v2.0.0，2026-10-13）
 
@@ -217,7 +222,7 @@
 - RPM / 噪声**不可观测**（`_FST` 只回设定值）。
 - **充电阈值 80% 无可及接口**。
 - `balanced` EPP **不可分**（`balance_*` 与 `performance` 在高功率下不可区分）。
-- **2 条有意降级**：`#18` 直写调试子命令未门控（它们是 `ExecStopPost`/sentinel fail-safe/标定工具的承重路径）；`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`（profile 映射在 `[platform.*]`，不在 `sv-hw.conf`）。
+- **2 条有意降级（历史记录）**：`#18` 直写调试子命令**现已由执行器按 peer uid 门控**（root/`sv` only），保留为调试口；`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`（**历史审计记录**；当前默认是 `/etc/sv-profiles.conf`，`--profile-config` 可切回共享文件）。
 - **3 条非阻塞遗留**：`status.limits` 电池态 claim（固件压 ~7W，非缺陷）；启动 durable 曲线钉 `CEFM=0`(cool)，唤醒 ≤1 tick 纠回（`OWNERSHIP §2.1`）。
 
 **原则**：**以后只修回归、不加功能**；任何新功能 = **重开项目**（新任务书）。
@@ -346,7 +351,7 @@
 ### 收尾轮 v2.0.2（2026-10-13）
 
 **两件（小步）**：
-1. **`sv-tray` 单实例**（真 bug）：连点图标曾出多图标/多进程（ksni 每实例注册唯一 SNI 名、宿主不去重）。改用**启动即抢的 unix-socket 令牌**（`$XDG_RUNTIME_DIR/sv-tray.lock`：`bind` 原子；抢不到→打印一句+`exit 0`；陈旧 socket→回收）。选它而非 flock（rustc 1.93 但 workspace MSRV 1.85，std 文件锁 1.89 会触发 `clippy::incompatible_msrv`）或 D-Bus 名（zbus blocking 需 async-io，本 lock 只有 tokio）。**真机验证**：第二个 `sv-tray` `exit 0`（"already running … token held"）、第一个存活、杀后可重起。
+1. **`sv-tray` 单实例**（真 bug）：连点图标曾出多图标/多进程（ksni 每实例注册唯一 SNI 名、宿主不去重）。改用**启动即抢的 unix-socket 令牌**（`$XDG_RUNTIME_DIR/sv-tray.lock`：`bind` 原子；抢不到→打印一句+`exit 0`；陈旧 socket→回收）。选它而非 flock（当时记录：rustc 1.93、workspace MSRV 1.85；当前契约见 `Cargo.toml` 的 1.89）或 D-Bus 名（zbus blocking 需 async-io，本 lock 只有 tokio）。**真机验证**：第二个 `sv-tray` `exit 0`（"already running … token held"）、第一个存活、杀后可重起。
 2. **重载闭环验证**：v2.0.1 只验了轻载（busy-loop 被 VR 限到 ~8 W）。用 `stress-ng --cpu 8 --cpu-method matrixprod`（AC、perf 档）测：
    - 闭环臂（shipped，VR 把 PL 限到 ~10 W）：稳态 **duty 50 %、skin 39.05 ℃、die 55 ℃、零摆**。
    - 放开 PL 臂（临时 `pl_watts=15`）：**die 57–60 ℃、duty 84–100 %、skin 35–38 ℃、零摆**——风扇在真热下跟得上。**无需调参**。
@@ -394,7 +399,7 @@
 | cool | 42.7/48 | 38.4/44 | 46.5 | 44.2 | 30.8 | 55.8 |
 
 **噪声 / 可证伪**：同臂两次独立运行在 4t/8t 的**峰值散度 = 0 ℃**（59/59、60/60 vs 54/54、52/52）；均值散度 ≤1.4 ℃（idle 受起跑温度影响可达 5 ℃，故只看峰值与同阶段对比）。差异远超噪声 → **成立**。
-**代价（如实）**：温和待机 duty ~18–20 %（38 时 0 %）、冷却段 56 % vs 31 %；且死区 HOLD（`governor.rs` `|err|≤1 ℃`）使 34 下负载后风扇在 ~18 % 停留 **≥10 min**（`…-t34-idle-release.csv`）。功耗代价可忽略（idle pkg 2.45 vs 2.53 W）。该“带内保持”遗留项（§8）是本轮唯一代价，修它属新功能。
+**代价（如实）**：温和待机 duty ~18–20 %（38 时 0 %）、冷却段 56 % vs 31 %；且死区 HOLD（`governor.rs` `|err|≤1 ℃`）使 34 下负载后风扇在 ~18 % 停留 **≥10 min**（`…-t34-idle-release.csv`）。功耗代价可忽略（idle pkg 2.45 vs 2.53 W）。该“带内保持”遗留项（§8）是本轮唯一代价，当时判断“修它属新功能”。**（历史：v2.0.6 已用冷侧泄放解决释放，见 §8。）**
 **证据**：`ec/evidence/fan-target-ab-20261014T041759Z-t{38,34}-r{1..4}.csv`（+ `-t34-idle-recovery.csv`、`-t34-idle-release.csv`）；harness `ec/scripts/fan-target-ab.py`。
 **落地点**：`sv/systemd/sv.conf.example`（激活 `fan_target_c = 34` + NOTE）、`/etc/sv.conf`（38 → 34，已重启核实 `mode=live`）、本文与 `docs/SKIN-THERMAL.md §12`。
 **新冻结点**：`sv` @ `c039853`、`sv1` @ 本条提交（annotated tag `v2.0.4`）。
@@ -475,9 +480,12 @@ UTC `10:41:21Z → 10:55:28Z` = CST `18:41:21 → 18:55:28`，**持续 847 s**�
 **回退**：无代码回退项；窗口级回退 = 清 `/etc/sv-soak-window.conf` 的 `SINCE` + 把 `sv-soak-window-verdict.timer` 的 drop-in `OnCalendar` 置 2038（作废本窗）。
 
 
-## 项目完结（2026-10-15，owner 决定）
+## 阶段完结（历史，2026-10-15 owner 决定；2026-11-07 已被 owner 覆盖）
 
-**结论**：SV 项目自本条起**完结**。技术终点已达成（非特权 `sv` → 特权 `sv-hw`（uid 992、`CapEff=0`、唯一 EC 写者）→ EC；连续风扇 + 皮肤优先 + 真 PL 闭环 + 皮肤故障分层信任）。
+> 这一节保留当时的结论作历史证据；2026-11-07 owner 明确决定项目**继续迭代**（见文件顶部），
+> 因此“完结”不再描述当前状态。
+
+**当时结论**：SV 项目自本条起**完结**。技术终点已达成（非特权 `sv` → 特权 `sv-hw`（uid 992、`CapEff=0`、唯一 EC 写者）→ EC；连续风扇 + 皮肤优先 + 真 PL 闭环 + 皮肤故障分层信任）。
 **完结 ≠ 认证合格**：24 h 认证**没有通过**（唯一失败项是判据缺陷，见第 2 条）。完结后 `sv` **继续作为这台机器的风扇/功耗治理长期运行**，不是停用。
 
 **1. 最终版本**
@@ -576,8 +584,7 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 ## 下一步
 
 任务与执行面见 `/root/sv1/tasks/TASKS.md`（`mint/sv-tasks`；每轮覆盖重写，**唯一任务来源**）。
-本文件只留历史、证据与遗留，不写任务。当前任务书：**第三十二轮**（认证收口；窗口起算与判读见
-`ec/evidence/soak-window-open-20261109-24h.md`）。
+本文件只留历史、证据与遗留，不写任务，也不记录轮次编号；当前状态与任务以任务书/README 为准。
 `sv-soak.timer` 5 min 采样继续（唯一跨天轨迹）；该窗口已作废，不作为认证证据。
 
 - **证据注记（2026-11-07）**：`soak.jsonl` 的 16:52:08 / 16:57:12（UTC 08:52 / 08:57）
@@ -670,8 +677,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 
 - **已接受、不再当 bug 数（2026-11-07 第十六轮关闭）**：RPM/噪声不可观测（`_FST` 只回设定
   值）；电池态 `status.limits` claim（固件把功耗压 ~7 W，非缺陷）；`balanced` EPP 不可分；
-  两条有意降级：`#18` 直写调试子命令未门控（`ExecStopPost`/哨兵 fail-safe/标定工具的承重
-  路径）、`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`。24 h 认证**未批准、未认证**。
+  两条有意降级（历史）：`#18` 直写调试子命令**现已按 peer uid 门控**（root/`sv` only，保留为
+  调试口）、`#20` `--profile-config` 默认名保留 `panafanpwrd.conf`（**历史审计名**；当前默认
+  `/etc/sv-profiles.conf`）。24 h 认证**未批准、未认证**。
 - **E1 治理器快照（可选，未做）**：A1 已把托盘从 3 s 调到 5 s；若还要再降 EC 读，
   另开一轮做 `/run` 快照（`system` 休眠 / `sv off` 时回退执行器）。不是当前任务；
   历史与验收见任务书/commit。
@@ -682,12 +690,14 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 - `sv doctor`（**已实现** 2026-11-06，`crates/sv/src/doctor.rs`）= 端到端**只读**自检：
   单 EC 写者、五个单元与 socket 权限、`sv`/`sv-hw`/`sv-tray` 版本一致、心跳年龄、
   `/var/lib/sv` 与执行器 `effective_tier` 一致、EPP/PPD 冲突、配置错误；
-  八项一行一个结论，有 fail 退出 1；**默认只报异常**（健康时只有汇总一行），`--all` 打全八项，
+  13 项（2026-11-17 当前值；本段写作时是八项）一行一个结论，有 fail 退出 1；**默认只报异常**
+  （健康时只有汇总一行），`--all` 打全 13 项，
   `--json` 始终全量；并入 help 的 TELEMETRY 组（与 `status`/`sensors` 并列）。
 
 ## 审计遗留（2026-10-13 §7.3 全量代码检测）— **本轮已清**
 
-> 28 条（中 13 + 低 15）逐条处置完毕：**26 修 + 2 明写不修并降级**（#18 的门控半边、#20 的默认名半边）。
+> 28 条（中 13 + 低 15）逐条处置完毕：**26 修 + 2 明写不修并降级**（#18 的门控半边、#20 的默认名半边；
+> **后续 #18 已由执行器按 peer uid 门控**，root/`sv` only）。
 > 代码在 `sv` @`3e5889c` + `ec` @`本轮 ec 提交`；行为条目均带回归测试（落点见各条）。
 
 **中**
@@ -710,9 +720,9 @@ eco `power`+no_turbo / balanced `balance_performance`+no_turbo / perf `performan
 15. `skin_trust.rs` `skin_lo_c` 仅测试用 → **修**：`#[cfg(test)]`。
 16. `sv/src/clock.rs` `boot_time()` 回退 0 → **修**：保留上次好值（注入 reader seam + 测试）。
 17. `sv/src/daemon.rs` `reassert_pl` 返回值被丢 → **修**：删返回。
-18. `sv/src/main.rs` `pl`/`fan-profile`/`fan-speed` 第二策略源 → **部分修**：daemon 选项改为**可在子命令后解析**；三个直写子命令**保留**（**降级**——它们是 `sv.service` 的 `ExecStopPost`、sentinel fail-safe 与 `ec/scripts` 标定工具的承重路径，门控会打断 fail-safe；保留为 `--help` 标明的调试口，tray 仍是纯策略客户端）。`sv-hw.service` 的 `ExecStopPost` 已在 r41 S5 删除：它在本进程退出后、新实例 bind 前运行，没有监听者，直写钩子还会和哨兵/重启抢信箱。执行器单独停止由哨兵的**有界重启**覆盖；直写只发生在后续热 trip（确认 inactive 后），失败留 pending 重试（r41.1 S12）。
+18. `sv/src/main.rs` `pl`/`fan-profile`/`fan-speed` 第二策略源 → **部分修**（后续：`sv-hw` 已按 peer uid 门控，root/`sv` only）：daemon 选项改为**可在子命令后解析**；三个直写子命令**保留**（**降级**——它们是 `sv.service` 的 `ExecStopPost`、sentinel fail-safe 与 `ec/scripts` 标定工具的承重路径，门控会打断 fail-safe；保留为 `--help` 标明的调试口，tray 仍是纯策略客户端）。`sv-hw.service` 的 `ExecStopPost` 已在 r41 S5 删除：它在本进程退出后、新实例 bind 前运行，没有监听者，直写钩子还会和哨兵/重启抢信箱。执行器单独停止由哨兵的**有界重启**覆盖；直写只发生在后续热 trip（确认 inactive 后），失败留 pending 重试（r41.1 S12）。
 19. `sv-tray` `socket_of()` 手搓 INI → **修**：改用 `sv_core::Ini`（section 感知）。
-20. `sv-hw/main.rs` `--profile-config` 默认 + 打开次序 → **部分修**：journal 与 profile 映射**改在降权前**打开/读取；默认名**不修**（**降级**——profile 映射位于 `/etc/panafanpwrd.conf` 的 `[platform.<id>.profile.<spp>] fan_profile`，而 `sv-hw.conf` 只有 `[daemon]`，改默认名会清空映射、丢 fan-profile 覆盖安全检查）。
+20. `sv-hw/main.rs` `--profile-config` 默认 + 打开次序 → **部分修**：journal 与 profile 映射**改在降权前**打开/读取；默认名**不修**（**降级**——profile 映射位于旧名 `/etc/panafanpwrd.conf`（**历史审计记录**；现 `/etc/sv-profiles.conf`）的 `[platform.<id>.profile.<spp>] fan_profile`，而 `sv-hw.conf` 只有 `[daemon]`，改默认名会清空映射、丢 fan-profile 覆盖安全检查）。
 21. `sv-hw/executor.rs` `executed` doc 与实现不符 + `read_failure()` 无生产调用 → **修**：doc 对齐（读也计入）+ 删 `read_failure`。
 22. `sv-hw/planner.rs` `curve_name` 无谓 pub；`platform.rs` `PLATFORM_ID` 未用 → **修**：收为私有 + 删常量。
 23. `sv-hw/server.rs` `too long` 子串嗅探 / `incoming()` 阻塞 / `FileJournal` 吞错 → **修**：结构化 `close_after_reply`、非阻塞 accept + `stop` 轮询（带读超时）、journal 写错记 stderr（各带测试）。

@@ -137,9 +137,10 @@ tick 重试。停治理器时，`sv.service` 的 `ExecStopPost` 在 `sv` 还活�
 | `sv-epp.service` | 5.5 MEDIUM | 2.4 OK | 同上 |
 | `sv-soak.service` | 9.6 UNSAFE | 1.8 OK | 之前**完全没沙箱**；现在严格只读 + 唯一可写路径 |
 
-哨兵与 EPP 都**保留** `CAP_DAC_OVERRIDE`：`/run/sv-sentinel` 是 `sv:sv-ctl 0775`、无 other-write，
-uid 0 不是它的 owner，去掉这个能力会让 streak/trip 计数和 `epp-applied` 静默 EACCES
-（v2.0.3 真踩过）。`@system-service` 不挡 `systemctl`/`logger`/`/sys`/`/proc`。
+哨兵与 EPP 都**保留** `CAP_DAC_OVERRIDE`：`/run/sv-sentinel` 是 `sv:sv-ctl 0755`、无 group/other
+写（r114 T168 从 0775 收紧；`governor.lock` 0644），uid 0 不是它的 owner，去掉这个能力会让
+streak/trip 计数和 `epp-applied` 静默 EACCES（v2.0.3 真踩过）。`/var/lib/sv` 仍是 0775
+（策略文件的原子写依赖组写），两者不要混。`@system-service` 不挡 `systemctl`/`logger`/`/sys`/`/proc`。
 
 soak 采样器需要三件事：读 `/sys`+`/proc`、连 `/run/sv/control.sock` 与 D-Bus（`systemctl`/
 `journalctl`）、往证据文件追加一行。所以给它：

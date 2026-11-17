@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Deploy sv v2 over the running stack, with rollback safety.
 #
-# Safe by design: the Python sv.py stays at /usr/local/bin/sv.py, the old
-# unit is preserved, and `rollback.sh` restores the whole stack in seconds
-# (DESIGN.md §6).
+# Safe by design: before installing anything, the COMPLETE running v2 stack is
+# snapshotted into $BACKUP/releases/<UTC>/ (binaries, units, drop-ins, scripts,
+# tmpfiles, udev, configs, manifest). `rollback.sh --v2` restores that generation
+# in seconds. The legacy Python governor is retired: `rollback.sh --python` works
+# only from a verified `sv.py` snapshot, and refuses (changing nothing) without one.
 #
 #   ./deploy.sh --build              build and install, then reload/restart
 #   ./deploy.sh --build --dry-run    build + install, but leave the OLD unit running
-#   ./deploy.sh --uninstall          stop the sentinel, roll back to Python, remove the v2 binary
+#   ./deploy.sh --uninstall          restore the verified Python snapshot, then remove v2
+#                                    (refused, zero changes, when no sv.py snapshot exists)
 #
 # What it touches:
 #   /usr/local/bin/sv                       (new Rust governor + CLI)
@@ -345,7 +348,7 @@ install -D -m 0644 "$ROOT/systemd/sv-sentinel.service.d/40-fallback.conf" \
 if [ "$DRY" -eq 0 ]; then
   systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
   # TASKS r114 T168: tmpfiles only sets modes on entries it CREATES. An existing directory
-  # from an older deploy keeps 0775, so re-assert the tightened modes idempotently.
+  # from an older deploy may still be 0775 (now tightened), so re-assert the modes.
   [ -d /run/sv-sentinel ] && chmod 0755 /run/sv-sentinel 2>/dev/null || true
   [ -f /run/sv-sentinel/governor.lock ] && chmod 0644 /run/sv-sentinel/governor.lock 2>/dev/null || true
 fi

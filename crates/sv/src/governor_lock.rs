@@ -12,7 +12,9 @@
 //!     there;
 //!   * `/tmp` is useless because `sv.service` sets `PrivateTmp=yes` (two processes in
 //!     different namespaces);
-//!   * `/run/sv-sentinel` is `0775 sv:sv-ctl` (the heartbeat already lives there).
+//!   * `/run/sv-sentinel` is `0755 sv:sv-ctl` (`governor.lock` 0644; the heartbeat already
+//!     lives there). Since r114 T168 the group can read but not write, so only `sv` (the
+//!     owner) or root (CAP_DAC_OVERRIDE) creates/replaces files.
 //!
 //! The mechanism is `std::fs::File::try_lock` (non-blocking; `WouldBlock` = held), so this
 //! needs no `libc` and no new crate. The holder's `pid`/`exe`/`config` are written into the

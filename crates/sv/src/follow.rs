@@ -97,7 +97,8 @@ fn parse_interval(raw: &str) -> Result<u64, CliError> {
 
 /// Draw one frame. In place (both ends a terminal), the first frame saves the cursor and
 /// every later one restores it and erases to the end of the screen; with a pipe or a
-/// redirect nothing but the four lines is written (TASKS r49 T33).
+/// redirect nothing but the five overview lines (status sentence + four readings) is written
+/// (TASKS r49 T33).
 ///
 /// # Errors
 /// Returns the writer's error; the caller treats a closed pipe as a normal stop.

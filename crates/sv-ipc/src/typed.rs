@@ -269,9 +269,10 @@ pub enum Reply {
     /// **Shadow mode**: the plan was decided but **not** executed.
     ///
     /// Carries the exact rendered payloads it would have written, because the whole
-    /// point of the shadow phase (DESIGN.md §13.5 step 1) is comparing what the Rust
-    /// executor *would* do against what the live Python executor *does*. An `Ack`
-    /// cannot express that distinction, and a silent one would be worse.
+    /// point of a shadow run is comparing what this executor *would* do against what the
+    /// deployed executor (`sv-hw`, the only EC writer) actually does. (Historically the
+    /// comparison was against the Python executor, retired.) An `Ack` cannot express that
+    /// distinction, and a silent one would be worse.
     Shadow { planned: Vec<String> },
     /// Read-only telemetry, assembled from the read actions' results.
     State { state: crate::EcState },
@@ -285,10 +286,10 @@ pub enum Reply {
     },
     /// Who the responder is, and whether it owns the EC.
     ///
-    /// During the shadow phase (DESIGN §13.5 step 1) this must answer
-    /// `authoritative: false`: the Rust executor is deciding, but the deployed
-    /// Python executor is still the only writer. A status that could not express
-    /// that would be actively misleading.
+    /// `authoritative: false` means this responder is deciding but not writing. The deployed
+    /// Rust executor (`sv-hw`) is the only EC writer; the historical migration note is that a
+    /// shadow run used to coexist with the Python executor, which has since been retired. A
+    /// status that could not express "not the writer" would still be misleading.
     Status {
         mode: String,
         authoritative: bool,

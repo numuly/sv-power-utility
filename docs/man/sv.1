@@ -38,7 +38,7 @@ Read-only
 .TP
 Policy
 \fBtier\fR (\fBauto\fR|power\-saver|balanced|performance), \fBmode\fR (\fBsv\fR|\fBsystem\fR),
-\fBfirmware\fR, \fBintent\fR.
+\fBfirmware\fR, \fBintent\fR, \fBturbo\fR (\fBauto\fR|on|off).
 .TP
 Writes (root or the \fBsv\fR service account)
 \fBpl\fR, \fBfan\-speed\fR, \fBfan\-profile\fR, \fBrestore\fR, \fBoff\fR, \fBon\fR,
@@ -83,7 +83,7 @@ executor configuration (socket, \fBrun_as\fR, mode).
 Reads are open to any user that can reach the socket. \fBEvery EC write\fR is accepted only
 from root or the \fBsv\fR service account; membership in \fBsv\-ctl\fR grants \fBreads only\fR.
 Policy files are ordinary files: writing \fItier\fR/\fImode\fR follows their permissions, which
-is why \fBsv restore\fR says which of its five steps need root.
+is why \fBsv restore\fR (a five\-line plan, six actions) says which half needs root.
 .SH SAFETY NOTES
 .IP \(bu 2
 EC register \fB0x79\fR is write-only. No command can verify what the EC actually holds;

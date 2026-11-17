@@ -811,7 +811,8 @@ mod tests {
         // A one-tick 1e9 spike must not upgrade on its own.
         assert_eq!(step(&mut auto, 20, Some(1e9)).tier, Spp::Balanced);
         assert_eq!(step(&mut auto, 30, Some(3.0)).tier, Spp::Balanced);
-        // A sustained 1e9 is a load like any other: entry 30 s then performance.
+        // A sustained 1e9 is a load like any other: entry 5 s (the test steps 30 s at a
+        // time, so the upgrade shows up at the next sample) then performance.
         assert_eq!(step(&mut auto, 40, Some(1e9)).tier, Spp::Balanced);
         let out = step(&mut auto, 70, Some(1e9));
         assert_eq!(out.tier, Spp::Performance);

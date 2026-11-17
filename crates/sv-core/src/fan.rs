@@ -49,7 +49,6 @@ pub struct FanInput<'a> {
     pub cfg: &'a FanDutyCfg,
 }
 
-/// The continuous fan's ownership state.
 /// The idle/load gate's configuration (TASKS r36 S1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IdleGateCfg {
@@ -81,6 +80,7 @@ pub struct GateStep {
     pub kick: Option<u8>,
 }
 
+/// The continuous fan's ownership state (duty, `_FSL` release/acquire, backoff).
 #[derive(Clone, Debug)]
 pub struct FanController {
     duty: u8,

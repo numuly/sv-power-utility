@@ -694,9 +694,9 @@ pub struct PolicySnapshot {
     pub epp_actual_no_turbo: Option<String>,
     /// The EPP consensus actually read (`mixed`/`missing` are possible).
     pub epp_actual_epp: Option<String>,
-    /// TASKS r98 T135: the user's turbo override (`/var/lib/sv/turbo`); missing/invalid is
-    /// `auto`. It is ignored by `mode=system` and on battery (the lever function decides).
-    /// TASKS r114 T169: this is the EFFECTIVE value -- an invalid file is `off`.
+    /// TASKS r98 T135: the user's turbo override (`/var/lib/sv/turbo`); **missing = `auto`,
+    /// invalid = `off` + `turbo_error`** (TASKS r114 T169). It is ignored by `mode=system` and
+    /// on battery (the lever function decides).
     pub turbo: Turbo,
     /// Provenance of `turbo` (`file`/`missing`/`invalid`).
     pub turbo_source: PolicySource,

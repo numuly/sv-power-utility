@@ -54,8 +54,9 @@ pub struct Config {
     /// root: it runs in this group, which is how it reached the deployed executor.
     pub socket_group: String,
     /// The user to drop to once the EC mailbox is open and the socket is published
-    /// (ROADMAP §13.4). `None` keeps root -- which is what the deployed Python executor
-    /// does, and the point of this knob is to stop doing that.
+    /// (ROADMAP §13.4). `None` keeps root; production sets `run_as = sv-hw` and `commit()`
+    /// refuses a live executor that would stay root. The historical Python executor ran as
+    /// root, which is exactly what this knob exists to stop.
     pub run_as: Option<String>,
     /// Options that were present but not implemented (or mistyped).
     pub warnings: Vec<String>,

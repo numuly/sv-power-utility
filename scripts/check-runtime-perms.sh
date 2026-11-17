@@ -2,7 +2,7 @@
 # Runtime permission contract for /run/sv-sentinel (TASKS r168/r173, 2026-11-17).
 #
 # The directory holds the turbo guard, the heartbeat, the manual marker, the fan source and
-# the single-governor lock. It used to be `0775 sv:sv-ctl`: any `sv-ctl` member (the desktop
+# the single-governor lock. History: it used to be `0775 sv:sv-ctl`, where any `sv-ctl` member (the desktop
 # user is one) could rename over those files -- i.e. forge "turbo allowed", a fresh heartbeat
 # or a manual fan -- and bypass the governor lock. The contract is now:
 #

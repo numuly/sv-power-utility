@@ -18,9 +18,10 @@ Environment=SV_SENTINEL_HEARTBEAT=/run/sv-sentinel/heartbeat
 # it does not need privileges beyond controlling sv.service.
 # Minimal sandbox (§7.1 #25): /sys stays readable, /proc (incl. /proc/acpi/call, which the
 # fail-safe writes) stays writable under ProtectSystem=strict, and the systemctl calls need no
-# capability. But uid 0 is NOT the owner of the state dir /run/sv-sentinel (sv:sv-ctl, 0775,
-# no other-write), so it MUST keep CAP_DAC_OVERRIDE or every streak/last_run/last_trip write
-# fails EACCES (v2.0.3: an EMPTY set stripped exactly that and silently killed the trip counter).
+# capability. But uid 0 is NOT the owner of the state dir /run/sv-sentinel (sv:sv-ctl, 0755,
+# no group/other write since r114 T168), so it MUST keep CAP_DAC_OVERRIDE or every
+# streak/last_run/last_trip write fails EACCES (v2.0.3: an EMPTY set stripped exactly that and
+# silently killed the trip counter). /var/lib/sv stays 0775 and is unrelated to this unit.
 # TASKS r66 T78: same four lines the soak unit needed, plus the cheap ones that do not
 # touch systemctl/logger/sysfs/syscall coverage (measured with `systemd-analyze security
 # --offline` before installing). The EC write path is unchanged: `sv fan-profile cool` still

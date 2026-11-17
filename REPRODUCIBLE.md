@@ -10,7 +10,7 @@ sha256。
 | rustc 版本 | `rust-toolchain.toml`（1.93.1），CI/脚本用 `--locked` |
 | 依赖图 | `Cargo.lock`（已提交）；`--offline --locked` 保证不拉网络 |
 | 依赖源码 | `cargo vendor`（可选）；本机即离线 registry |
-| 路径无关 | `-C remap-path-prefix=$PWD=/sv`（`repro-build.sh` 已设） |
+| 路径无关 | `--remap-path-prefix=$PWD=/sv`（顶层 cargo 参数；`repro-build.sh` 已设） |
 | 时间无关 | `SOURCE_DATE_EPOCH=0`（`repro-build.sh` 已设） |
 | strip | `[profile.release] strip = "symbols"` |
 | panic | `panic = "abort"`（崩溃即由 systemd 接手，§4.10） |

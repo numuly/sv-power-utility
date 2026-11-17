@@ -7,7 +7,8 @@ Rust 语法和通用最佳实践不在这里——编译器和 clippy 管那些�
 
 温度驱动的风扇 quiet/cool 治理器，跑在 Panasonic CF-SV1 上。非特权治理器 `sv` 通过强类型 IPC
 （`/run/sv/control.sock`）驱动特权执行层 `sv-hw`，`sv-hw` 是**唯一的 EC 写者**。M1–M4 已上线，
-Python `panafanpwrd` 已退役但仍可秒级回滚。
+Python `panafanpwrd` 已退役；回滚默认是**上一版 v2 release**（`rollback.sh --v2`），
+`--python` 只在有已验证 `sv.py` 快照时可用（本机没有，会拒绝且零改动）。
 
 **这是真机上的硬件控制器**：写错寄存器会让机器过热或风扇失控。默认假设你的改动会跑到真机上。
 
@@ -99,7 +100,9 @@ hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「
   客户端顺序 → `crates/sv/tests/`；契约 → `crates/sv-hw/tests/contract.rs`。修 bug 先写能失败的用例。
 - 代码注释用英文、文档用中文（现状），同一文件保持一致。
 - lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
-- edition 2021、MSRV 1.85（见 `Cargo.toml`），不要顺手升。
+- edition 2021。三个数字分开说，别再混成“MSRV”：**编译契约 = `Cargo.toml` 的
+  `rust-version = 1.89`**；**rustup pin = `rust-toolchain.toml` 的 1.93.1**；
+  **本机发行版 rustc = 1.99.1**。不要顺手升。
 
 ## 真机部署（危险区）
 
@@ -110,8 +113,10 @@ hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「
   底线不变：必须出现 `ALL GATES PASSED`；部署前想清 `rollback` 路径；`sv-hw` 保持**单 EC 写者**；
   fail-safe 方向永远是更凉；`soak` 窗口有效。**部署是事件**：记时间戳，跨部署的窗口作废，
   不要把两段混进一个 verdict。
-- **手动回滚时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust 治理器的
-  心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。`rollback.sh` 已处理，手敲命令不会。
+- **手动回滚到 Python 时必须同时 `systemctl disable --now sv-sentinel.timer`**：热哨兵只认 Rust
+  治理器的心跳，不关它，`STALE_SECS` 后它会把刚恢复的 Python 治理器停掉。
+  `rollback.sh --python` / `--uninstall` 已处理；默认 `--v2` 会先停、恢复后再把 v2 的
+  sentinel/epp/soak timer 重新 enable。手敲命令不会。
 - **改心跳之前先读 `sentinel/sv-sentinel.sh` 和 `sentinel/drill.sh`（25 例，逐条断言）**：路径、内容（BOOTTIME 秒）、
   写入节奏任何一样变了对不上，都是静默故障——哨兵不会报错，只会在某天误杀或失效。
 - **哨兵会拉起执行器**：`mode=sv` 且 `sv-hw` 不是 active 时，哨兵会（默认 60s 冷却）
@@ -122,7 +127,7 @@ hand-back/loop）。`engine::Daemon` 只做 14 步编排；顺序见任务书「
   `sv-acpi-guard` 只能从这份本地副本恢复被升级脚本删掉的 dkms 源码；`deploy.sh` 会检查
   缺失/版本不一致并告警，但不会联网替你下载。
 - **沙箱不是「只许放宽」**：`check-sandbox-write.sh` 存在的理由就是「收紧也会坏」。
-  写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:sv-ctl` 0775）
+  写非 root 目录的单元（`sv-sentinel`/`sv-epp` 写 `/run/sv-sentinel`，`sv:sv-ctl` 0755）
   必须保留 `CAP_DAC_OVERRIDE`，不要照抄 `sv-hw` 的空 `CapabilityBoundingSet`。
 - 不要给 `sv.service` 重新加 `After=`/`Wants=` 指向某个具体执行器：那会让
   `systemctl restart sv.service` 把 Python 执行器复活，变成两个 EC 写者（§1.2-7）。

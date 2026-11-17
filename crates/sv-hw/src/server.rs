@@ -211,8 +211,6 @@ const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Where the user's tier intent lives (TASKS T3), by default -- one constant with the
 /// governor (TASKS C5).
 pub const DEFAULT_TIER_FILE: &str = sv_core::config::DEFAULT_INTENT_FILE;
-/// The control-mode file (`system` | `sv`): the DISPLAY's effective tier depends on it too
-/// (round 26 S6: `mode=system` hands EPP back to PPD).
 /// The power-supply class dir, by default.
 pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 
@@ -224,7 +222,8 @@ pub const DEFAULT_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 pub struct PowerState {
     /// The user's tier file (e.g. `/var/lib/sv/tier`).
     pub tier_file: std::path::PathBuf,
-    /// The control-mode file (e.g. `/var/lib/sv/mode`).
+    /// The control-mode file (e.g. `/var/lib/sv/mode`); the DISPLAY's effective tier depends
+    /// on it too (round 26 S6: `mode=system` hands EPP back to PPD).
     pub mode_file: std::path::PathBuf,
     /// The power-supply class dir (e.g. `/sys/class/power_supply`).
     pub power_supply_dir: std::path::PathBuf,

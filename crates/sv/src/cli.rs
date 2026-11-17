@@ -374,8 +374,9 @@ pub const COMMANDS: &[Command] = &[
         name: "restore",
         args: "",
         summary: "hand every knob back to the firmware (fan, PL, curve, mode, tier, turbo)",
-        notes: "Six idempotent steps: release the fan override, clear the custom PL, select \
-                the cool curve, write mode=system, write tier=auto and write turbo=auto. It \
+        notes: "A five-line dry-run plan (six actions: release the fan override, clear the \
+                custom PL, select the cool curve, write mode=system, write tier=auto and write \
+                turbo=auto; the fan and PL are one hand-back line). It \
                 does NOT stop the services (use `sv off` for that) and does NOT change \
                 autostart (use `sv autostart off`). To come back to the closed loop, run \
                 `sv firmware off`. \
@@ -1060,8 +1061,9 @@ pub fn format_fan_claim(claim: &str) -> String {
     format!("{claim}  (executor claim; EC 0x79 is write-only, not a read-back)")
 }
 
-/// The human rendering of `sv status`: at most nine lines (the `control` and `fan src` lines
-/// are present whenever the CLI/governor can supply them), 80 columns at most.
+/// The human rendering of `sv status`: at most ten lines (the `control` and `fan src` lines
+/// are present whenever the CLI/governor can supply them; `cpu` is always one), 80 columns at
+/// most.
 ///
 /// The status and the EC telemetry arrive in ONE LEAN snapshot (TASKS S4/F9: 7 EC reads), so
 /// the temperatures and the power describe the same instant; `state: None` means that half did
@@ -3737,7 +3739,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `sv status` for people: at most nine lines of 80 columns, the control mode is named,
+    /// `sv status` for people: at most ten lines of 80 columns, the control mode is named,
     /// and the fan line never pretends to be an EC read-back.
     #[test]
     fn status_renders_for_people_and_says_the_fan_is_a_claim() {

@@ -1,15 +1,19 @@
 # docs/ — 设计文档（当前/历史标注，代码为准）
 
+> **唯一层级（r116）**：`README.md` = 当前使用/现状；本文件 = 文档索引与时效；
+> `ROADMAP.md` = 历史/阶段证据；`DESIGN.md` = 设计史；`docs/archive/` = 冻结历史。
+> 当前任务只在 `/root/sv1/tasks/TASKS.md`。
+
 这些文档来自 2026-10 的工作区仓（现合并进 `mint/sv-legacy` 的 `legacy/sv1/docs/`）。
 **时效按下面“时效”列区分**：标“当前”的跟代码一起维护，标“历史”的只作参考；冲突一律以代码为准
 （见 `AGENTS.md`「文档与真相来源」）。
 
 | 文件 | 时效 | 内容 |
 |---|---|---|
-| `GLOSSARY.md` | 半当前（r66 核对过一轮，个别条目仍在腐） | 词汇表：两个 Mode、档位四个名字、三个风扇来源、四个“关”、两个 autostart、两套客户端的决定 |
+| `GLOSSARY.md` | 当前（r116 去掉易腐行号，按符号名定位） | 词汇表：两个 Mode、档位四个名字、三个风扇来源、四个“关”、两个 autostart、两套客户端的决定 |
 | `FINDINGS.md` | 半当前 | EC 寄存器/读路径的现场实测与 `iasl` 反编译结论 |
 | `OWNERSHIP.md` | 半当前 | 外部写者（PPD、内核 `platform_profile`）的所有权协议 |
-| `ROADMAP.md` | 历史（阶段计划/实验记录；新流程只看任务书） | 阶段计划、实验记录、窗口叙事；新流程看当前任务书 |
+| `ROADMAP.md` | 历史（阶段计划/实验记录；**不是当前状态**） | 阶段计划、实验记录、窗口叙事；当前状态看 `README.md`，当前任务看任务书 |
 | `SKIN-THERMAL.md` | 半当前 | 皮肤温度控制、风扇常数标定、硬线依据 |
 | `sv-spec.md` | 历史 | 早期规格草案（部分已被 Rust 实现取代） |
 | `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
