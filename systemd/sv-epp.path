@@ -2,14 +2,20 @@
 #
 # The governor publishes the tier it selected to /run/sv-sentinel/auto-tier (atomic rename).
 # This path unit starts the existing oneshot applier the moment that file changes, so a tier
-# switch reaches the OS lever in well under a second instead of waiting for the 30 s timer.
+# switch reaches the OS lever in well under a second instead of waiting for the 5 s timer.
 # It is a trigger, NOT a daemon: sv-epp.service stays the only writer and keeps its sandbox,
-# and sv-epp.timer remains the 30 s backstop (a missed trigger, a cold boot, a manual write).
+# and sv-epp.timer remains the 5 s backstop (a missed trigger, a cold boot, an external write).
 [Unit]
 Description=SV EPP/turbo applier path (event trigger on the auto tier)
 
 [Path]
 PathChanged=/run/sv-sentinel/auto-tier
+# TASKS r112 T160: mode/tier changes (`sv mode`, `sv firmware`, `sv intent`) apply in <1 s,
+# not after the 5 s timer.
+PathChanged=/var/lib/sv/mode
+PathModified=/var/lib/sv/mode
+PathChanged=/var/lib/sv/tier
+PathModified=/var/lib/sv/tier
 # TASKS r98 T135: the user's turbo override. `sv turbo` writes it via a same-directory
 # rename, so PathChanged (the event the auto-tier trigger already uses) is the reliable one;
 # PathModified stays for a direct in-place write (an editor, a hand test).

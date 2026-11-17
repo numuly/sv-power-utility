@@ -373,11 +373,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "restore",
         args: "",
-        summary: "hand every knob back to the firmware (fan, PL, curve, tier, mode)",
-        notes: "Five idempotent steps: release the fan override, clear the custom PL, select \
-                the cool curve, write mode=system and write tier=auto. It does NOT stop \
-                the services (use `sv off` for that) and does NOT change autostart (use \
-                `sv autostart off`). To come back to the closed loop, run `sv firmware off`. \
+        summary: "hand every knob back to the firmware (fan, PL, curve, mode, tier, turbo)",
+        notes: "Six idempotent steps: release the fan override, clear the custom PL, select \
+                the cool curve, write mode=system, write tier=auto and write turbo=auto. It \
+                does NOT stop the services (use `sv off` for that) and does NOT change \
+                autostart (use `sv autostart off`). To come back to the closed loop, run \
+                `sv firmware off`. \
                 Permissions differ: the EC half (fan/PL/curve) needs root or the `sv` service \
                 account; the policy half (mode/tier) is a plain file write. A bare `auto` fan \
                 claim or an unknown PL state is hand-backed anyway, not reported as \"already\".",
@@ -492,7 +493,9 @@ pub const COMMANDS: &[Command] = &[
         notes: "Releases the fan and the custom PL, stops the sentinel first (it restarts a \
                 dead executor), then the governor, the epp/soak timers AND their in-flight \
                 oneshot services, then the executor. Autostart is NOT touched: the next boot \
-                starts again unless `sv autostart off` was set. `--json` prints \
+                starts again unless `sv autostart off` was set. It does NOT change the \
+                turbo policy (a pinned on/off survives `sv off`; use `sv restore` to hand \
+                every knob, including turbo, back). `--json` prints \
                 {\"ok\":true,\"steps\":[...]}.",
         action: Action::Stop,
         group: Group::Service,
@@ -513,11 +516,12 @@ pub const COMMANDS: &[Command] = &[
         name: "autostart",
         args: "[on|off|status]",
         summary: "manage the boot-time autostart set",
-        notes: "`status` (the default) prints enabled/disabled for every unit, plus whether \
-                the tray's desktop login entry is present. `on`/`off` enable or disable only \
-                the system units, and always together: half a set is worse than none. \
-                The tray's own login entry is separate (`sv-tray autostart`) and is never \
-                changed here. `--json` prints {\"ok\":true,\"units\":{...}}.",
+        notes: "`status` (the default) prints enabled/disabled for every unit, plus the tray's \
+                user unit (enabled / installed / not-installed / masked) and its legacy XDG \
+                login entry (present / absent). `on`/`off` enable or disable only the system \
+                units, and always together: half a set is worse than none. The tray unit is \
+                separate (`sv-tray autostart`) and is never changed here. `--json` prints \
+                {\"ok\":true,\"units\":{...},\"tray_login\":...,\"tray_unit\":...}.",
         action: Action::Autostart,
         group: Group::Service,
         hidden: false,
@@ -1400,10 +1404,12 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             snapshot.turbo.name(),
             if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
-            } else if snapshot.control == sv_core::ControlMode::System {
-                " (system: sv turbo)"
             } else if snapshot.on_ac == Some(false) {
                 " (battery)"
+            } else if snapshot.on_ac.is_none() {
+                " (power unknown)"
+            } else if snapshot.control == sv_core::ControlMode::System {
+                " (system: sv turbo)"
             } else if snapshot.intent == sv_core::Intent::Auto {
                 " (ignored: tier auto)"
             } else {
@@ -2014,10 +2020,12 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         } else {
             let why = if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
-            } else if snapshot.control == sv_core::ControlMode::System {
-                " (system: sv turbo)"
             } else if snapshot.on_ac == Some(false) {
                 " (battery)"
+            } else if snapshot.on_ac.is_none() {
+                " (power unknown)"
+            } else if snapshot.control == sv_core::ControlMode::System {
+                " (system: sv turbo)"
             } else if snapshot.intent == sv_core::Intent::Auto {
                 " (sv manages: tier auto)"
             } else {
@@ -3430,6 +3438,41 @@ mod tests {
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
         assert!(err.to_string().contains("power state unknown"), "{err}");
+
+        // TASKS r112 T159: battery / power-unknown text matches the menu, for both modes.
+        for mode in ["system", "sv"] {
+            std::fs::write(&config.mode_file, format!("{mode}\n")).unwrap();
+            std::fs::write(ac.join("AC/online"), "0\n").unwrap();
+            assert!(
+                turbo(&config, &[], false).unwrap().contains("(battery)"),
+                "mode={mode} battery"
+            );
+            let policy = format_policy(&sv_client::read_policy_snapshot(&config));
+            assert!(policy.contains("turbo          "), "{policy}");
+            assert!(
+                policy
+                    .lines()
+                    .any(|line| line.starts_with("turbo          ") && line.ends_with("(battery)")),
+                "mode={mode}: {policy}"
+            );
+            std::fs::remove_file(ac.join("AC/online")).unwrap();
+            assert!(
+                turbo(&config, &[], false)
+                    .unwrap()
+                    .contains("(power unknown)"),
+                "mode={mode} unknown"
+            );
+            let policy = format_policy(&sv_client::read_policy_snapshot(&config));
+            assert!(
+                policy
+                    .lines()
+                    .any(|line| line.starts_with("turbo          ")
+                        && line.ends_with("(power unknown)")),
+                "mode={mode}: {policy}"
+            );
+            std::fs::write(ac.join("AC/online"), "1\n").unwrap();
+        }
+        std::fs::write(&config.mode_file, "system\n").unwrap();
 
         // invalid mode: forced off, not "firmware".
         std::fs::write(&config.mode_file, "s v\n").unwrap();

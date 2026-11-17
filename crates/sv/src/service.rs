@@ -321,9 +321,15 @@ fn tray_unit_state(xdg_config_home: Option<&Path>) -> (String, String) {
         Some(dir) => {
             let unit = dir.join("systemd/user/sv-tray.service");
             let wants = dir.join("systemd/user/default.target.wants/sv-tray.service");
-            let state = if !unit.is_file() {
+            // TASKS r112 T161: masked = unit symlinked to /dev/null; only a SYMLINK under
+            // wants counts as enabled (a plain file there is not systemd's enablement).
+            let masked =
+                std::fs::read_link(&unit).is_ok_and(|target| target == Path::new("/dev/null"));
+            let state = if masked {
+                "masked"
+            } else if !unit.exists() {
                 "not-installed"
-            } else if wants.is_symlink() || wants.is_file() {
+            } else if wants.is_symlink() {
                 "enabled"
             } else {
                 "installed"
@@ -566,10 +572,34 @@ pub fn restore(config: &GovernorConfig, socket: &Path, dry_run: bool) -> Result<
         }
     }
 
+    // 6. Turbo: a user who pinned on/off also gets it back to auto (TASKS r112 T160).
+    hand_back_turbo(config, &mut report);
+
     if failures.is_empty() {
         Ok(report)
     } else {
         Err(CliError::error(failures.join("; ")))
+    }
+}
+
+/// Step 6 of `sv restore`: write `turbo=auto` (TASKS r112 T160).
+///
+/// A failure is a WARNING, not a failed step: mode/tier have already been handed back and a
+/// read-only turbo file must not make the whole command look broken. The caller keeps the
+/// previous exit-code semantics (only mode/tier failures are fatal).
+fn hand_back_turbo(config: &GovernorConfig, report: &mut Report) {
+    let turbo_now = read_policy_text(&config.turbo_file);
+    if turbo_now.as_deref() == Some(sv_core::Turbo::Auto.name()) {
+        report.lines.push("already turbo=auto".to_owned());
+    } else {
+        let was = turbo_now.as_deref().unwrap_or("unset");
+        match cli::write_policy_file(&config.turbo_file, sv_core::Turbo::Auto.name()) {
+            Ok(()) => report.lines.push(format!("wrote turbo=auto (was {was})")),
+            Err(err) => report.warnings.push(format!(
+                "writing the turbo file {}: {err}",
+                config.turbo_file.display()
+            )),
+        }
     }
 }
 
@@ -599,6 +629,7 @@ fn plan_restore(config: &GovernorConfig, report: &mut Report) {
     for (path, value, label) in [
         (&config.mode_file, "system", "policy mode"),
         (&config.intent_file, Intent::Auto.name(), "tier"),
+        (&config.turbo_file, sv_core::Turbo::Auto.name(), "turbo"),
     ] {
         if read_policy_text(path).as_deref() == Some(value) {
             report.lines.push(format!("already {label}={value}"));
@@ -754,7 +785,7 @@ mod tests {
     /// The dry-run plan is four lines (round 30 S8 merged the fan+PL hand-back into one), and
     /// the two policy steps say `already` when the files are already at their defaults.
     #[test]
-    fn the_restore_plan_is_four_idempotent_lines() {
+    fn the_restore_plan_is_five_idempotent_lines() {
         let dir = std::env::temp_dir().join(format!("sv-restore-plan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let config = GovernorConfig {
@@ -765,7 +796,7 @@ mod tests {
 
         let mut report = Report::default();
         plan_restore(&config, &mut report);
-        assert_eq!(report.lines.len(), 4);
+        assert_eq!(report.lines.len(), 5);
         assert!(report
             .lines
             .iter()
@@ -782,7 +813,51 @@ mod tests {
         plan_restore(&config, &mut report);
         assert_eq!(report.lines[2], "already policy mode=system");
         assert_eq!(report.lines[3], "already tier=auto");
+        assert_eq!(report.lines[4], "already turbo=auto");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r112 T160: `sv restore` writes turbo=auto, and a read-only turbo file is a
+    /// WARNING that leaves the mode/tier steps alone.
+    #[test]
+    fn restore_writes_turbo_auto_and_only_warns_when_it_cannot() {
+        let dir = std::env::temp_dir().join(format!("sv-restore-turbo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = GovernorConfig {
+            turbo_file: dir.join("turbo"),
+            ..GovernorConfig::default()
+        };
+
+        std::fs::write(&config.turbo_file, "off\n").expect("turbo");
+        let mut report = Report::default();
+        hand_back_turbo(&config, &mut report);
+        assert_eq!(report.lines, vec!["wrote turbo=auto (was off)"]);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "auto\n"
+        );
+
+        let mut report = Report::default();
+        hand_back_turbo(&config, &mut report);
+        assert_eq!(report.lines, vec!["already turbo=auto"]);
+
+        // A directory cannot be written as a file: the reason becomes a warning, not a failure.
+        let bad = dir.join("turbo-dir");
+        std::fs::create_dir_all(&bad).expect("dir");
+        let config = GovernorConfig {
+            turbo_file: bad,
+            ..GovernorConfig::default()
+        };
+        let mut report = Report::default();
+        hand_back_turbo(&config, &mut report);
+        assert!(report.lines.is_empty(), "{:?}", report.lines);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].contains("writing the turbo file"),
+            "{:?}",
+            report.warnings
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -829,10 +904,22 @@ mod tests {
         assert_eq!(tray_unit_state(Some(&dir)).0, "installed");
 
         std::fs::create_dir_all(user.join("default.target.wants")).expect("wants");
-        std::fs::write(user.join("default.target.wants/sv-tray.service"), "").expect("link");
+        // A plain FILE under wants is not systemd's enablement (TASKS r112 T161).
+        std::fs::write(user.join("default.target.wants/sv-tray.service"), "").expect("file");
+        assert_eq!(tray_unit_state(Some(&dir)).0, "installed");
+        std::fs::remove_file(user.join("default.target.wants/sv-tray.service")).expect("rm");
+        std::os::unix::fs::symlink(&unit, user.join("default.target.wants/sv-tray.service"))
+            .expect("link");
         let (state, line) = tray_unit_state(Some(&dir));
         assert_eq!(state, "enabled");
         assert!(line.starts_with("tray unit: enabled ("), "{line}");
+
+        // masked: the unit itself is a symlink to /dev/null.
+        std::fs::remove_file(&unit).expect("rm unit");
+        std::os::unix::fs::symlink("/dev/null", &unit).expect("mask");
+        let (state, line) = tray_unit_state(Some(&dir));
+        assert_eq!(state, "masked");
+        assert!(line.starts_with("tray unit: masked ("), "{line}");
 
         let (state, line) = tray_unit_state(None);
         assert_eq!(state, "unknown");

@@ -69,9 +69,9 @@ sv --dry-run intent auto    # 同上：策略文件也只打印、不写
 sv --json --dry-run pl 12   # {"ok":true,"dry_run":true,"would_send":"pl","args":["12"]}
 sv --dry-run fan-speed 40   # 同形：fan-speed/reset/resume/fan-profile <curve> 都适用
 
-# 一键归位（幂等）：释放 fan 覆盖 → 清自定义 PL → cool 曲线 → mode=system → tier=auto
-sv --dry-run restore        # 只看五步计划，不改任何状态
-sv restore                  # 真跑；不停服务、不改 autostart、不删配置
+# 一键归位（幂等）：释放 fan 覆盖 → 清自定义 PL → cool 曲线 → mode=system → tier=auto → turbo=auto
+sv --dry-run restore        # 只看五步计划（含 turbo 归位），不改任何状态
+sv restore                  # 真跑；不停服务、不改 autostart、不删配置；连 turbo 也归位 auto
 sv mode sv                  # 想回到闭环时
 
 # 前台接管（真正写 EC 曲线；正常由 systemd 管理）
@@ -100,7 +100,7 @@ sv intent auto             # 默认：AC 上按负载自动在 balanced/performa
                            # 电池强制 power-saver；mode=system、传感器失联或读不到功率时保持当前
                            # 档，不升档）。12W 级的轻 3D/老游戏不会自动升档（已知边界）；玩游戏可
                            # 手动 `sv intent performance`。EPP 由 `sv-epp.path` 事件触发（≤1s），
-                           # `sv-epp.timer` 30s 兜底。
+                           # `sv-epp.timer` 5s 兜底。
 sv intent performance      # 手动钉死一档（手动档优先，auto 不再接管）
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
 sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用
@@ -133,9 +133,10 @@ sv --json off --dry-run     # {"ok":true,"dry_run":true,"steps":[...],"warnings"
 
 # 服务生命周期（headless / agent 友好，无交互提示）
 sv off                     # 本次停止（要 sudo）：停哨兵 → 停治理器 → 停 epp/soak 的定时器
+                           # 不改 turbo（保留用户选择）；全部归位用 sv restore
                            # 与其正在跑的 oneshot → 释放风扇/PL → 最后停执行器
 sv on                      # 反向拉起（执行器先于治理器）
-sv autostart status        # 六个单元 enablement + 托盘 user unit（enabled/installed/not-installed）+ legacy XDG 项；on|off 整组切换
+sv autostart status        # 六个单元 enablement + 托盘 user unit（enabled/installed/not-installed/masked）+ legacy XDG 项；on|off 整组切换
 
 # 单条命令的帮助（与命令表同源，不会漏命令）
 sv help pl

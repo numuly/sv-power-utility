@@ -1055,6 +1055,16 @@ impl AutostartPaths {
             app: app_menu_path(),
         }
     }
+
+    /// The `default.target.wants` link `systemctl --user enable` creates. TASKS r112 T161:
+    /// `on` verifies it and `off` removes it explicitly, so a failed `disable` cannot leave a
+    /// dangling login unit.
+    fn wants(&self) -> std::path::PathBuf {
+        self.unit
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("default.target.wants/sv-tray.service")
+    }
 }
 
 /// `sv-tray autostart on|off|status`: the persistent user unit (TASKS r59), plus the app-menu
@@ -1121,6 +1131,14 @@ fn autostart_with(
             if run(&["enable", "--now", "sv-tray"]).is_none() {
                 return Err("systemctl --user enable --now sv-tray failed".to_owned());
             }
+            // TASKS r112 T161: a successful-looking enable that did not create the wants link
+            // would not survive the next login; do not report success.
+            if !paths.wants().is_symlink() {
+                return Err(format!(
+                    "systemctl --user enable did not create {}",
+                    paths.wants().display()
+                ));
+            }
             writeln!(out, "autostart enabled (unit: {})", paths.unit.display())
                 .map_err(|err| err.to_string())?;
             Ok(())
@@ -1130,6 +1148,15 @@ fn autostart_with(
             // the tray the user is looking at, which contradicted the menu's own note; stop the
             // current tray with `sv-tray --quit` instead.
             let _ = run(&["disable", "sv-tray"]);
+            // TASKS r112 T161: do not rely on disable having removed the link. A failed/no-bus
+            // disable would otherwise leave a dangling wants link that still starts the tray.
+            match std::fs::remove_file(paths.wants()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("cannot remove {}: {err}", paths.wants().display()))
+                }
+            }
             match std::fs::remove_file(&paths.unit) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1659,6 +1686,24 @@ mod invocation_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r112 T161: a "successful" enable that did not create the wants link is an error.
+    #[test]
+    fn autostart_on_fails_when_enable_does_not_create_the_wants_link() {
+        let dir = scratch_dir("autostart-on-nolink");
+        let paths = AutostartPaths {
+            unit: dir.join("systemd/user/sv-tray.service"),
+            login: dir.join("autostart/sv-tray.desktop"),
+            app: dir.join("applications/sv-tray.desktop"),
+        };
+        let mut run = |_args: &[&str]| Some(String::new());
+        let mut quit = || {};
+        let mut out = Vec::new();
+        let err = autostart_with(&paths, "on", &mut run, &mut quit, &mut out)
+            .expect_err("a missing wants link must fail");
+        assert!(err.contains("did not create"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r93 T122: `autostart off` disables (no `--now`), removes the unit + login entry,
     /// keeps the app entry, and does NOT quit the tray that is running now.
     #[test]
@@ -1676,15 +1721,8 @@ mod invocation_tests {
         let calls = std::cell::RefCell::new(Vec::<String>::new());
         let mut run = |args: &[&str]| {
             calls.borrow_mut().push(args.join(" "));
-            if args.first() == Some(&"disable") {
-                let _ = std::fs::remove_file(
-                    paths
-                        .unit
-                        .parent()
-                        .unwrap()
-                        .join("default.target.wants/sv-tray.service"),
-                );
-            }
+            // Deliberately do NOT remove the wants link: the code must clean it even when
+            // `systemctl --user disable` could not (TASKS r112 T161).
             Some(String::new())
         };
         let mut quit = || calls.borrow_mut().push("quit".to_owned());

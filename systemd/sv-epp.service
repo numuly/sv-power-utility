@@ -1,6 +1,13 @@
 [Unit]
 Description=SV EPP/turbo applier (the tier's OS lever; SKIN-THERMAL section 12.1-6)
 
+# TASKS r112 T160: `sv restore` writes mode+tier+turbo back to back and a human may follow
+# with `sv firmware off`; the default 5 starts/10 s can be exceeded, which parks BOTH this
+# service and sv-epp.path in `failed` (the path stops watching until reset-failed). The
+# applier is idempotent and cheap, so keep a runaway guard but allow a realistic burst.
+StartLimitIntervalSec=10s
+StartLimitBurst=20
+
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/sv/sv-epp.sh

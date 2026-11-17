@@ -14,6 +14,7 @@ SB="$(mktemp -d /tmp/opencode/epp-drill.XXXXXX)"
 BIN="$SB/bin"
 mkdir -p "$BIN" "$SB/sys/cpu0/cpufreq" "$SB/sys/cpu1/cpufreq" "$SB/state"
 
+CASES=0
 FAILS=0
 fail() { printf '   FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
 ok() { printf '   ok: %s\n' "$*"; }
@@ -117,7 +118,8 @@ expect_lever() {
 run_case() {
   local name="$1"; shift
   reset_case
-  echo "== case: $name"
+  CASES=$((CASES + 1))
+echo "== case: $name"
   if ! env "$@" bash "$SCRIPT"; then
     fail "sv-epp exited non-zero"
   fi
@@ -217,6 +219,7 @@ expect_lever 1 balance_performance "system + battery keeps turbo off"
 printf 'system\n' > "$SB/mode"
 printf 'off\n' > "$SB/turbo"
 reset_case
+CASES=$((CASES + 1))
 echo "== case: PPD writes no_turbo=0 while system+off"
 if ! env bash "$SCRIPT"; then fail "system off baseline failed"; fi
 echo 0 > "$SV_NO_TURBO_PATH"
@@ -230,6 +233,7 @@ printf 'auto\n' > "$SB/turbo"
 printf 'system\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 reset_case
+CASES=$((CASES + 1))
 echo "== case: system hand-back with mixed EPP nodes"
 if ! env bash "$SCRIPT"; then
   fail "the first system hand-back should succeed"
@@ -249,6 +253,7 @@ fi
 
 # No EPP nodes at all is `missing`, also not a confirmed hand-back.
 reset_case
+CASES=$((CASES + 1))
 echo "== case: system hand-back with no EPP nodes"
 if ! env bash "$SCRIPT"; then
   fail "the first system hand-back should succeed"
@@ -266,6 +271,7 @@ done
 
 # --- TASKS S4 (round 29): a missing no_turbo node is not a confirmed hand-back ---------
 reset_case
+CASES=$((CASES + 1))
 echo "== case: system hand-back with no no_turbo node"
 if ! env bash "$SCRIPT"; then
   fail "the first system hand-back should succeed"
@@ -373,17 +379,20 @@ printf 'sv\n' > "$SB/mode"
 printf 'performance\n' > "$SB/tier"
 reset_case
 write_guard 0 "skin 44C >= 43C"
+CASES=$((CASES + 1))
 echo "== case: sv + AC + performance + guard deny"
 if ! env bash "$SCRIPT"; then fail "guard deny run failed"; fi
 expect_lever 1 performance "guard deny forces no_turbo=1, EPP still performance"
 write_guard 1 ok
 reset_case
 printf 'allow=1\nreason=ok\nboottime=1\nboot_id=%s\n' "$DRILL_BOOT_ID" > "$SV_TURBO_GUARD"
+CASES=$((CASES + 1))
 echo "== case: sv + AC + performance + guard stale"
 if ! env bash "$SCRIPT"; then fail "guard stale run failed"; fi
 expect_lever 1 performance "stale guard forces no_turbo=1"
 reset_case
 rm -f "$SV_TURBO_GUARD"
+CASES=$((CASES + 1))
 echo "== case: sv + AC + performance + guard missing"
 if ! env bash "$SCRIPT"; then fail "guard missing run failed"; fi
 expect_lever 1 performance "missing guard forces no_turbo=1"
@@ -391,11 +400,13 @@ write_guard 1 ok
 printf 'system\n' > "$SB/mode"
 reset_case
 rm -f "$SV_TURBO_GUARD"
+CASES=$((CASES + 1))
 echo "== case: system + AC + guard missing"
 if ! env bash "$SCRIPT"; then fail "system guard missing run failed"; fi
 expect_lever 1 balance_performance "system AC missing guard -> 1"
 reset_case
 write_guard 1 ok
+CASES=$((CASES + 1))
 echo "== case: system + AC + guard allow"
 if ! env bash "$SCRIPT"; then fail "system guard allow run failed"; fi
 expect_lever 0 balance_performance "system AC allow -> 0"
@@ -406,6 +417,7 @@ printf 'sv\n' > "$SB/mode"
 printf 'sv\n' > "$SB/mode"
 printf 'balanced\n' > "$SB/tier"
 reset_case
+CASES=$((CASES + 1))
 echo "== case: unwritable lever"
 if env SV_NO_TURBO_PATH="$SB/sys" bash "$SCRIPT"; then
   fail "an unwritable lever must exit non-zero"
@@ -433,4 +445,4 @@ if [ "$FAILS" -ne 0 ]; then
   exit 1
 fi
 rm -rf "$SB"
-echo "EPP DRILL OK (13 cases)"
+echo "EPP DRILL OK ($CASES cases)"

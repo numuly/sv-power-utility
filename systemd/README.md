@@ -111,7 +111,7 @@ tick 重试。停治理器时，`sv.service` 的 `ExecStopPost` 在 `sv` 还活�
 | `sv-hw.conf.example` | `/etc/sv-hw.conf`（若不存在） |
 | `sv-profiles.conf.example` | `/etc/sv-profiles.conf`（若不存在；三档 `fan_profile=cool` 基线） |
 | `sv-epp.service` / `sv-epp.timer` | `/etc/systemd/system/sv-epp.{service,timer}`（每次运行把**实际**回读写到 `/run/sv-sentinel/epp-applied`；写失败会非零退出） |
-| `sv-epp.path` | `/etc/systemd/system/sv-epp.path`（round 33.2：`PathChanged=/run/sv-sentinel/auto-tier` → `Unit=sv-epp.service`，事件触发；timer 保留 30 s 兜底） |
+| `sv-epp.path` | `/etc/systemd/system/sv-epp.path`（`auto-tier`、`mode`、`tier`、`turbo`、`turbo-guard-flip` → `Unit=sv-epp.service`，事件触发；timer 5 s 兜底） |
 | `../scripts/sv-epp.sh` | `/usr/local/lib/sv/sv-epp.sh` (755) |
 | `64-sv-epp-power.rules` | `/etc/udev/rules.d/64-sv-epp-power.rules` |
 | `sv-soak.service` / `sv-soak.timer` | `/etc/systemd/system/sv-soak.{service,timer}` |
