@@ -351,9 +351,22 @@ trip() {
   #   * and a failed write is logged instead of being swallowed by `|| true`.
   log_warn "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
   activate_fallback
-  timeout "$STOP_WAIT_SECS" systemctl stop "$GOVERNOR_UNIT" 2>/dev/null || true
+  # TASKS r118 T198: the stop is CHECKED, not assumed. A timed-out/refused stop used to be
+  # swallowed by `|| true`, the trip stamped `last_trip` anyway, and the 300 s cooldown then
+  # kept every later tick from retrying -- a "completed" trip that stopped nothing.
+  if ! timeout "$STOP_WAIT_SECS" systemctl stop "$GOVERNOR_UNIT" 2>/dev/null; then
+    log_warn "WARN: systemctl stop $GOVERNOR_UNIT did not return success (timeout/refusal); checking is-active"
+  fi
+  governor_stopped=0
+  if systemctl is-active --quiet "$GOVERNOR_UNIT" 2>/dev/null; then
+    log_warn "ERROR: TRIP: $GOVERNOR_UNIT is STILL ACTIVE after the ${STOP_WAIT_SECS}s stop; it can re-assert its own curve"
+  else
+    governor_stopped=1
+  fi
+  cooled=1
   if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
     log "forced cool via $SV_BIN"
+    cooled=0
   else
     # The direct write is only safe when the executor is NOT running: two writers on the same
     # write-then-read mailbox interleave (AGENTS §1.2-7). A failed `sv fan-profile cool` does
@@ -376,6 +389,7 @@ trip() {
         done
         if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
           log "forced cool after the bounded restart of $EXECUTOR_UNIT"
+          cooled=0
         else
           # Round 27 S11: the bounded restart did not restore the cool path. Stop the unit
           # (bounded, round 28 S3), confirm it is gone, and only then write `_FSL 0` + the
@@ -383,7 +397,9 @@ trip() {
           # is worse than a seized fan.
           log_warn "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
           if stop_executor_bounded; then
-            direct_release || true
+            # TASKS r118 T198: `direct_release` returning 0 is a CONFIRMED `_FSL 0`; the cool
+            # curve may still have failed, and it logs that as an ERROR itself.
+            direct_release && cooled=0
           else
             log_warn "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
             state_write "$DIRECT_PENDING_FILE" 1
@@ -394,7 +410,7 @@ trip() {
         case "$exec_state" in
           inactive|failed)
             log_warn "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
-            direct_release || true
+            direct_release && cooled=0
             ;;
           *)
             # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
@@ -407,7 +423,16 @@ trip() {
         ;;
     esac
   fi
+  # TASKS r118 T198: `last_trip` is the 300 s COOLDOWN. Writing it after a trip that neither
+  # stopped the governor nor landed a cool write claimed "done" and then blocked the retry for
+  # five minutes. Only a confirmed trip consumes the cooldown; anything else returns 1 so the
+  # caller keeps the hot streak and the next tick retries.
+  if [ "$governor_stopped" -ne 1 ] || [ "$cooled" -ne 0 ]; then
+    log_warn "ERROR: TRIP INCOMPLETE ($reason): governor_stopped=${governor_stopped} cool_landed=$([ "$cooled" -eq 0 ] && echo yes || echo no); the ${COOLDOWN_SECS}s cooldown is NOT consumed, the next tick retries"
+    return 1
+  fi
   state_write "$STAMP_FILE" "$(date +%s)"
+  return 0
 }
 
 # Checks ----------------------------------------------------------------------
@@ -428,8 +453,13 @@ if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then
   state_write "$STREAK_FILE" "$streak"
   log "hot: ${temp}C >= ${CEIL_C}C (streak $streak/$STREAK_REQUIRED)"
   if [ "$streak" -ge "$STREAK_REQUIRED" ]; then
-    trip "sustained ${temp}C >= ${CEIL_C}C"
-    state_write "$STREAK_FILE" 0
+    if trip "sustained ${temp}C >= ${CEIL_C}C"; then
+      state_write "$STREAK_FILE" 0
+    else
+      # TASKS r118 T198: keep the streak so the NEXT tick retries instead of waiting for three
+      # more hot checks; the trip itself said why it was incomplete.
+      log "the trip did not complete; keeping the hot streak for the next tick"
+    fi
   fi
 else
   state_write "$STREAK_FILE" 0

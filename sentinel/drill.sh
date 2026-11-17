@@ -28,6 +28,8 @@
 #  19. a successful probe      -> clears the counter, no restart
 #  20. still failing after the restart -> no storm (cooldown), no trip
 #  21. custom governor config -> the policy read passes `--config` (TASKS r66 T75)
+#  22. governor stop times out (124) -> no `last_trip`, ERROR, the next tick retries (r118 T198)
+#  23. the governor stops but cool never lands -> no `last_trip`, ERROR, the next tick retries
 #
 # The number of cases is COUNTED as they run (TASKS r66 T77: the banner used to say 25 while
 # the drill executed 23 -- a number nobody checked). `run-all-tests.sh` cross-checks the
@@ -93,6 +95,13 @@ for arg in "$@"; do
     exit 0
   fi
 done
+# TASKS r118 T198: model a cool write that is REFUSED while `policy` still works.
+for arg in "$@"; do
+  if [ "$arg" = "fan-profile" ] && [ -n "${DRILL_COOL_FAIL:-}" ]; then
+    echo "sv $*" >> "$DRILL_LOG"
+    exit 1
+  fi
+done
 echo "sv $*" >> "$DRILL_LOG"
 [ -n "${DRILL_SV_FAIL:-}" ] && exit 1
 exit 0
@@ -132,8 +141,31 @@ if [ "$1" = "is-active" ]; then
       fi
       [ "$quiet" -eq 0 ] && echo "${DRILL_EXEC_STATE:-active}"
       exit 0;;
-    *) [ "$quiet" -eq 0 ] && echo "${DRILL_UNIT_STATE:-active}"; exit 0;;
+    *)
+      # TASKS r118 T198: a SUCCESSFUL stop must actually change `is-active`, or the sentinel
+      # (rightly) keeps reporting "the governor is still active".
+      if [ -e "${DRILL_GOV_STOPPED:-${SV_SENTINEL_STATE:-/nonexistent}/gov_stopped}" ]; then
+        [ "$quiet" -eq 0 ] && echo inactive
+        exit 3
+      fi
+      # TASKS r118 T198: the EXIT CODE must follow the state (`is-active --quiet` is judged by
+      # it). The old stub always exited 0, so "the governor did not stop" was unrepresentable.
+      governor_state="${DRILL_UNIT_STATE:-active}"
+      [ "$quiet" -eq 0 ] && echo "$governor_state"
+      case "$governor_state" in inactive|failed) exit 3;; esac
+      exit 0;;
   esac
+fi
+# TASKS r118 T198: a governor stop that TIMES OUT (124) or is refused, and a unit that stays
+# active afterwards. Both were swallowed by `|| true` before; the drill has to be able to
+# reproduce them.
+if [ "$1" = "stop" ] && [ "$2" = "drill-governor.service" ]; then
+  echo "systemctl $*" >> "$DRILL_LOG"
+  if [ -n "${DRILL_GOV_STOP_FAIL:-}" ]; then
+    exit "$DRILL_GOV_STOP_FAIL"
+  fi
+  : > "${DRILL_GOV_STOPPED:-${SV_SENTINEL_STATE:-/nonexistent}/gov_stopped}"
+  exit 0
 fi
 # A successful `stop <executor>` is recorded, so the fallback's direct write is reachable in
 # the drill without touching /proc/acpi/call (round 27 S11). DRILL_STOP_DELAY models a stop
@@ -167,7 +199,7 @@ printf 'sv\n' > "$SB/mode"
 reset_case() {
   : > "$DRILL_LOG"
   : > "$DRILL_SENTINEL_LOG"
-  rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" \
+  rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" "$SB/state/gov_stopped" \
         "$SB/state/executor_last_start" "$SB/state/executor_state" \
         "$SB/state/executor_probe_fails" \
         "$SB/state/direct_pending" "$SB/state/direct_state"
@@ -183,6 +215,22 @@ expect_actions() {
   else
     fail "$label: expected $want action(s), got $got"
     sed 's/^/     /' "$DRILL_LOG" || true
+  fi
+}
+
+expect_no_stamp() {
+  if [ -e "$SB/state/last_trip" ]; then
+    fail "$1: last_trip was written (the 300 s cooldown must NOT be consumed)"
+  else
+    ok "$1: no last_trip"
+  fi
+}
+
+expect_stamp() {
+  if [ -e "$SB/state/last_trip" ]; then
+    ok "$1: last_trip written"
+  else
+    fail "$1: no last_trip after a completed trip"
   fi
 }
 
@@ -698,6 +746,35 @@ if [ "$(cat "$SB/state/executor_probe_fails" 2>/dev/null || echo x)" = 0 ]; then
 else
   fail "the counter did not clear on recovery"
 fi
+
+# 21. TASKS r118 T198: the governor STOP times out (124) and the unit stays active. The trip
+# must say so, must NOT consume the cooldown, and the NEXT tick must retry.
+run_case "governor-stop-timeout" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+  DRILL_GOV_STOP_FAIL=124 DRILL_UNIT_STATE=active
+expect_log "did not return success" "the failed stop is named"
+expect_log "STILL ACTIVE" "the still-active governor is named"
+expect_log "TRIP INCOMPLETE" "the trip is reported incomplete"
+expect_no_stamp "a stop that did not land"
+: > "$DRILL_LOG"
+run_tick "governor-stop-retry" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=inactive
+expect_stamp "the retry after the stop landed"
+expect_actions 2 "the retry still stops and cools"
+
+# 22. TASKS r118 T198: the governor stops, but no cool write lands (the socket refuses and the
+# direct write cannot reach the mailbox). No `last_trip`, an ERROR, and the next tick retries.
+run_case "cool-never-lands" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=inactive \
+  DRILL_EXEC_STATE=inactive DRILL_COOL_FAIL=1 \
+  SV_SENTINEL_ACPI_CALL="$SB/no-such-dir/call"
+expect_log "TRIP INCOMPLETE" "the incomplete trip is named"
+expect_log "cannot reach" "the failed direct write is named"
+expect_no_stamp "a cool write that never landed"
+run_tick "cool-retry" \
+  SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=inactive
+expect_stamp "the retry after cool landed"
+expect_log "forced cool via" "the retry wrote cool through sv"
 
 # TASKS r66 T75: every policy read carried the sentinel's OWN config path (the sentinel used
 # to read /etc/sv.conf no matter what `SV_SENTINEL_GOVERNOR_CONF` said).
