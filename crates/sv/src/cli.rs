@@ -380,7 +380,7 @@ pub const COMMANDS: &[Command] = &[
                 autostart (use `sv autostart off`). To come back to the closed loop, run \
                 `sv firmware off`. \
                 Permissions differ: the EC half (fan/PL/curve) needs root or the `sv` service \
-                account; the policy half (mode/tier) is a plain file write. A bare `auto` fan \
+                account; the policy half (mode/tier/turbo) is a plain file write. A bare `auto` fan \
                 claim or an unknown PL state is hand-backed anyway, not reported as \"already\".",
         action: Action::Restore,
         group: Group::Control,

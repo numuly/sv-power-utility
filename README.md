@@ -103,7 +103,8 @@ sv intent auto             # 默认：AC 上按负载自动在 balanced/performa
                            # `sv-epp.timer` 5s 兜底。
 sv intent performance      # 手动钉死一档（手动档优先，auto 不再接管）
 sv sensors                 # 原始 EC 遥测 JSON（温度 + AML 状态），不是人话摘要
-sv policy --kv             # 策略文件的唯一读取入口（mode/tier/manual/fan-source/AC/EPP/实际值），给脚本用
+sv policy --kv             # 策略文件唯一读取入口（mode/tier/turbo/guard/manual/fan-source/AC/EPP/实际值）
+                           # turbo/turbo_guard/no_turbo_guarded 是睿频策略、保护闸与最终写值；
                            # epp/no_turbo 是期望值；epp_applied/epp_actual_* 是 sv-epp 回读的实际值：
                            # ok = sv 模式且值一致；delegated = mode=system 已交还 PPD（PPD 改档
                            # 是预期，不算失败）；error = 写了但节点没吃下去；missing = 还没跑过

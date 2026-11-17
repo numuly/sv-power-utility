@@ -997,8 +997,8 @@ fn unit_body() -> String {
     )
 }
 
-/// Run `systemctl --user …`; returns its stdout when it succeeded (used by `is-enabled`/
-/// `is-active` too).
+/// Run `systemctl --user …` for an ACTION (`enable`/`disable`/`start`/`stop`): return its
+/// stdout only on exit 0. A failed action must never look successful.
 fn systemctl_user(args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("systemctl")
         .arg("--user")
@@ -1009,6 +1009,34 @@ fn systemctl_user(args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Run `systemctl --user …` for a READ (`is-enabled`/`is-active`): return stdout whenever it
+/// is non-empty, **whatever the exit code**. `is-enabled` prints `disabled`/`masked` and
+/// exits 1, and `is-active` prints `inactive` and exits 3; the strict action helper used to
+/// turn those real answers into "not-installed" (TASKS r113 T163). Empty stdout means systemd
+/// could not answer (no user bus) -> `None`, and the caller falls back to the unit file.
+fn systemctl_user_read(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The `unit:` word for `autostart status` (TASKS r113 T163).
+///
+/// systemd answers `disabled`/`masked`/`enabled`/`static`/`not-found`; `not-found` and a
+/// missing answer both mean systemd cannot name a usable unit, so fall back to the file.
+/// A mask is a symlink to `/dev/null`, which `is_file()` rejects, hence `symlink_metadata`.
+fn tray_unit_word(answer: Option<String>, unit: &std::path::Path) -> String {
+    match answer.as_deref() {
+        Some(word) if word != "not-found" => word.to_owned(),
+        _ if std::fs::symlink_metadata(unit).is_ok() => "installed".to_owned(),
+        _ => "not-installed".to_owned(),
+    }
 }
 
 /// The application menu is DATA, not CONFIG: `$XDG_DATA_HOME/applications`, never
@@ -1072,18 +1100,21 @@ impl AutostartPaths {
 /// the tray once into the unit; `off` disables the unit (`disable`, no `--now`) so the tray
 /// keeps running until `--quit`/logout (TASKS r93 T122).
 ///
-/// `run` is the `systemctl --user` runner (injected in tests); it returns stdout on success.
+/// `run` is the strict `systemctl --user` ACTION runner; `read` is the read-only one that
+/// keeps `disabled`/`masked`/`inactive` despite their non-zero exit codes (TASKS r113 T163).
+/// Both are injected in tests.
 fn autostart_with(
     paths: &AutostartPaths,
     verb: &str,
     run: &mut dyn FnMut(&[&str]) -> Option<String>,
+    read: &mut dyn FnMut(&[&str]) -> Option<String>,
     quit: &mut dyn FnMut(),
     out: &mut dyn Write,
 ) -> Result<(), String> {
     match verb {
         "status" => {
-            let enabled = run(&["is-enabled", "sv-tray"]).unwrap_or_else(|| "not-installed".into());
-            let active = run(&["is-active", "sv-tray"]).unwrap_or_else(|| "inactive".into());
+            let enabled = tray_unit_word(read(&["is-enabled", "sv-tray"]), &paths.unit);
+            let active = read(&["is-active", "sv-tray"]).unwrap_or_else(|| "inactive".into());
             writeln!(
                 out,
                 "unit:        {enabled} / {active} ({})",
@@ -1183,6 +1214,7 @@ fn autostart(verb: Option<&str>) -> Result<(), String> {
         &AutostartPaths::production(),
         verb.unwrap_or("status"),
         &mut systemctl_user,
+        &mut systemctl_user_read,
         &mut quit,
         &mut out,
     )
@@ -1626,6 +1658,57 @@ mod invocation_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r113 T163: `is-enabled`/`is-active` exit non-zero for `disabled`/`masked`/
+    /// `inactive`, but their stdout is the real answer; status must not collapse those into
+    /// `not-installed`. With no answer at all it falls back to the unit file.
+    #[test]
+    fn autostart_status_reads_disabled_and_masked_from_systemd() {
+        let dir = scratch_dir("autostart-status");
+        let paths = AutostartPaths {
+            unit: dir.join("systemd/user/sv-tray.service"),
+            login: dir.join("autostart/sv-tray.desktop"),
+            app: dir.join("applications/sv-tray.desktop"),
+        };
+        std::fs::create_dir_all(paths.unit.parent().unwrap()).unwrap();
+        std::fs::write(&paths.unit, "unit").unwrap();
+
+        let status = |enabled: Option<&str>| {
+            let mut read = |args: &[&str]| match args.first().copied() {
+                Some("is-enabled") => enabled.map(str::to_owned),
+                Some("is-active") => Some("inactive".to_owned()),
+                _ => None,
+            };
+            let mut run = |_args: &[&str]| None;
+            let mut quit = || {};
+            let mut out = Vec::new();
+            autostart_with(&paths, "status", &mut run, &mut read, &mut quit, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let disabled = status(Some("disabled"));
+        let masked = status(Some("masked"));
+        let installed = status(None);
+        // Printed for the r113 evidence run (`cargo test ... -- --nocapture`).
+        println!("fake disabled:\n{disabled}");
+        println!("fake masked:\n{masked}");
+        println!("no bus, unit file present:\n{installed}");
+        assert!(
+            disabled.contains("unit:        disabled / inactive"),
+            "disabled must not become not-installed"
+        );
+        assert!(masked.contains("unit:        masked / inactive"));
+        assert!(status(Some("enabled")).contains("unit:        enabled / inactive"));
+        // No bus / no answer: the unit file is the truth.
+        assert!(installed.contains("unit:        installed / inactive"));
+        // systemd says not-found but the file exists (daemon-reload not run yet).
+        assert!(status(Some("not-found")).contains("unit:        installed / inactive"));
+
+        std::fs::remove_file(&paths.unit).unwrap();
+        assert!(status(None).contains("unit:        not-installed / inactive"));
+        assert!(status(Some("not-found")).contains("unit:        not-installed / inactive"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r59: the persistent unit restarts a crash but NOT a clean quit.
     #[test]
     fn the_unit_restarts_only_failures() {
@@ -1665,7 +1748,15 @@ mod invocation_tests {
         };
         let mut quit = || calls.borrow_mut().push("quit".to_owned());
         let mut out = Vec::new();
-        autostart_with(&paths, "on", &mut run, &mut quit, &mut out).unwrap();
+        autostart_with(
+            &paths,
+            "on",
+            &mut run,
+            &mut |_args| None,
+            &mut quit,
+            &mut out,
+        )
+        .unwrap();
         let calls = calls.into_inner();
         assert!(paths.unit.is_file(), "the unit is written");
         assert!(paths.app.is_file(), "the app entry is written");
@@ -1698,8 +1789,15 @@ mod invocation_tests {
         let mut run = |_args: &[&str]| Some(String::new());
         let mut quit = || {};
         let mut out = Vec::new();
-        let err = autostart_with(&paths, "on", &mut run, &mut quit, &mut out)
-            .expect_err("a missing wants link must fail");
+        let err = autostart_with(
+            &paths,
+            "on",
+            &mut run,
+            &mut |_args| None,
+            &mut quit,
+            &mut out,
+        )
+        .expect_err("a missing wants link must fail");
         assert!(err.contains("did not create"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1727,7 +1825,15 @@ mod invocation_tests {
         };
         let mut quit = || calls.borrow_mut().push("quit".to_owned());
         let mut out = Vec::new();
-        autostart_with(&paths, "off", &mut run, &mut quit, &mut out).unwrap();
+        autostart_with(
+            &paths,
+            "off",
+            &mut run,
+            &mut |_args| None,
+            &mut quit,
+            &mut out,
+        )
+        .unwrap();
         let calls = calls.into_inner();
         assert!(!paths.unit.exists());
         assert!(!paths.login.exists());
