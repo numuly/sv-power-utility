@@ -523,9 +523,23 @@ impl Text {
 
     fn manual_fan(&self, duty: u8) -> String {
         if self.zh {
-            format!("风扇手动钉在 {duty} %，档位暂不生效")
+            format!("风扇手动钉在 {duty} %，风扇曲线让位，档位和功耗上限照常")
         } else {
-            format!("fan pinned at {duty} %, the tier is on hold")
+            format!(
+                "fan pinned at {duty} %, the fan curve steps aside (tier and power cap still \
+                 apply)"
+            )
+        }
+    }
+
+    /// TASKS r118 T193: the marker exists but the executor's claim does not confirm a duty.
+    /// Saying "pinned at 0 %" would be a lie about a fan we cannot confirm.
+    fn manual_unconfirmed(&self) -> String {
+        if self.zh {
+            "手动标记在，但执行器报的不是手动占空比，无法确认".to_owned()
+        } else {
+            "manual marker set; the executor reports no manual duty, override unconfirmed"
+                .to_owned()
         }
     }
 
@@ -832,13 +846,20 @@ impl View {
         if self.control.name() == Some("system") {
             return State::Firmware;
         }
-        if self.manual {
-            let duty = self
-                .claim
-                .strip_prefix("override:")
-                .and_then(|d| d.parse::<u8>().ok())
-                .unwrap_or(0);
+        // TASKS r118 T193/T199: a positive `override:<n>` claim is a manual duty whether or
+        // not the marker exists (a third party's `fan-speed`, or a marker the governor itself
+        // dropped). With the marker but no confirming claim, say "unconfirmed" instead of
+        // inventing `pinned at 0 %`.
+        let claim_duty = self
+            .claim
+            .strip_prefix("override:")
+            .and_then(|d| d.parse::<u8>().ok())
+            .filter(|duty| *duty > 0);
+        if let Some(duty) = claim_duty {
             return State::ManualFan(duty);
+        }
+        if self.manual || self.fan_source == Some(sv_core::FanSource::Manual) {
+            return State::ManualUnconfirmed;
         }
         if self.tier.source == PolicySource::Invalid {
             return State::TierInvalid;
@@ -870,6 +891,7 @@ impl View {
             State::ModeInvalid => t.mode_invalid_sentence().to_owned(),
             State::Firmware => t.firmware_sleep_sentence().to_owned(),
             State::ManualFan(duty) => t.manual_fan(duty),
+            State::ManualUnconfirmed => t.manual_unconfirmed(),
             State::TierInvalid => t.tier_invalid_sentence().to_owned(),
             State::Battery => t.battery_hold(t.tier_labels[1]),
             State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),
@@ -1146,12 +1168,39 @@ impl View {
     }
 }
 
+/// Whether the FIRMWARE owns the machine, i.e. the tray's "firmware" checkbox is checked.
+///
+/// TASKS r118 T199: one answer for both UIs. A `mode` file that is INVALID is displayed as
+/// firmware because the governor falls back to `system` -- that is the truth, and it is also
+/// why a click there must REPAIR to `system` rather than open the closed loop from an error
+/// state. A MISSING file is the normal default `system`, so its click writes `sv` like any
+/// other valid `system`.
+#[must_use]
+pub fn firmware_on(control: &ControlRead) -> bool {
+    control.source == PolicySource::Invalid || control.name() == Some("system")
+}
+
+/// The mode file content a click on the firmware toggle must write (TASKS r118 T199).
+#[must_use]
+pub fn firmware_toggle_write(control: &ControlRead) -> &'static str {
+    if control.source == PolicySource::Invalid {
+        // Repair, do not hand a broken policy over to the closed loop.
+        "system"
+    } else if control.name() == Some("sv") {
+        "system"
+    } else {
+        "sv"
+    }
+}
+
 /// The state classification behind the status sentence.
 enum State {
     Unreachable,
     ModeInvalid,
     Firmware,
     ManualFan(u8),
+    /// TASKS r118 T193: the manual marker is set but the executor's claim confirms no duty.
+    ManualUnconfirmed,
     TierInvalid,
     Battery,
     /// On battery with a MANUAL tier: the tier still applies, under the battery cap.

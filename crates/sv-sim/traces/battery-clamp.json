@@ -69,7 +69,7 @@
   "journal": [
     {
       "at": 0,
-      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=10/10W"
+      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=? (AC read pending)"
     },
     {
       "at": 0,

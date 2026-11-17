@@ -246,6 +246,16 @@ pub fn parse_turbo_guard(
             None,
         );
     };
+    // TASKS r118 T204: a stamp in the FUTURE cannot be from this boot, exactly like
+    // `classify_auto_tier`/`classify_fan_source_read`: `now - then` would saturate to 0 and the
+    // record would look perfectly fresh (a forged guard file would read `allow` for 90 s).
+    if boottime > now.saturating_add(2) {
+        return (
+            TurboGuard::Stale(format!("boottime {boottime} is in the future (now {now})")),
+            reason,
+            None,
+        );
+    }
     let age = now.saturating_sub(boottime);
     let reason = if reason.is_empty() {
         if allow == 1 {
@@ -403,5 +413,13 @@ mod tests {
             super::parse_turbo_guard(good, boot, None).0,
             TurboGuard::Stale(_)
         ));
+        // TASKS r118 T204: a FUTURE stamp must not read as fresh (`now - then` saturates to 0).
+        let future = "allow=1\nreason=ok\nboottime=500\nboot_id=boot-a";
+        let (guard, _, age) = super::parse_turbo_guard(future, boot, Some(now));
+        assert!(
+            matches!(guard, TurboGuard::Stale(_)),
+            "a future boottime must be stale, got {guard:?}"
+        );
+        assert_eq!(age, None, "no age can be computed for a future stamp");
     }
 }

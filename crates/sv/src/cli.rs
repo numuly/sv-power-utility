@@ -691,8 +691,8 @@ const OPTIONS: &str = "    -h, --help       this help; after a command, that com
     --socket PATH    control socket (default: [governor] socket, else\n                     /run/sv/control.sock)
     --heartbeat PATH touch PATH every tick for the thermal sentinel
     --dry-run        print writes, never perform them (policy files too)
-    --once           run a single tick then exit
-    --max-ticks N    stop after N ticks
+    --once           decide one tick and exit (IMPLIES --dry-run; nothing is written)
+    --max-ticks N    stop after N ticks (takes the governor lock: one REAL tick)
 
     no COMMAND       in a terminal: overview + the [1-4]/t/r/f/d/q menu
                      (t = tray autostart: start the tray at login, the per-user
@@ -1397,7 +1397,10 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             match snapshot.on_ac {
                 Some(true) => "AC",
                 Some(false) => "battery",
-                None => "unknown (treated as AC)",
+                // TASKS r118 T200: the control path does NOT treat unknown as AC -- it
+                // fails SAFE as if on battery (10 W cap, no vendor 0xFF). The old text said
+                // the opposite on the same screen as `effective tier power-saver`.
+                None => "unknown (fail-safe: treated as battery)",
             }
         ),
         format!(
@@ -1689,6 +1692,19 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
             "fan_load_power_w",
             format!("{:.1}", config.fan_load_power_w),
         ),
+        // TASKS r118 T195: the verdict needs the whole action line, not just the tier
+        // targets, so a row is judged by the constants in force when it was sampled.
+        ("fan_deadband_c", config.fan_deadband_c.to_string()),
+        ("fan_die_target_c", config.fan_die_target_c.to_string()),
+        ("fan_die_scale", config.fan_die_scale.to_string()),
+        (
+            "skin_gate_c",
+            params
+                .skin_gate_c
+                .map_or_else(|| "none".to_owned(), |gate| gate.to_string()),
+        ),
+        ("skin_gate_hyst_c", params.skin_gate_hyst_c.to_string()),
+        ("die_reflex_c", params.die_reflex_c.to_string()),
         ("gap_reset", params.gap_reset.to_string()),
         ("interval", params.interval.to_string()),
         ("bootstrap", bootstrap.join(",")),

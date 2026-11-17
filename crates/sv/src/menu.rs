@@ -347,10 +347,12 @@ fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option
                 .map(|err| err.to_string())
         }
         "f" | "F" => {
-            // The CURRENT switch from the view the page is showing; a missing file is the
-            // documented default (`system`), so `f` turns it off.
-            let on = view.control.name() == Some("system");
-            cli::set_firmware(config, !on)
+            // TASKS r118 T199: the SAME predicate the tray uses, so the two UIs cannot write
+            // opposite modes for the same displayed state. An invalid mode file shows
+            // "firmware" and repairs to `system`; a missing file is the default `system`, so
+            // `f` opens the closed loop.
+            let mode = present::firmware_toggle_write(&view.control);
+            cli::set_firmware(config, mode == "system")
                 .err()
                 .map(|err| err.to_string())
         }

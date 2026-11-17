@@ -10,9 +10,8 @@
 use std::path::Path;
 
 use sv_core::{
-    classify_control, classify_fan_source_read, classify_manual_fan, classify_tier,
-    on_battery_from, GovernorConfig, ManualFanState, PolicyRead, PolicySnapshot,
-    FAN_SOURCE_MAX_AGE_S,
+    classify_control, classify_fan_source_read, classify_tier, on_battery_from, GovernorConfig,
+    ManualFanState, PolicyRead, PolicySnapshot, FAN_SOURCE_MAX_AGE_S,
 };
 
 /// `CLOCK_BOOTTIME` in whole seconds; `None` when `/proc/uptime` cannot be read.
@@ -114,13 +113,10 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
     let intent = classify_tier(read(&config.intent_file));
     let now = uptime_seconds();
     let boot = boot_id();
-    let manual = classify_manual_fan(
-        std::fs::read_to_string(&config.manual_fan_file)
-            .ok()
-            .as_deref(),
-        boot.as_deref(),
-        now.unwrap_or(0),
-    );
+    // TASKS r118 T204: `.ok()` turned a permission/I-O error into "no marker", i.e. a silent
+    // `inactive` -- the snapshot then said the governor owns a fan the human may still hold.
+    // The shared reader maps every I/O failure to `Invalid`, which is visible.
+    let manual = manual_fan_with_boot(&config.manual_fan_file, now.unwrap_or(0), boot.as_deref());
     let fan_source = classify_fan_source_read(
         read(&config.fan_source_file),
         boot.as_deref(),
@@ -282,6 +278,17 @@ mod tests {
         assert_eq!(snap.intent.name(), "balanced");
         assert_eq!(snap.intent_source, sv_core::PolicySource::Invalid);
         assert!(snap.intent_error.is_some());
+
+        // TASKS r118 T204: an UNREADABLE marker (a directory here; a permission error on the
+        // machine) must be `Invalid` -- visible -- not a silent `inactive`.
+        std::fs::create_dir_all(dir.join("manual-fan")).unwrap();
+        let snap = read_policy_snapshot(&cfg);
+        assert_eq!(
+            snap.manual_fan,
+            sv_core::ManualFanState::Invalid,
+            "an unreadable manual marker must not read as inactive"
+        );
+        std::fs::remove_dir_all(dir.join("manual-fan")).unwrap();
 
         // empty
         std::fs::write(dir.join("mode"), "  \n").unwrap();

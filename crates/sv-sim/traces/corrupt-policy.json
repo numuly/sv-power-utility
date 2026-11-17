@@ -9,11 +9,11 @@
   "journal": [
     {
       "at": 0,
-      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=off"
+      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=? (AC read pending)"
     },
     {
       "at": 0,
-      "text": "warn: intent file invalid: unknown intent \"turbo\" (expected power-saver, balanced or performance, or the official names best-power-efficiency / best-performance); using balanced (the conservative fallback, not the intent default)"
+      "text": "warn: intent file invalid: unknown intent \"turbo\" (expected auto, power-saver, balanced or performance, or the official names best-power-efficiency / best-performance); using balanced (the conservative fallback, not the intent default)"
     },
     {
       "at": 0,

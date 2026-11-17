@@ -402,9 +402,9 @@ impl PlController {
     /// a TRIP: the controller leaves vendor (the engine re-stages) and the cut is confirmed by
     /// the measured power, not by the Ack.
     ///
-    /// The `bool` return ("this tick issued the trip") is for TESTS only: the engine ignores it
-    /// and reads `mode()`/`eco_confirm_pending()` instead, so changing the return cannot change
-    /// production behaviour.
+    /// The `bool` return means "this tick issued the trip". The engine uses it for one thing:
+    /// the trip's clear starts with `Fsl(0)`, so a manual-fan marker no longer describes the
+    /// fan and is dropped (TASKS r118 T193).
     pub fn vendor_step<H: HwClient, J: Journal>(
         &mut self,
         sample: VendorSample,

@@ -180,7 +180,7 @@ pub fn drop_privileges(name: &str) -> Result<(), String> {
     // otherwise keep Uid 0 / CapEff and the "drop" would be a no-op.
     if user.uid.is_root() {
         return Err(format!(
-            "run_as {name:?} resolves to uid 0: refusing (the privilege drop would keep root;              CapEff must be 0)"
+            "run_as {name:?} resolves to uid 0: refusing (the privilege drop would keep root; CapEff must be 0)"
         ));
     }
     // Drop the caller's SUPPLEMENTARY groups first: setgid/setuid alone leave root's groups in

@@ -163,8 +163,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// Run until the clock asks us to stop (never, in production).
     pub fn run(&mut self) -> Result<(), DaemonError> {
         let retired = retired_suffix(&self.config.warnings);
+        // TASKS r118 T204: the banner used to call `on_battery()` before the first AC read, so
+        // `battery_now` was still `None`, the fail-safe said "battery", and it printed
+        // `pl=10/10W` while the very same tick sent `17/17W` (measured 2026-11-17 18:11:58).
+        // Say it is pending instead of guessing the wrong side of the fail-safe.
+        let pl_text = if self.loop_state.battery_now.is_none() {
+            "? (AC read pending)".to_owned()
+        } else {
+            self.pl_limits()
+                .map_or_else(|| "off".to_owned(), |limits| limits.to_string())
+        };
         self.journal.event(&format!(
-            "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={}{retired}",
+            "start: desired={} low={} gate={} hyst={}C interval={}s bootstrap={:?} pl={pl_text}{retired}",
             self.curve.desired(),
             self.curve.params().low,
             self.curve
@@ -174,7 +184,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.curve.params().skin_gate_hyst_c,
             self.curve.params().interval,
             self.curve.params().bootstrap_at,
-            self.pl_limits().map_or("off".to_owned(), |l| l.to_string()),
         ));
         let mut ticks: u64 = 0;
         loop {
@@ -656,7 +665,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     fn vendor_step(&mut self, ctx: &mut TickContext) {
         // TASKS r39.1: the confirmation and the trip run FIRST, so a trip this tick cannot be
         // skipped by the staging branch below.
-        self.pl.vendor_step(
+        let tripped = self.pl.vendor_step(
             crate::pl::VendorSample {
                 vr: ctx.telemetry.vr_c,
                 die: ctx.t,
@@ -676,6 +685,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
+        if tripped {
+            // TASKS r118 T193: the trip's `clear_power_limits(Some(Cool))` starts with
+            // `Fsl(0)`, i.e. it released the fan by itself. The CLI's marker no longer
+            // describes the hardware, so drop it here instead of claiming `manual` forever.
+            self.note_governor_released_manual("vendor perf trip: eco 10 W + fan release");
+        }
         // TASKS r66 T70: a hand-back that was REFUSED is still owed. The EC may hold
         // `SEPL(0)` (0xFF), so nothing here may claim the episode is over -- nor start a new
         // staging episode on top of a state nobody confirmed. The retry is bounded by
@@ -685,6 +700,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.leave_vendor_step(ctx.now);
             return;
         }
+        // TASKS r118 T193: a manual marker owns the fan, and EVERY staging hand-back starts
+        // with `Fsl(0)` (`platform::power_mode_actions` / `release_to_firmware_actions`), so
+        // staging would silently take the fan back while `sv status` still says `manual`.
+        // Keep the tier's PL envelope (still the VR actuator) and let the fan be the user's.
+        // The exit/hand-back above still runs: leaving 0xFF is the cool direction.
         // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
         // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
         // and never does.
@@ -693,6 +713,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.effective_tier(self.loop_state.battery_now),
             self.on_battery(),
         );
+        // TASKS r118 T193: a manual marker owns the fan, and EVERY staging hand-back starts
+        // with `Fsl(0)` (`platform::power_mode_actions` / `release_to_firmware_actions`), so
+        // staging would silently take the fan back while `sv status` still says `manual`.
+        // Keep the tier's PL envelope (still the VR actuator) and let the fan be the user's.
+        // `want == false` still falls through to the exit below: leaving 0xFF is the cool
+        // direction, and that release is recorded by `leave_vendor_step`.
+        if self.policy.manual_active && want {
+            if self.pl.mode() == crate::pl::PlMode::Staging {
+                // No EC write: staging only wrote PL caps so far, and the tier envelope
+                // re-asserts its own cap on the next interval.
+                self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+                self.journal.event(
+                    "vendor perf: manual fan marker set; not staging (the tier envelope keeps \
+                     the PL cap)",
+                );
+            }
+            return;
+        }
         // TASKS r39 S1: STAGE first. Switching to 0xFF with the fan still at 5-30 % is what
         // raised VR to 58 C at the r38 load edge; the tier envelope keeps the PL loop as a VR
         // actuator until the fan is in position.
@@ -856,12 +894,40 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         self.pl.clear_exit_pending();
         self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        // TASKS r118 T193: the hand-back's first action is `Fsl(0)`, so a manual marker no
+        // longer describes the fan.
+        self.note_governor_released_manual("vendor perf exit");
         // TASKS r86 T110: the clear re-derives `0x79`, so the executor's claim is now
         // `auto:<curve>` -- our own doing. Mark it; the fan step re-writes the duty once.
         self.fan.note_claim_change();
         self.journal
             .event("vendor perf: released to firmware eco; re-asserting the tier cap");
         true
+    }
+
+    /// TASKS r118 T193: record that the GOVERNOR released the fan (`_FSL` -> 0).
+    ///
+    /// Every release sequence the governor issues (`power_mode_actions`,
+    /// `release_to_firmware_actions`) starts with `Fsl(0)`, so after one lands the CLI's
+    /// manual marker is stale: the governor's `fan_step` would keep yielding and `sv status`
+    /// would keep saying `manual` about a fan nobody holds. Clear the marker once and say why.
+    /// A failed removal is a warning, never a silent claim: the display falls back to
+    /// "override unconfirmed" (see `present::View::state`) instead of inventing a duty.
+    fn note_governor_released_manual(&mut self, why: &str) {
+        if !self.policy.manual_active {
+            return;
+        }
+        match self.host.clear_manual_fan() {
+            Ok(_) => self
+                .journal
+                .event(&format!("manual fan released by the governor: {why}")),
+            Err(err) => self.journal.warn(&format!(
+                "manual fan released by the governor: {why}, but the marker could not be \
+                 removed ({err}); the override is unconfirmed"
+            )),
+        }
+        self.policy.manual_active = false;
+        self.fan.on_manual_cleared();
     }
 
     /// Write the staging caps once and report whether the episode may advance (TASKS r41 S2).
@@ -1344,6 +1410,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if pl.ok {
             self.fan.on_released();
             self.sensor.on_loss_ok();
+            // TASKS r118 T193: the fail-safe release is `Fsl(0)` + cool curve, so the CLI's
+            // manual marker no longer describes the fan.
+            self.note_governor_released_manual("sensor lost: fail-safe cool + release");
             self.journal.event("sensor lost: fail-safe cool + release");
             self.publish_fan_source(crate::FanSource::Ec, now);
         } else {
@@ -1630,6 +1699,9 @@ mod tests {
         telemetry: std::sync::Mutex<Option<crate::Telemetry>>,
         /// Force `telemetry()` to answer `None` (an unreachable executor).
         telemetry_down: AtomicBool,
+        /// TASKS r118 T205: the ORDER of the EC writes, so a vendor episode can be asserted as
+        /// a sequence and not just as a total.
+        order: std::sync::Mutex<Vec<&'static str>>,
     }
 
     impl HwClient for TestHw {
@@ -1661,6 +1733,11 @@ mod tests {
         }
         fn set_power_limits(&self, _limits: PowerLimits) -> ApplyOutcome {
             self.inner.pl_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .order
+                .lock()
+                .expect("order lock")
+                .push("set_power_limits");
             ApplyOutcome {
                 ok: self.inner.pl_ok.load(Ordering::SeqCst),
                 warnings: Vec::new(),
@@ -1680,6 +1757,11 @@ mod tests {
         }
         fn clear_power_limits(&self, _curve: Option<Curve>) -> ApplyOutcome {
             self.inner.clear_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .order
+                .lock()
+                .expect("order lock")
+                .push("clear_power_limits");
             let refused_once = self.inner.clear_fail_first.swap(false, Ordering::SeqCst);
             let ok = !refused_once && self.inner.clear_ok.load(Ordering::SeqCst);
             if ok && self.inner.clear_drops_claim.load(Ordering::SeqCst) {
@@ -1702,6 +1784,11 @@ mod tests {
         }
         fn enter_vendor_perf(&self) -> ApplyOutcome {
             self.inner.vendor_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .order
+                .lock()
+                .expect("order lock")
+                .push("enter_vendor_perf");
             let ok = self.inner.vendor_ok.load(Ordering::SeqCst);
             if ok && self.inner.vendor_drops_claim.load(Ordering::SeqCst) {
                 // TASKS r85 T109: the system profile re-derives 0x79, so the claim becomes
@@ -2783,5 +2870,274 @@ mod tests {
             1,
             "--max-ticks must keep its final sleep (sv-sim traces)"
         );
+    }
+
+    /// TASKS r118 T204: the start banner must not print the battery fail-safe as if AC had
+    /// been read. Before the first tick the AC state is `None`, so the line says "pending";
+    /// once a tick has read AC, it prints the real envelope.
+    #[test]
+    fn the_start_banner_does_not_invent_a_battery_cap() {
+        let journal = RecordingJournal::default();
+        let config = GovernorConfig {
+            pl_per_tier: true,
+            max_ticks: Some(1),
+            ..GovernorConfig::default()
+        };
+        Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal.clone(),
+            TestHost,
+            config,
+        )
+        .run()
+        .expect("one tick");
+        let lines = journal.0.lock().expect("journal lock");
+        let banner = lines
+            .iter()
+            .find(|line| line.starts_with("start:"))
+            .expect("a start banner");
+        assert!(
+            banner.contains("pl=? (AC read pending)"),
+            "the banner must not claim a cap before AC is read: {banner}"
+        );
+    }
+
+    /// TASKS r118 T205: the whole vendor 0xFF episode as a SEQUENCE: stage caps (eco clear,
+    /// tier cap), the clear that lets 0xFF land, the entry itself, then the trip's eco clear.
+    /// `sv-sim` does not model vendor 0xFF, so this unit test and the machine's journal are
+    /// its only coverage.
+    #[test]
+    fn the_vendor_episode_writes_in_the_documented_order() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            RecordingJournal::default(),
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+
+        let mut ctx = vendor_ctx(100);
+        ctx.telemetry.power_watts = Some(20.0);
+        daemon.fan.set_duty_for_test(95);
+        for at in 100..108 {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+
+        // The VR hard line trips the episode: one eco clear + release.
+        ctx.now = crate::BootTime(200);
+        ctx.telemetry.vr_c = Some(60);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+
+        let order = hw.inner.order.lock().expect("order lock").clone();
+        assert_eq!(
+            order,
+            vec![
+                "clear_power_limits", // staging: eco first (the reliable cut under 0xFF)
+                "set_power_limits",   // staging: the tier cap the envelope starts from
+                "clear_power_limits", // the clear that lets 0xFF take effect
+                "enter_vendor_perf",  // SEFM/SEPL + curve
+                "clear_power_limits", // the trip: SEPL(1) eco + `_FSL` release
+            ],
+            "vendor entry/trip order changed"
+        );
+    }
+
+    /// TASKS r118 T193: a host whose manual marker is ACTIVE and which counts the governor's
+    /// own marker removals (`clear_manual_fan`).
+    #[derive(Clone, Default)]
+    struct ManualHost(Arc<AtomicUsize>);
+
+    impl Host for ManualHost {
+        fn read_mode(&self) -> PolicyRead {
+            PolicyRead::Value("sv".to_owned())
+        }
+        fn read_intent(&self) -> PolicyRead {
+            PolicyRead::Value("performance".to_owned())
+        }
+        fn manual_fan(&self, _now: u64) -> ManualFan {
+            ManualFan::Active
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_auto_tier(
+            &self,
+            _tier: &str,
+            _load: Option<f64>,
+            _reason: &str,
+            _boot_time: u64,
+            _since: Option<u64>,
+            _entry_since: Option<u64>,
+            _exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            Some(100)
+        }
+    }
+
+    /// TASKS r118 T193: with a manual fan, a performance tier on AC under load must NOT
+    /// stage: every staging hand-back starts with `Fsl(0)`, which would take the fan back
+    /// while `sv status` still says `manual`.
+    #[test]
+    fn a_manual_fan_never_stages_or_enters_vendor_perf() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.manual_active = true;
+        daemon.loop_state.battery_now = Some(false);
+
+        // Ten ticks with 100 % CPU (TestHost/ManualHost report busy) and a hot-enough
+        // telemetry: without the manual guard this stages on the first tick *2.
+        let mut ctx = vendor_ctx(100);
+        ctx.telemetry.power_watts = Some(25.0);
+        for at in 100..110 {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+            daemon.pl.note_staging(95, Some(44));
+        }
+        assert_eq!(
+            hw.inner.clear_calls.load(Ordering::SeqCst),
+            0,
+            "a manual fan must not be released by `clear_power_limits`"
+        );
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF must not be entered while the fan belongs to the user"
+        );
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::TierEnvelope,
+            "the tier envelope stays in charge of the PL cap"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            0,
+            "nothing was released, so the marker must stay"
+        );
+    }
+
+    /// TASKS r118 T193: the sensor-loss fail-safe releases `_FSL` (`Fsl(0)`), so the marker
+    /// is dropped and the journal says who did it.
+    #[test]
+    fn a_sensor_loss_release_drops_the_manual_marker() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.manual_active = true;
+
+        daemon.handle_sensor_loss(crate::BootTime(100), true);
+
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "the governor released the fan, so it must drop the stale marker"
+        );
+        assert!(!daemon.policy.manual_active);
+        assert!(journal.has("manual fan released by the governor: sensor lost"));
+    }
+
+    /// TASKS r118 T193: the vendor trip's clear is a release too, and so is the exit.
+    #[test]
+    fn a_vendor_trip_and_exit_drop_the_manual_marker() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let host = ManualHost::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.manual_active = true;
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+
+        // The trip line: VR >= the fallback (55 by default).
+        let mut ctx = vendor_ctx(100);
+        ctx.telemetry.vr_c = Some(60);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "the trip's `Fsl(0)` released the fan"
+        );
+        assert!(!daemon.policy.manual_active);
+        assert!(journal.has("manual fan released by the governor: vendor perf trip"));
+
+        // The exit path: no manual marker now, so nothing more is cleared ...
+        daemon.policy.manual_active = true;
+        daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
+        assert!(daemon.leave_vendor_step(crate::BootTime(400)));
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            2,
+            "the exit's `Fsl(0)` released the fan too"
+        );
+        assert!(journal.has("manual fan released by the governor: vendor perf exit"));
     }
 }

@@ -74,6 +74,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
     let mut config = sv::config::load(&config_path);
     let mut once = false;
     let mut dry_run = false;
+    // TASKS r118 T204: `--config` reloads the whole struct, so these two must be kept here and
+    // re-applied once every option has been parsed (they used to be dropped by the reload).
+    let mut max_ticks: Option<u64> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut heartbeat: Option<PathBuf> = None;
     let mut idx = 0;
@@ -156,6 +159,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             }
             "--once" => {
                 once = true;
+                // TASKS r118 T197: a one-shot used to skip the governor lock while still
+                // writing PL/curve/`_FSL`/fan-source/heartbeat, so `sv --once` was a SECOND
+                // decider next to the running service (measured: it left `override:5` that the
+                // live governor would not take back). It is a decision-only probe now: implied
+                // dry run. One REAL tick is `--max-ticks 1`, which takes the lock.
+                config.dry_run = true;
                 idx += 1;
             }
             "--max-ticks" => {
@@ -168,10 +177,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                             .clone()
                     }
                 };
-                config.max_ticks = Some(
+                max_ticks = Some(
                     raw.parse()
                         .map_err(|_| CliError::usage("--max-ticks must be an integer"))?,
                 );
+                config.max_ticks = max_ticks;
                 idx += 1;
             }
             // `--help`/`--version` win at ANY position, not just before the command:
@@ -206,11 +216,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         }
     }
 
-    // `--config` reloads the whole struct, so a `--dry-run` that came earlier would be
-    // dropped by the reload. Re-apply it once, after every option has been parsed.
-    if dry_run {
-        config.dry_run = true;
-    }
+    // TASKS r118 T204: `--config` reloads the whole struct, so `--dry-run`, `--once` and
+    // `--max-ticks` that came earlier would be dropped by the reload. Re-apply them once,
+    // after every option has been parsed.
+    apply_daemon_options(&mut config, dry_run, once, max_ticks);
 
     // `sv ctl <command>` is a legacy alias of `sv <command>` (DESIGN.md §4.7); it stays
     // runnable but is not a command of its own, so it is handled before the lookup.
@@ -788,10 +797,11 @@ fn run_daemon(
     }
     // TASKS r67 T88: ONE governor. `sv-hw` already enforces one EC accessor, but two
     // governors fight over who gets to assert the PL/curve (seen for real in r66: two stale
-    // debug daemons). `--dry-run` and `--once` are exempt on purpose: they write no state
-    // (`publish`/`heartbeat`/`auto-tier` are all behind `dry_run`), so they cannot take
-    // control; and a one-shot run must not be blocked by the deployed governor.
-    let _governor_lock = if config.dry_run || once {
+    // debug daemons). `--dry-run` is exempt because it writes no state
+    // (`publish`/`heartbeat`/`auto-tier` are all behind `dry_run`); `--once` is exempt only
+    // because it now IMPLIES `--dry-run` (TASKS r118 T197) -- the old "a one-shot writes no
+    // state" exemption was false and let it write next to the live governor.
+    let _governor_lock = if !takes_governor_lock(&config) {
         None
     } else {
         let path = sv::governor_lock::lock_path();
@@ -1075,6 +1085,38 @@ fn print_report(report: service::Report) {
     }
 }
 
+/// Re-apply the daemon options a `--config` reload would drop (TASKS r118 T204).
+///
+/// Parsing is one pass, and `--config` re-reads the file into the same struct; anything set
+/// before it vanishes. `--once` also implies `--dry-run` (TASKS r197), and that implication
+/// must survive the reload as well.
+fn apply_daemon_options(
+    config: &mut GovernorConfig,
+    dry_run: bool,
+    once: bool,
+    max_ticks: Option<u64>,
+) {
+    if dry_run || once {
+        config.dry_run = true;
+    }
+    if once {
+        config.once = true;
+    }
+    if let Some(ticks) = max_ticks {
+        config.max_ticks = Some(ticks);
+    }
+}
+
+/// Whether this configuration must take the single-governor lock (TASKS r67 T88/r118 T197).
+///
+/// A dry run writes no state at all (`publish`/`heartbeat`/`auto-tier` are behind `dry_run`),
+/// so it may run next to the live governor. Everything else must hold the lock -- including a
+/// hypothetical `once` without `dry_run` (the CLI sets both together, and a config that somehow
+/// carried only `once` must fail CLOSED, not become a second writer).
+fn takes_governor_lock(config: &GovernorConfig) -> bool {
+    !config.dry_run
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,6 +1137,48 @@ mod tests {
         );
         // Any explicit daemon option wins over the terminal.
         assert!(!interactive(true, true, true));
+    }
+
+    /// TASKS r118 T197: `--once` is decision-only, so it must not be a second governor.
+    #[test]
+    fn a_one_shot_is_a_dry_run_and_takes_no_lock() {
+        let once = GovernorConfig {
+            once: true,
+            dry_run: true,
+            ..GovernorConfig::default()
+        };
+        assert!(
+            !takes_governor_lock(&once),
+            "a decision-only one-shot must not be blocked by the live governor"
+        );
+        // The combination the CLI cannot produce (once without dry-run) must still take the
+        // lock: fail closed rather than become a second writer.
+        let writable_once = GovernorConfig {
+            once: true,
+            dry_run: false,
+            ..GovernorConfig::default()
+        };
+        assert!(takes_governor_lock(&writable_once));
+        assert!(takes_governor_lock(&GovernorConfig::default()));
+    }
+
+    /// TASKS r118 T204: `--max-ticks N --config F` must not lose the cap (a reload replaced
+    /// the whole struct), and `--once` must keep implying `--dry-run` across that reload.
+    #[test]
+    fn a_config_reload_keeps_the_daemon_options() {
+        let mut config = GovernorConfig::default();
+        apply_daemon_options(&mut config, false, false, Some(7));
+        assert_eq!(config.max_ticks, Some(7));
+        assert!(!config.dry_run);
+        assert!(!config.once);
+
+        let mut config = GovernorConfig::default();
+        apply_daemon_options(&mut config, false, true, None);
+        assert!(config.once && config.dry_run, "--once implies --dry-run");
+
+        let mut config = GovernorConfig::default();
+        apply_daemon_options(&mut config, true, false, None);
+        assert!(config.dry_run && !config.once);
     }
 
     #[test]

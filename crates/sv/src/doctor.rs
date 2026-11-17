@@ -950,7 +950,7 @@ fn check_deploy(snap: &Snapshot) -> Check {
     let mut shape_notes = Vec::new();
     if snap.executor_ppd_flag {
         shape_notes.push(
-            "a live sv-hw was started with --ppd (the executor must not observe PPD; re-run              deploy.sh and restart sv-hw)"
+            "a live sv-hw was started with --ppd (the executor must not observe PPD; re-run deploy.sh and restart sv-hw)"
                 .to_owned(),
         );
     }

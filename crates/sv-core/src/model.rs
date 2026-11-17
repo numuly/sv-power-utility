@@ -227,8 +227,8 @@ impl Spp {
                 Ok(Self::PowerSaver)
             }
             other => Err(format!(
-                "unknown intent {other:?} (expected power-saver, balanced or performance, \
-                 or the official names best-power-efficiency / best-performance)"
+                "unknown intent {other:?} (expected auto, power-saver, balanced or \
+                 performance, or the official names best-power-efficiency / best-performance)"
             )),
         }
     }
@@ -423,6 +423,14 @@ pub enum Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TASKS r118 T200: `sv tier auto` is legal, so the error for a bad tier must name it.
+    #[test]
+    fn a_bad_tier_error_names_auto_too() {
+        let err = Intent::parse("nonsense").unwrap_err();
+        assert!(err.contains("auto"), "{err}");
+        assert!(Intent::parse("auto").is_ok());
+    }
 
     #[test]
     fn power_limits_reject_out_of_envelope() {

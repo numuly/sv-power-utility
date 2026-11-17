@@ -381,7 +381,25 @@ fn the_status_sentence_table() {
             claim: "override:45".to_owned(),
             ..view_at(true)
         }),
-        "风扇手动钉在 45 %，档位暂不生效"
+        "风扇手动钉在 45 %，风扇曲线让位，档位和功耗上限照常"
+    );
+    // TASKS r118 T193: the marker without a confirming claim must not invent a duty.
+    assert_eq!(
+        sentence(&View {
+            manual: true,
+            claim: "auto:cool".to_owned(),
+            ..view_at(true)
+        }),
+        "手动标记在，但执行器报的不是手动占空比，无法确认"
+    );
+    // TASKS r199: a positive override with NO marker is still a manual duty (third party).
+    assert_eq!(
+        sentence(&View {
+            manual: false,
+            claim: "override:5".to_owned(),
+            ..view_at(true)
+        }),
+        "风扇手动钉在 5 %，风扇曲线让位，档位和功耗上限照常"
     );
     assert_eq!(
         sentence(&View {

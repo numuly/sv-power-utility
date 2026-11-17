@@ -53,7 +53,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sv_client::paths::tier_index;
-use sv_client::present::{text, Text, View};
+use sv_client::present::{self, text, Text, View};
 
 /// Sentinel index for "no radio item is selected" (TASKS S14).
 ///
@@ -145,14 +145,19 @@ mod trip_watch_tests {
         assert!(!log.exists(), "no notification for a historical trip");
 
         assert_eq!(watch.observe(&path), None, "same content: no repeat");
-        std::fs::write(&path, "2000\n").expect("trip");
+        // TASKS r118 T200: a realistic epoch, and the body must show a TIME, not the number.
+        std::fs::write(&path, "1794911134\n").expect("trip");
         let trip = watch.observe(&path).expect("a change is reported");
-        assert_eq!(trip, "2000");
+        assert_eq!(trip, "1794911134");
         watch.notify(&text, &trip);
         let lines = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(lines.lines().count(), 1, "{lines}");
         assert!(lines.contains("thermal sentinel tripped"), "{lines}");
-        assert!(lines.contains("2000"), "{lines}");
+        assert!(
+            lines.contains("2026-") && lines.contains(':'),
+            "the trip time must be formatted: {lines}"
+        );
+        assert!(!lines.contains("1794911134"), "{lines}");
 
         // The same trip again (a writer that rewrites the same time) is not announced twice.
         assert_eq!(watch.observe(&path), None);
@@ -257,6 +262,51 @@ mod tests {
         view.on_ac = Some(false);
         let label = turbo_menu_label(&view, &text);
         assert_eq!(label, text.turbo_note_battery);
+    }
+
+    /// TASKS r118 T199: the firmware toggle must WRITE what it shows. An invalid mode file
+    /// is displayed as firmware, so its click repairs to `system`; a missing file is the
+    /// default `system`, so its click opens the closed loop (`sv`).
+    #[test]
+    fn the_firmware_toggle_writes_what_it_shows() {
+        let dir = std::env::temp_dir().join(format!("sv-tray-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mode");
+
+        let invalid = sv_core::classify_control(sv_core::PolicyRead::Invalid("garbage".to_owned()));
+        assert!(present::firmware_on(&invalid), "invalid shows as firmware");
+        write_policy_file(&path, present::firmware_toggle_write(&invalid)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "system\n");
+
+        std::fs::remove_file(&path).unwrap();
+        let missing = sv_core::classify_control(sv_core::PolicyRead::Missing);
+        assert!(
+            present::firmware_on(&missing),
+            "missing is the system default"
+        );
+        write_policy_file(&path, present::firmware_toggle_write(&missing)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sv\n");
+
+        let managed = sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned()));
+        assert!(!present::firmware_on(&managed));
+        assert_eq!(present::firmware_toggle_write(&managed), "system");
+        let firmware = sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned()));
+        assert!(present::firmware_on(&firmware));
+        assert_eq!(present::firmware_toggle_write(&firmware), "sv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r118 T200: the trip notification must show a TIME, not the raw epoch.
+    #[test]
+    fn the_trip_notification_formats_the_epoch() {
+        let stamp = TripWatch::trip_stamp("1794911134");
+        assert!(
+            stamp.contains("2026-") && stamp.contains(':'),
+            "expected a formatted time, got {stamp:?}"
+        );
+        assert!(!stamp.contains("1794911134"));
+        // Garbage (or a future format) is passed through unchanged, never invented.
+        assert_eq!(TripWatch::trip_stamp("not-a-time"), "not-a-time");
     }
 
     #[test]
@@ -528,8 +578,12 @@ impl Tray {
     /// It is a POLICY write like `sv mode`, so it stays available when the executor is
     /// unreachable -- the file takes effect when the executor/the loop is back.
     fn toggle_firmware(&mut self) {
-        let system = self.snapshot().control.name() == Some("system");
-        self.set_mode(if system { "sv" } else { "system" });
+        // TASKS r118 T199: what is DISPLAYED decides what the click writes. An invalid mode
+        // file shows "firmware" and must repair to `system`; a missing file is the default
+        // `system` and its click opens the closed loop (`sv`).
+        let view = self.snapshot();
+        let mode = present::firmware_toggle_write(&view.control);
+        self.set_mode(mode);
     }
 
     /// Cycle the turbo policy (TASKS r114 T176): `auto -> on -> off -> auto`. This is a
@@ -603,10 +657,38 @@ impl TripWatch {
         Some(content)
     }
 
+    /// Format the trip file's EPOCH for people: `2026-11-17 18:25`.
+    ///
+    /// TASKS r118 T200: the file's content is a Unix epoch used for the sentinel's cooldown
+    /// arithmetic, so it must stay numeric on disk; only the notification formats it. Users
+    /// saw "the fan was handed back to cool at 1794911134".
+    fn trip_stamp(raw: &str) -> String {
+        let raw = raw.trim();
+        let Ok(epoch) = raw.parse::<i64>() else {
+            return raw.to_owned();
+        };
+        let formatted = std::process::Command::new("date")
+            .args(["-d", &format!("@{epoch}"), "+%F %H:%M"])
+            .output();
+        match formatted {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if text.is_empty() {
+                    raw.to_owned()
+                } else {
+                    text
+                }
+            }
+            // No usable `date`: keep the raw value rather than inventing a time.
+            _ => raw.to_owned(),
+        }
+    }
+
     /// Raise one notification for `trip` (the "at …" part comes from the file's content).
     fn notify(&mut self, text: &Text, trip: &str) {
         let program = std::env::var("SV_NOTIFY_SEND").unwrap_or_else(|_| "notify-send".to_owned());
-        let body = text.trip_body.replace("{}", trip);
+        let stamp = Self::trip_stamp(trip);
+        let body = text.trip_body.replace("{}", &stamp);
         let result = std::process::Command::new(&program)
             .arg(text.trip_title)
             .arg(&body)
@@ -802,8 +884,9 @@ impl ksni::Tray for Tray {
         let view = self.snapshot();
         let t = text();
         let smart = view.control.source == PolicySource::File && view.control.name() == Some("sv");
-        let firmware =
-            view.control.name() == Some("system") || view.control.source == PolicySource::Invalid;
+        // TASKS r118 T199: the SAME predicate as the click below, so a checked box cannot
+        // write "sv" (they used to disagree for an invalid mode file).
+        let firmware = present::firmware_on(&view.control);
         let selected = if view.tier.source == PolicySource::Invalid {
             NO_SELECTION
         } else {
