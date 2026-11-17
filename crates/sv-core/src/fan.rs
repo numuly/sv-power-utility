@@ -406,10 +406,15 @@ impl FanController {
         // Shadow mode must cover the fan too: an ungated write here would seize `_FSL` in a
         // run the operator asked to be non-mutating.
         if input.dry_run {
-            journal.event(&format!(
-                "[dry-run] would set fan duty: {}% -> {duty}% (skin={:?} die={} trusted={})",
-                self.duty, input.skin, input.die, input.trusted
-            ));
+            // TASKS r114 T171: a pending release at 0% is not a 0% -> 0% "set".
+            if force_release && duty == self.duty {
+                journal.event("[dry-run] would release the fan override");
+            } else {
+                journal.event(&format!(
+                    "[dry-run] would set fan duty: {}% -> {duty}% (skin={:?} die={} trusted={})",
+                    self.duty, input.skin, input.die, input.trusted
+                ));
+            }
             self.duty = duty;
             self.release_pending = false;
             return FanStep::Done;

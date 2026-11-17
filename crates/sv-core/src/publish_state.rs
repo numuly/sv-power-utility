@@ -91,9 +91,9 @@ impl PublishState {
         if !changed && !due {
             return;
         }
-        self.last_auto_tier = Some((tier, reason.to_owned()));
-        self.last_auto_at = Some(now);
-        if let Err(err) = host.write_auto_tier(
+        // TASKS r114 T172: only a LANDED write counts as published. Updating `last_*`
+        // first suppressed the retry for 60 s while the reader kept an old record as fresh.
+        match host.write_auto_tier(
             tier.name(),
             load,
             reason,
@@ -102,7 +102,11 @@ impl PublishState {
             outcome.entry_since.map(|t| t.0),
             outcome.exit_since.map(|t| t.0),
         ) {
-            journal.warn(&format!("cannot publish the auto tier: {err}"));
+            Ok(()) => {
+                self.last_auto_tier = Some((tier, reason.to_owned()));
+                self.last_auto_at = Some(now);
+            }
+            Err(err) => journal.warn(&format!("cannot publish the auto tier: {err}")),
         }
     }
 
@@ -130,10 +134,14 @@ impl PublishState {
         if !changed && !due {
             return;
         }
-        self.last_fan_source = Some(source);
-        self.last_fan_source_at = Some(now);
-        if let Err(err) = host.write_fan_source(source.as_str(), now.0) {
-            journal.warn(&format!("cannot publish fan source: {err}"));
+        // TASKS r114 T172: the timestamp is the RETRY clock; move it only after the write
+        // landed, or a transient failure hides the file being stale for a whole window.
+        match host.write_fan_source(source.as_str(), now.0) {
+            Ok(()) => {
+                self.last_fan_source = Some(source);
+                self.last_fan_source_at = Some(now);
+            }
+            Err(err) => journal.warn(&format!("cannot publish fan source: {err}")),
         }
     }
 
@@ -166,12 +174,19 @@ impl PublishState {
 mod tests {
     use super::*;
     use crate::{BootTime, ManualFan, PolicyRead};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     type GuardWrites = Arc<Mutex<Vec<(bool, String, u64, bool)>>>;
 
     #[derive(Default)]
-    struct RecordingHost(GuardWrites);
+    struct RecordingHost {
+        guard: GuardWrites,
+        /// TASKS r114 T172: make the NEXT publish write fail, then accept.
+        fail_next: Arc<AtomicBool>,
+        fan_writes: Arc<Mutex<Vec<(String, u64)>>>,
+        auto_writes: Arc<Mutex<Vec<String>>>,
+    }
 
     impl Host for RecordingHost {
         fn read_mode(&self) -> PolicyRead {
@@ -186,19 +201,33 @@ mod tests {
         fn clear_manual_fan(&self) -> Result<bool, String> {
             Ok(false)
         }
-        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err("disk full (test)".to_owned());
+            }
+            self.fan_writes
+                .lock()
+                .unwrap()
+                .push((source.to_owned(), boot_time));
             Ok(())
         }
         fn write_auto_tier(
             &self,
-            _tier: &str,
+            tier: &str,
             _load: Option<f64>,
             _reason: &str,
-            _boot_time: u64,
+            boot_time: u64,
             _since: Option<u64>,
             _entry_since: Option<u64>,
             _exit_since: Option<u64>,
         ) -> Result<(), String> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err("disk full (test)".to_owned());
+            }
+            self.auto_writes
+                .lock()
+                .unwrap()
+                .push(format!("{tier}@{boot_time}"));
             Ok(())
         }
         fn heartbeat(&self, _boot_time: u64) -> Result<(), String> {
@@ -217,7 +246,7 @@ mod tests {
             boot_time: u64,
             flip: bool,
         ) -> Result<(), String> {
-            self.0
+            self.guard
                 .lock()
                 .unwrap()
                 .push((allow, reason.to_owned(), boot_time, flip));
@@ -299,7 +328,7 @@ mod tests {
             &mut journal,
             false,
         );
-        let writes = host.0.lock().unwrap().clone();
+        let writes = host.guard.lock().unwrap().clone();
         assert_eq!(writes.len(), 5, "{writes:?}");
         assert_eq!(writes[0], (true, "ok".to_owned(), 100, true));
         assert_eq!(writes[1], (true, "ok".to_owned(), 105, false));
@@ -320,6 +349,63 @@ mod tests {
             &mut journal,
             true,
         );
-        assert!(host.0.lock().unwrap().is_empty());
+        assert!(host.guard.lock().unwrap().is_empty());
+    }
+
+    /// TASKS r114 T172: a failed publish must not move the retry clock. The very next call
+    /// retries (no 60 s / refresh window of silence), and only a landed write is "published".
+    #[test]
+    fn a_failed_publish_is_retried_on_the_next_tick() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+
+        host.fail_next.store(true, Ordering::SeqCst);
+        publish.publish(
+            crate::FanSource::Released,
+            BootTime(100),
+            &host,
+            &mut journal,
+            false,
+        );
+        assert!(host.fan_writes.lock().unwrap().is_empty());
+        publish.publish(
+            crate::FanSource::Released,
+            BootTime(101),
+            &host,
+            &mut journal,
+            false,
+        );
+        assert_eq!(
+            host.fan_writes.lock().unwrap().clone(),
+            vec![("released".to_owned(), 101)],
+            "the second tick must retry, not wait for the refresh window"
+        );
+        publish.publish(
+            crate::FanSource::Released,
+            BootTime(102),
+            &host,
+            &mut journal,
+            false,
+        );
+        assert_eq!(host.fan_writes.lock().unwrap().len(), 1);
+
+        let auto = crate::policy_state::AutoOutcome {
+            tier: crate::Spp::Balanced,
+            changed: true,
+            reason: "idle".to_owned(),
+            load: Some(2.0),
+            since: None,
+            entry_since: None,
+            exit_since: None,
+        };
+        host.fail_next.store(true, Ordering::SeqCst);
+        publish.publish_auto(&auto, BootTime(200), &host, &mut journal, false);
+        assert!(host.auto_writes.lock().unwrap().is_empty());
+        publish.publish_auto(&auto, BootTime(201), &host, &mut journal, false);
+        assert_eq!(
+            host.auto_writes.lock().unwrap().clone(),
+            vec!["balanced@201".to_owned()]
+        );
     }
 }

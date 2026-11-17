@@ -254,9 +254,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 }
             }
 
+            ticks += 1;
+            // TASKS r114 T171: `--once` has done its one tick; sleeping five more seconds
+            // before exiting is pure latency (measured 5.07 s). `--max-ticks` keeps the old
+            // sleep so the `sv-sim` traces stay byte-identical.
+            if self.config.once {
+                break;
+            }
             self.clock
                 .sleep(Duration::from_secs(self.curve.params().interval));
-            ticks += 1;
         }
         Ok(())
     }
@@ -425,7 +431,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // TASKS r71 T97: same authority gate as at startup (a PL-less config
                     // cannot have left 0xFF, and a clear would be the only PL write it ever
                     // makes).
-                    if self.manages_pl() {
+                    if pl_authority(&self.config) {
                         self.pl.owe_exit();
                         self.journal
                             .event("pl: state unknown after reconnect; owing one hand-back");
@@ -1077,18 +1083,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.ac_tier(),
             self.on_battery(),
         )
-    }
-
-    /// Whether this config makes the governor an authority on `0xCA`/`0xCB` at all
-    /// (TASKS r71 T97).
-    ///
-    /// With neither `pl_per_tier` nor `pl_watts` the governor never writes power limits --
-    /// which also means it can never have left the firmware's 0xFF behind (the only path into
-    /// vendor is `vendor_perf`, and `validate()` refuses that without `pl_per_tier`). An
-    /// unknown PL state is then not ours to "fix": a clear would pin the machine at the eco
-    /// table forever, because nothing else in this configuration writes `0xCA`/`0xCB`.
-    fn manages_pl(&self) -> bool {
-        pl_authority(&self.config)
     }
 
     /// Whether the machine is on battery (TASKS T8 / SKIN-THERMAL §12.1-7).
@@ -2728,5 +2722,66 @@ mod tests {
         assert!(suffix.contains("high"));
         assert!(suffix.contains("reset_band"));
         assert!(suffix.ends_with(") retired"));
+    }
+
+    /// TASKS r114 T171: `--once` must not pay the interval sleep after its single tick.
+    /// `--max-ticks` keeps the old shape, because the `sv-sim` traces depend on that final
+    /// sleep (the sample it produces).
+    #[test]
+    fn once_exits_without_the_last_sleep_but_max_ticks_keeps_it() {
+        #[derive(Clone, Default)]
+        struct CountingClock(Arc<AtomicUsize>);
+        impl Clock for CountingClock {
+            fn boot_time(&self) -> crate::BootTime {
+                crate::BootTime(100)
+            }
+            fn sleep(&self, _d: Duration) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let once = CountingClock::default();
+        let config = GovernorConfig {
+            once: true,
+            dry_run: true,
+            ..GovernorConfig::default()
+        };
+        Daemon::new(
+            once.clone(),
+            TestTemps,
+            TestHw::default(),
+            TestJournal,
+            TestHost,
+            config,
+        )
+        .run()
+        .expect("one tick");
+        assert_eq!(
+            once.0.load(Ordering::SeqCst),
+            0,
+            "--once slept after its only tick"
+        );
+
+        let capped = CountingClock::default();
+        let config = GovernorConfig {
+            max_ticks: Some(1),
+            dry_run: true,
+            ..GovernorConfig::default()
+        };
+        Daemon::new(
+            capped.clone(),
+            TestTemps,
+            TestHw::default(),
+            TestJournal,
+            TestHost,
+            config,
+        )
+        .run()
+        .expect("one tick");
+        assert_eq!(
+            capped.0.load(Ordering::SeqCst),
+            1,
+            "--max-ticks must keep its final sleep (sv-sim traces)"
+        );
     }
 }

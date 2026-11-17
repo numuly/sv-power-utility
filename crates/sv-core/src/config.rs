@@ -80,6 +80,7 @@ const KNOWN_GOVERNOR_KEYS: &[&str] = &[
     "socket",
     "intent_file",
     "mode_file",
+    "turbo_file",
     "heartbeat",
     "pl_watts",
     "pl_per_tier",
@@ -182,8 +183,12 @@ pub struct GovernorConfig {
     pub manual_fan_file: PathBuf,
     /// Shadow mode: decide but never write (DESIGN.md §6 Phase 2).
     pub dry_run: bool,
-    /// Optional cap on ticks, for `--once`/tests.
+    /// Optional cap on ticks, for tests and `--max-ticks` (the sim uses it).
     pub max_ticks: Option<u64>,
+    /// Set only by `--once`: stop after the first tick WITHOUT sleeping (TASKS r114 T171).
+    /// Kept separate from `max_ticks` on purpose -- `sv-sim`'s characterization traces depend
+    /// on the old `max_ticks` path still taking its final sleep.
+    pub once: bool,
     /// If set, touch this file every tick so the external sentinel can detect a
     /// hung-but-alive process (DESIGN.md §11.3(a)). `None` disables it.
     pub heartbeat: Option<PathBuf>,
@@ -288,6 +293,7 @@ impl Default for GovernorConfig {
             manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
             dry_run: false,
             max_ticks: None,
+            once: false,
             heartbeat: None,
             pl_watts: None,
             pl_per_tier: false,
@@ -418,6 +424,23 @@ impl GovernorConfig {
                  soak sampler and the sentinel's `sv policy` read all follow it, but the \
                  sentinel's emergency direct read (used only when `sv policy` fails) still looks \
                  at {DEFAULT_MODE_FILE}"
+            ));
+        }
+        // TASKS r177: `sv-epp.path` watches the three DEFAULT paths. A custom intent/turbo
+        // path still works through the 5 s timer, but the sub-second event trigger is lost --
+        // say so instead of leaving the user to discover the extra latency.
+        if cfg.intent_file != Path::new(DEFAULT_INTENT_FILE) {
+            warnings.push(format!(
+                "[governor] intent_file is not the default: sv-epp.path watches \
+                 {DEFAULT_INTENT_FILE}, so a tier change on this path only reaches EPP \
+                 through the 5 s sv-epp.timer fallback"
+            ));
+        }
+        if cfg.turbo_file != Path::new(DEFAULT_TURBO_FILE) {
+            warnings.push(format!(
+                "[governor] turbo_file is not the default: sv-epp.path watches \
+                 {DEFAULT_TURBO_FILE}, so a turbo change on this path only reaches EPP \
+                 through the 5 s sv-epp.timer fallback"
             ));
         }
         set_bool(ini, "pl_per_tier", &mut cfg.pl_per_tier, &mut warnings);
@@ -719,11 +742,6 @@ impl GovernorConfig {
                 self.fan_duty_min, self.fan_duty_max
             ));
         }
-        if self.fan_die_scale == 0 {
-            errors.push(
-                "[governor] fan_die_scale must not be 0 (it would erase the die term)".to_owned(),
-            );
-        }
         if !(5..=60).contains(&self.fan_target_c) {
             errors.push(format!(
                 "[governor] fan_target_c={} must be in 5..=60 C",
@@ -773,7 +791,7 @@ impl GovernorConfig {
             self.heartbeat = Some(heartbeat);
         }
         if once {
-            self.max_ticks = Some(1);
+            self.once = true;
         }
     }
 }
@@ -906,6 +924,27 @@ fn parse_list(s: &str) -> Option<Vec<u64>> {
 mod tests {
     use super::*;
 
+    /// TASKS r114 T177: a non-default intent/turbo path is legal but loses the `sv-epp.path`
+    /// event trigger (the 5 s timer is the remaining backstop). The warning must name the key
+    /// and the watched default.
+    #[test]
+    fn custom_intent_and_turbo_paths_are_warned_about() {
+        let cfg = parse_shipped("[governor]\nintent_file=/tmp/x/tier\nturbo_file=/tmp/x/turbo\n");
+        let warnings = cfg.warnings.join("\n");
+        assert!(
+            warnings.contains("intent_file is not the default"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("turbo_file is not the default"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("sv-epp.path"), "{warnings}");
+        assert!(warnings.contains("5 s sv-epp.timer"), "{warnings}");
+        assert_eq!(cfg.intent_file, Path::new("/tmp/x/tier"));
+        assert_eq!(cfg.turbo_file, Path::new("/tmp/x/turbo"));
+    }
+
     /// TASKS C4: a fresh install must run the MEASURED loop, not the conservative program
     /// default. These are the production values `/etc/sv.conf` carries on the CF-SV1.
     #[test]
@@ -959,6 +998,23 @@ mod tests {
             ..shipped()
         };
         assert!(bad.validate().is_err(), "idle >= load must be refused");
+    }
+
+    /// TASKS r114 T174: `fan_die_scale=0` trips the 1..=100 rule; it must not also produce a
+    /// second, redundant message (the old `== 0` check did).
+    #[test]
+    fn a_zero_die_scale_is_reported_once() {
+        let bad = GovernorConfig {
+            fan_die_scale: 0,
+            ..shipped()
+        };
+        let errs = bad.validate().unwrap_err();
+        let die: Vec<&String> = errs
+            .iter()
+            .filter(|error| error.contains("fan_die_scale"))
+            .collect();
+        assert_eq!(die.len(), 1, "{errs:?}");
+        assert!(die[0].contains("1..=100"), "{errs:?}");
     }
 
     /// TASKS r41 S8: `vendor_perf` without the per-tier envelope has no exit. Refuse it at

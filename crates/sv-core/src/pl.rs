@@ -441,7 +441,15 @@ impl PlController {
                          re-taking the fan at 100 %"
                     ));
                     if !dry_run {
-                        let _ = hw.set_fan_speed(100);
+                        // TASKS r114 T172: this is the LAST safety write of the vendor
+                        // escape. A silent failure would leave the box hot with no trace.
+                        let outcome = hw.set_fan_speed(100);
+                        if !outcome.ok {
+                            journal.warn(
+                                "vendor perf: re-take at 100% failed; the fan may not be at \
+                                 maximum",
+                            );
+                        }
                     }
                 }
                 None => journal
@@ -821,6 +829,78 @@ mod tests {
                 warnings: Vec::new(),
             }
         }
+    }
+
+    /// An executor whose fan re-take always fails; counts the attempts.
+    #[derive(Default)]
+    struct FailFanHw(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::port::HwClient for FailFanHw {
+        fn status(&self) -> Option<crate::observe::StatusView> {
+            None
+        }
+        fn apply_profile(&self, _curve: crate::Curve) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_power_limits(&self, _limits: crate::PowerLimits) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn clear_power_limits(&self, _curve: Option<crate::Curve>) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+        fn set_fan_speed(&self, _pct: u8) -> crate::ApplyOutcome {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::ApplyOutcome {
+                ok: false,
+                warnings: vec!["fan write refused (test)".to_owned()],
+            }
+        }
+        fn enter_vendor_perf(&self) -> crate::ApplyOutcome {
+            crate::ApplyOutcome {
+                ok: true,
+                warnings: Vec::new(),
+            }
+        }
+    }
+
+    /// TASKS r114 T172: the vendor escape's LAST safety write (re-take the fan at 100 %) may
+    /// fail. That must leave a `warn` in the journal, not vanish through `let _ =`.
+    #[test]
+    fn a_failed_vendor_fan_retake_is_reported() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hw = FailFanHw(std::sync::Arc::clone(&attempts));
+        let mut journal = CountingJournal::default();
+        let mut pl = PlController::new(None);
+        pl.set_mode(PlMode::VendorPerf);
+        let sample = |at: u64, watts: f64| VendorSample {
+            vr: Some(56),
+            die: 70,
+            skin: Some(30),
+            power_w: Some(watts),
+            vr_fallback_c: 55,
+            now: BootTime(at),
+        };
+        // Trip into vendor, then confirm 15 s later that the cut did NOT cut the power.
+        assert!(pl.vendor_step(sample(100, 27.0), &mut hw, &mut journal, false));
+        pl.vendor_step(sample(115, 27.0), &mut hw, &mut journal, false);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the fan re-take must still be attempted"
+        );
+        assert!(
+            journal.0.lock().unwrap().0 >= 1,
+            "a failed re-take must be warned about"
+        );
     }
 
     /// TASKS r41 S2: a REFUSED eco cut must not be re-attempted every tick. 12 ticks of 5 s are

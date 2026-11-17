@@ -490,7 +490,8 @@ pub const GRACE_S: u64 = 90;
 /// a 10 W battery cap.
 #[must_use]
 /// The user's turbo override (TASKS r98 T135): `auto` follows the tier, `on`/`off` pin
-/// `no_turbo`. The policy file is `/var/lib/sv/turbo`; missing/invalid reads as `auto`.
+/// `no_turbo`. The policy file is `/var/lib/sv/turbo`; missing reads as `auto`, an invalid
+/// file as `off` (TASKS r114 T169).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turbo {
     #[default]
@@ -528,6 +529,53 @@ impl Turbo {
             Turbo::On => Turbo::Off,
             Turbo::Off => Turbo::Auto,
         }
+    }
+}
+
+/// The user's turbo override with its provenance (TASKS r114 T169).
+///
+/// `value` is the EFFECTIVE turbo policy: an invalid file is `Off`, never a silent `auto`.
+/// The safe direction is "do not boost"; the error stays visible next to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurboRead {
+    pub value: Turbo,
+    pub source: PolicySource,
+    pub error: Option<String>,
+}
+
+impl Default for TurboRead {
+    fn default() -> Self {
+        Self {
+            value: Turbo::Auto,
+            source: PolicySource::Missing,
+            error: None,
+        }
+    }
+}
+
+/// Interpret a turbo-policy read. A missing file is the normal `auto`; anything unreadable or
+/// unparsable falls back to `off` (the cooler direction) and carries the reason.
+#[must_use]
+pub fn classify_turbo(read: PolicyRead) -> TurboRead {
+    match read {
+        PolicyRead::Missing => TurboRead::default(),
+        PolicyRead::Invalid(reason) => TurboRead {
+            value: Turbo::Off,
+            source: PolicySource::Invalid,
+            error: Some(format!("turbo file invalid: {reason}")),
+        },
+        PolicyRead::Value(raw) => match Turbo::parse(&raw) {
+            Some(value) => TurboRead {
+                value,
+                source: PolicySource::File,
+                error: None,
+            },
+            None => TurboRead {
+                value: Turbo::Off,
+                source: PolicySource::Invalid,
+                error: Some(format!("turbo file invalid: {raw:?}")),
+            },
+        },
     }
 }
 
@@ -648,7 +696,12 @@ pub struct PolicySnapshot {
     pub epp_actual_epp: Option<String>,
     /// TASKS r98 T135: the user's turbo override (`/var/lib/sv/turbo`); missing/invalid is
     /// `auto`. It is ignored by `mode=system` and on battery (the lever function decides).
+    /// TASKS r114 T169: this is the EFFECTIVE value -- an invalid file is `off`.
     pub turbo: Turbo,
+    /// Provenance of `turbo` (`file`/`missing`/`invalid`).
+    pub turbo_source: PolicySource,
+    /// Why the turbo file could not be used, when `turbo_source` is `invalid`.
+    pub turbo_error: Option<String>,
     /// TASKS r109 T151: the published turbo guard (allow/deny/stale/missing).
     pub turbo_guard: crate::TurboGuard,
     /// Its reason (`ok`, `battery`, `skin 44C >= 43C`, `stale`, ...).
@@ -714,7 +767,9 @@ impl PolicySnapshot {
     #[must_use]
     pub fn tier_read(&self) -> TierRead {
         TierRead {
-            value: Some(self.intent),
+            // An invalid file has no value in the classifier's vocabulary; the snapshot
+            // stores the effective fallback, so the invalid state must be reconstructed.
+            value: (self.intent_source != PolicySource::Invalid).then_some(self.intent),
             source: self.intent_source,
             error: self.intent_error.clone(),
         }
@@ -724,7 +779,7 @@ impl PolicySnapshot {
     #[must_use]
     pub fn control_read(&self) -> ControlRead {
         ControlRead {
-            value: Some(self.control),
+            value: (self.control_source != PolicySource::Invalid).then_some(self.control),
             source: self.control_source,
             error: self.control_error.clone(),
         }
@@ -737,6 +792,20 @@ impl PolicySnapshot {
             value: self.fan_source.map(|source| source.as_str().to_owned()),
             source: self.fan_source_source,
             error: self.fan_source_error.clone(),
+        }
+    }
+
+    /// The turbo policy that is actually in force (TASKS r114 T169).
+    ///
+    /// An invalid file is forced `off`; on the `sv` + `auto` tier sv manages turbo itself, so
+    /// a manual pin is preserved in the file but not in force until tiers 2-4.
+    pub fn effective_turbo(&self) -> Turbo {
+        if self.turbo_source == PolicySource::Invalid {
+            Turbo::Off
+        } else if self.control == ControlMode::Sv && self.intent == Intent::Auto {
+            Turbo::Auto
+        } else {
+            self.turbo
         }
     }
 
@@ -758,11 +827,9 @@ impl PolicySnapshot {
         // TASKS r105 T145: on the auto tier sv manages turbo itself (effective tier:
         // performance unlocks, everything else keeps it off). A manual on/off request is
         // preserved in the file, but ignored until tiers 2-4.
-        let turbo = if self.control == ControlMode::Sv && self.intent == Intent::Auto {
-            Turbo::Auto
-        } else {
-            self.turbo
-        };
+        // TASKS r114 T169: an INVALID file is not a request. It is forced `off` even on the
+        // auto tier, because "we could not read the user's policy" must not unlock boost.
+        let turbo = self.effective_turbo();
         epp_for(
             self.control,
             self.effective_tier,
@@ -883,6 +950,11 @@ impl PolicySnapshot {
                 },
             ),
             ("turbo".to_owned(), self.turbo.name().to_owned()),
+            (
+                "turbo_source".to_owned(),
+                self.turbo_source.as_str().to_owned(),
+            ),
+            ("turbo_error".to_owned(), oneline(&self.turbo_error)),
             ("turbo_guard".to_owned(), self.turbo_guard.name().to_owned()),
             (
                 "turbo_guard_reason".to_owned(),
@@ -918,7 +990,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 34)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 36)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -944,6 +1016,8 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("fan_source_error", &self.fan_source_error)?;
         st.serialize_field("on_ac", &self.on_ac)?;
         st.serialize_field("turbo", self.turbo.name())?;
+        st.serialize_field("turbo_source", self.turbo_source.as_str())?;
+        st.serialize_field("turbo_error", &self.turbo_error)?;
         st.serialize_field("turbo_guard", self.turbo_guard.name())?;
         st.serialize_field("turbo_guard_reason", &self.turbo_guard_reason)?;
         st.serialize_field("no_turbo_guarded", &self.no_turbo_guarded())?;
@@ -1176,6 +1250,109 @@ mod tests {
         assert_eq!(auto.source, PolicySource::File);
     }
 
+    /// TASKS r114 T169: an invalid turbo file is `off` (safe: no boost) and keeps its reason;
+    /// a missing file is the normal `auto`; a valid file is passed through.
+    #[test]
+    fn turbo_reads_cover_missing_valid_and_invalid() {
+        let missing = classify_turbo(PolicyRead::Missing);
+        assert_eq!(missing.value, Turbo::Auto);
+        assert_eq!(missing.source, PolicySource::Missing);
+        assert_eq!(missing.error, None);
+
+        let valid = classify_turbo(PolicyRead::from_text("on\n"));
+        assert_eq!(valid.value, Turbo::On);
+        assert_eq!(valid.source, PolicySource::File);
+        assert_eq!(valid.error, None);
+
+        for read in [
+            PolicyRead::from_text("of"),
+            PolicyRead::from_text("  \n"),
+            PolicyRead::from_io(Err(std::io::Error::other("is a directory"))),
+        ] {
+            let invalid = classify_turbo(read);
+            assert_eq!(invalid.value, Turbo::Off, "invalid must not boost");
+            assert_eq!(invalid.source, PolicySource::Invalid);
+            assert!(invalid
+                .error
+                .unwrap_or_default()
+                .contains("turbo file invalid"));
+        }
+    }
+
+    /// TASKS r114 T169: the invalid file forces `no_turbo=1` even on the sv+auto tier, where
+    /// a *valid* manual pin is deliberately inert.
+    #[test]
+    fn an_invalid_turbo_file_forces_turbo_off_on_every_tier() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::Sv;
+        snapshot.intent = Intent::Auto;
+        snapshot.effective_tier = Spp::Performance;
+        snapshot.on_ac = Some(true);
+        snapshot.turbo = Turbo::Off;
+        snapshot.turbo_source = PolicySource::Invalid;
+        snapshot.turbo_error = Some("turbo file invalid: \"of\"".to_owned());
+        assert_eq!(snapshot.effective_turbo(), Turbo::Off);
+        assert_eq!(snapshot.lever(), (1, "performance"));
+
+        snapshot.turbo_source = PolicySource::File;
+        snapshot.turbo = Turbo::On;
+        assert_eq!(snapshot.effective_turbo(), Turbo::Auto);
+        assert_eq!(snapshot.lever(), (0, "performance"));
+    }
+
+    /// TASKS r114 T175: the compatibility views (`control_read`/`tier_read`/
+    /// `fan_source_read`) must reconstruct EXACTLY what the classifiers said, in all three
+    /// states. The snapshot stores the effective value + provenance; a drift here would make
+    /// the CLI/doctor/present disagree with the governor.
+    #[test]
+    fn the_compatibility_views_match_the_classifiers_in_all_three_states() {
+        let now = Some(1000);
+        let boot = Some("boot-a");
+        let cases = [
+            (
+                PolicyRead::Missing,
+                PolicyRead::Missing,
+                PolicyRead::Missing,
+            ),
+            (
+                PolicyRead::from_text("sv\n"),
+                PolicyRead::from_text("performance\n"),
+                PolicyRead::from_text("source=ec\nboottime=990\nboot_id=boot-a\n"),
+            ),
+            (
+                PolicyRead::from_text("v s\n"),
+                PolicyRead::from_text("turbo\n"),
+                PolicyRead::from_text("source=bogus\nboottime=990\nboot_id=boot-a\n"),
+            ),
+        ];
+
+        for (mode_read, tier_read, source_read) in cases {
+            let mode = classify_control(mode_read.clone());
+            let tier = classify_tier(tier_read.clone());
+            let source = classify_fan_source_read(
+                source_read.clone(),
+                boot,
+                now,
+                Some(FAN_SOURCE_MAX_AGE_S),
+            );
+
+            let mut snapshot = bare_snapshot();
+            snapshot.control = mode.effective();
+            snapshot.control_source = mode.source;
+            snapshot.control_error = mode.error.clone();
+            snapshot.intent = tier.effective();
+            snapshot.intent_source = tier.source;
+            snapshot.intent_error = tier.error.clone();
+            snapshot.fan_source = source.value.as_deref().and_then(FanSource::parse);
+            snapshot.fan_source_source = source.source;
+            snapshot.fan_source_error = source.error.clone();
+
+            assert_eq!(snapshot.control_read(), mode, "{mode_read:?}");
+            assert_eq!(snapshot.tier_read(), tier, "{tier_read:?}");
+            assert_eq!(snapshot.fan_source_read(), source, "{source_read:?}");
+        }
+    }
+
     #[test]
     fn the_manual_marker_has_six_cases() {
         // missing
@@ -1335,6 +1512,8 @@ mod tests {
             epp_actual_no_turbo: Some("1".to_owned()),
             epp_actual_epp: Some("performance".to_owned()),
             turbo: Turbo::Auto,
+            turbo_source: PolicySource::File,
+            turbo_error: None,
             turbo_guard: crate::TurboGuard::Allow,
             turbo_guard_reason: "ok".to_owned(),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
@@ -1368,6 +1547,8 @@ mod tests {
                 "fan_source_error",
                 "on_ac",
                 "turbo",
+                "turbo_source",
+                "turbo_error",
                 "turbo_guard",
                 "turbo_guard_reason",
                 "no_turbo_guarded",
@@ -1429,6 +1610,8 @@ mod tests {
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
             turbo: Turbo::Auto,
+            turbo_source: PolicySource::File,
+            turbo_error: None,
             turbo_guard: crate::TurboGuard::Allow,
             turbo_guard_reason: "ok".to_owned(),
             socket: std::path::PathBuf::from("/run/sv/control.sock"),
@@ -1485,6 +1668,8 @@ mod tests {
             epp_actual_no_turbo: None,
             epp_actual_epp: None,
             turbo: Turbo::Auto,
+            turbo_source: PolicySource::File,
+            turbo_error: None,
             turbo_guard: crate::TurboGuard::Allow,
             turbo_guard_reason: "ok".to_owned(),
             socket: PathBuf::from("/run/sv/control.sock"),

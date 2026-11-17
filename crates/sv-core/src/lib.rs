@@ -73,8 +73,8 @@ pub use observe::{
 };
 pub use policy::{
     classify_auto_tier, classify_control, classify_fan_source_read, classify_manual_fan,
-    classify_tier, AutoTierRead, ControlRead, FanSourceRead, ManualFan, PolicyRead, PolicySource,
-    TierRead,
+    classify_tier, classify_turbo, AutoTierRead, ControlRead, FanSourceRead, ManualFan, PolicyRead,
+    PolicySource, TierRead, TurboRead,
 };
 pub use policy::{
     epp_for, on_battery_from, ManualFanState, PolicySnapshot, Turbo, FAN_SOURCE_MAX_AGE_S,
