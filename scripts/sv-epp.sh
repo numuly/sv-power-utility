@@ -63,9 +63,10 @@ consensus_epp() {
 
 # Record what the nodes actually say after the write (S7).
 #
-# The file must be readable by the unprivileged CLI (`sv policy`/`sv doctor` run as `sv` or
-# `fedora`), so it is group-readable and owned by `sv-ctl`; if that chown is unavailable it
-# falls back to 0644 rather than leaving a root-only file (round 27 S1).
+# This is a DIAGNOSTIC file, not a secret: `0644 root:root` is the contract (TASKS r114 T173).
+# The old code tried `chown root:sv-ctl` and silently fell back to 0644 because
+# `sv-epp.service` has only CAP_DAC_OVERRIDE (no CAP_CHOWN) -- so the documented 0640 owner
+# never existed. One explicit mode is better than a fallback nobody can observe.
 write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
   local status="$1" control="$2" got_turbo="$3" got_epp="$4" reason="${5:-}"
   local tmp
@@ -84,8 +85,7 @@ write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
     log_warn "ERROR: cannot write $APPLIED_FILE"
     return 1
   }
-  chmod 0640 "$tmp" 2>/dev/null || true
-  chown root:sv-ctl "$tmp" 2>/dev/null || chmod 0644 "$tmp" 2>/dev/null || true
+  chmod 0644 "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$APPLIED_FILE" || {
     rm -f "$tmp"
     log_warn "ERROR: cannot install $APPLIED_FILE"

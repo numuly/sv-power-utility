@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Runtime permission contract for /run/sv-sentinel (TASKS r168/r173, 2026-11-17).
+#
+# The directory holds the turbo guard, the heartbeat, the manual marker, the fan source and
+# the single-governor lock. It used to be `0775 sv:sv-ctl`: any `sv-ctl` member (the desktop
+# user is one) could rename over those files -- i.e. forge "turbo allowed", a fresh heartbeat
+# or a manual fan -- and bypass the governor lock. The contract is now:
+#
+#   /run/sv-sentinel                 0755 sv   sv-ctl   (group may read, not write)
+#   /run/sv-sentinel/governor.lock   0644 sv   sv-ctl   (owner writes the holder record)
+#   /run/sv-sentinel/epp-applied     0644 root root    (diagnostic, not a secret)
+#
+# Read-only: no file is created or modified. Needs root for `runuser` and the owner checks.
+set -euo pipefail
+
+DIR=/run/sv-sentinel
+LOCK="$DIR/governor.lock"
+APPLIED="$DIR/epp-applied"
+GUARD="$DIR/turbo-guard"
+USER=fedora
+
+[ "$(id -u)" -eq 0 ] || { echo "FAIL: must run as root" >&2; exit 1; }
+[ -d "$DIR" ] || { echo "FAIL: $DIR does not exist (run systemd-tmpfiles --create)" >&2; exit 1; }
+
+fail=0
+check() { # <description> <command...>
+  local what="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    echo "ok   $what"
+  else
+    echo "FAIL $what" >&2
+    fail=1
+  fi
+}
+
+read -r dir_mode dir_owner dir_group <<<"$(stat -c '%a %U %G' "$DIR")"
+check "directory is 0755 sv sv-ctl (saw $dir_mode $dir_owner $dir_group)" \
+  test "$dir_mode $dir_owner $dir_group" = "755 sv sv-ctl"
+
+# The desktop user may READ the directory and the guard, but must not be able to write --
+# without this, rename-over of the guard/heartbeat/lock is possible.
+check "$USER cannot write $DIR" test -z "$(runuser -u "$USER" -- find "$DIR" -maxdepth 0 -writable 2>/dev/null)"
+check "$USER can read $GUARD" runuser -u "$USER" -- test -r "$GUARD"
+
+read -r lock_mode lock_owner lock_group <<<"$(stat -c '%a %U %G' "$LOCK")"
+check "governor.lock is 0644 sv sv-ctl (saw $lock_mode $lock_owner $lock_group)" \
+  test "$lock_mode $lock_owner $lock_group" = "644 sv sv-ctl"
+check "the sv governor can write governor.lock" runuser -u sv -- test -w "$LOCK"
+check "$USER cannot write governor.lock" test -z "$(runuser -u "$USER" -- find "$LOCK" -writable 2>/dev/null)"
+
+# TASKS r173: `sv-epp.sh` used to claim 0640 root:sv-ctl and silently fall back to 0644
+# (the unit has CAP_DAC_OVERRIDE, not CAP_CHOWN). The file is a diagnostic; assert the real
+# contract and that the unprivileged reader can consume it.
+if [ -f "$APPLIED" ]; then
+  read -r applied_mode applied_owner applied_group <<<"$(stat -c '%a %U %G' "$APPLIED")"
+  check "epp-applied is 0644 root root (saw $applied_mode $applied_owner $applied_group)" \
+    test "$applied_mode $applied_owner $applied_group" = "644 root root"
+  check "$USER can read epp-applied" runuser -u "$USER" -- test -r "$APPLIED"
+  if command -v /usr/local/bin/sv >/dev/null 2>&1; then
+    policy="$(runuser -u "$USER" -- /usr/local/bin/sv policy --kv 2>/dev/null || true)"
+    check "$USER's sv policy reports epp_applied=ok" \
+      grep -q '^epp_applied=ok$' <<<"$policy"
+  fi
+else
+  echo "FAIL $APPLIED is missing (sv-epp.timer has not run yet)" >&2
+  fail=1
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "RUNTIME PERMS FAILED" >&2
+  exit 1
+fi
+echo "runtime permissions OK"

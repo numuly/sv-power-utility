@@ -46,56 +46,153 @@ done
 
 require_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }; }
 
+# TASKS r114 T166: one wrapper for every destructive command, so `--dry-run` really is inert.
+# The uninstall branch used to call systemctl/rm directly and executed for real under --dry-run.
+run() {
+  if [ "$DRY" -eq 1 ]; then
+    echo "would run: $*"
+  else
+    "$@"
+  fi
+}
+
+remove() {
+  if [ "$DRY" -eq 1 ]; then
+    echo "would remove: $*"
+  else
+    rm -rf -- "$@"
+  fi
+}
+
+# Everything that makes up the running v2 stack. deploy.sh snapshots these BEFORE installing
+# anything; rollback.sh --v2 restores exactly this list (not just the three binaries).
+V2_FILES=(
+  /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray
+  /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
+  /usr/local/lib/sv/sv-epp.sh /usr/local/lib/sv/sv-sentinel.sh
+  /usr/local/lib/sv/sv-acpi-guard.sh /usr/local/lib/sv/manifest.sha256
+  /usr/local/share/man/man1/sv.1
+  /etc/systemd/system/sv.service /etc/systemd/system/sv-hw.service
+  /etc/systemd/system/sv-acpi-guard.service
+  /etc/systemd/system/sv-epp.service /etc/systemd/system/sv-epp.timer
+  /etc/systemd/system/sv-epp.path
+  /etc/systemd/system/sv-sentinel.service /etc/systemd/system/sv-sentinel.timer
+  /etc/systemd/system/sv-soak.service /etc/systemd/system/sv-soak.timer
+  /etc/systemd/system/sv-soak-window-verdict.service
+  /etc/systemd/system/sv-soak-window-verdict.timer
+  /etc/tmpfiles.d/sv-sentinel.conf
+  /etc/udev/rules.d/64-sv-epp-power.rules
+  /etc/sv.conf /etc/sv-hw.conf /etc/sv-profiles.conf /etc/sv-soak-window.conf
+)
+
+# Snapshot the CURRENT stack into a versioned release before the install starts.
+#   releases/<UTC>/{files.list,release.sha256,<mirrored paths>}
+# Keeps the newest three generations; older ones are deleted whole (no per-file `.bak` pile).
+snapshot_release() {
+  local when dir rel f entry
+  when="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUP/releases/$when"
+  # Same-second deploys (tests) must not share a release directory.
+  if [ -e "$dir" ]; then dir="$dir-$$"; fi
+  mkdir -p "$dir"
+  : > "$dir/files.list"
+
+  local files=("${V2_FILES[@]}")
+  for entry in /etc/systemd/system/sv.service.d/*.conf                /etc/systemd/system/sv-sentinel.service.d/*.conf; do
+    [ -e "$entry" ] && files+=("$entry")
+  done
+  for f in "${files[@]}"; do
+    [ -e "$f" ] || continue
+    rel="${f#/}"
+    mkdir -p "$dir/$(dirname "$rel")"
+    cp -a "$f" "$dir/$rel"
+    printf '%s\n' "$f" >> "$dir/files.list"
+  done
+  ( cd "$dir" && while IFS= read -r f; do rel="${f#/}"; sha256sum "$rel"; done       < files.list > release.sha256 )
+  echo "saved the running v2 stack -> $dir"
+
+  # Keep the newest three generations.
+  local old
+  while [ "$(find "$BACKUP/releases" -mindepth 1 -maxdepth 1 -type d | wc -l)" -gt 3 ]; do
+    old="$(find "$BACKUP/releases" -mindepth 1 -maxdepth 1 -type d | sort | head -1)"
+    rm -rf -- "$old"
+    echo "pruned old release: $old"
+  done
+}
+
 save() {
   local from="$1" to="$BACKUP$1"
   [ -e "$from" ] || return 0
   mkdir -p "$(dirname "$to")"
-  # Unconditional snapshot (audit #4): the old first-wins guard left a stale image on a
-  # second deploy. Rotate the previous snapshot aside first so the original is never lost.
-  if [ -e "$to" ]; then
-    cp -a "$to" "$to.$(date +%Y%m%d-%H%M%S).bak"
-  fi
+  # TASKS r114 T166: the versioned release above is the real history. Keep ONE flat copy too
+  # (old scripts/tests read it), but stop rotating `.<timestamp>.bak` per file forever --
+  # that is what grew /root/sv-v2-backup to 618 MB.
   cp -a "$from" "$to"
   echo "saved $from -> $to"
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
   require_root
-  # Disable the sentinel FIRST: it is only meaningful for the Rust governor,
-  # and leaving it armed would kill the Python governor we are restoring (F1).
-  systemctl disable --now sv-sentinel.timer 2>/dev/null || true
-  systemctl stop sv-sentinel.service 2>/dev/null || true
-  rm -f /etc/systemd/system/sv-sentinel.service \
-        /etc/systemd/system/sv-sentinel.timer \
-        /etc/tmpfiles.d/sv-sentinel.conf \
-        /usr/local/lib/sv/sv-sentinel.sh
-  rm -rf /etc/systemd/system/sv-sentinel.service.d
-  rm -rf /run/sv-sentinel
-  "$ROOT/scripts/rollback.sh"
-  # The Python-era executor patches are retired (A8): drop any deployed copy. There is no
-  # `--revert` call -- the scripts are gone, and there is no patched executor to restore.
-  rm -f /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch
-  rm -f /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
-  # The Rust executor, EPP applier and soak trio are part of the v2 stack too (audit #4):
-  # leaving any enabled keeps a second EC writer / EPP writer on the box after uninstall.
-  systemctl disable --now sv-hw.service sv-epp.timer sv-epp.path sv-soak.timer 2>/dev/null || true
-  rm -f /usr/local/bin/sv /usr/local/bin/sv-hw /usr/local/bin/sv-tray \
-        /usr/local/bin/sv-soak-sample /usr/local/bin/sv-soak-verdict /usr/local/bin/sv-soak-drive
-  rm -f /usr/local/lib/sv/sv-epp.sh
-  rm -f /usr/local/lib/sv/sv-acpi-guard.sh
-  rm -f /usr/local/lib/sv/manifest.sha256
-  rm -f /usr/local/share/man/man1/sv.1
-  rm -f /etc/systemd/system/sv-acpi-guard.service
-  rm -f /etc/systemd/system/sv-hw.service /etc/systemd/system/sv-epp.service \
-        /etc/systemd/system/sv-epp.timer /etc/systemd/system/sv-epp.path \
-        /etc/systemd/system/sv-soak.service \
-        /etc/systemd/system/sv-soak.timer \
-        /etc/systemd/system/sv-soak-window-verdict.service \
-        /etc/systemd/system/sv-soak-window-verdict.timer
-  rm -f /etc/sv-hw.conf /etc/sv-soak-window.conf
-  rm -f /etc/udev/rules.d/64-sv-epp-power.rules
-  udevadm control --reload-rules 2>/dev/null || true
-  systemctl daemon-reload || true
+  # TASKS r114 T166: PROVE the Python snapshot is restorable BEFORE the first stop/rm. The
+  # old code deleted the sentinel and the heartbeat dir and only then ran a rollback that was
+  # guaranteed to fail (`set -e` left the box half uninstalled).
+  if ! "$ROOT/scripts/rollback.sh" --python --check; then
+    echo "Refusing --uninstall: no verified Python snapshot; NOTHING was changed." >&2
+    exit 1
+  fi
+  if [ "$DRY" -eq 1 ]; then
+    echo "dry-run: would stop/disable the v2 units, roll back to the Python governor, then remove:"
+    echo "  /usr/local/bin/{sv,sv-hw,sv-tray,sv-soak-*}, /usr/local/lib/sv/*"
+    echo "  /etc/systemd/system/{sv-hw,sv-epp.*,sv-sentinel.*,sv-soak.*,sv-acpi-guard,*}"
+    echo "  /etc/udev/rules.d/64-sv-epp-power.rules, /etc/tmpfiles.d/sv-sentinel.conf"
+    echo "  (kept: /var/lib/sv policy files and /etc/sv.conf)"
+    run systemctl disable --now sv-sentinel.timer sv-sentinel.service sv-hw.service \
+        sv-epp.timer sv-epp.path sv-soak.timer sv-soak.service
+    "$ROOT/scripts/rollback.sh" --python --dry-run
+    exit 0
+  fi
+
+  # Disable the v2-only writers BEFORE the Python rollback (rollback.sh repeats this
+  # idempotently). All commands go through run()/remove(); under --dry-run nothing runs.
+  run systemctl disable --now sv-sentinel.timer sv-sentinel.service sv-hw.service \
+      sv-epp.timer sv-epp.path sv-soak.timer sv-soak.service 2>/dev/null || true
+  "$ROOT/scripts/rollback.sh" --python
+
+  # The Python-era executor patches are retired (A8): drop any deployed copy.
+  remove /usr/local/bin/panafanpwrd-state-patch
+  remove /usr/local/bin/panafanpwrd-pl-patch
+  remove /etc/systemd/system/panafanpwrd-ppd.service.d/40-executor-patches.conf
+  remove /etc/systemd/system/sv-sentinel.service
+  remove /etc/systemd/system/sv-sentinel.timer
+  remove /etc/systemd/system/sv-sentinel.service.d
+  remove /etc/tmpfiles.d/sv-sentinel.conf
+  remove /usr/local/lib/sv/sv-sentinel.sh
+  remove /run/sv-sentinel
+  # The Rust executor, EPP applier and soak trio are part of the v2 stack too.
+  remove /usr/local/bin/sv
+  remove /usr/local/bin/sv-hw
+  remove /usr/local/bin/sv-tray
+  remove /usr/local/bin/sv-soak-sample
+  remove /usr/local/bin/sv-soak-verdict
+  remove /usr/local/bin/sv-soak-drive
+  remove /usr/local/lib/sv/sv-epp.sh
+  remove /usr/local/lib/sv/sv-acpi-guard.sh
+  remove /usr/local/lib/sv/manifest.sha256
+  remove /usr/local/share/man/man1/sv.1
+  remove /etc/systemd/system/sv-acpi-guard.service
+  remove /etc/systemd/system/sv-hw.service
+  remove /etc/systemd/system/sv-epp.service
+  remove /etc/systemd/system/sv-epp.timer
+  remove /etc/systemd/system/sv-epp.path
+  remove /etc/systemd/system/sv-soak.service
+  remove /etc/systemd/system/sv-soak.timer
+  remove /etc/systemd/system/sv-soak-window-verdict.service
+  remove /etc/systemd/system/sv-soak-window-verdict.timer
+  remove /etc/sv-hw.conf
+  remove /etc/sv-soak-window.conf
+  remove /etc/udev/rules.d/64-sv-epp-power.rules
+  run udevadm control --reload-rules 2>/dev/null || true
+  run systemctl daemon-reload || true
   echo "uninstalled sv v2 (sentinel disabled, Python governor restored, binary removed)"
   exit 0
 fi
@@ -115,6 +212,7 @@ done
 
 require_root
 mkdir -p "$BACKUP"
+snapshot_release
 
 # 1) Binary.
 save /usr/local/bin/sv
@@ -198,6 +296,10 @@ install -D -m 0644 "$ROOT/systemd/sv-sentinel.service.d/40-fallback.conf" \
   /etc/systemd/system/sv-sentinel.service.d/40-fallback.conf
 if [ "$DRY" -eq 0 ]; then
   systemd-tmpfiles --create /etc/tmpfiles.d/sv-sentinel.conf 2>/dev/null || true
+  # TASKS r114 T168: tmpfiles only sets modes on entries it CREATES. An existing directory
+  # from an older deploy keeps 0775, so re-assert the tightened modes idempotently.
+  [ -d /run/sv-sentinel ] && chmod 0755 /run/sv-sentinel 2>/dev/null || true
+  [ -f /run/sv-sentinel/governor.lock ] && chmod 0644 /run/sv-sentinel/governor.lock 2>/dev/null || true
 fi
 
 # 4b) EPP/turbo applier (SKIN-THERMAL section 12.1-6): the unprivileged governor cannot write
@@ -317,4 +419,8 @@ if [ "$restart_ok" -eq 0 ]; then
 fi
 
 echo
+# TASKS r114 T167: root cannot (and must not) guess the desktop user's systemd bus. Say the
+# exact command instead of silently leaving the old tray process on the new file.
+echo "note: the desktop user's sv-tray is not restarted by root; run:"
+echo "      systemctl --user restart sv-tray"
 echo "roll back with: $ROOT/scripts/rollback.sh"

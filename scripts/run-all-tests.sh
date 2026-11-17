@@ -147,6 +147,9 @@ python3 "$ROOT/scripts/soak-verdict.py" --self-test
 # §7.2: replay each protected unit's REAL sandbox and prove it can still write its state dir.
 # A static `systemd-analyze verify` passed while the empty CapabilityBoundingSet was silently
 # breaking those writes, so this check exists precisely because it is NOT static.
+echo "== runtime permission contract (/run/sv-sentinel, r114 T168/T173)"
+"$ROOT/scripts/check-runtime-perms.sh"
+
 echo "== sandbox runtime write check (§7.2)"
 "$ROOT/scripts/check-sandbox-write.sh"
 
