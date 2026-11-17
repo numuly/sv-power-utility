@@ -142,10 +142,14 @@ pub struct RunningBinary {
 }
 
 /// The verdict for one running binary, kept pure so it can be tested without a machine.
+///
+/// `Unverified` is the third state (TASKS r115 T182): an unprivileged `sv doctor` cannot read
+/// another uid's `/proc/<pid>/exe`, so "no hash" must not be reported as "stale code".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunningVerdict {
     Ok,
     Warn(String),
+    Unverified(String),
 }
 
 /// Compare a running process with the installed file (TASKS r114 T167).
@@ -170,8 +174,15 @@ pub fn running_verdict(
         (Some(_), Some(_)) => RunningVerdict::Warn(format!(
             "the running {name} is not the installed binary; restart {name}"
         )),
-        (None, _) | (_, None) => RunningVerdict::Warn(format!(
-            "cannot verify the running {name} (installed or /proc hash unreadable)"
+        // A missing INSTALLED hash is a deploy problem, not a permission problem: keep it
+        // visible at the deploy check's existing severity.
+        (None, _) => RunningVerdict::Warn(format!(
+            "cannot verify the running {name} (installed hash unreadable)"
+        )),
+        // The process exists and the installed file is known, but /proc/<pid>/exe could not
+        // be hashed: an unprivileged caller hits this by design. Do not cry "old binary".
+        (Some(_), None) => RunningVerdict::Unverified(format!(
+            "running {name} hash needs root (/proc/<pid>/exe is not readable)"
         )),
     }
 }
@@ -861,7 +872,10 @@ fn check_deploy(snap: &Snapshot) -> Check {
     let mut manifest_notes = Vec::new();
     // TASKS r114 T167: a deployed file is not a running process. A deleted/old exe is a
     // warning about the RUNTIME, separate from the on-disk comparison above.
+    // TASKS r115 T182: an UNREADABLE /proc hash is only "unverified" -- in an unprivileged
+    // `sv doctor` that is the normal case, not evidence of stale code.
     let mut running_notes = Vec::new();
+    let mut running_unverified = Vec::new();
     let mut checked = 0usize;
     for bin in &snap.binary_hashes {
         let Some(installed) = &bin.installed else {
@@ -910,13 +924,19 @@ fn check_deploy(snap: &Snapshot) -> Check {
             .iter()
             .find(|bin| bin.name == process.name)
             .and_then(|bin| bin.installed.as_deref());
-        if let RunningVerdict::Warn(reason) = running_verdict(
+        match running_verdict(
             process.name,
             installed,
             process.hash.as_deref(),
             process.deleted,
         ) {
-            running_notes.push(format!("{reason} (pid {})", process.pid));
+            RunningVerdict::Warn(reason) => {
+                running_notes.push(format!("{reason} (pid {})", process.pid));
+            }
+            RunningVerdict::Unverified(reason) => {
+                running_unverified.push(format!("{reason} (pid {})", process.pid));
+            }
+            RunningVerdict::Ok => {}
         }
     }
     if snap.executor_processes > 1 {
@@ -966,6 +986,10 @@ fn check_deploy(snap: &Snapshot) -> Check {
             ", {} shadow accessor (no live executor)",
             snap.executor_shadows
         ));
+    }
+    // Only visible with `--all`/`--json`; the level stays `ok` (TASKS r115 T182).
+    if !running_unverified.is_empty() {
+        detail.push_str(&format!("; {}", running_unverified.join("; ")));
     }
     ok("deploy", detail)
 }
@@ -2074,10 +2098,42 @@ mod tests {
             running_verdict("sv", None, Some("abc"), false),
             RunningVerdict::Warn(_)
         ));
+        // TASKS r115 T182: an unreadable /proc hash (unprivileged doctor) is UNVERIFIED,
+        // not a stale-binary warning.
         assert!(matches!(
             running_verdict("sv", Some("abc"), None, false),
+            RunningVerdict::Unverified(_)
+        ));
+        // A deleted exe stays a warning even when the hash could not be read.
+        assert!(matches!(
+            running_verdict("sv", None, None, true),
             RunningVerdict::Warn(_)
         ));
+    }
+
+    /// TASKS r115 T182: a non-root doctor cannot hash another uid's `/proc/<pid>/exe`.
+    /// That must leave the deploy check at `ok` with the reason only in the detail/--all
+    /// view, while a real deleted/old binary (root) still warns (test above).
+    #[test]
+    fn an_unreadable_running_hash_keeps_deploy_ok() {
+        let mut snap = healthy();
+        for process in &mut snap.running {
+            process.hash = None;
+        }
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+        assert!(
+            check.detail.contains("needs root"),
+            "the reason belongs in the detail: {}",
+            check.detail
+        );
+        // The default (problems-only) view stays empty apart from the summary.
+        let out = render(&diagnose(&snap), false);
+        assert!(!out.lines().any(|line| line.starts_with("warn ")), "{out}");
+        assert!(out.contains("13 ok · 0 warn · 0 fail"), "{out}");
     }
 
     /// Round 29 S2: the detail must describe the actual live count, including zero.

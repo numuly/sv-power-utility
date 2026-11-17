@@ -34,12 +34,16 @@ BACKUP="${SV_BACKUP:-/root/sv-v2-backup}"
 DRY=0
 BUILD=0
 UNINSTALL=0
+PRUNE=0
+YES=0
 
 for arg in "$@"; do
   case "$arg" in
     --build) BUILD=1 ;;
     --dry-run) DRY=1 ;;
     --uninstall) UNINSTALL=1 ;;
+    --prune-backups) PRUNE=1 ;;
+    --yes) YES=1 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -120,6 +124,44 @@ snapshot_release() {
   done
 }
 
+# TASKS r115 T183: clean the LEGACY per-file `.bak` rotations from the old save().
+# Only `<name>.YYYYMMDD-HHMMSS.bak`; never `releases/*` and never a flat current file.
+# The plan is printed unless `--yes` is given; `--dry-run` never deletes even with `--yes`.
+prune_backups() {
+  [ -d "$BACKUP" ] || { echo "no backup directory: $BACKUP"; exit 0; }
+  local files=() dirs=() f n bytes human
+  while IFS= read -r -d '' f; do files+=("$f"); done < <(
+    find "$BACKUP" -path "$BACKUP/releases" -prune -o -type f \
+      -regextype posix-extended -regex '.*\.[0-9]{8}-[0-9]{6}\.bak$' -print0
+  )
+  while IFS= read -r -d '' f; do dirs+=("$f"); done < <(
+    find /tmp -maxdepth 1 -type d -name 'sv-restore-*' -mmin +10 -print0 2>/dev/null
+  )
+  n=${#files[@]}
+  bytes=0
+  if [ "$n" -gt 0 ]; then
+    bytes="$(find "$BACKUP" -path "$BACKUP/releases" -prune -o -type f \
+      -regextype posix-extended -regex '.*\.[0-9]{8}-[0-9]{6}\.bak$' -printf '%s\n' \
+      | awk '{s+=$1} END {printf "%d", s+0}')"
+  fi
+  human="$(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || printf '%s bytes' "$bytes")"
+  echo "prune plan: $n legacy .bak file(s), $human, under $BACKUP"
+  echo "            ${#dirs[@]} stale /tmp/sv-restore-* director(ies) older than 10 min"
+  echo "            kept: $BACKUP/releases/* (all generations) and the flat current files"
+  if [ "$DRY" -eq 1 ] || [ "$YES" -ne 1 ]; then
+    echo "no changes (pass --yes to delete; --dry-run never deletes)"
+    exit 0
+  fi
+  if [ "$n" -gt 0 ]; then
+    printf '%s\0' "${files[@]}" | xargs -0 rm -f --
+  fi
+  if [ "${#dirs[@]}" -gt 0 ]; then
+    printf '%s\0' "${dirs[@]}" | xargs -0 rm -rf --
+  fi
+  echo "pruned $n legacy .bak file(s) ($human) and ${#dirs[@]} stale temp director(ies)"
+  echo "releases untouched: $(find "$BACKUP/releases" -mindepth 1 -maxdepth 1 -type d | wc -l) generation(s)"
+}
+
 save() {
   local from="$1" to="$BACKUP$1"
   [ -e "$from" ] || return 0
@@ -130,6 +172,12 @@ save() {
   cp -a "$from" "$to"
   echo "saved $from -> $to"
 }
+
+if [ "$PRUNE" -eq 1 ]; then
+  require_root
+  prune_backups
+  exit 0
+fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
   require_root

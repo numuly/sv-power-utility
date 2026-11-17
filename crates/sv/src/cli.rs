@@ -2012,8 +2012,13 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         return Ok(if json {
             turbo_json(&snapshot)
         } else if snapshot.turbo_source == sv_core::PolicySource::Invalid {
-            let reason = snapshot.turbo_error.as_deref().unwrap_or("unknown");
-            format!("{} (file invalid: {reason})", current.name())
+            // `turbo_error` already reads `turbo file invalid: "of"`; prefixing it again
+            // made the line stutter (TASKS r115 T184).
+            let reason = snapshot
+                .turbo_error
+                .as_deref()
+                .unwrap_or("turbo file invalid");
+            format!("{} ({reason})", current.name())
         } else {
             let why = if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
@@ -3482,7 +3487,7 @@ mod tests {
         std::fs::write(&config.mode_file, "system\n").unwrap();
         std::fs::write(&config.turbo_file, "of\n").unwrap();
         let read = turbo(&config, &[], false).unwrap();
-        assert!(read.starts_with("off (file invalid:"), "{read}");
+        assert_eq!(read, "off (turbo file invalid: \"of\")");
         let json: serde_json::Value =
             serde_json::from_str(&turbo(&config, &[], true).unwrap()).unwrap();
         assert_eq!(json["turbo"], "off");
