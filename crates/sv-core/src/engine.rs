@@ -444,10 +444,17 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     );
                 }
                 crate::VendorTruth::Left(source) => {
-                    // The EC is already out (external clear / partial exit). Do not keep a
-                    // vendor loop that would write nothing: return to the envelope, where
-                    // `pl.step` re-asserts the tier cap on this very tick.
-                    if self.pl.mode() == crate::pl::PlMode::VendorPerf {
+                    // TASKS r125 T217 / r126 T218: the EC has CONFIRMED it left 0xFF, so end
+                    // ANY episode -- `VendorPerf` (a vendor loop would write nothing) AND
+                    // `Staging` (a surviving staging episode would stage again and pull 0xFF
+                    // back, undoing the external exit) -- and VOID any owed hand-back (an owed
+                    // exit would clear an EC that already left). No EC write here:
+                    // `pl.on_reconnect()` already cleared `last_send`, so this tick's
+                    // re-assert writes the tier cap.
+                    if self.pl.mode() == crate::pl::PlMode::TierEnvelope {
+                        // `set_mode` would be a no-op, so the owed exit needs its own line.
+                        self.pl.clear_exit_pending();
+                    } else {
                         self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
                     }
                     self.journal.event(&format!(
@@ -3095,6 +3102,88 @@ mod tests {
             "the tier envelope is what governs now"
         );
         assert!(journal.has("the EC is out of 0xFF after reconnect"));
+    }
+
+    /// TASKS r126 T218: `Left` must end a STAGING episode too -- leaving it running would
+    /// stage into 0xFF again and undo the external exit.
+    #[test]
+    fn a_left_reconnect_ends_staging_and_does_not_enter_0xff() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::Staging);
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x1")),
+            105,
+        );
+
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::TierEnvelope,
+            "a staging episode must not survive a confirmed exit"
+        );
+        assert!(!daemon.pl.exit_pending());
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.pl_limits(), crate::PowerLimits::new(17, 20).ok());
+
+        // The old staging episode does not advance into 0xFF on the next decision tick.
+        let mut ctx = ec_ctx(110, Some("0x1"), Some((None, false)));
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert!(journal.has("the EC is out of 0xFF after reconnect"));
+    }
+
+    /// TASKS r126 T218: an owed hand-back is VOID when the EC has already left -- even in the
+    /// envelope, where `set_mode` would be a no-op.
+    #[test]
+    fn a_left_reconnect_voids_an_owed_exit_in_the_envelope() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        daemon.pl.owe_exit();
+        assert!(daemon.pl.exit_pending());
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x1")),
+            105,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(!daemon.pl.exit_pending(), "the EC left; nothing is owed");
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.pl_limits(), crate::PowerLimits::new(17, 20).ok());
+    }
+
+    /// The same owed exit must be voided in `Staging` as well (the mode change clears it).
+    #[test]
+    fn a_left_reconnect_voids_an_owed_exit_in_staging() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::Staging);
+        daemon.pl.owe_exit();
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x1")),
+            105,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(!daemon.pl.exit_pending());
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.pl_limits(), crate::PowerLimits::new(17, 20).ok());
     }
 
     /// Without PL authority the governor must still not pretend the EC left 0xFF.
