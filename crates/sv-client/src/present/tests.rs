@@ -52,6 +52,29 @@ fn the_tray_follows_the_system_language() {
     assert_eq!(ZH.tier_labels.len(), 4);
 }
 
+/// r131: a terminal below 64 columns used to be a dead end. The fallback names the width and
+/// promises the read-only page, in the same language as the rest of the UI.
+#[test]
+fn a_narrow_terminal_is_told_the_width_and_gets_the_overview() {
+    let zh = text_for("zh_CN.UTF-8");
+    assert_eq!(zh.too_narrow(53), "终端太窄：至少 64 列（当前 53 列）");
+    assert!(
+        zh.narrow_fallback().contains("只读概览"),
+        "{}",
+        zh.narrow_fallback()
+    );
+    let en = text_for("en_US.UTF-8");
+    assert_eq!(
+        en.too_narrow(53),
+        "terminal too narrow: at least 64 columns (now 53)"
+    );
+    assert!(
+        en.narrow_fallback().contains("read-only overview"),
+        "{}",
+        en.narrow_fallback()
+    );
+}
+
 #[test]
 fn the_detail_rows_say_what_they_are() {
     assert_eq!(EN.details, "Details");

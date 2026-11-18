@@ -269,8 +269,25 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             // print ONE line and exit 2 instead of drawing a menu that wraps.
             let cols = menu::terminal_width().unwrap_or(menu::DEFAULT_COLS);
             if cols < menu::MIN_COLS {
-                say_err!("{}", sv_client::present::text().too_narrow(cols));
-                return Ok(ExitCode::from(cli::EXIT_USAGE));
+                // r131: a narrow window is not an error -- answer with the same read-only
+                // page `sv overview` prints, so `sv` always shows something useful.
+                let text = sv_client::present::text();
+                say!("{}", text.too_narrow(cols));
+                say!("{}", text.narrow_fallback());
+                let socket = socket_override.unwrap_or_else(|| config.socket.clone());
+                let view = cli::present_view(&config, &socket);
+                for line in sv_client::present::overview_lines(
+                    &view,
+                    &text,
+                    sv_client::present::Style::plain(),
+                ) {
+                    say!("{line}");
+                }
+                return Ok(ExitCode::from(if view.reachable {
+                    EXIT_OK
+                } else {
+                    cli::EXIT_UNREACHABLE
+                }));
             }
             let socket = socket_override.unwrap_or_else(|| config.socket.clone());
             let style = if json || std::env::var_os("NO_COLOR").is_some() {

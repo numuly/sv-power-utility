@@ -580,6 +580,17 @@ impl Text {
         }
     }
 
+    /// r131: what `sv` does instead of refusing on a narrow terminal -- it shows the same
+    /// read-only page `sv overview` prints, so the command always answers.
+    #[must_use]
+    pub fn narrow_fallback(&self) -> &'static str {
+        if self.zh {
+            "下面是只读概览；把窗口拉宽到 64 列以上可用交互菜单"
+        } else {
+            "showing the read-only overview; widen to 64 columns for the interactive menu"
+        }
+    }
+
     fn executor_silent(&self) -> &'static str {
         if self.zh {
             "执行器没有响应"
