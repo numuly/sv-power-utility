@@ -17,8 +17,16 @@ pub struct LoopState {
     /// The AC state read ONCE per tick, shared by the PL envelope, the battery cap and the
     /// effective-tier journal.
     pub battery_now: Option<bool>,
+    /// TASKS r127 T219: the CPU-busy sample read ONCE per tick. The 0xFF rebuild gate needs a
+    /// ONE-TICK delta: sampling it only when a build decision happens made the delta span the
+    /// downtime and read 20 % on a fully loaded machine.
+    pub busy_pct: Option<u8>,
     /// A resume/reconnect forces one re-assert; cleared when a curve write lands.
     pub pending_resume: bool,
+    /// TASKS r127 T219: the startup rebuild found the EC in 0xFF; the FIRST telemetry tick
+    /// must gate it through staging when the machine is busy and the fan is still cold. One
+    /// shot: cleared as soon as it has been evaluated.
+    pub vendor_gate_due: bool,
 }
 
 /// What the skin-trust vote did this tick.
