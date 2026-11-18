@@ -522,29 +522,37 @@ if [ "$UNIT_STATE" = "active" ] || [ "$UNIT_STATE" = "activating" ]; then
       ;;
   esac
   if [ "$EXEC_DEAD" -eq 1 ]; then
-    if [ "$EXEC_SUB" = "auto-restart" ] && [ ! -e "$ACPI_PROC" ]; then
-      log_warn "ERROR: $EXECUTOR_UNIT is crash-looping and $ACPI_PROC is missing -- acpi_call is not loaded (dkms broken? run sv-acpi-guard.service, then restart $EXECUTOR_UNIT)"
-    fi
-    if executor_start_allowed; then
-      log "executor $EXECUTOR_UNIT is $EXEC_SIG; starting it (the governor cannot write the EC)"
-      # sv-hw now limits its own restarts (StartLimitBurst), so a crash loop parks the unit
-      # in `failed`. systemd rejects a bare `start` then ("start request repeated too
-      # quickly") -- reset-failed is the documented remedy and a no-op on a healthy unit.
-      systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
-      if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
-        log "executor $EXECUTOR_UNIT started"
-      else
-        log_warn "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
+    # TASKS r130 T224: with no acpi_call mailbox no executor can start. Do not reset-failed,
+    # do not start, and do not consume the start cooldown; say it once per state change via
+    # the existing signature file. The module coming back falls through to the normal path
+    # on the very next tick, no human intervention.
+    if [ ! -e "$ACPI_PROC" ]; then
+      if [ "$(cat "$EXECUTOR_SIG_FILE" 2>/dev/null || true)" != "no-acpi" ]; then
+        log_warn "executor cannot start: acpi_call not found (not installed or not loaded); fan and power are the firmware's"
       fi
-      state_write "$EXECUTOR_STAMP" "$(date +%s)"
+      state_write "$EXECUTOR_SIG_FILE" "no-acpi"
     else
-      # Cooldown: log once per distinct state instead of every 30 s tick. A sustained crash
-      # loop used to fill the journal with nothing but "start cooldown active".
-      if [ "$(cat "$EXECUTOR_SIG_FILE" 2>/dev/null || true)" != "$EXEC_SIG" ]; then
-        log "executor $EXECUTOR_UNIT is $EXEC_SIG; start cooldown active"
+      if executor_start_allowed; then
+        log "executor $EXECUTOR_UNIT is $EXEC_SIG; starting it (the governor cannot write the EC)"
+        # sv-hw now limits its own restarts (StartLimitBurst), so a crash loop parks the unit
+        # in `failed`. systemd rejects a bare `start` then ("start request repeated too
+        # quickly") -- reset-failed is the documented remedy and a no-op on a healthy unit.
+        systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
+        if systemctl start "$EXECUTOR_UNIT" 2>/dev/null; then
+          log "executor $EXECUTOR_UNIT started"
+        else
+          log_warn "ERROR: failed to start $EXECUTOR_UNIT; the governor cannot drive the EC"
+        fi
+        state_write "$EXECUTOR_STAMP" "$(date +%s)"
+      else
+        # Cooldown: log once per distinct state instead of every 30 s tick. A sustained crash
+        # loop used to fill the journal with nothing but "start cooldown active".
+        if [ "$(cat "$EXECUTOR_SIG_FILE" 2>/dev/null || true)" != "$EXEC_SIG" ]; then
+          log "executor $EXECUTOR_UNIT is $EXEC_SIG; start cooldown active"
+        fi
       fi
+      state_write "$EXECUTOR_SIG_FILE" "$EXEC_SIG"
     fi
-    state_write "$EXECUTOR_SIG_FILE" "$EXEC_SIG"
   fi
 
   # TASKS S7 (F8): the unit answers `is-active`, but is it WORKING? A wedged executor keeps

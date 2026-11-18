@@ -17,7 +17,7 @@
 #   8. executor dead           -> must reset-failed + start it, not trip
 #   9. executor cooldown       -> second start suppressed
 #  10. executor crash loop     -> activating/auto-restart counts as dead (2026-11-04)
-#  11. crash loop + no acpi_call -> the journal must NAME the missing module
+#  11. crash loop + no acpi_call -> the journal must NAME it and NOT try to start
 #  12. trip + live executor + refused cool -> must NOT write _FSL directly (two-writer race)
 #  13. torn streak file        -> must not abort the watchdog (counts as 0)
 #  14. planted symlink         -> state writes must not follow it (TASKS S2)
@@ -397,7 +397,7 @@ fi
 expect_actions 2 "reset-failed + start the executor"
 expect_log "activating/auto-restart" "the crash loop is named"
 
-case_header "executor-crash-loop + missing /proc/acpi/call (must name the cause)"
+case_header "executor-crash-loop + missing /proc/acpi/call (must name it, not start)"
 : > "$DRILL_LOG"
 : > "$DRILL_SENTINEL_LOG"
 rm -f "$SB/state/executor_last_start" "$SB/state/executor_state"
@@ -413,8 +413,10 @@ if ! env SV_SENTINEL_STATE="$SB/state" \
     bash "$SENTINEL"; then
   fail "sentinel exited non-zero"
 fi
-expect_actions 2 "reset-failed + start the executor"
-expect_log "acpi_call is not loaded" "the missing module is named"
+# TASKS r130 T224: nothing can start without the mailbox, so the old reset-failed+start is
+# gone; the cause is named once instead.
+expect_actions 0 "no reset-failed, no start without a mailbox"
+expect_log "acpi_call not found" "the missing module is named"
 
 case_header "trip with the executor ALIVE and a refused cool write (no direct _FSL write)"
 reset_case

@@ -104,6 +104,11 @@ if [ -z "$cases_printed" ] || [ "$cases_printed" -ne "$case_headers" ]; then
 fi
 rm -f "$drill_out"
 
+# TASKS r130 T224: without acpi_call the sentinel must not try to start the executor. The
+# drill counts its own cases and fails on any mismatch, like the main one.
+echo "== sentinel no-acpi drill (isolated, 3 cases)"
+"$ROOT/scripts/sentinel-no-acpi-drill.sh"
+
 # §4.5: the acpi_call repair path. Isolated (stubbed rpm/dkms/modprobe, every path in a temp
 # dir); a missing/stale cache must fail loudly, not silently disable the self-heal.
 echo "== acpi_call guard drill (isolated, 4 cases)"
