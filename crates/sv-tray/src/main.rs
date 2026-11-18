@@ -379,6 +379,9 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
             tier: policy.tier_read(),
             control: policy.control_read(),
             error: err,
+            // TASKS r130 T225: no mailbox at all is "the firmware owns the fan", not
+            // "the executor went silent". A mailbox that EXISTS keeps the old sentence.
+            no_ec_writer: !sv_client::acpi::writer_present(),
             ..View::default()
         },
     };

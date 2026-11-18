@@ -581,8 +581,8 @@ fn check_executor(snap: &Snapshot) -> Check {
             return warn(
                 "executor",
                 format!(
-                    "no EC writer: {} missing (acpi_call not installed or not loaded); fan/PL \
-                     are the firmware's; turbo follows the die-only safety line",
+                    "acpi_call not found: {} is missing (not installed or not loaded); fan \
+                     and power are the firmware's; turbo follows the CPU temperature",
                     sv_client::acpi::call_path().display()
                 ),
             );
@@ -644,7 +644,7 @@ fn check_writer(snap: &Snapshot) -> Check {
     // TASKS r129 T222: no mailbox and no executor is not a half-stopped stack -- nothing on
     // this machine writes the EC, which is the firmware's job now.
     if writer_state(snap) == WriterState::Dark {
-        return ok("writer", "covered by the missing EC writer");
+        return ok("writer", "acpi_call not found: nothing writes the fan");
     }
     if snap.units.is_empty() {
         return warn("writer", "unit state unavailable (systemctl show failed)");
@@ -733,7 +733,7 @@ fn check_socket(snap: &Snapshot) -> Check {
     // TASKS r129 T222: the socket is part of the executor stack that cannot exist without a
     // mailbox; with no EC writer at all its absence is expected, not a second failure.
     if writer_state(snap) == WriterState::Dark {
-        return ok("socket", "covered by the missing EC writer");
+        return ok("socket", "acpi_call not found: nothing writes the fan");
     }
     let Some(socket) = &snap.socket else {
         return fail(
@@ -1702,9 +1702,8 @@ mod tests {
             .find(|check| check.name == "executor")
             .expect("executor");
         assert!(
-            executor.detail.contains("no EC writer")
-                && executor.detail.contains("acpi_call")
-                && executor.detail.contains("die-only"),
+            executor.detail.contains("acpi_call not found")
+                && executor.detail.contains("fan and power"),
             "{}",
             executor.detail
         );

@@ -1525,3 +1525,44 @@ mod r66_claims {
         }
     }
 }
+
+/// TASKS r130 T225: "no acpi_call" is its own calm sentence, not "the executor is not
+/// responding". Both languages are exact, the tooltip and the menu use the same text, and
+/// the four readings stay `-` (nothing is invented).
+#[test]
+fn no_acpi_call_says_whose_the_fan_is() {
+    let view = View {
+        reachable: false,
+        no_ec_writer: true,
+        ..view_at(true)
+    };
+    let zh = text_for("zh_CN.UTF-8");
+    let en = text_for("en_US.UTF-8");
+    assert_eq!(
+        view.status_text(&zh),
+        "未检测到 acpi_call · 风扇和功耗由固件接管"
+    );
+    assert_eq!(
+        view.status_text(&en),
+        "acpi_call not found · fan and power are the firmware's"
+    );
+    assert_eq!(tooltip_line(&view, &zh), view.status_text(&zh));
+    assert_eq!(tooltip_line(&view, &en), view.status_text(&en));
+
+    let rows = details_rows(&view, &en);
+    assert_eq!(
+        rows[0],
+        "acpi_call not found · fan and power are the firmware's"
+    );
+    assert_eq!(rows.len(), 5);
+    for row in &rows[1..] {
+        assert!(row.ends_with('-'), "a reading must stay `-`: {row}");
+    }
+
+    // The same silence WITHOUT the dark flag keeps the r129 sentence.
+    let broken = View {
+        reachable: false,
+        ..view_at(true)
+    };
+    assert_eq!(broken.status_text(&en), "the executor is not responding");
+}

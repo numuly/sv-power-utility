@@ -67,11 +67,23 @@ impl CliError {
     }
 
     /// The executor did not answer.
+    ///
+    /// TASKS r130 T225: when there is no acpi_call mailbox at all, the nine EC commands share
+    /// this exit, so the hint is appended ONCE here instead of in every command. A mailbox
+    /// that exists (the `Broken` case) keeps the old message: the executor should be there.
     #[must_use]
     pub fn unreachable(message: impl Into<String>) -> Self {
+        let mut message = message.into();
+        if !sv_client::acpi::writer_present() {
+            message.push_str(&format!(
+                " (acpi_call not found: {} is missing; fan and power are the firmware's — \
+                 see sv doctor)",
+                sv_client::acpi::call_path().display()
+            ));
+        }
         Self {
             code: EXIT_UNREACHABLE,
-            message: message.into(),
+            message,
         }
     }
 
@@ -1267,7 +1279,7 @@ pub fn format_status_dark(
     );
     [
         format!("control {control_text}"),
-        "fan/PL firmware (no EC writer)".to_owned(),
+        "fan/power firmware (acpi_call not found)".to_owned(),
         format!("turbo {turbo}"),
         cpu,
     ]
@@ -1315,6 +1327,8 @@ pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_cli
             tier: policy.tier_read(),
             control: policy.control_read(),
             error: err,
+            // TASKS r130 T225: same rule as the tray's reader.
+            no_ec_writer: !sv_client::acpi::writer_present(),
             ..sv_client::present::View::default()
         },
     };
@@ -3822,6 +3836,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r130 T225: the nine EC commands share `CliError::unreachable`, so the hint is
+    /// appended there once -- and only when the mailbox is really missing (`Broken` keeps
+    /// the old message).
+    #[test]
+    fn the_unreachable_hint_names_acpi_call_only_when_it_is_missing() {
+        let dir = std::env::temp_dir().join(format!("sv-cli-hint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let absent = dir.join("absent");
+        let mailbox = dir.join("call");
+        std::fs::write(&mailbox, "").expect("mailbox");
+
+        std::env::set_var("SV_ACPI_CALL", &absent);
+        let err = CliError::unreachable("no usable answer");
+        assert!(err.to_string().contains("acpi_call not found"), "{err}");
+        assert!(err.to_string().contains("see sv doctor"), "{err}");
+
+        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        let err = CliError::unreachable("no usable answer");
+        assert_eq!(err.to_string(), "no usable answer");
+
+        std::env::remove_var("SV_ACPI_CALL");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// TASKS r129 T222: with no EC writer the status is four honest lines -- no fan rpm, no
     /// PL watts, no "executor" row -- and the control mode is marked as intent only.
     #[test]
@@ -3829,15 +3867,15 @@ mod tests {
         let text = format_status_dark(
             &control("sv"),
             &TurboGuard::Allow,
-            "ok (no EC writer: die-only 52C)",
+            "ok (acpi_call not found: CPU temperature 52C)",
             Some(48),
         );
         assert_eq!(
             text.lines().collect::<Vec<_>>(),
             [
                 "control sv (intent only)",
-                "fan/PL firmware (no EC writer)",
-                "turbo allow: ok (no EC writer: die-only 52C)",
+                "fan/power firmware (acpi_call not found)",
+                "turbo allow: ok (acpi_call not found: CPU temperature 52C)",
                 "cpu 48 °C (sysfs)",
             ]
         );

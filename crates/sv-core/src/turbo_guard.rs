@@ -151,7 +151,7 @@ impl TurboGuardState {
             };
             let allow = || TurboGuardOutcome {
                 allow: true,
-                reason: format!("ok (no EC writer: die-only {die}C)"),
+                reason: format!("ok (acpi_call not found: CPU temperature {die}C)"),
                 skin,
                 vr: input.vr,
                 die: Some(die),
@@ -372,7 +372,7 @@ mod tests {
         let mut state = TurboGuardState::default();
         let out = state.step(dark(100, Some(60)));
         assert!(out.allow, "{out:?}");
-        assert!(out.reason.contains("die-only"), "{out:?}");
+        assert!(out.reason.contains("acpi_call not found"), "{out:?}");
         assert_eq!(out.die, Some(60));
 
         // Skin/VR do not exist without the executor: a hot value in that shape is ignored.
@@ -391,7 +391,7 @@ mod tests {
         assert!(!state.step(dark(149, Some(78))).allow);
         let out = state.step(dark(150, Some(78)));
         assert!(out.allow, "30 s below the die re-allow line: {out:?}");
-        assert!(out.reason.contains("die-only"), "{out:?}");
+        assert!(out.reason.contains("acpi_call not found"), "{out:?}");
 
         // Missing die, battery and an invalid mode still deny (they are not about the EC).
         assert_eq!(

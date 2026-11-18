@@ -4574,7 +4574,7 @@ mod tests {
         daemon.guard_step(Some(60), crate::BootTime(100), None);
         let (allow, reason) = host.last().expect("the guard was published");
         assert!(allow, "{reason}");
-        assert!(reason.contains("die-only"), "{reason}");
+        assert!(reason.contains("acpi_call not found"), "{reason}");
 
         // Same silence, but the mailbox is there: the executor SHOULD be there, keep denying.
         hw.inner.ec_missing.store(false, Ordering::SeqCst);

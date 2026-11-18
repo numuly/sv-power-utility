@@ -588,6 +588,16 @@ impl Text {
         }
     }
 
+    /// TASKS r130 T225: there is no acpi_call mailbox at all, so fan/power belong to the
+    /// firmware. Plain words on purpose: this is read by a person, not a sysadmin.
+    fn no_ec_writer_sentence(&self) -> &'static str {
+        if self.zh {
+            "未检测到 acpi_call · 风扇和功耗由固件接管"
+        } else {
+            "acpi_call not found · fan and power are the firmware's"
+        }
+    }
+
     fn tier_invalid_sentence(&self) -> &'static str {
         if self.zh {
             "档位文件无效，需要重新选一档"
@@ -689,6 +699,10 @@ pub struct View {
     pub t_max: Option<f64>,
     pub reachable: bool,
     pub error: String,
+    /// TASKS r130 T225: the socket did not answer AND `/proc/acpi/call` does not exist.
+    /// Money is on no controller at all, so the UI says whose the fan is instead of
+    /// "executor unreachable". Defaulted to `false` so `Live`/`Broken` keep their sentence.
+    pub no_ec_writer: bool,
     // ---- r43 T1: everything below comes from the SAME snapshot + policy read ----
     /// Package power from the executor's RAPL sample (display value).
     pub power_w: Option<f64>,
@@ -838,7 +852,13 @@ impl View {
     /// terminal composes the tier into it, the tray keeps its r54 sentence).
     fn state(&self) -> State {
         if !self.reachable {
-            return State::Unreachable;
+            // TASKS r130 T225: no mailbox is not "the executor is silent", it is "the
+            // firmware owns the fan" -- a different, calmer sentence.
+            return if self.no_ec_writer {
+                State::NoEcWriter
+            } else {
+                State::Unreachable
+            };
         }
         if self.control.source == PolicySource::Invalid {
             return State::ModeInvalid;
@@ -888,6 +908,7 @@ impl View {
     pub fn status_sentence(&self, t: &Text) -> String {
         match self.state() {
             State::Unreachable => t.executor_silent().to_owned(),
+            State::NoEcWriter => t.no_ec_writer_sentence().to_owned(),
             State::ModeInvalid => t.mode_invalid_sentence().to_owned(),
             State::Firmware => t.firmware_sleep_sentence().to_owned(),
             State::ManualFan(duty) => t.manual_fan(duty),
@@ -1196,6 +1217,8 @@ pub fn firmware_toggle_write(control: &ControlRead) -> &'static str {
 /// The state classification behind the status sentence.
 enum State {
     Unreachable,
+    /// TASKS r130 T225: no socket answer and no `/proc/acpi/call` -- the firmware's machine.
+    NoEcWriter,
     ModeInvalid,
     Firmware,
     ManualFan(u8),
@@ -1352,6 +1375,9 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         t_max: snapshot.max_temp(),
         reachable: true,
         error: String::new(),
+        // A snapshot that decoded is by definition the `Live` case (TASKS r130 T225); the
+        // two Err construction points set this.
+        no_ec_writer: false,
         power_w: snapshot.power_w(),
         temps: snapshot.temperatures().clone(),
         on_ac: policy.on_ac,
