@@ -1589,3 +1589,78 @@ fn no_acpi_call_says_whose_the_fan_is() {
     };
     assert_eq!(broken.status_text(&en), "the executor is not responding");
 }
+
+/// TASKS r131 T227: the governor's own continuous curve claims `override:<n>` exactly like a
+/// third party's `fan-speed`. The `Continuous` fan source (same boot) says who wrote it, so
+/// the sentence must name sv's curve instead of calling the governor a human; a human's
+/// marker still wins, and a released/EC override is still manual.
+#[test]
+fn the_governors_curve_is_not_called_manual() {
+    let zh = text_for("zh_CN.UTF-8");
+    let en = text_for("en_US.UTF-8");
+    let curve = View {
+        claim: "override:10".to_owned(),
+        fan_source: Some(sv_core::FanSource::Continuous),
+        fan_source_source: Some(PolicySource::File),
+        ..view_at(true)
+    };
+    assert_eq!(
+        curve.status_text(&zh),
+        "风扇由 sv 曲线控制（10 %），档位和功耗上限照常"
+    );
+    assert_eq!(
+        curve.status_text(&en),
+        "fan on sv's curve (10%), tiers and PL still apply"
+    );
+    // The tooltip and the menu row go through the same sentence: they cannot disagree.
+    assert_eq!(tooltip_line(&curve, &zh), curve.status_text(&zh));
+
+    // The human's marker still wins over the curve.
+    let marked = View {
+        manual: true,
+        ..curve.clone()
+    };
+    assert!(
+        marked.status_text(&zh).contains("风扇手动钉在 10 %"),
+        "{}",
+        marked.status_text(&zh)
+    );
+
+    // A third party's override on a released fan is unchanged (r118 T193).
+    let third_party = View {
+        claim: "override:5".to_owned(),
+        fan_source: Some(sv_core::FanSource::Released),
+        fan_source_source: Some(PolicySource::File),
+        ..view_at(true)
+    };
+    assert!(
+        third_party.status_text(&zh).contains("风扇手动钉在 5 %"),
+        "{}",
+        third_party.status_text(&zh)
+    );
+
+    // Continuous with no confirming number must not fall back to "manual" either.
+    let no_number = View {
+        claim: "auto:cool".to_owned(),
+        ..curve.clone()
+    };
+    assert!(
+        no_number
+            .status_text(&zh)
+            .contains("风扇由 sv 曲线控制（0 %）"),
+        "{}",
+        no_number.status_text(&zh)
+    );
+
+    // A `Manual` source without a duty is still the unconfirmed manual sentence.
+    let manual_source = View {
+        claim: "auto:cool".to_owned(),
+        fan_source: Some(sv_core::FanSource::Manual),
+        fan_source_source: Some(PolicySource::File),
+        ..view_at(true)
+    };
+    assert_eq!(
+        manual_source.status_text(&zh),
+        "手动标记在，但执行器报的不是手动占空比，无法确认"
+    );
+}

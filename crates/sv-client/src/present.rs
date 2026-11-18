@@ -521,6 +521,17 @@ impl Text {
         }
     }
 
+    /// TASKS r131 T227: the governor's OWN continuous curve holds the fan. The executor's
+    /// claim is still `override:<n>` (it cannot know who wrote it), so the sentence must name
+    /// the curve instead of calling the governor a human with a manual override.
+    fn sv_curve_fan(&self, duty: u8) -> String {
+        if self.zh {
+            format!("风扇由 sv 曲线控制（{duty} %），档位和功耗上限照常")
+        } else {
+            format!("fan on sv's curve ({duty}%), tiers and PL still apply")
+        }
+    }
+
     fn manual_fan(&self, duty: u8) -> String {
         if self.zh {
             format!("风扇手动钉在 {duty} %，风扇曲线让位，档位和功耗上限照常")
@@ -886,10 +897,23 @@ impl View {
             .strip_prefix("override:")
             .and_then(|d| d.parse::<u8>().ok())
             .filter(|duty| *duty > 0);
+        // TASKS r131 T227: the human's marker still wins over everything below.
+        if self.manual {
+            return claim_duty.map_or(State::ManualUnconfirmed, State::ManualFan);
+        }
+        // The governor's own continuous curve writes a non-zero duty, so the executor's claim
+        // is `override:<n>` exactly like a third party's `fan-speed`. `Continuous` (from the
+        // governor's own fan-source record, same boot) says who wrote it; do not call the
+        // governor "manual". The claim still carries the duty; with no number say 0 %.
+        if self.fan_source == Some(sv_core::FanSource::Continuous)
+            && self.fan_source_source == Some(PolicySource::File)
+        {
+            return State::SvCurve(claim_duty.unwrap_or(0));
+        }
         if let Some(duty) = claim_duty {
             return State::ManualFan(duty);
         }
-        if self.manual || self.fan_source == Some(sv_core::FanSource::Manual) {
+        if self.fan_source == Some(sv_core::FanSource::Manual) {
             return State::ManualUnconfirmed;
         }
         if self.tier.source == PolicySource::Invalid {
@@ -923,6 +947,7 @@ impl View {
             State::ModeInvalid => t.mode_invalid_sentence().to_owned(),
             State::Firmware => t.firmware_sleep_sentence().to_owned(),
             State::ManualFan(duty) => t.manual_fan(duty),
+            State::SvCurve(duty) => t.sv_curve_fan(duty),
             State::ManualUnconfirmed => t.manual_unconfirmed(),
             State::TierInvalid => t.tier_invalid_sentence().to_owned(),
             State::Battery => t.battery_hold(t.tier_labels[1]),
@@ -1233,6 +1258,8 @@ enum State {
     ModeInvalid,
     Firmware,
     ManualFan(u8),
+    /// TASKS r131 T227: the governor's own continuous curve holds the fan at `n` percent.
+    SvCurve(u8),
     /// TASKS r118 T193: the manual marker is set but the executor's claim confirms no duty.
     ManualUnconfirmed,
     TierInvalid,
