@@ -427,34 +427,66 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // TASKS S2 (F3): the restarted executor does not know what cap the EC still
             // holds, so re-send ours on this very tick rather than at the next heartbeat.
             self.pl.on_reconnect();
-            // TASKS r67 T84: the same rebuild as at startup, for the reconnect case. A
-            // `vendor` regime means the EC is at 0xFF (our envelope assert may not land);
-            // an unknown one means it may still be there after a partial exit -- owe the
-            // hand-back now rather than write over a state nobody named.
-            if let Some(state) = telemetry.status.pl.as_ref() {
-                if state.mode.as_deref() == Some("vendor") {
+            // TASKS r67 T84 / r125 T217: the same rebuild as at startup, but the EC's `EPLE`
+            // is the TRUTH and the executor's `pl_mode`/`known` is memory. After a bare
+            // `sv-hw` restart that memory is empty while the EC may still be at 0xFF; the old
+            // order looked at `known` first, owed a hand-back, and dropped the 0xFF at the
+            // next tick -- before the operator's own `pl --reset` could run (measured 07:55).
+            match Self::vendor_truth_of(&telemetry) {
+                crate::VendorTruth::Inside => {
+                    // `EPLE=0x0` (or, with AML unreadable, a `vendor` claim): stay inside.
+                    // Any owed exit is void -- the EC never left.
+                    self.pl.clear_exit_pending();
                     self.pl.set_mode(crate::pl::PlMode::VendorPerf);
-                    self.journal
-                        .event("pl: rebuilt from executor status after reconnect (vendor)");
-                } else if !state.known {
-                    // TASKS r71 T97: same authority gate as at startup (a PL-less config
-                    // cannot have left 0xFF, and a clear would be the only PL write it ever
-                    // makes).
-                    if pl_authority(&self.config) {
-                        self.pl.owe_exit();
-                        self.journal
-                            .event("pl: state unknown after reconnect; owing one hand-back");
-                    } else {
-                        self.journal.event(
-                            "pl: state unknown after reconnect; not touching it \
-                             (this config does not manage PL)",
-                        );
+                    self.journal.event(
+                        "pl: rebuilt from the EC after reconnect (EPLE=0x0: still in the \
+                         firmware 0xFF policy)",
+                    );
+                }
+                crate::VendorTruth::Left(source) => {
+                    // The EC is already out (external clear / partial exit). Do not keep a
+                    // vendor loop that would write nothing: return to the envelope, where
+                    // `pl.step` re-asserts the tier cap on this very tick.
+                    if self.pl.mode() == crate::pl::PlMode::VendorPerf {
+                        self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
                     }
-                } else {
-                    let label = state.mode.as_deref().unwrap_or("unknown");
                     self.journal.event(&format!(
-                        "pl: rebuilt from executor status after reconnect ({label})"
+                        "pl: the EC is out of 0xFF after reconnect ({source}); the tier \
+                         envelope governs"
                     ));
+                }
+                crate::VendorTruth::Unknown => {
+                    // No AML answer: fall back to the executor's memory, exactly as before.
+                    // An unknown state after a restart is the one case where owing a hand-back
+                    // is the safe direction (the EC may still hold `SEPL(0)`).
+                    if let Some(state) = telemetry.status.pl.as_ref() {
+                        if state.mode.as_deref() == Some("vendor") {
+                            self.pl.clear_exit_pending();
+                            self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+                            self.journal
+                                .event("pl: rebuilt from executor status after reconnect (vendor)");
+                        } else if !state.known {
+                            // TASKS r71 T97: same authority gate as at startup (a PL-less
+                            // config cannot have left 0xFF, and a clear would be the only PL
+                            // write it ever makes).
+                            if pl_authority(&self.config) {
+                                self.pl.owe_exit();
+                                self.journal.event(
+                                    "pl: state unknown after reconnect; owing one hand-back",
+                                );
+                            } else {
+                                self.journal.event(
+                                    "pl: state unknown after reconnect; not touching it \
+                                     (this config does not manage PL)",
+                                );
+                            }
+                        } else {
+                            let label = state.mode.as_deref().unwrap_or("unknown");
+                            self.journal.event(&format!(
+                                "pl: rebuilt from executor status after reconnect ({label})"
+                            ));
+                        }
+                    }
                 }
             }
             self.curve.require_self_check(); // re-run self-check after reconnect
@@ -966,19 +998,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         true
     }
 
-    /// What the EC/executor says about the firmware 0xFF policy (TASKS r121/r122).
+    /// What the EC/executor says about the firmware 0xFF policy (TASKS r121/r122/r125).
     ///
     /// The EC's `EPLE` is the truth; the executor's claim is the fallback when AML could not
     /// be read. The precedence itself lives in [`crate::VendorTruth::from_ec`], shared with
     /// `sv-hw` -- two implementations of this is exactly what T212 removed.
     fn vendor_truth(&self, ctx: &TickContext) -> crate::VendorTruth {
-        let eple = ctx
-            .telemetry
+        Self::vendor_truth_of(&ctx.telemetry)
+    }
+
+    /// [`Self::vendor_truth`] for a bare telemetry snapshot (the reconnect path has no
+    /// `TickContext` yet).
+    fn vendor_truth_of(telemetry: &Telemetry) -> crate::VendorTruth {
+        let eple = telemetry
             .aml
             .as_ref()
             .and_then(|aml| aml.get("EPLE"))
             .and_then(|raw| crate::parse_aml_hex(raw));
-        let claim = ctx.telemetry.status.pl.as_ref();
+        let claim = telemetry.status.pl.as_ref();
         crate::VendorTruth::from_ec(
             eple,
             crate::PlClaim {
@@ -2925,6 +2962,167 @@ mod tests {
         daemon.vendor_step(&mut ctx);
         assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
         assert!(!daemon.pl.exit_pending());
+    }
+
+    /// A telemetry snapshot for the reconnect tests: fan claim, PL claim, EPLE (or no AML).
+    fn reconnect_telemetry(
+        pl: Option<(Option<&str>, bool)>,
+        eple: Option<&str>,
+    ) -> crate::Telemetry {
+        let mut status = crate::StatusView::new("auto:cool", BTreeMap::new());
+        if let Some((mode, known)) = pl {
+            status = status.with_pl(mode.map(str::to_owned), known);
+        }
+        let aml = eple.map(|value| {
+            let mut aml = BTreeMap::new();
+            aml.insert("EPLE".to_owned(), value.to_owned());
+            aml
+        });
+        crate::Telemetry {
+            status,
+            power_watts: None,
+            skin1: None,
+            skin2: None,
+            skin_raw_c: None,
+            vr_c: None,
+            aml,
+        }
+    }
+
+    /// Bring a daemon through one unreachable tick and one fresh one with `snapshot`.
+    fn reconnect_with(
+        daemon: &mut Daemon<TestClock, TestTemps, TestHw, RecordingJournal, TestHost>,
+        hw: &TestHw,
+        snapshot: crate::Telemetry,
+        at: u64,
+    ) {
+        hw.inner.telemetry_down.store(true, Ordering::SeqCst);
+        assert!(daemon
+            .telemetry_step(crate::BootTime(at.saturating_sub(1)))
+            .is_none());
+        hw.inner.telemetry_down.store(false, Ordering::SeqCst);
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(snapshot);
+        assert!(daemon.telemetry_step(crate::BootTime(at)).is_some());
+    }
+
+    /// TASKS r125 T217: `sv-hw` restarted (its `pl_mode` is gone) while the EC is still at
+    /// `EPLE=0x0`. The reconnect must KEEP the vendor mode -- the old order looked at
+    /// `known` first, owed a hand-back and dropped the 0xFF before `pl --reset` could run.
+    #[test]
+    fn a_reconnect_keeps_0xff_when_the_ec_says_eple_is_zero() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        // The executor restarted: it knows nothing, but the EC is inside 0xFF.
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0")),
+            105,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(
+            !daemon.pl.exit_pending(),
+            "the EC never left; nothing is owed"
+        );
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert!(journal.has("rebuilt from the EC after reconnect"));
+
+        // The next decision tick keeps it (the EC still says 0x0).
+        let mut ctx = ec_ctx(110, Some("0x0"), Some((None, false)));
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The EC's truth beats a stale claim in both directions.
+    #[test]
+    fn a_reconnect_trusts_the_ec_over_the_executor_claim() {
+        // `EPLE=0x0` + claim `none`: the EC wins -> vendor.
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((Some("none"), true)), Some("0x0")),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(!daemon.pl.exit_pending());
+
+        // `EPLE=0x1` + claim `vendor`: the EC wins -> back to the envelope, no vendor loop.
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((Some("vendor"), true)), Some("0x1")),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(journal.has("the EC is out of 0xFF after reconnect"));
+    }
+
+    /// `EPLE=0x1` (with an unhelpful claim): the EC has ALREADY left 0xFF, so no hand-back is
+    /// owed -- the tier envelope simply governs again. A clear here would be an unnecessary EC
+    /// write; the safe "owe an exit" case is the one where AML is unreadable (the existing
+    /// `vendor_exit_pending_restart_on_reconnect_owes_one_hand_back`, `aml=None`).
+    #[test]
+    fn a_reconnect_with_eple_one_returns_to_the_envelope_without_a_clear() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x1")),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(
+            !daemon.pl.exit_pending(),
+            "the EC is already out: nothing is owed"
+        );
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            daemon.pl_limits(),
+            crate::PowerLimits::new(17, 20).ok(),
+            "the tier envelope is what governs now"
+        );
+        assert!(journal.has("the EC is out of 0xFF after reconnect"));
+    }
+
+    /// Without PL authority the governor must still not pretend the EC left 0xFF.
+    #[test]
+    fn a_reconnect_keeps_0xff_even_without_pl_authority() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            // This config manages no PL at all (no pl_per_tier, no pl_watts).
+            GovernorConfig {
+                vendor_perf: true,
+                ..GovernorConfig::default()
+            },
+        );
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0")),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(!daemon.pl.exit_pending());
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

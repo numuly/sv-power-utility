@@ -274,6 +274,9 @@ fn main() -> ExitCode {
     if let Some(file) = rapl {
         server = server.with_rapl(file);
     }
+    // TASKS r125 T217: a restarted executor's first `status` must not say "nothing decided"
+    // while the EC is still in 0xFF -- one EPLE read seeds the regime (live only).
+    server.prime_from_ec();
     // No signal handler in this slice: SIGTERM ends the process and leaves the
     // socket file behind, which the next start reclaims via the stale check below.
     let stop = Arc::new(AtomicBool::new(false));

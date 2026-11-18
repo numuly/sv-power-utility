@@ -479,6 +479,28 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         }
     }
 
+    /// TASKS r125 T217: seed the reported PL regime from the EC at startup.
+    ///
+    /// The executor's `pl_mode` is memory and a restart is exactly when memory is empty, while
+    /// the EC may still be inside the firmware's 0xFF policy. One `EPLE` read makes the FIRST
+    /// `status` truthful (`pl_mode: "vendor"` instead of `null`) and lets the governor's
+    /// reconnect see the same truth it would otherwise have to re-derive. The cap itself stays
+    /// UNKNOWN (`limits_known: false`): it is not readable.
+    ///
+    /// Live only: shadow must not touch the transport.
+    pub fn prime_from_ec(&mut self) {
+        if self.mode != RunMode::Live {
+            return;
+        }
+        if let Some(0) = self.read_eple() {
+            self.pl_mode = Some("vendor");
+            self.journal.event(
+                "startup: the EC is still in the firmware 0xFF policy (EPLE=0x0); \
+                 reporting it as the PL regime",
+            );
+        }
+    }
+
     /// Handle one request line and return the reply line (without the newline).
     ///
     /// Never panics and never disconnects on bad input: a malformed request is a
@@ -2608,6 +2630,46 @@ mod tests {
         let mut snap = server(RunMode::Live, &[]);
         snap.handle_line(r#"{"command":"snapshot"}"#);
         assert_eq!(snap.acpi.calls.len(), 11, "the full snapshot stays 11");
+    }
+
+    /// TASKS r125 T217: the FIRST status after a restart must reflect the EC, not "nothing
+    /// decided". `EPLE=0` is the 0xFF policy; `EPLE=1` says the EC is out (the cap is still
+    /// unknown), and shadow must not read at all.
+    #[test]
+    fn startup_primes_the_pl_regime_from_the_ec() {
+        let mode = |s: &mut Server<MockAcpi, VecJournal>| {
+            let reply = s.handle_line(r#"{"command":"status"}"#);
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            (
+                v["pl_mode"].as_str().map(str::to_owned),
+                v["limits_known"].as_bool().unwrap_or(true),
+            )
+        };
+
+        let mut s = server(RunMode::Live, &["0x0"]);
+        s.prime_from_ec();
+        assert_eq!(mode(&mut s), (Some("vendor".to_owned()), false));
+        assert!(
+            s.acpi.calls.iter().any(|call| call.contains(".EPLE")),
+            "the prime reads the EC: {:?}",
+            s.acpi.calls
+        );
+
+        let mut s = server(RunMode::Live, &["0x1"]);
+        s.prime_from_ec();
+        assert_eq!(
+            mode(&mut s),
+            (None, false),
+            "out of 0xFF says nothing about which cap holds"
+        );
+
+        let mut s = server(RunMode::Shadow, &[]);
+        s.prime_from_ec();
+        assert!(
+            s.acpi.calls.is_empty(),
+            "shadow must not touch the transport"
+        );
+        assert_eq!(mode(&mut s), (None, false));
     }
 
     /// TASKS r124 T215: `pl --reset` after a bare `sv-hw` restart used the executor's DEFAULT
