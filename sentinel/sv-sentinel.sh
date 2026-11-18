@@ -426,7 +426,9 @@ trip() {
   #   * the governor is stopped BEFORE the write so it cannot re-assert its own curve
   #     afterwards;
   #   * and a failed write is logged instead of being swallowed by `|| true`.
-  log_warn "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
+  if [ "$TRIP_QUIET" -eq 0 ]; then
+    log_warn "TRIP: $reason -> starting fallback, stopping $GOVERNOR_UNIT, forcing cool"
+  fi
   activate_fallback
   # TASKS r118 T198: the stop is CHECKED, not assumed. A timed-out/refused stop used to be
   # swallowed by `|| true`, the trip stamped `last_trip` anyway, and the 300 s cooldown then
@@ -444,6 +446,10 @@ trip() {
   if "$SV_BIN" --config "$GOV_CONF" fan-profile cool >/dev/null 2>&1; then
     log "forced cool via $SV_BIN"
     cooled=0
+  elif [ "$no_writer" -eq 1 ]; then
+    # TASKS r136 T234: no mailbox -> a bounded restart cannot make writes possible. Keep the
+    # `sv fan-profile cool` attempt above and let the incomplete alert name the cause.
+    :
   else
     # The direct write is only safe when the executor is NOT running: two writers on the same
     # write-then-read mailbox interleave (AGENTS §1.2-7). A failed `sv fan-profile cool` does
@@ -456,7 +462,9 @@ trip() {
         # TASKS S8 (round 26): an ACTIVE executor that does not answer is HUNG, not healthy.
         # One bounded restart (the unit is ours to restart), wait for its socket, retry the
         # cool write. Never write _FSL directly while the unit runs: two writers race.
-        log_warn "WARN: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- one bounded restart, then retry (NOT writing _FSL directly)"
+        if [ "$TRIP_QUIET" -eq 0 ]; then
+          log_warn "WARN: forcing cool failed but $EXECUTOR_UNIT is $exec_state -- one bounded restart, then retry (NOT writing _FSL directly)"
+        fi
         systemctl reset-failed "$EXECUTOR_UNIT" 2>/dev/null || true
         timeout 10 systemctl restart "$EXECUTOR_UNIT" 2>/dev/null || true
         waited=0
@@ -472,7 +480,9 @@ trip() {
           # (bounded, round 28 S3), confirm it is gone, and only then write `_FSL 0` + the
           # cool curve directly. A unit that refuses to stop is left alone: a second writer
           # is worse than a seized fan.
-          log_warn "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
+          if [ "$TRIP_QUIET" -eq 0 ]; then
+            log_warn "WARN: forcing cool still failed after the bounded restart; stopping $EXECUTOR_UNIT for a direct release"
+          fi
           if stop_executor_bounded; then
             # TASKS r118 T198: `direct_release` returning 0 is a CONFIRMED `_FSL 0`; the cool
             # curve may still have failed, and it logs that as an ERROR itself.
@@ -480,7 +490,9 @@ trip() {
               direct_release && cooled=0
             fi
           else
-            log_warn "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
+            if [ "$TRIP_QUIET" -eq 0 ]; then
+              log_warn "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
+            fi
             state_write "$DIRECT_PENDING_FILE" 1
           fi
         fi
@@ -488,7 +500,9 @@ trip() {
       *)
         case "$exec_state" in
           inactive|failed)
-            log_warn "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
+            if [ "$TRIP_QUIET" -eq 0 ]; then
+              log_warn "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
+            fi
             if [ "$no_writer" -eq 0 ]; then
               direct_release && cooled=0
             fi
@@ -497,7 +511,9 @@ trip() {
             # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
             # worse than a seized fan (AGENTS §1.2-7), so leave the EC alone and say so. The
             # pending marker lets a later tick finish once the unit is confirmed inactive.
-            log_warn "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly (the retry stays pending)"
+            if [ "$TRIP_QUIET" -eq 0 ]; then
+              log_warn "ERROR: forcing cool failed and $EXECUTOR_UNIT is '${exec_state:-unknown}' -- cannot confirm it stopped; NOT writing the EC directly (the retry stays pending)"
+            fi
             state_write "$DIRECT_PENDING_FILE" 1
             ;;
         esac
@@ -535,6 +551,13 @@ trip() {
 # stopped, so no new trigger will fire, but the fan may still be seized.
 retry_direct_pending
 
+# TASKS r136 T234: while an incomplete trip is already in the state file, the per-tick
+# chatter (`hot:`, the trip preamble, the failed-cool WARNs, the governor `note:`) is
+# silenced; the action still runs and `trip_incomplete()` owns the (backed-off) alert. The
+# FIRST tick -- no state file yet -- logs exactly as before.
+TRIP_QUIET=0
+if trip_state_read; then TRIP_QUIET=1; fi
+
 temp="$(hotest_temp)"
 if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then
   streak=$(cat "$STREAK_FILE" 2>/dev/null || echo 0)
@@ -544,14 +567,18 @@ if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then
   case "$streak" in ''|*[!0-9]*) streak=0;; esac
   streak=$((streak + 1))
   state_write "$STREAK_FILE" "$streak"
-  log "hot: ${temp}C >= ${CEIL_C}C (streak $streak/$STREAK_REQUIRED)"
+  if [ "$TRIP_QUIET" -eq 0 ]; then
+    log "hot: ${temp}C >= ${CEIL_C}C (streak $streak/$STREAK_REQUIRED)"
+  fi
   if [ "$streak" -ge "$STREAK_REQUIRED" ]; then
     if trip "sustained ${temp}C >= ${CEIL_C}C"; then
       state_write "$STREAK_FILE" 0
     else
       # TASKS r118 T198: keep the streak so the NEXT tick retries instead of waiting for three
       # more hot checks; the trip itself said why it was incomplete.
-      log "the trip did not complete; keeping the hot streak for the next tick"
+      # TASKS r136 T234: this tick is now an incomplete trip too -- from here on (including
+      # the governor `note:` later in this same tick) the alert is the only log line.
+      TRIP_QUIET=1
     fi
   fi
 else
@@ -581,7 +608,9 @@ if command -v systemctl >/dev/null 2>&1; then
       # inactive/deactivating: the governor is down while we are in the danger
       # window only if the machine is also warm; a stopped governor is itself
       # fail-safe (ExecStopPost pins cool). Only trip if it was expected up.
-      log "note: $GOVERNOR_UNIT is $UNIT_STATE (not tripping; fail-safe baseline holds)"
+      if [ "$TRIP_QUIET" -eq 0 ]; then
+        log "note: $GOVERNOR_UNIT is $UNIT_STATE (not tripping; fail-safe baseline holds)"
+      fi
       ;;
   esac
 fi

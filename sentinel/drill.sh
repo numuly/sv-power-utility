@@ -787,8 +787,9 @@ expect_log "forced cool via" "the retry wrote cool through sv"
 case_header "incomplete trip: one alert in 3 ticks, backoff reminder, then recovery"
 reset_case
 rm -f "$SB/state/streak" "$SB/state/gov_stopped"
-for _ in 1 2 3; do
+for tick in 1 2 3; do
   : > "$DRILL_LOG"
+  : > "$DRILL_SENTINEL_LOG"
   if ! env SV_SENTINEL_STATE="$SB/state" \
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
@@ -798,14 +799,17 @@ for _ in 1 2 3; do
       DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
       SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
       bash "$SENTINEL"; then
-    fail "sentinel exited non-zero (incomplete tick)"
+    fail "sentinel exited non-zero (incomplete tick $tick)"
   fi
+  cp "$DRILL_SENTINEL_LOG" "$SB/state/sentinel-tick$tick.log"
 done
-if [ "$(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")" -eq 1 ]; then
+cat "$SB/state/sentinel-tick1.log" "$SB/state/sentinel-tick2.log" \
+    "$SB/state/sentinel-tick3.log" > "$SB/state/sentinel-all.log"
+if [ "$(grep -c 'TRIP INCOMPLETE' "$SB/state/sentinel-all.log")" -eq 1 ]; then
   ok "three incomplete ticks produced ONE alert"
 else
-  fail "expected one TRIP INCOMPLETE, got $(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")"
-  sed 's/^/     /' "$DRILL_SENTINEL_LOG" >&2
+  fail "expected one TRIP INCOMPLETE, got $(grep -c 'TRIP INCOMPLETE' "$SB/state/sentinel-all.log")"
+  sed 's/^/     /' "$SB/state/sentinel-all.log" >&2
 fi
 if grep -q '^n=3$' "$SB/state/trip_incomplete" 2>/dev/null \
    && grep -q '^logs=1$' "$SB/state/trip_incomplete" 2>/dev/null; then
@@ -818,6 +822,32 @@ if grep -q "fan-profile cool" "$DRILL_LOG"; then
 else
   fail "the last tick did not attempt a cool write"
 fi
+# TASKS r136 T234: only the FIRST tick may carry the normal chatter (`hot:` and the trip
+# preamble happen before the first attempt can know it will be incomplete); the post-trip
+# line and the governor note are already silenced on that same tick.
+for needle in "hot:" "TRIP: sustained" "forcing cool failed"; do
+  if [ "$(grep -c -- "$needle" "$SB/state/sentinel-all.log")" -eq 1 ]; then
+    ok "\"$needle\" appears once (first tick only)"
+  else
+    fail "\"$needle\" appeared $(grep -c -- "$needle" "$SB/state/sentinel-all.log") times in 3 ticks"
+  fi
+done
+for needle in "did not complete" "note: drill-governor.service is inactive"; do
+  if grep -q -- "$needle" "$SB/state/sentinel-all.log"; then
+    fail "\"$needle\" printed during the incomplete trip"
+  else
+    ok "\"$needle\" stayed silent"
+  fi
+done
+for tick in 2 3; do
+  bad=$(grep -cE 'hot:|TRIP:|forcing cool failed|did not complete|note: .*is inactive' \
+        "$SB/state/sentinel-tick$tick.log" || true)
+  if [ "$bad" -eq 0 ]; then
+    ok "tick $tick stayed silent (no hot/preamble/WARN/note)"
+  else
+    fail "tick $tick printed $bad per-tick line(s): $(cat "$SB/state/sentinel-tick$tick.log")"
+  fi
+done
 
 now=$(date +%s)
 sed -i "s/^last_log=.*/last_log=$((now - 600))/" "$SB/state/trip_incomplete"
@@ -916,13 +946,25 @@ if grep -q "no EC writer (acpi_call not found)" "$DRILL_SENTINEL_LOG"; then
 else
   fail "the no-writer reason is missing: $(tail -2 "$DRILL_SENTINEL_LOG")"
 fi
+if grep -q "still incomplete" "$DRILL_SENTINEL_LOG"; then
+  fail "a changed reason was reported as a backoff reminder"
+else
+  ok "the changed reason was a FULL alert, not a reminder"
+fi
+if [ "$(grep -c "TRIP: sustained" "$DRILL_SENTINEL_LOG")" -eq 1 ]; then
+  ok "the second tick's preamble stayed silent"
+else
+  fail "the trip preamble printed on the changed-reason tick"
+fi
 
-case_header "no mailbox: no direct EC write attempt, cool still tried every tick"
+case_header "no mailbox: no direct writes, no per-tick chatter, cool still tried"
 reset_case
 rm -f "$SB/state/streak" "$SB/state/gov_stopped" "$SB/acpi-call" "$SB/acpi-trace"
 : > "$SB/acpi-trace"
-for _ in 1 2; do
+: > "$SB/state/sentinel-all.log"
+for tick in 1 2 3; do
   : > "$DRILL_LOG"
+  : > "$DRILL_SENTINEL_LOG"
   if ! env SV_SENTINEL_STATE="$SB/state" \
       SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
       SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
@@ -935,15 +977,41 @@ for _ in 1 2; do
       DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
       SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
       bash "$SENTINEL"; then
-    fail "sentinel exited non-zero (no-mailbox tick)"
+    fail "sentinel exited non-zero (no-mailbox tick $tick)"
+  fi
+  cp "$DRILL_SENTINEL_LOG" "$SB/state/sentinel-tick$tick.log"
+  cat "$DRILL_SENTINEL_LOG" >> "$SB/state/sentinel-all.log"
+  if grep -q "fan-profile cool" "$DRILL_LOG"; then
+    ok "tick $tick still attempted sv fan-profile cool"
+  else
+    fail "tick $tick skipped the cool attempt"
   fi
 done
+if [ "$(grep -c 'TRIP INCOMPLETE' "$SB/state/sentinel-all.log")" -eq 1 ]; then
+  ok "three no-mailbox ticks produced ONE TRIP alert"
+else
+  fail "expected one TRIP alert, got $(grep -c 'TRIP INCOMPLETE' "$SB/state/sentinel-all.log")"
+fi
+for tick in 2 3; do
+  bad=$(grep -cE 'hot:|TRIP:|forcing cool failed|did not complete|note: .*is inactive' \
+        "$SB/state/sentinel-tick$tick.log" || true)
+  if [ "$bad" -eq 0 ]; then
+    ok "tick $tick stayed silent (no hot/preamble/WARN/note)"
+  else
+    fail "tick $tick printed $bad per-tick line(s): $(cat "$SB/state/sentinel-tick$tick.log")"
+  fi
+done
+if grep -q "hot:" "$SB/state/sentinel-tick1.log"; then
+  ok "the FIRST tick kept the normal hot line"
+else
+  fail "the first tick lost its normal hot line"
+fi
 if [ -s "$SB/acpi-trace" ] || [ -e "$SB/acpi-call" ]; then
   fail "a direct mailbox write was attempted without a mailbox"
 else
   ok "no direct mailbox write was attempted"
 fi
-if grep -q "no EC writer (acpi_call not found)" "$DRILL_SENTINEL_LOG"; then
+if grep -q "no EC writer (acpi_call not found)" "$SB/state/sentinel-all.log"; then
   ok "the incomplete reason names the missing EC writer"
 else
   fail "no 'no EC writer' reason"
@@ -952,6 +1020,31 @@ if grep -q "fan-profile cool" "$DRILL_LOG"; then
   ok "the last tick still tried sv fan-profile cool"
 else
   fail "the cool attempt was skipped too"
+fi
+# TASKS r136 T234: an ACTIVE executor must not get a bounded restart without a mailbox.
+: > "$DRILL_LOG"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_SENTINEL_ACPI_PROC="$SB/does-not-exist" \
+    SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+    SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (active executor, no mailbox)"
+fi
+if grep -qE "reset-failed drill-executor|systemctl restart drill-executor|systemctl stop drill-executor" "$DRILL_LOG"; then
+  fail "a bounded restart/stop ran although no mailbox exists"
+  sed 's/^/     /' "$DRILL_LOG" >&2
+else
+  ok "no executor restart/stop without a mailbox"
+fi
+if ! grep -q "fan-profile cool" "$DRILL_LOG"; then
+  fail "the active-executor tick skipped the cool attempt"
 fi
 
 # TASKS r66 T75: every policy read carried the sentinel's OWN config path (the sentinel used
