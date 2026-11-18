@@ -17,12 +17,14 @@
 //! * [`snapshot`] — the one `Snapshot` decoder, with the old-executor fallback.
 //! * [`render`] — the formatting rules both surfaces must agree on.
 //! * [`ppd`] — the read-only power-profiles-daemon observation (TASKS S6: out of `sv-hw`).
+//! * [`acpi`] — the read-only `/proc/acpi/call` probe (TASKS r129 T222/T223).
 //!
 //! The tray is still a **policy client**: it reads snapshots and writes the intent/mode files.
 //! Nothing here sends an EC write on its own.
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod acpi;
 pub mod config;
 pub mod paths;
 pub mod policy;

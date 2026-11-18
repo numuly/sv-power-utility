@@ -88,6 +88,11 @@ pub struct TurboGuardInput {
     pub die: Option<i32>,
     /// The executor answered this tick.
     pub executor_ok: bool,
+    /// TASKS r129 T223: the executor did not answer AND there is no EC mailbox at all
+    /// (`/proc/acpi/call` missing: acpi_call not installed or not loaded). Fan and PL are the
+    /// firmware's; turbo then follows a die-only safety line because the executor's skin/VR
+    /// sensors do not exist. A mailbox that EXISTS but does not answer is `Broken`, not this.
+    pub no_ec_writer: bool,
 }
 
 /// The state machine's answer for one tick.
@@ -135,6 +140,53 @@ impl TurboGuardState {
         }
         if input.mode_source == PolicySource::Invalid {
             return denied("mode invalid".to_owned(), self.recover_since);
+        }
+        // TASKS r129 T223: no EC writer at all (acpi_call missing) is not a failure. The
+        // firmware owns fan/PL and the executor's skin/VR sensors cannot be read, so turbo
+        // follows a die-only line: the CPU package temperature is a LOCAL sysfs read. A
+        // mailbox that exists but nobody answers is still `Broken` below and keeps denying.
+        if input.no_ec_writer {
+            let Some(die) = input.die else {
+                return denied("sensor missing".to_owned(), self.recover_since);
+            };
+            let allow = || TurboGuardOutcome {
+                allow: true,
+                reason: format!("ok (no EC writer: die-only {die}C)"),
+                skin,
+                vr: input.vr,
+                die: Some(die),
+                recover_since: None,
+            };
+            if die >= TURBO_GUARD_DIE_DENY_C {
+                self.blocked = true;
+                self.recover_since = None;
+                return denied(format!("die {die}C >= {TURBO_GUARD_DIE_DENY_C}C"), None);
+            }
+            // Never crossed the die line since start: allow straight away, even in the band.
+            if !self.blocked {
+                self.recover_since = None;
+                return allow();
+            }
+            // After a die deny, the die alone must stay below its re-allow line for 30 s.
+            if die > TURBO_GUARD_DIE_ALLOW_C {
+                self.recover_since = None;
+                return denied(format!("cooling (die {die}C)"), None);
+            }
+            let since = *self.recover_since.get_or_insert(input.now);
+            return if input.now.saturating_sub(since) >= TURBO_GUARD_RECOVER_S {
+                self.blocked = false;
+                self.recover_since = None;
+                allow()
+            } else {
+                denied(
+                    format!(
+                        "cooling {}s/{}s",
+                        input.now.saturating_sub(since),
+                        TURBO_GUARD_RECOVER_S
+                    ),
+                    Some(since),
+                )
+            };
         }
         if !input.executor_ok {
             return denied("executor unreachable".to_owned(), self.recover_since);
@@ -297,7 +349,64 @@ mod tests {
             vr,
             die,
             executor_ok: true,
+            no_ec_writer: false,
         }
+    }
+
+    /// TASKS r129 T223: the executor is gone AND the mailbox is gone (acpi_call missing).
+    /// Skin/VR come from the executor, so this shape only has the local die temperature.
+    fn dark(now: u64, die: Option<i32>) -> TurboGuardInput {
+        TurboGuardInput {
+            no_ec_writer: true,
+            executor_ok: false,
+            skin1: None,
+            skin2: None,
+            vr: None,
+            ..input(now, None, None, die)
+        }
+    }
+
+    #[test]
+    fn without_an_ec_writer_turbo_follows_the_die_only_line() {
+        // Below the die line: allow at once, and the reason says which line was used.
+        let mut state = TurboGuardState::default();
+        let out = state.step(dark(100, Some(60)));
+        assert!(out.allow, "{out:?}");
+        assert!(out.reason.contains("die-only"), "{out:?}");
+        assert_eq!(out.die, Some(60));
+
+        // Skin/VR do not exist without the executor: a hot value in that shape is ignored.
+        let mut hot = dark(100, Some(60));
+        hot.skin1 = Some(90);
+        hot.skin2 = Some(90);
+        hot.vr = Some(99);
+        assert!(TurboGuardState::default().step(hot).allow);
+
+        // The die hard line starts the SAME 30 s window; in between is still cooling.
+        assert!(!state.step(dark(101, Some(85))).allow);
+        let out = state.step(dark(110, Some(80)));
+        assert!(!out.allow, "{out:?}");
+        assert!(out.reason.contains("cooling"), "{out:?}");
+        assert!(!state.step(dark(120, Some(78))).allow);
+        assert!(!state.step(dark(149, Some(78))).allow);
+        let out = state.step(dark(150, Some(78)));
+        assert!(out.allow, "30 s below the die re-allow line: {out:?}");
+        assert!(out.reason.contains("die-only"), "{out:?}");
+
+        // Missing die, battery and an invalid mode still deny (they are not about the EC).
+        assert_eq!(
+            TurboGuardState::default().step(dark(100, None)).reason,
+            "sensor missing"
+        );
+        let mut battery = dark(100, Some(60));
+        battery.on_battery = Some(true);
+        assert_eq!(TurboGuardState::default().step(battery).reason, "battery");
+        let mut invalid = dark(100, Some(60));
+        invalid.mode_source = PolicySource::Invalid;
+        assert_eq!(
+            TurboGuardState::default().step(invalid).reason,
+            "mode invalid"
+        );
     }
 
     #[test]

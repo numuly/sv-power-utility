@@ -364,6 +364,13 @@ impl<T: Transport> HwClient for Client<T> {
         Client::telemetry(self)
     }
 
+    /// TASKS r129 T223: the real executor runs on `/proc/acpi/call`; when that mailbox is
+    /// absent (or unreadable) there is no EC writer at all, and the guard must fall back to
+    /// its die-only line instead of denying forever.
+    fn ec_writer_present(&self) -> bool {
+        crate::acpi::writer_present()
+    }
+
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
         Client::apply_profile(self, curve)
     }

@@ -86,6 +86,17 @@ pub trait HwClient: Send + Sync {
         None
     }
 
+    /// TASKS r129 T223: whether this machine still has an EC mailbox (`/proc/acpi/call`,
+    /// overridable with `SV_ACPI_CALL`).
+    ///
+    /// This reads the FILESYSTEM (presence, not read permission), not the EC: it answers
+    /// "could an executor be here at all?", never "what is the EC doing". Defaulted to `true` so every mock, replay and sim keeps the
+    /// strict skin/VR guard; only the real socket client probes the path. A `false` selects the
+    /// die-only turbo line because the executor's skin/VR sensors cannot be read without it.
+    fn ec_writer_present(&self) -> bool {
+        true
+    }
+
     /// Release `_FSL` then select `curve`, then sanity-check the post-state.
     fn apply_profile(&self, curve: Curve) -> ApplyOutcome;
 

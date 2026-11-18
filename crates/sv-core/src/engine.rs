@@ -365,6 +365,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             vr: telemetry.and_then(|t| t.vr_c),
             die,
             executor_ok: telemetry.is_some(),
+            // TASKS r129 T223: short-circuits, so the probe only runs on a tick the executor
+            // did not answer -- a mailbox that exists means an executor SHOULD be there
+            // (`Broken`, keep denying); a missing one means the firmware owns fan/PL (`Dark`).
+            no_ec_writer: telemetry.is_none() && !self.hw.ec_writer_present(),
         };
         let outcome = self.guard.step(input);
         self.publish.publish_guard(
@@ -1990,6 +1994,8 @@ mod tests {
         telemetry: std::sync::Mutex<Option<crate::Telemetry>>,
         /// Force `telemetry()` to answer `None` (an unreachable executor).
         telemetry_down: AtomicBool,
+        /// TASKS r129 T223: pretend `/proc/acpi/call` is absent (`Dark`), not merely silent.
+        ec_missing: AtomicBool,
         /// TASKS r118 T205: the ORDER of the EC writes, so a vendor episode can be asserted as
         /// a sequence and not just as a total.
         order: std::sync::Mutex<Vec<&'static str>>,
@@ -2021,6 +2027,9 @@ mod tests {
                 return None;
             }
             self.inner.telemetry.lock().expect("telemetry lock").clone()
+        }
+        fn ec_writer_present(&self) -> bool {
+            !self.inner.ec_missing.load(Ordering::SeqCst)
         }
         fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
             ApplyOutcome::default()
@@ -4465,5 +4474,113 @@ mod tests {
             "the exit's `Fsl(0)` released the fan too"
         );
         assert!(journal.has("manual fan released by the governor: vendor perf exit"));
+    }
+
+    /// TASKS r129 T223: a Host that records the published turbo guard, so `guard_step`'s two
+    /// inputs (the executor missed this tick / the EC mailbox exists) are asserted on OUTPUT.
+    #[derive(Clone, Default)]
+    struct GuardHost {
+        writes: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+    }
+
+    impl GuardHost {
+        fn last(&self) -> Option<(bool, String)> {
+            self.writes.lock().expect("guard lock").last().cloned()
+        }
+    }
+
+    impl Host for GuardHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_turbo_guard(
+            &self,
+            allow: bool,
+            reason: &str,
+            _skin: Option<i32>,
+            _vr: Option<i32>,
+            _die: Option<i32>,
+            _boot_time: u64,
+            _flip: bool,
+        ) -> Result<(), String> {
+            self.writes
+                .lock()
+                .expect("guard lock")
+                .push((allow, reason.to_owned()));
+            Ok(())
+        }
+    }
+
+    /// TASKS r129 T223: `guard_step` alone knows the two facts the state machine cannot read:
+    /// the executor missed this tick, and whether an EC mailbox exists at all. A missing
+    /// mailbox publishes the die-only allow; a mailbox that merely went silent keeps the old
+    /// `executor unreachable` deny.
+    #[test]
+    fn a_dark_machine_publishes_a_die_only_turbo_line() {
+        let host = GuardHost::default();
+        let hw = TestHw::default();
+        hw.inner.telemetry_down.store(true, Ordering::SeqCst);
+        hw.inner.ec_missing.store(true, Ordering::SeqCst);
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            TestJournal,
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.loop_state.battery_now = Some(false);
+
+        daemon.guard_step(Some(60), crate::BootTime(100), None);
+        let (allow, reason) = host.last().expect("the guard was published");
+        assert!(allow, "{reason}");
+        assert!(reason.contains("die-only"), "{reason}");
+
+        // Same silence, but the mailbox is there: the executor SHOULD be there, keep denying.
+        hw.inner.ec_missing.store(false, Ordering::SeqCst);
+        daemon.guard_step(Some(60), crate::BootTime(105), None);
+        let (allow, reason) = host.last().expect("the guard was published");
+        assert!(!allow, "{reason}");
+        assert_eq!(reason, "executor unreachable");
     }
 }
