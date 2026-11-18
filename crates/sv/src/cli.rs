@@ -1315,6 +1315,20 @@ pub fn degraded_status_json(
 /// unreachable view (the page still renders, and says why); it never aborts the menu.
 #[must_use]
 pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_client::present::View {
+    present_view_with(config, socket, sv_client::acpi::writer_present())
+}
+
+/// [`present_view`] with the acpi_call probe supplied by the caller.
+///
+/// TASKS r132 T228: the probe is FILESYSTEM state, so the menu takes it as a parameter at the
+/// I/O boundary. Otherwise a `cargo test` on a machine without acpi_call would silently flip
+/// the firmware/turbo keys in tests that model a Live executor.
+#[must_use]
+pub fn present_view_with(
+    config: &GovernorConfig,
+    socket: &std::path::Path,
+    acpi_present: bool,
+) -> sv_client::present::View {
     let policy = sv_client::read_policy_snapshot(config);
     let mut view = match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
         Ok(snapshot) => {
@@ -1327,8 +1341,13 @@ pub fn present_view(config: &GovernorConfig, socket: &std::path::Path) -> sv_cli
             tier: policy.tier_read(),
             control: policy.control_read(),
             error: err,
-            // TASKS r130 T225: same rule as the tray's reader.
-            no_ec_writer: !sv_client::acpi::writer_present(),
+            // TASKS r130 T225: same rule as the tray's reader (probe supplied by the caller).
+            no_ec_writer: !acpi_present,
+            // TASKS r132 T228: the dark view still needs the fields the actions read --
+            // `on_ac` and `turbo` come from the policy files, not from the executor. Without
+            // them `run_turbo`/the tray saw `on_ac=None` and refused a key that works.
+            on_ac: policy.on_ac,
+            turbo: policy.turbo,
             ..sv_client::present::View::default()
         },
     };
@@ -3833,6 +3852,41 @@ mod tests {
             "sv\n"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r132 T228: the unreachable view must still carry the POLICY fields the turbo
+    /// key acts on (`on_ac`, `turbo`). It used to default them (`None`/`Auto`), so a dark
+    /// machine refused a cycle its own status said was available.
+    #[test]
+    fn the_unreachable_view_carries_the_policy_fields_the_actions_need() {
+        let dir =
+            std::env::temp_dir().join(format!("sv-view-{}", sv_client::policy::unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: dir.join("control.sock"),
+            mode_file: dir.join("mode"),
+            intent_file: dir.join("tier"),
+            turbo_file: dir.join("turbo"),
+            ..GovernorConfig::default()
+        };
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(&config.intent_file, "performance\n").unwrap();
+        std::fs::write(&config.turbo_file, "on\n").unwrap();
+
+        let view = present_view(&config, &config.socket);
+        let policy = sv_client::read_policy_snapshot(&config);
+        assert!(!view.reachable);
+        assert_eq!(view.turbo, sv_core::Turbo::On);
+        assert_eq!(view.turbo, policy.turbo);
+        // Equality with a SECOND policy read would race with the `SV_POWER_SUPPLY_DIR` test;
+        // the bug was the field being dropped to `None`, which is all this needs to catch.
+        assert!(
+            view.on_ac.is_some(),
+            "the dark view must carry the AC state (the turbo key reads it)"
+        );
+        assert_eq!(view.tier.name(), Some("performance"));
+        assert_eq!(view.control.name(), Some("sv"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

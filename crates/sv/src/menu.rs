@@ -154,6 +154,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     out: &mut W,
     style: Style,
     in_place: bool,
+    acpi_present: impl Fn() -> bool,
     mut next: F,
 ) -> Result<(), CliError> {
     let text = present::text();
@@ -169,7 +170,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     } else {
         DEFAULT_COLS
     };
-    let mut view = cli::present_view(config, socket);
+    let mut view = cli::present_view_with(config, socket, acpi_present());
     view.tray_autostart = tray_autostart;
     // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
     // the previous code read a second time inside `apply` for the firmware switch.
@@ -184,7 +185,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
             Event::Timeout => {
                 // A refresh shows the page without the hint/error note: it has had its few
                 // seconds. The stored note is only ever read while building a key's page.
-                view = cli::present_view(config, socket);
+                view = cli::present_view_with(config, socket, acpi_present());
                 view.tray_autostart = tray_autostart;
                 let new_cols = if in_place {
                     terminal_width().unwrap_or(DEFAULT_COLS)
@@ -233,7 +234,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     Step::Stay(next_note) => note = next_note,
                 }
                 // One read per key: the action used the view we already had.
-                view = cli::present_view(config, socket);
+                view = cli::present_view_with(config, socket, acpi_present());
                 view.tray_autostart = tray_autostart;
                 let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
                 // TASKS r95 T128: the prompt itself may have soft-wrapped while typing.
@@ -347,6 +348,12 @@ fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option
                 .map(|err| err.to_string())
         }
         "f" | "F" => {
+            // TASKS r132 T228: with no acpi_call the firmware already owns fan/PL; the switch
+            // would only move EPP/turbo ownership, which its label does not say. Explain it
+            // and write nothing (the same predicate the tray uses).
+            if let Some(note) = present::firmware_inert(view, text) {
+                return Some(note.to_owned());
+            }
             // TASKS r118 T199: the SAME predicate the tray uses, so the two UIs cannot write
             // opposite modes for the same displayed state. An invalid mode file shows
             // "firmware" and repairs to `system`; a missing file is the default `system`, so
@@ -585,7 +592,9 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     if view.on_ac == Some(false) {
         return text.turbo_note_battery.to_owned();
     }
-    if !view.reachable || view.on_ac.is_none() {
+    // TASKS r132 T228: turbo is a policy file plus the die-only safety line, so it still
+    // works with no acpi_call. Only a SILENT executor (a mailbox that exists) is unknown.
+    if (!view.reachable && !view.no_ec_writer) || view.on_ac.is_none() {
         return text.turbo_note_unknown.to_owned();
     }
     // TASKS r105 T145: the auto tier is sv-managed; a manual request is preserved but not
@@ -686,6 +695,15 @@ mod tests {
     }
 
     fn drive_with(config: &GovernorConfig, script: Vec<Event>, in_place: bool) -> String {
+        drive_with_probe(config, script, in_place, true)
+    }
+
+    fn drive_with_probe(
+        config: &GovernorConfig,
+        script: Vec<Event>,
+        in_place: bool,
+        acpi_present: bool,
+    ) -> String {
         // Every menu run reads the tray's autostart once, and `SV_TRAY_BIN` is process-global:
         // hold the same lock the tray tests use, and point an unset override at a path that
         // does not exist (the read then answers `None` instead of spawning the real tray).
@@ -694,7 +712,7 @@ mod tests {
         if restore.is_none() {
             std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray");
         }
-        let out = drive_unlocked(config, script, in_place);
+        let out = drive_unlocked_probe(config, script, in_place, acpi_present);
         if restore.is_none() {
             std::env::remove_var("SV_TRAY_BIN");
         }
@@ -703,6 +721,17 @@ mod tests {
 
     /// The loop itself; the caller already holds [`TRAY_ENV`] and set the env it wants.
     fn drive_unlocked(config: &GovernorConfig, script: Vec<Event>, in_place: bool) -> String {
+        drive_unlocked_probe(config, script, in_place, true)
+    }
+
+    /// TASKS r132 T228: the acpi probe is a parameter now, so a test can model a Live menu
+    /// (`true`, the default) or a dark one (`false`) regardless of the host's module state.
+    fn drive_unlocked_probe(
+        config: &GovernorConfig,
+        script: Vec<Event>,
+        in_place: bool,
+        acpi_present: bool,
+    ) -> String {
         let mut out = Vec::new();
         let mut script = script.into_iter();
         run(
@@ -711,6 +740,7 @@ mod tests {
             &mut out,
             Style::plain(),
             in_place,
+            move || acpi_present,
             || script.next().unwrap_or(Event::Eof),
         )
         .expect("menu runs");
@@ -1011,6 +1041,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r132 T228: no acpi_call is not "unknown". Turbo is a policy file plus the
+    /// die-only safety line, so it still cycles; the firmware key explains and writes nothing.
+    #[test]
+    fn a_dark_machine_can_cycle_turbo_but_not_the_firmware_switch() {
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let dark = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned())),
+            on_ac: Some(true),
+            reachable: false,
+            no_ec_writer: true,
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(run_turbo(&config, &dark, &text), text.turbo_note_on);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
+            "on\n"
+        );
+
+        // The auto tier still owns turbo (r105 T145) -- the dark does not change that.
+        let auto_tier = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            ..dark.clone()
+        };
+        assert_eq!(
+            run_turbo(&config, &auto_tier, &text),
+            text.turbo_note_auto_tier
+        );
+
+        // `f` explains and does not write the mode file (read it before and after).
+        let before = std::fs::read_to_string(&config.mode_file).ok();
+        assert_eq!(
+            apply(&config, &dark, "f", &text).as_deref(),
+            Some(text.firmware_inert_note)
+        );
+        assert_eq!(std::fs::read_to_string(&config.mode_file).ok(), before);
+
+        // A silent executor WITH a mailbox is still the old inert/unknown state.
+        let broken = View {
+            reachable: false,
+            no_ec_writer: false,
+            ..dark.clone()
+        };
+        assert_eq!(run_turbo(&config, &broken, &text), text.turbo_note_unknown);
+        // ... and the firmware key still writes (the r118 behaviour is unchanged).
+        assert!(apply(&config, &broken, "f", &text).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).expect("mode file"),
+            "system\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r98 T134: firmware mode, battery and an unknown state explain and DO NOT write.
     #[test]
     fn r_never_writes_outside_ac_sv() {
@@ -1267,7 +1352,7 @@ mod tests {
         let (config, dir) = temp_config();
         let text = present::text();
         let style = Style::plain();
-        let view = cli::present_view(&config, &config.socket);
+        let view = cli::present_view_with(&config, &config.socket, true);
 
         assert_eq!(
             menu_page(&view, &text, style, None, DEFAULT_COLS).len(),
@@ -1320,7 +1405,7 @@ mod tests {
     fn the_menu_order_is_readings_then_state_then_actions() {
         let (config, dir) = temp_config();
         let text = present::text_for("zh_CN.UTF-8");
-        let view = cli::present_view(&config, &config.socket);
+        let view = cli::present_view_with(&config, &config.socket, true);
         let page = menu_page(
             &view,
             &text,
@@ -1369,7 +1454,7 @@ mod tests {
     #[test]
     fn the_pages_fit_the_supported_widths() {
         let (config, dir) = temp_config();
-        let view = cli::present_view(&config, &config.socket);
+        let view = cli::present_view_with(&config, &config.socket, true);
         for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
             let text = present::text_for(lang);
             for cols in [64, 70, 76, 79, 80] {
@@ -1432,7 +1517,7 @@ mod tests {
         let (config, dir) = temp_config();
         let text = present::text();
         let details_height = details_page(
-            &cli::present_view(&config, &config.socket),
+            &cli::present_view_with(&config, &config.socket, true),
             &text,
             Style::plain(),
             DEFAULT_COLS,
@@ -1542,7 +1627,7 @@ mod tests {
         );
         assert!(!out.contains(" s 前"), "no age line: {out:?}");
         let details_height = details_page(
-            &cli::present_view(&config, &config.socket),
+            &cli::present_view_with(&config, &config.socket, true),
             &text,
             Style::plain(),
             DEFAULT_COLS,
@@ -1598,7 +1683,7 @@ mod tests {
     fn the_menu_page_carries_the_overview_line() {
         let (config, dir) = temp_config();
         let out = drive_with(&config, events("q\n"), false);
-        let page = cli::present_view(&config, &config.socket);
+        let page = cli::present_view_with(&config, &config.socket, true);
         let text = present::text();
         // The test env has no executor, so `overview_lines` is short (main + one hint);
         // the page pads the detail area to its fixed three rows. Every line it does have

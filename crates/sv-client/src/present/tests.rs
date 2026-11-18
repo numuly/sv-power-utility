@@ -1295,6 +1295,14 @@ mod r66_claims {
             control: classify_control(PolicyRead::Value("s v".to_owned())),
             ..view("sv", Some(true), sv_core::Turbo::On)
         };
+        // TASKS r132 T228: with no acpi_call the turbo key still cycles, so the label must
+        // show the policy value instead of "?".
+        let dark_balanced = View {
+            reachable: false,
+            no_ec_writer: true,
+            ..balanced.clone()
+        };
+        assert_eq!(dark_balanced.turbo_word(&zh), "开");
         assert_eq!(invalid.turbo_word(&zh), "强制关");
         assert_eq!(invalid.turbo_word(&en), "forced off");
         let menu = menu_lines(&invalid, &zh, Style::plain());
@@ -1563,11 +1571,12 @@ fn no_acpi_call_says_whose_the_fan_is() {
     let en = text_for("en_US.UTF-8");
     assert_eq!(
         view.status_text(&zh),
-        "未检测到 acpi_call · 风扇和功耗由固件接管"
+        "未检测到 acpi_call · 风扇和功耗由固件接管; 档位只调 CPU 策略"
     );
     assert_eq!(
         view.status_text(&en),
-        "acpi_call not found · fan and power are the firmware's"
+        "acpi_call not found · fan and power are the firmware's; tiers only set the CPU \
+         policy"
     );
     assert_eq!(tooltip_line(&view, &zh), view.status_text(&zh));
     assert_eq!(tooltip_line(&view, &en), view.status_text(&en));
@@ -1575,7 +1584,7 @@ fn no_acpi_call_says_whose_the_fan_is() {
     let rows = details_rows(&view, &en);
     assert_eq!(
         rows[0],
-        "acpi_call not found · fan and power are the firmware's"
+        "acpi_call not found · fan and power are the firmware's; tiers only set the CPU policy"
     );
     assert_eq!(rows.len(), 5);
     for row in &rows[1..] {
@@ -1663,4 +1672,38 @@ fn the_governors_curve_is_not_called_manual() {
         manual_source.status_text(&zh),
         "手动标记在，但执行器报的不是手动占空比，无法确认"
     );
+}
+
+/// TASKS r132 T228: without acpi_call the firmware switch cannot hand anything over, so both
+/// UIs must agree it is "not applicable" -- and a Live/Broken view keeps the on/off label.
+#[test]
+fn the_firmware_switch_is_not_applicable_without_acpi_call() {
+    let dark = View {
+        reachable: false,
+        no_ec_writer: true,
+        ..view_at(true)
+    };
+    let live = view_at(true);
+    let broken = View {
+        reachable: false,
+        ..view_at(true)
+    };
+    let zh = text_for("zh_CN.UTF-8");
+    let en = text_for("en_US.UTF-8");
+    assert_eq!(firmware_inert(&dark, &zh), Some(zh.firmware_inert_note));
+    assert_eq!(firmware_inert(&live, &zh), None);
+    assert_eq!(firmware_inert(&broken, &zh), None);
+
+    let joined = menu_lines(&dark, &zh, Style::plain()).join("\n");
+    assert!(joined.contains("[F] 由固件管理(不适用)"), "{joined}");
+    // 120 columns force the full English label (at 80 the layout picks the compact word).
+    let joined = menu_lines_in(&dark, &en, Style::plain(), 120).join("\n");
+    assert!(joined.contains("[F] Firmware control (n/a)"), "{joined}");
+    // The 3+2 fallback (narrow) uses the short label but the same token.
+    let joined = menu_lines_in(&dark, &zh, Style::plain(), 60).join("\n");
+    assert!(joined.contains("[F] 固件(不适用)"), "{joined}");
+
+    // Live keeps the old on/off states.
+    let joined = menu_lines(&live, &zh, Style::plain()).join("\n");
+    assert!(joined.contains("[F] 由固件管理(关)"), "{joined}");
 }

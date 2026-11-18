@@ -30,6 +30,10 @@ pub struct Text {
     pub quit: &'static str,
     pub details: &'static str,
     pub firmware_toggle: &'static str,
+    /// TASKS r132 T228: the firmware switch has nothing to hand over (no acpi_call).
+    pub firmware_inert_note: &'static str,
+    /// `不适用` / `n/a`: a control that cannot act in this state.
+    pub not_applicable: &'static str,
     pub recommended: &'static str,
     /// `自动`/`Auto`: the status line's intent word (the old `智能` overlapped with the tier).
     pub auto_word: &'static str,
@@ -175,6 +179,9 @@ const EN: Text = Text {
     quit: "Quit tray",
     details: "Details",
     firmware_toggle: "Firmware control (sv dormant)",
+    firmware_inert_note: "fan and power already belong to the firmware; this switch does not \
+                         apply (use `sv mode` to change who owns the CPU policy)",
+    not_applicable: "n/a",
     recommended: "recommended",
     auto_word: "Auto",
     hot_word: "hot",
@@ -265,6 +272,8 @@ const ZH: Text = Text {
     quit: "退出托盘",
     details: "详情",
     firmware_toggle: "由固件管理(sv 休眠)",
+    firmware_inert_note: "风扇/功耗已由固件管，这个开关不适用; 要改 CPU 策略归属仍可用 sv mode",
+    not_applicable: "不适用",
     recommended: "推荐",
     auto_word: "自动",
     hot_word: "热",
@@ -358,6 +367,8 @@ impl Text {
             self.quit,
             self.details,
             self.firmware_toggle,
+            self.firmware_inert_note,
+            self.not_applicable,
             self.recommended,
             self.auto_word,
             self.hot_word,
@@ -614,9 +625,10 @@ impl Text {
     /// firmware. Plain words on purpose: this is read by a person, not a sysadmin.
     fn no_ec_writer_sentence(&self) -> &'static str {
         if self.zh {
-            "未检测到 acpi_call · 风扇和功耗由固件接管"
+            "未检测到 acpi_call · 风扇和功耗由固件接管; 档位只调 CPU 策略"
         } else {
-            "acpi_call not found · fan and power are the firmware's"
+            "acpi_call not found · fan and power are the firmware's; tiers only set the CPU \
+             policy"
         }
     }
 
@@ -1070,7 +1082,10 @@ impl View {
         if self.on_ac == Some(false) {
             return t.turbo_battery;
         }
-        if !self.reachable || self.on_ac.is_none() {
+        // TASKS r132 T228: a dark machine can still cycle turbo (a policy file plus the
+        // die-only line), so the label must not claim the state is unknown -- the same rule
+        // as `run_turbo`/the tray's `turbo_action`.
+        if (!self.reachable && !self.no_ec_writer) || self.on_ac.is_none() {
             return "?";
         }
         // TASKS r105 T145: on the auto tier sv manages turbo; a manual on/off is preserved
@@ -1223,6 +1238,15 @@ impl View {
     fn hot_suffix(&self, t: &Text) -> Option<&'static str> {
         (self.reachable && self.hot()).then(|| t.overheated())
     }
+}
+
+/// TASKS r132 T228: with no acpi_call the firmware already owns fan/PL, so the
+/// "firmware control" switch has nothing left to hand over -- it would only change who owns
+/// EPP/turbo, which its label does not say. Both UIs ask THIS, so they cannot disagree.
+/// `None` means the switch is meaningful (Live or Broken, including on battery).
+#[must_use]
+pub fn firmware_inert(view: &View, t: &Text) -> Option<&'static str> {
+    view.no_ec_writer.then_some(t.firmware_inert_note)
 }
 
 /// Whether the FIRMWARE owns the machine, i.e. the tray's "firmware" checkbox is checked.
@@ -1738,6 +1762,9 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 #[must_use]
 pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<String> {
     let inert = tier_inert(view, t);
+    // TASKS r132 T228: a dark machine shows `(不适用)` instead of on/off -- the switch
+    // cannot hand over a fan the firmware already owns.
+    let fw_inert = firmware_inert(view, t).is_some();
     let current = if inert.is_none() {
         view.tier.name().map(tier_index)
     } else {
@@ -1796,13 +1823,18 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
         } else {
             t.menu_firmware
         };
+        let fw_state = if fw_inert {
+            t.not_applicable
+        } else {
+            firmware_state
+        };
         let tray_label = if compact {
             t.tray_word_short
         } else {
             t.tray_autostart_word
         };
         (
-            format!("[F] {fw_label}{}({firmware_state})", t.paren_gap),
+            format!("[F] {fw_label}{}({fw_state})", t.paren_gap),
             format!("[T] {tray_label}{}({tray_state})", t.paren_gap),
             format!("[R] {}{}({turbo_state})", t.turbo_label, t.paren_gap),
             format!("[D] {}", t.details),
@@ -1826,7 +1858,9 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
                 .max()
                 .unwrap_or(0)
         };
-        let col0 = if view.control.source == PolicySource::Invalid {
+        let col0 = if fw_inert {
+            action_max(&[fw(t.not_applicable)])
+        } else if view.control.source == PolicySource::Invalid {
             action_max(&[fw(t.invalid)])
         } else {
             action_max(&[fw(t.on_word), fw(t.off_word)])

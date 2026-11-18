@@ -264,6 +264,103 @@ mod tests {
         assert_eq!(label, text.turbo_note_battery);
     }
 
+    /// TASKS r132 T228: no acpi_call is not "unknown". The turbo row still cycles (policy
+    /// file + die-only line), while the firmware switch is checked-but-disabled, labelled
+    /// n/a, and a stale click writes nothing.
+    #[test]
+    fn a_dark_tray_cycles_turbo_and_disables_the_firmware_switch() {
+        use ksni::Tray as _;
+        let mut view = View {
+            reachable: false,
+            no_ec_writer: true,
+            on_ac: Some(true),
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned())),
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        assert_eq!(turbo_action(&view), TurboAction::Cycle);
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned()));
+        assert_eq!(
+            turbo_action(&view),
+            TurboAction::Inert(TurboInert::AutoTier)
+        );
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned()));
+
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-dark-{}-{}",
+            std::process::id(),
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: dir.join("control.sock"),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            ..GovernorConfig::default()
+        };
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::new(Mutex::new(view)),
+            config: config.clone(),
+            signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
+        };
+
+        let (label, checked, enabled, activate) = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => {
+                    Some((item.label, item.checked, item.enabled, item.activate))
+                }
+                _ => None,
+            })
+            .expect("the firmware toggle");
+        assert_eq!(
+            label,
+            format!("{}({})", text().menu_firmware, text().not_applicable)
+        );
+        assert!(checked, "the firmware already owns fan/PL");
+        assert!(!enabled, "the switch has nothing to do");
+        (activate)(&mut tray);
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).unwrap(),
+            "sv\n",
+            "a dark click must not write the mode file"
+        );
+
+        // A silent executor WITH a mailbox keeps the old behaviour: enabled, unchecked.
+        let broken = View {
+            reachable: false,
+            no_ec_writer: false,
+            ..tray.snapshot()
+        };
+        *tray.view.lock().unwrap() = broken;
+        let (_, checked, enabled, _) = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => Some((item.label, item.checked, item.enabled, ())),
+                _ => None,
+            })
+            .expect("the firmware toggle");
+        assert!(!checked);
+        assert!(enabled);
+
+        // The real READER must carry the policy fields too: the bug that made the live tray
+        // say "unknown" was the Err branch dropping `on_ac`/`turbo`, not the menu builder.
+        std::fs::write(&config.turbo_file, "on\n").unwrap();
+        std::fs::write(&config.intent_file, "performance\n").unwrap();
+        let read = read_view_with_timeout(&config, Duration::from_millis(50));
+        assert!(!read.reachable);
+        assert_eq!(read.turbo, sv_core::Turbo::On);
+        assert_eq!(read.tier.name(), Some("performance"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r118 T199: the firmware toggle must WRITE what it shows. An invalid mode file
     /// is displayed as firmware, so its click repairs to `system`; a missing file is the
     /// default `system`, so its click opens the closed loop (`sv`).
@@ -382,6 +479,10 @@ fn read_view_with_timeout(config: &GovernorConfig, timeout: Duration) -> View {
             // TASKS r130 T225: no mailbox at all is "the firmware owns the fan", not
             // "the executor went silent". A mailbox that EXISTS keeps the old sentence.
             no_ec_writer: !sv_client::acpi::writer_present(),
+            // TASKS r132 T228: the same fields the terminal menu carries; without `on_ac`
+            // the turbo row wrongly reads "unknown" in the dark.
+            on_ac: policy.on_ac,
+            turbo: policy.turbo,
             ..View::default()
         },
     };
@@ -581,10 +682,16 @@ impl Tray {
     /// It is a POLICY write like `sv mode`, so it stays available when the executor is
     /// unreachable -- the file takes effect when the executor/the loop is back.
     fn toggle_firmware(&mut self) {
+        let view = self.snapshot();
+        // TASKS r132 T228: the item is disabled in the dark, and this guard keeps a stale
+        // click from writing the mode file anyway.
+        if present::firmware_inert(&view, &text()).is_some() {
+            self.refresh();
+            return;
+        }
         // TASKS r118 T199: what is DISPLAYED decides what the click writes. An invalid mode
         // file shows "firmware" and must repair to `system`; a missing file is the default
         // `system` and its click opens the closed loop (`sv`).
-        let view = self.snapshot();
         let mode = present::firmware_toggle_write(&view.control);
         self.set_mode(mode);
     }
@@ -743,7 +850,9 @@ fn turbo_action(view: &View) -> TurboAction {
     if view.on_ac == Some(false) {
         return TurboAction::Inert(TurboInert::Battery);
     }
-    if !view.reachable || view.on_ac.is_none() {
+    // TASKS r132 T228: the turbo policy file (plus the die-only safety line) still works
+    // with no acpi_call; only a silent executor with a mailbox present is unknown.
+    if (!view.reachable && !view.no_ec_writer) || view.on_ac.is_none() {
         return TurboAction::Inert(TurboInert::Unknown);
     }
     // TASKS r105 T145: with the auto tier sv manages turbo; a manual pin is inert until 2-4.
@@ -804,10 +913,11 @@ fn radio(label: impl Into<String>, enabled: bool) -> RadioItem {
 
 /// The firmware toggle: checked = `mode=system`; clicking writes the mode file (a policy write,
 /// never hardware -- the same file `sv mode` writes).
-fn check(label: impl Into<String>, checked: bool) -> MenuItem<Tray> {
+fn check(label: impl Into<String>, checked: bool, enabled: bool) -> MenuItem<Tray> {
     MenuItem::Checkmark(ksni::menu::CheckmarkItem {
         label: label.into(),
         checked,
+        enabled,
         activate: Box::new(Tray::toggle_firmware),
         ..Default::default()
     })
@@ -889,7 +999,15 @@ impl ksni::Tray for Tray {
         let smart = view.control.source == PolicySource::File && view.control.name() == Some("sv");
         // TASKS r118 T199: the SAME predicate as the click below, so a checked box cannot
         // write "sv" (they used to disagree for an invalid mode file).
-        let firmware = present::firmware_on(&view.control);
+        // TASKS r132 T228: no acpi_call -> the firmware already owns fan/PL; show the switch
+        // as checked-but-not-applicable instead of pretending it controls the fan.
+        let firmware_inert = present::firmware_inert(&view, &t).is_some();
+        let firmware = firmware_inert || present::firmware_on(&view.control);
+        let firmware_label = if firmware_inert {
+            format!("{}{}({})", t.menu_firmware, t.paren_gap, t.not_applicable)
+        } else {
+            t.firmware_toggle.to_owned()
+        };
         let selected = if view.tier.source == PolicySource::Invalid {
             NO_SELECTION
         } else {
@@ -922,7 +1040,7 @@ impl ksni::Tray for Tray {
                     .collect(),
             }
             .into(),
-            check(t.firmware_toggle, firmware),
+            check(firmware_label, firmware, !firmware_inert),
             item(
                 turbo_menu_label(&view, &t),
                 matches!(turbo_action(&view), TurboAction::Cycle),

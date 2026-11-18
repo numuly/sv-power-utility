@@ -309,6 +309,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 &mut std::io::stdout().lock(),
                 style,
                 in_place,
+                sv_client::acpi::writer_present,
                 &mut next,
             )
             .map(|()| ExitCode::from(EXIT_OK));
@@ -1418,9 +1419,16 @@ mod tests {
             }
         });
 
+        // TASKS r132 T228: pin the acpi probe to an EXISTING mailbox. Without it a test run
+        // on a machine with acpi_call unloaded would take the r129 `Dark` path (exit 0), and
+        // this test is about the status deadline, not the classification.
+        let mailbox = dir.join("acpi-call");
+        std::fs::write(&mailbox, "").unwrap();
+        std::env::set_var("SV_ACPI_CALL", &mailbox);
         let start = Instant::now();
         let err = run(&["--socket", path.to_str().unwrap(), "status"]).unwrap_err();
         let elapsed = start.elapsed();
+        std::env::remove_var("SV_ACPI_CALL");
 
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
         assert!(
