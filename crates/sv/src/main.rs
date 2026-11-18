@@ -1052,10 +1052,21 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
             say!("{}", serde_json::to_string_pretty(&state)?);
             Ok(ExitCode::from(EXIT_OK))
         }
-        None => Err(CliError::unreachable(format!(
-            "EC telemetry unavailable -- the executor did not answer `state` on {socket:?} \
-             (is sv-hw.service running the current build?)"
-        ))),
+        None => {
+            // TASKS r135 T233: keep the EC-telemetry contract (exit 3) but say what is still
+            // readable locally and why the EC part is missing.
+            say!(
+                "{}",
+                cli::degraded_sensors_json(
+                    !sv_client::acpi::writer_present(),
+                    sv_client::cpu_temp_c()
+                )
+            );
+            Err(CliError::unreachable(format!(
+                "EC telemetry unavailable -- the executor did not answer `state` on {socket:?} \
+                 (is sv-hw.service running the current build?)"
+            )))
+        }
     }
 }
 

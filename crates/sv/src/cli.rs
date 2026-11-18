@@ -298,7 +298,8 @@ pub const COMMANDS: &[Command] = &[
         summary: "read-only EC telemetry (temperatures + AML state)",
         notes: "Reads EC50 temperature registers and the AML state variables through the \
                 executor. `null` means the register reported invalid; it is never a guess. \
-                The output is already JSON.",
+                The output is already JSON. When the executor cannot answer it prints a \
+                degraded JSON object (local CPU temperature + the reason) and still exits 3.",
         action: Action::Sensors,
         group: Group::Telemetry,
         hidden: false,
@@ -1290,6 +1291,32 @@ pub fn format_status_dark(
         cpu,
     ]
     .join("\n")
+}
+
+/// TASKS r135 T233: `sv sensors` on a failure still answers with JSON instead of only an
+/// error: the local CPU temperature and WHY the EC telemetry is missing. It deliberately
+/// does not pretend to be an `EcState`: the shape says `degraded` and nothing else.
+#[must_use]
+pub fn degraded_sensors_json(no_ec_writer: bool, cpu_c: Option<i32>) -> serde_json::Value {
+    let (degraded, reason) = if no_ec_writer {
+        (
+            "no-ec-writer",
+            format!(
+                "acpi_call not found: {} is missing",
+                sv_client::acpi::call_path().display()
+            ),
+        )
+    } else {
+        (
+            "executor-unreachable",
+            "the executor did not answer state".to_owned(),
+        )
+    };
+    serde_json::json!({
+        "degraded": degraded,
+        "reason": reason,
+        "cpu_c": cpu_c,
+    })
 }
 
 /// The `--json` shape for [`format_status_dark`] (TASKS r129 T222).
@@ -3893,6 +3920,33 @@ mod tests {
         assert_eq!(view.tier.name(), Some("performance"));
         assert_eq!(view.control.name(), Some("sv"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r135 T233: `sv sensors` failure output is JSON with the local CPU and the
+    /// reason; it is not an `EcState` with null keys.
+    #[test]
+    fn the_sensors_degraded_json_says_what_is_still_readable() {
+        let dark = degraded_sensors_json(true, Some(34));
+        assert_eq!(dark["degraded"], "no-ec-writer");
+        assert_eq!(
+            dark["reason"],
+            format!(
+                "acpi_call not found: {} is missing",
+                sv_client::acpi::call_path().display()
+            )
+        );
+        assert_eq!(dark["cpu_c"], 34);
+        assert!(
+            dark.get("temperatures_c").is_none(),
+            "a degraded answer must not fake the EC structure: {dark}"
+        );
+
+        let broken = degraded_sensors_json(false, Some(40));
+        assert_eq!(broken["degraded"], "executor-unreachable");
+        assert_eq!(broken["reason"], "the executor did not answer state");
+        assert_eq!(broken["cpu_c"], 40);
+
+        assert!(degraded_sensors_json(true, None)["cpu_c"].is_null());
     }
 
     /// TASKS r130 T225: the nine EC commands share `CliError::unreachable`, so the hint is
