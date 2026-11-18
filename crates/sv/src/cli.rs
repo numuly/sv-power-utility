@@ -24,7 +24,7 @@ use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
 use sv_core::{
     classify_control, classify_tier, ControlRead, Curve, FanSourceRead, Intent, PolicySource,
-    PowerLimits, TierRead,
+    PowerLimits, TierRead, TurboGuard,
 };
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
@@ -1235,6 +1235,67 @@ pub fn format_status_with_cpu(
     lines.push(format!("{:<LABEL$}{tier_text}", "tier"));
     lines.push(format!("{:<LABEL$}{}", "temps", temps_line(state)));
     Some(lines.join("\n"))
+}
+
+/// TASKS r129 T222: `sv status` for a machine with no EC writer at all (`Dark`).
+///
+/// Four lines, and none of them invents an executor reading: there is no fan/PL claim to
+/// report, so the line says whose they are. The control mode is the mode FILE's intent (the
+/// governor may still be running and publishing), the turbo line is the guard RECORD (or
+/// `off` when there is none), and the CPU temperature is the local sysfs read.
+#[must_use]
+pub fn format_status_dark(
+    control: &ControlRead,
+    guard: &TurboGuard,
+    guard_reason: &str,
+    cpu_c: Option<i32>,
+) -> String {
+    let control_text = match control.source {
+        PolicySource::Invalid => "unknown (mode file invalid, intent only)".to_owned(),
+        _ => format!("{} (intent only)", control.name().unwrap_or("unknown")),
+    };
+    let turbo = match guard {
+        TurboGuard::Allow | TurboGuard::Deny(_) => {
+            format!("{}: {guard_reason}", guard.name())
+        }
+        TurboGuard::Stale(reason) => format!("off (stale: {reason})"),
+        TurboGuard::Missing => "off (no record)".to_owned(),
+    };
+    let cpu = cpu_c.map_or_else(
+        || "cpu unavailable".to_owned(),
+        |celsius| format!("cpu {celsius} °C (sysfs)"),
+    );
+    [
+        format!("control {control_text}"),
+        "fan/PL firmware (no EC writer)".to_owned(),
+        format!("turbo {turbo}"),
+        cpu,
+    ]
+    .join("\n")
+}
+
+/// The `--json` shape for [`format_status_dark`] (TASKS r129 T222).
+///
+/// `degraded` is the discriminator: without it a script would read six null-looking fields
+/// and guess. `fan_source` is the last PUBLISHED source (the honest record of what the
+/// governor last did), never a fabricated fan/PL value; `turbo` carries the guard record.
+#[must_use]
+pub fn degraded_status_json(
+    control: &ControlRead,
+    intent: &TierRead,
+    fan_source: &FanSourceRead,
+    guard: &TurboGuard,
+    guard_reason: &str,
+    cpu_c: Option<i32>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "degraded": "no-ec-writer",
+        "control": control.name(),
+        "intent": intent.name(),
+        "fan_source": fan_source.value,
+        "turbo": { "guard": guard.name(), "reason": guard_reason },
+        "cpu_c": cpu_c,
+    })
 }
 
 /// The presented view for `sv overview` and the terminal menu (TASKS r44 T21): ONE lean
@@ -3759,6 +3820,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r129 T222: with no EC writer the status is four honest lines -- no fan rpm, no
+    /// PL watts, no "executor" row -- and the control mode is marked as intent only.
+    #[test]
+    fn a_dark_status_names_the_firmware_and_never_invents_a_reading() {
+        let text = format_status_dark(
+            &control("sv"),
+            &TurboGuard::Allow,
+            "ok (no EC writer: die-only 52C)",
+            Some(48),
+        );
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "control sv (intent only)",
+                "fan/PL firmware (no EC writer)",
+                "turbo allow: ok (no EC writer: die-only 52C)",
+                "cpu 48 °C (sysfs)",
+            ]
+        );
+
+        // The JSON keeps the same facts behind a discriminator, and nothing fan/PL-shaped.
+        let value = degraded_status_json(
+            &control("sv"),
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &TurboGuard::Deny("battery".to_owned()),
+            "battery",
+            Some(47),
+        );
+        assert_eq!(value["degraded"], "no-ec-writer");
+        assert_eq!(value["control"], "sv");
+        assert_eq!(value["intent"], "auto");
+        assert!(value["fan_source"].is_null());
+        assert_eq!(value["turbo"]["guard"], "deny");
+        assert_eq!(value["turbo"]["reason"], "battery");
+        assert_eq!(value["cpu_c"], 47);
+        assert!(value.get("fan").is_none(), "{value}");
+        assert!(value.get("limits").is_none(), "{value}");
+
+        // A missing guard record is `off`, and an unavailable CPU read says so.
+        let value = degraded_status_json(
+            &control("system"),
+            &TierRead::default(),
+            &FanSourceRead::default(),
+            &TurboGuard::Missing,
+            "missing",
+            None,
+        );
+        assert_eq!(value["turbo"]["guard"], "missing");
+        assert!(value["cpu_c"].is_null());
+        let text = format_status_dark(&control("system"), &TurboGuard::Missing, "missing", None);
+        assert!(text.contains("turbo off (no record)"), "{text}");
+        assert!(text.contains("cpu unavailable"), "{text}");
     }
 
     /// `sv status` for people: at most ten lines of 80 columns, the control mode is named,

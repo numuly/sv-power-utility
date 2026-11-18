@@ -465,7 +465,28 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 // The executor's reply, plus the additive read-only policy fields. The wire
                 // protocol itself is unchanged; `control`/`intent` are `null` only when the
                 // corresponding file is invalid (round 22).
-                let reply = read_status(&socket)?;
+                let reply = match read_status(&socket) {
+                    Ok(reply) => reply,
+                    // TASKS r129 T222: no answer AND no acpi_call mailbox is a working
+                    // machine without our controller, not an error. Say it in JSON only.
+                    Err(_) if no_ec_writer() => {
+                        let policy = sv_client::read_policy_snapshot(&config);
+                        let (guard, reason, _) = sv_client::state::read_turbo_guard();
+                        say!(
+                            "{}",
+                            cli::degraded_status_json(
+                                &policy.control_read(),
+                                &policy.tier_read(),
+                                &policy.fan_source_read(),
+                                &guard,
+                                &reason,
+                                sv_client::cpu_temp_c(),
+                            )
+                        );
+                        return Ok(ExitCode::from(EXIT_OK));
+                    }
+                    Err(err) => return Err(err),
+                };
                 // TASKS C2: one snapshot, one reader.
                 let policy = sv_client::read_policy_snapshot(&config);
                 let source = policy.fan_source_read();
@@ -542,6 +563,23 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     }
                     Ok(_) => {
                         return Err(CliError::error("executor answered with a non-status reply"))
+                    }
+                    // TASKS r129 T222: with no EC writer (no socket answer AND no acpi_call)
+                    // the four honest lines below replace the old exit-3 error. `Broken` (the
+                    // mailbox exists) keeps the existing failure and exit code.
+                    Err(_) if no_ec_writer() => {
+                        let policy = sv_client::read_policy_snapshot(&config);
+                        let (guard, reason, _) = sv_client::state::read_turbo_guard();
+                        say!(
+                            "{}",
+                            cli::format_status_dark(
+                                &policy.control_read(),
+                                &guard,
+                                &reason,
+                                sv_client::cpu_temp_c(),
+                            )
+                        );
+                        return Ok(ExitCode::from(EXIT_OK));
                     }
                     Err(err) => return Err(CliError::unreachable(err)),
                 };
@@ -1049,6 +1087,14 @@ fn read_status(socket: &std::path::Path) -> Result<Reply, CliError> {
             "no usable answer from {socket:?} (is sv-hw.service running?)"
         ))
     })
+}
+
+/// TASKS r129 T222: the caller has just seen no socket answer; `Dark` means there is also no
+/// EC mailbox, so the machine is not failing -- the firmware owns fan/PL. One predicate for
+/// `status --json` and the human `status`, with the classification in [`sv::degrade`].
+fn no_ec_writer() -> bool {
+    sv::degrade::WriterState::classify(false, sv_client::acpi::writer_present())
+        == sv::degrade::WriterState::Dark
 }
 
 /// The `--json` shape for a service command: `ok`, whether it was a dry run, the steps and

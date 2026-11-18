@@ -52,6 +52,7 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod daemon;
+pub mod degrade;
 pub mod doctor;
 pub mod follow;
 pub mod governor_lock;

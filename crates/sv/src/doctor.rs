@@ -25,6 +25,7 @@ use sv_ipc::typed::{Reply, Request};
 
 use crate::client::unix_client;
 use crate::config::GovernorConfig;
+use crate::degrade::WriterState;
 
 /// The sentinel's default heartbeat path (`SV_SENTINEL_HEARTBEAT` in
 /// `sentinel/sv-sentinel.sh`). `sv.service` passes `--heartbeat` explicitly; when a one-shot
@@ -237,6 +238,9 @@ pub struct Snapshot {
     /// The OS-lever applier's own read-back (round 26 S7 / round 27 S2):
     /// `(status, no_turbo, epp)`. `None` = no record yet (the timer has not run).
     pub epp_applied: Option<(sv_core::policy::EppApplied, Option<String>, Option<String>)>,
+    /// TASKS r129 T222: whether `/proc/acpi/call` exists (the `Dark` half of the writer
+    /// classification; presence, not read permission). `SV_ACPI_CALL` overrides the path.
+    pub acpi_writer_present: bool,
     /// TASKS r109 T151/T153: the published turbo guard and its age.
     pub turbo_guard: sv_core::TurboGuard,
     pub turbo_guard_reason: String,
@@ -295,6 +299,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         turbo_guard,
         turbo_guard_reason,
         turbo_guard_age,
+        acpi_writer_present: sv_client::acpi::writer_present(),
     }
 }
 
@@ -562,8 +567,26 @@ fn is_active(snap: &Snapshot, unit: &str) -> bool {
     active(snap, unit) == "active"
 }
 
+/// TASKS r129 T222: the one classification shared with `sv status`. A `Some` reply means the
+/// socket answered, even when it is not a status reply (the executor exists).
+fn writer_state(snap: &Snapshot) -> WriterState {
+    WriterState::classify(snap.status.is_some(), snap.acpi_writer_present)
+}
+
 fn check_executor(snap: &Snapshot) -> Check {
     let Some(reply) = &snap.status else {
+        // TASKS r129 T222: with no acpi_call there is no EC writer to miss -- fan and PL are
+        // the firmware's, so this is the honest `warn`, not a failure.
+        if writer_state(snap) == WriterState::Dark {
+            return warn(
+                "executor",
+                format!(
+                    "no EC writer: {} missing (acpi_call not installed or not loaded); fan/PL \
+                     are the firmware's; turbo follows the die-only safety line",
+                    sv_client::acpi::call_path().display()
+                ),
+            );
+        }
         return fail(
             "executor",
             format!(
@@ -617,6 +640,11 @@ fn check_writer(snap: &Snapshot) -> Check {
                 snap.executor_processes, snap.executor_shadows
             ),
         );
+    }
+    // TASKS r129 T222: no mailbox and no executor is not a half-stopped stack -- nothing on
+    // this machine writes the EC, which is the firmware's job now.
+    if writer_state(snap) == WriterState::Dark {
+        return ok("writer", "covered by the missing EC writer");
     }
     if snap.units.is_empty() {
         return warn("writer", "unit state unavailable (systemctl show failed)");
@@ -702,6 +730,11 @@ fn check_units(snap: &Snapshot) -> Check {
 }
 
 fn check_socket(snap: &Snapshot) -> Check {
+    // TASKS r129 T222: the socket is part of the executor stack that cannot exist without a
+    // mailbox; with no EC writer at all its absence is expected, not a second failure.
+    if writer_state(snap) == WriterState::Dark {
+        return ok("socket", "covered by the missing EC writer");
+    }
     let Some(socket) = &snap.socket else {
         return fail(
             "socket",
@@ -1615,6 +1648,7 @@ mod tests {
             turbo_guard: sv_core::TurboGuard::Allow,
             turbo_guard_reason: "ok".to_owned(),
             turbo_guard_age: Some(1),
+            acpi_writer_present: true,
         }
     }
 
@@ -1645,6 +1679,61 @@ mod tests {
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
         assert_eq!(level(&snap, "config"), Level::Ok);
+    }
+
+    /// TASKS r129 T222: no mailbox at all is a WORKING machine, not a broken one. The
+    /// executor line says why, the writer/socket lines are covered by the missing writer,
+    /// and nothing fails (0 fail, exit 0) while the unit warnings stay factual.
+    #[test]
+    fn a_dark_machine_has_no_failures() {
+        let mut snap = healthy();
+        snap.status = None;
+        snap.acpi_writer_present = false;
+        snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
+        let checks = diagnose(&snap);
+        assert_eq!(checks.len(), 13);
+        assert_eq!(level(&snap, "executor"), Level::Warn);
+        assert_eq!(level(&snap, "writer"), Level::Ok);
+        assert_eq!(level(&snap, "socket"), Level::Ok);
+        assert_eq!(counts(&checks).2, 0, "dark is not a failure: {checks:?}");
+        assert_eq!(level(&snap, "units"), Level::Warn);
+        let executor = checks
+            .iter()
+            .find(|check| check.name == "executor")
+            .expect("executor");
+        assert!(
+            executor.detail.contains("no EC writer")
+                && executor.detail.contains("acpi_call")
+                && executor.detail.contains("die-only"),
+            "{}",
+            executor.detail
+        );
+    }
+
+    /// The same silence WITH the mailbox present stays `Broken`: the executor should be
+    /// there, so the existing failures are untouched.
+    #[test]
+    fn a_broken_machine_keeps_the_existing_failures() {
+        let mut snap = healthy();
+        snap.status = None;
+        snap.socket = None;
+        snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
+        let checks = diagnose(&snap);
+        let fails: Vec<&str> = checks
+            .iter()
+            .filter(|check| check.level == Level::Fail)
+            .map(|check| check.name)
+            .collect();
+        assert_eq!(fails, ["executor", "writer", "socket"], "{checks:?}");
+        let executor = checks
+            .iter()
+            .find(|check| check.name == "executor")
+            .expect("executor");
+        assert!(
+            executor.detail.contains("no answer on"),
+            "{}",
+            executor.detail
+        );
     }
 
     #[test]
