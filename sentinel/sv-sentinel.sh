@@ -161,6 +161,9 @@ EXECUTOR_STAMP="$STATE_DIR/executor_last_start"
 EXECUTOR_SIG_FILE="$STATE_DIR/executor_state"
 # Consecutive failed `sv probe` runs against an active/running executor (TASKS S7/F8).
 EXECUTOR_PROBE_FILE="$STATE_DIR/executor_probe_fails"
+# TASKS r135 T232: the in-progress incomplete trip, so the alert can back off while the
+# ACTION keeps retrying every tick. sig=<reason>, n=<attempts>, first=, last_log=, logs=.
+TRIP_INCOMPLETE_FILE="$STATE_DIR/trip_incomplete"
 # A direct fail-safe write that did not land (round 29 S1): retried on later ticks while the
 # executor stays inactive, and logged once per executor state otherwise.
 DIRECT_PENDING_FILE="$STATE_DIR/direct_pending"
@@ -282,6 +285,9 @@ mailbox_write() {
 # Round 29 S1: a release that did NOT land leaves a pending marker, and every later tick
 # retries it while the executor is still inactive. A give-up is never silent.
 direct_release() {
+  # TASKS r135 T232: with no mailbox every write is doomed. Do not attempt it (and do not
+  # log per tick here -- the trip's incomplete alert names the cause and backs off).
+  [ -e "$ACPI_PROC" ] || return 1
   if ! mailbox_write '\_SB.PC00.LPCB.EC0.TFN1._FSL 0'; then
     log_warn "ERROR: cannot reach $ACPI_CALL -- the fan may stay seized (a direct retry stays pending)"
     state_write "$DIRECT_PENDING_FILE" 1
@@ -307,6 +313,8 @@ direct_release() {
 # the executor is CONFIRMED inactive; a unit that is up again keeps the marker for later.
 retry_direct_pending() {
   [ -e "$DIRECT_PENDING_FILE" ] || return 0
+  # TASKS r135 T232: no mailbox -> nothing to retry silently; it lands once the module is back.
+  [ -e "$ACPI_PROC" ] || return 0
   local state
   state=$(systemctl is-active "$EXECUTOR_UNIT" 2>/dev/null || true)
   case "$state" in
@@ -337,8 +345,77 @@ stop_executor_bounded() {
   ! systemctl is-active --quiet "$EXECUTOR_UNIT" 2>/dev/null
 }
 
+# TASKS r135 T232: the incomplete-trip alert. The ACTION runs every tick; only the LOG
+# backs off (60 s -> 300 s -> 600 s) so a hot machine cannot flood the journal. `n` counts
+# attempts, `logs` counts emitted alerts (the ladder is keyed on the latter), `last_log` is
+# the last alert's epoch and `first` the first attempt's.
+trip_remind_gap() {
+  case "$1" in
+    1) echo 60 ;;
+    2) echo 300 ;;
+    *) echo 600 ;;
+  esac
+}
+
+trip_state_read() {
+  TRIP_SIG=""; TRIP_N=0; TRIP_FIRST=0; TRIP_LAST=0; TRIP_LOGS=0
+  [ -f "$TRIP_INCOMPLETE_FILE" ] || return 1
+  local key value
+  while IFS='=' read -r key value; do
+    case "$key" in
+      sig) TRIP_SIG="$value" ;;
+      n) case "$value" in ''|*[!0-9]*) value=0;; esac; TRIP_N="$value" ;;
+      first) case "$value" in ''|*[!0-9]*) value=0;; esac; TRIP_FIRST="$value" ;;
+      last_log) case "$value" in ''|*[!0-9]*) value=0;; esac; TRIP_LAST="$value" ;;
+      logs) case "$value" in ''|*[!0-9]*) value=0;; esac; TRIP_LOGS="$value" ;;
+    esac
+  done < "$TRIP_INCOMPLETE_FILE"
+  # A torn/partial record is treated as the FIRST attempt (full alert), never as a reason to
+  # block the safety path.
+  [ -n "$TRIP_SIG" ] && [ "$TRIP_N" -ge 1 ] && [ "$TRIP_FIRST" -gt 0 ] && [ "$TRIP_LOGS" -ge 1 ]
+}
+
+trip_state_write() {
+  # `printf -v` keeps the trailing newline; a command substitution would strip it and the
+  # reader's final `read` would fail on the unterminated last line.
+  local body
+  printf -v body 'sig=%s\nn=%s\nfirst=%s\nlast_log=%s\nlogs=%s\n' "$1" "$2" "$3" "$4" "$5"
+  state_write "$TRIP_INCOMPLETE_FILE" "$body"
+}
+
+trip_incomplete() {
+  local why="$1" trigger="$2" governor_stopped="$3" cooled="$4"
+  local now gap next
+  now=$(date +%s)
+  if trip_state_read && [ "$TRIP_SIG" = "$why" ]; then
+    TRIP_N=$((TRIP_N + 1))
+    gap=$(trip_remind_gap "$TRIP_LOGS")
+    next=$((TRIP_LAST + gap))
+    if [ "$now" -ge "$next" ]; then
+      TRIP_LOGS=$((TRIP_LOGS + 1))
+      trip_state_write "$why" "$TRIP_N" "$TRIP_FIRST" "$now" "$TRIP_LOGS"
+      log_warn "ERROR: TRIP still incomplete (${TRIP_N} attempts, next reminder in $(trip_remind_gap "$TRIP_LOGS")s): $trigger: $why; governor_stopped=${governor_stopped} cool_landed=$([ "$cooled" -eq 0 ] && echo yes || echo no)"
+    else
+      trip_state_write "$why" "$TRIP_N" "$TRIP_FIRST" "$TRIP_LAST" "$TRIP_LOGS"
+    fi
+  else
+    trip_state_write "$why" 1 "$now" "$now" 1
+    log_warn "ERROR: TRIP INCOMPLETE ($trigger): $why; governor_stopped=${governor_stopped} cool_landed=$([ "$cooled" -eq 0 ] && echo yes || echo no); the ${COOLDOWN_SECS}s cooldown is NOT consumed, the next tick retries"
+  fi
+}
+
+trip_clear() {
+  [ -f "$TRIP_INCOMPLETE_FILE" ] || return 0
+  log "TRIP RECOVERED: $1 (the incomplete-trip alert ends)"
+  rm -f "$TRIP_INCOMPLETE_FILE"
+}
+
 trip() {
   local reason="$1"
+  # TASKS r135 T232: with no mailbox the direct EC write is doomed; skip it and let the
+  # incomplete reason say why. `sv fan-profile cool` is still attempted every tick.
+  local no_writer=0
+  [ -e "$ACPI_PROC" ] || no_writer=1
   if ! trip_allowed; then
     log "cooldown active; skipping trip ($reason)"
     return 0
@@ -399,7 +476,9 @@ trip() {
           if stop_executor_bounded; then
             # TASKS r118 T198: `direct_release` returning 0 is a CONFIRMED `_FSL 0`; the cool
             # curve may still have failed, and it logs that as an ERROR itself.
-            direct_release && cooled=0
+            if [ "$no_writer" -eq 0 ]; then
+              direct_release && cooled=0
+            fi
           else
             log_warn "ERROR: $EXECUTOR_UNIT is still active after the bounded stop (${STOP_WAIT_SECS}s); NOT writing the EC directly (the retry stays pending)"
             state_write "$DIRECT_PENDING_FILE" 1
@@ -410,7 +489,9 @@ trip() {
         case "$exec_state" in
           inactive|failed)
             log_warn "WARN: forcing cool failed and $EXECUTOR_UNIT is $exec_state -- writing _FSL 0 and the cool curve directly"
-            direct_release && cooled=0
+            if [ "$no_writer" -eq 0 ]; then
+              direct_release && cooled=0
+            fi
             ;;
           *)
             # `unknown`/empty means we cannot confirm the writer is gone. A second writer is
@@ -428,10 +509,22 @@ trip() {
   # five minutes. Only a confirmed trip consumes the cooldown; anything else returns 1 so the
   # caller keeps the hot streak and the next tick retries.
   if [ "$governor_stopped" -ne 1 ] || [ "$cooled" -ne 0 ]; then
-    log_warn "ERROR: TRIP INCOMPLETE ($reason): governor_stopped=${governor_stopped} cool_landed=$([ "$cooled" -eq 0 ] && echo yes || echo no); the ${COOLDOWN_SECS}s cooldown is NOT consumed, the next tick retries"
+    local why=""
+    if [ "$governor_stopped" -ne 1 ]; then
+      why="governor still active"
+    fi
+    if [ "$cooled" -ne 0 ]; then
+      if [ "$no_writer" -eq 1 ]; then
+        why="${why:+$why; }no EC writer (acpi_call not found)"
+      else
+        why="${why:+$why; }cool refused"
+      fi
+    fi
+    trip_incomplete "$why" "$reason" "$governor_stopped" "$cooled"
     return 1
   fi
   state_write "$STAMP_FILE" "$(date +%s)"
+  trip_clear "the retry landed (cool confirmed)"
   return 0
 }
 
@@ -463,6 +556,8 @@ if [ -n "$temp" ] && [ "$temp" -ge "$CEIL_C" ]; then
   fi
 else
   state_write "$STREAK_FILE" 0
+  # TASKS r135 T232: the machine cooled below the line without a completed trip.
+  trip_clear "the temperature fell below ${CEIL_C}C"
 fi
 
 # Governor liveness. Log recency is NOT a liveness signal: a healthy governor

@@ -206,7 +206,7 @@ reset_case() {
   : > "$DRILL_SENTINEL_LOG"
   rm -f "$SB/state/last_trip" "$SB/state/streak" "$SB/state/last_run" "$SB/state/gov_stopped" \
         "$SB/state/executor_last_start" "$SB/state/executor_state" \
-        "$SB/state/executor_probe_fails" \
+        "$SB/state/executor_probe_fails" "$SB/state/trip_incomplete" \
         "$SB/state/direct_pending" "$SB/state/direct_state"
   : > "$DRILL_PROBE_LOG"
   : > "$DRILL_POLICY_LOG"
@@ -782,6 +782,177 @@ run_tick "cool-retry" \
   SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 DRILL_UNIT_STATE=inactive
 expect_stamp "the retry after cool landed"
 expect_log "forced cool via" "the retry wrote cool through sv"
+
+# --- TASKS r135 T232: the incomplete-trip alert backs off; the ACTION does not ----------
+case_header "incomplete trip: one alert in 3 ticks, backoff reminder, then recovery"
+reset_case
+rm -f "$SB/state/streak" "$SB/state/gov_stopped"
+for _ in 1 2 3; do
+  : > "$DRILL_LOG"
+  if ! env SV_SENTINEL_STATE="$SB/state" \
+      SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+      SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+      SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+      SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+      DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+      DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+      SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+      bash "$SENTINEL"; then
+    fail "sentinel exited non-zero (incomplete tick)"
+  fi
+done
+if [ "$(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")" -eq 1 ]; then
+  ok "three incomplete ticks produced ONE alert"
+else
+  fail "expected one TRIP INCOMPLETE, got $(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")"
+  sed 's/^/     /' "$DRILL_SENTINEL_LOG" >&2
+fi
+if grep -q '^n=3$' "$SB/state/trip_incomplete" 2>/dev/null \
+   && grep -q '^logs=1$' "$SB/state/trip_incomplete" 2>/dev/null; then
+  ok "the state file counts 3 attempts and 1 alert"
+else
+  fail "unexpected trip_incomplete state: $(cat "$SB/state/trip_incomplete" 2>/dev/null)"
+fi
+if grep -q "fan-profile cool" "$DRILL_LOG"; then
+  ok "the LAST tick still attempted the cool write (actions never back off)"
+else
+  fail "the last tick did not attempt a cool write"
+fi
+
+now=$(date +%s)
+sed -i "s/^last_log=.*/last_log=$((now - 600))/" "$SB/state/trip_incomplete"
+: > "$DRILL_LOG"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (backoff tick)"
+fi
+if [ "$(grep -c 'still incomplete' "$DRILL_SENTINEL_LOG")" -eq 1 ] \
+   && grep -q 'next reminder in 300s' "$DRILL_SENTINEL_LOG"; then
+  ok "an aged last_log produced exactly one reminder (next in 300s)"
+else
+  fail "no backoff reminder: $(tail -3 "$DRILL_SENTINEL_LOG")"
+fi
+
+: > "$DRILL_LOG"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (recovery tick)"
+fi
+if [ "$(grep -c 'TRIP RECOVERED' "$DRILL_SENTINEL_LOG")" -eq 1 ] \
+   && [ ! -e "$SB/state/trip_incomplete" ]; then
+  ok "the landed retry logged one TRIP RECOVERED and removed the state file"
+else
+  fail "no recovery: $(tail -3 "$DRILL_SENTINEL_LOG")"
+fi
+expect_stamp "the recovered trip consumed the cooldown"
+
+case_header "incomplete trip cleared when the temperature falls below the line"
+reset_case
+now=$(date +%s)
+printf 'sig=cool refused\nn=2\nfirst=%s\nlast_log=%s\nlogs=1\n' "$now" "$now" \
+  > "$SB/state/trip_incomplete"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_CEIL_C=999 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (cool machine)"
+fi
+if [ "$(grep -c 'TRIP RECOVERED' "$DRILL_SENTINEL_LOG")" -eq 1 ] \
+   && [ ! -e "$SB/state/trip_incomplete" ]; then
+  ok "a cool machine logs one TRIP RECOVERED and clears the state"
+else
+  fail "the temperature-fall recovery did not happen"
+fi
+
+case_header "incomplete reason change: a NEW full alert, not a backoff reminder"
+reset_case
+rm -f "$SB/state/streak" "$SB/state/gov_stopped"
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (refused tick)"
+fi
+if ! env SV_SENTINEL_STATE="$SB/state" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+    SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+    SV_SENTINEL_ACPI_PROC="$SB/does-not-exist" \
+    SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active DRILL_EXEC_STATE=active \
+    DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+    SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+    bash "$SENTINEL"; then
+  fail "sentinel exited non-zero (no-writer tick)"
+fi
+if [ "$(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")" -eq 2 ]; then
+  ok "the changed reason logged a second FULL alert"
+else
+  fail "expected two full alerts, got $(grep -c 'TRIP INCOMPLETE' "$DRILL_SENTINEL_LOG")"
+fi
+if grep -q "no EC writer (acpi_call not found)" "$DRILL_SENTINEL_LOG"; then
+  ok "the new reason names the missing EC writer"
+else
+  fail "the no-writer reason is missing: $(tail -2 "$DRILL_SENTINEL_LOG")"
+fi
+
+case_header "no mailbox: no direct EC write attempt, cool still tried every tick"
+reset_case
+rm -f "$SB/state/streak" "$SB/state/gov_stopped" "$SB/acpi-call" "$SB/acpi-trace"
+: > "$SB/acpi-trace"
+for _ in 1 2; do
+  : > "$DRILL_LOG"
+  if ! env SV_SENTINEL_STATE="$SB/state" \
+      SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+      SV_SENTINEL_EXECUTOR_UNIT="drill-executor.service" \
+      SV_SENTINEL_CEIL_C=0 SV_SENTINEL_STREAK=1 \
+      SV_SENTINEL_ACPI_PROC="$SB/does-not-exist" \
+      SV_SENTINEL_ACPI_CALL="$SB/acpi-call" \
+      SV_SENTINEL_ACPI_TRACE="$SB/acpi-trace" \
+      SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+      DRILL_UNIT_STATE=active DRILL_EXEC_STATE=inactive \
+      DRILL_EXEC_UNIT="drill-executor.service" DRILL_COOL_FAIL=1 \
+      SV_SENTINEL_SOCKET_WAIT_SECS=0 SV_SENTINEL_STOP_WAIT_SECS=1 \
+      bash "$SENTINEL"; then
+    fail "sentinel exited non-zero (no-mailbox tick)"
+  fi
+done
+if [ -s "$SB/acpi-trace" ] || [ -e "$SB/acpi-call" ]; then
+  fail "a direct mailbox write was attempted without a mailbox"
+else
+  ok "no direct mailbox write was attempted"
+fi
+if grep -q "no EC writer (acpi_call not found)" "$DRILL_SENTINEL_LOG"; then
+  ok "the incomplete reason names the missing EC writer"
+else
+  fail "no 'no EC writer' reason"
+fi
+if grep -q "fan-profile cool" "$DRILL_LOG"; then
+  ok "the last tick still tried sv fan-profile cool"
+else
+  fail "the cool attempt was skipped too"
+fi
 
 # TASKS r66 T75: every policy read carried the sentinel's OWN config path (the sentinel used
 # to read /etc/sv.conf no matter what `SV_SENTINEL_GOVERNOR_CONF` said).
