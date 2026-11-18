@@ -195,6 +195,11 @@ export SV_SENTINEL_MODE_FILE="$SB/mode"
 # otherwise every case would classify the production mode/tier.
 export SV_SENTINEL_GOVERNOR_CONF="$DRILL_CONFIG"
 printf 'sv\n' > "$SB/mode"
+# TASKS r133 T230: the executor watchdog reads `/proc/acpi/call`, so an inherited host module
+# made "the executor should be started" cases fail on a machine with acpi_call unloaded.
+# Pin an EXISTING sandbox mailbox for every case; case 11 overrides it with a missing path.
+: > "$SB/acpi-proc"
+export SV_SENTINEL_ACPI_PROC="$SB/acpi-proc"
 
 reset_case() {
   : > "$DRILL_LOG"
