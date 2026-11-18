@@ -50,6 +50,8 @@ OPTIONS:
     (PPD is not observed here: TASKS S6 moved it to the unprivileged side, because this
     binary is the EC writer and PPD never feeds a control decision.)
     --log-raw-writes  log the EC's raw reply to every write (diagnostic; TASKS S12)
+    --trace-ec      log every EC write ('live: sent ...'); off by default, for diagnosis
+                    (SV_HW_TRACE_EC=1 does the same for a unit/drill)
     -h, --help      this text
     -V, --version   print the version
 
@@ -70,6 +72,8 @@ fn main() -> ExitCode {
     // TASKS r66 T75: the policy-file paths behind the DISPLAY-only `effective_tier` field.
     let mut governor_config_path = PathBuf::from("/etc/sv.conf");
     let mut log_raw_writes = false;
+    // TASKS r130 T226: the per-write EC trail is off unless asked for (flag or unit env).
+    let mut trace_ec = std::env::var_os("SV_HW_TRACE_EC").is_some_and(|value| value == "1");
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -99,6 +103,7 @@ fn main() -> ExitCode {
                 None => return usage_error("--acpi needs a path"),
             },
             "--log-raw-writes" => log_raw_writes = true,
+            "--trace-ec" => trace_ec = true,
             "--shadow" => overrides.mode = Some(RunMode::Shadow),
             "--live" => overrides.mode = Some(RunMode::Live),
             "--other-socket" => match args.next() {
@@ -270,7 +275,8 @@ fn main() -> ExitCode {
             power_supply_dir: sv_hw::server::DEFAULT_POWER_SUPPLY_DIR.into(),
             auto_tier_file: Some(sv_core::policy::AUTO_TIER_FILE.into()),
         })
-        .with_raw_write_log(log_raw_writes);
+        .with_raw_write_log(log_raw_writes)
+        .with_trace_ec(trace_ec);
     if let Some(file) = rapl {
         server = server.with_rapl(file);
     }

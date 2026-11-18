@@ -428,6 +428,10 @@ pub struct Server<A: Acpi, J: Journal> {
     /// TASKS S12: log the EC's raw reply to every successful write (off by default; a
     /// diagnostic for establishing what "success" looks like on this BIOS).
     log_raw_writes: bool,
+    /// TASKS r130 T226: log the per-request `live: sent N action(s)` trail. Off by default:
+    /// it is ~1-2 lines a minute of noise in the journal; `--trace-ec`/`SV_HW_TRACE_EC=1`
+    /// turns it back on for diagnosis. Warnings and the start banner are never gated.
+    trace_ec: bool,
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -454,6 +458,13 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         self.log_raw_writes = on;
         self
     }
+
+    /// TASKS r130 T226: log the per-request `live: sent N action(s)` trail (diagnosis only).
+    #[must_use]
+    pub fn with_trace_ec(mut self, on: bool) -> Self {
+        self.trace_ec = on;
+        self
+    }
 }
 
 impl<A: Acpi, J: Journal> Server<A, J> {
@@ -476,6 +487,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
             log_raw_writes: false,
+            trace_ec: false,
         }
     }
 
@@ -1045,11 +1057,15 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                         }
                     }
                     RunMode::Live => {
-                        self.journal.event(&format!(
-                            "live: sent {} action(s): {}",
-                            execution.executed.len(),
-                            execution.executed.join(" | ")
-                        ));
+                        // TASKS r130 T226: the per-write trail is a diagnostic, not routine
+                        // output. `--trace-ec`/`SV_HW_TRACE_EC=1` restores it exactly.
+                        if self.trace_ec {
+                            self.journal.event(&format!(
+                                "live: sent {} action(s): {}",
+                                execution.executed.len(),
+                                execution.executed.join(" | ")
+                            ));
+                        }
                         Reply::Ack
                     }
                 }
@@ -1477,6 +1493,61 @@ mod tests {
         // capturing the process's stderr.
         assert_eq!(warn_prefix(true), "<4>");
         assert_eq!(warn_prefix(false), "");
+    }
+
+    /// TASKS r130 T226: the per-write EC trail is diagnostic noise by default. `--trace-ec`
+    /// (or `SV_HW_TRACE_EC=1` in `main`) restores it exactly; warnings and the shadow plan
+    /// are never gated.
+    #[test]
+    fn the_live_ec_trail_is_off_by_default_and_back_with_trace_ec() {
+        let mut quiet = server(RunMode::Live, &[]);
+        quiet.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert!(
+            quiet
+                .journal
+                .lines()
+                .iter()
+                .all(|line| !line.contains("live: sent")),
+            "a successful write must be silent by default: {:?}",
+            quiet.journal.lines()
+        );
+
+        let mut traced = server(RunMode::Live, &[]).with_trace_ec(true);
+        traced.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert!(
+            traced
+                .journal
+                .lines()
+                .iter()
+                .any(|line| line.contains("live: sent 1 action(s)")),
+            "trace-ec must print the old line: {:?}",
+            traced.journal.lines()
+        );
+
+        // A partial write is a WARN in both modes: the gate covers the routine trail only.
+        for trace in [false, true] {
+            let mut s = server(RunMode::Live, &[]).with_trace_ec(trace);
+            s.acpi.fail_at = Some(0);
+            let reply = s.handle_line(r#"{"command":"pin-durable-curve"}"#);
+            assert!(reply.contains("\"reply\":\"refused\""), "{reply}");
+            assert!(
+                s.journal
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains("partial write")),
+                "trace={trace}: {:?}",
+                s.journal.lines()
+            );
+        }
+
+        // Shadow keeps its own planned line (not part of this gate).
+        let mut shadow = server(RunMode::Shadow, &[]);
+        shadow.handle_line(r#"{"command":"pin-durable-curve"}"#);
+        assert!(shadow
+            .journal
+            .lines()
+            .iter()
+            .any(|line| line.contains("shadow: planned")));
     }
 
     /// A fake that only models `event` must keep working: `warn` defaults to it rather than
