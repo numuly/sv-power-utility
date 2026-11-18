@@ -1311,11 +1311,9 @@ fn readings(view: &View, t: &Text) -> [String; 4] {
     } else {
         "-".to_owned()
     };
-    let cpu = if view.reachable {
-        view.cpu_text()
-    } else {
-        "-".to_owned()
-    };
+    // TASKS r133 T229: the CPU package temperature is a LOCAL sysfs read, so it survives an
+    // unreachable executor. Power/hottest/fan really come from the EC and stay `-`.
+    let cpu = view.cpu_text();
     let hottest = if view.reachable {
         view.hottest_text(t)
     } else {

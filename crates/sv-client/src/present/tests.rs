@@ -1707,3 +1707,31 @@ fn the_firmware_switch_is_not_applicable_without_acpi_call() {
     let joined = menu_lines(&live, &zh, Style::plain()).join("\n");
     assert!(joined.contains("[F] 由固件管理(关)"), "{joined}");
 }
+
+/// TASKS r133 T229: the CPU package temperature is a LOCAL sysfs read, so it stays visible
+/// when the executor is unreachable; the three EC-derived readings stay `-`.
+#[test]
+fn an_unreachable_view_keeps_the_local_cpu_temperature() {
+    let view = View {
+        reachable: false,
+        cpu_c: Some(48),
+        ..view_at(true)
+    };
+    let en = text_for("en_US.UTF-8");
+    let rows = readings_rows(&view, &en);
+    assert_eq!(rows.len(), 4);
+    assert!(rows[1].ends_with("48 °C"), "{rows:?}");
+    for index in [0, 2, 3] {
+        assert!(rows[index].ends_with('-'), "row {index}: {rows:?}");
+    }
+    // The details page keeps the same rows below the sentence.
+    let details = details_rows(&view, &en);
+    assert!(details[2].ends_with("48 °C"), "{details:?}");
+
+    // Live was already showing it; pin that it still does.
+    let live = View {
+        cpu_c: Some(48),
+        ..view_at(true)
+    };
+    assert!(readings_rows(&live, &en)[1].ends_with("48 °C"));
+}
