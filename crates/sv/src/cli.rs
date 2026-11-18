@@ -3529,6 +3529,26 @@ mod tests {
         std::fs::write(&config.mode_file, "sv\n").unwrap();
         std::fs::write(&config.intent_file, "balanced\n").unwrap();
 
+        // TASKS r137 T235: the test already pinned the AC node; `no_turbo_guarded` also reads
+        // the governor's REAL guard record, so pin that too. On battery the real record says
+        // `allow=0 reason=battery` and this test used to fail depending on the host's power.
+        let guard_path = dir.join("turbo-guard");
+        let write_guard = |allow: bool, reason: &str| {
+            let now = sv_client::state::uptime_seconds().expect("uptime");
+            let boot = sv_client::state::boot_id().expect("boot id");
+            std::fs::write(
+                &guard_path,
+                format!(
+                    "allow={}\nreason={reason}\nboottime={now}\nboot_id={boot}\n",
+                    u8::from(allow)
+                ),
+            )
+            .unwrap();
+        };
+        write_guard(true, "ok");
+        let old_guard = std::env::var_os("SV_TURBO_GUARD");
+        std::env::set_var("SV_TURBO_GUARD", &guard_path);
+
         // AC + sv: reads auto, writes all three, json is flat.
         let ac = dir.join("power");
         std::fs::create_dir_all(ac.join("AC")).unwrap();
@@ -3544,6 +3564,16 @@ mod tests {
         assert_eq!(json["source"], "file");
         assert!(json["error"].is_null());
         assert_eq!(json["no_turbo_guarded"], 0);
+        // TASKS r137 T235: the field follows the GUARD RECORD, not AC -- a deny record turns
+        // the same AC state into 1; restoring the allow record brings it back to 0.
+        write_guard(false, "battery");
+        let denied: serde_json::Value =
+            serde_json::from_str(&turbo(&config, &[], true).unwrap()).unwrap();
+        assert_eq!(denied["no_turbo_guarded"], 1);
+        write_guard(true, "ok");
+        let allowed: serde_json::Value =
+            serde_json::from_str(&turbo(&config, &[], true).unwrap()).unwrap();
+        assert_eq!(allowed["no_turbo_guarded"], 0);
         assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
         assert!(turbo(&config, &args(&["off"]), false)
             .unwrap()
@@ -3682,6 +3712,10 @@ mod tests {
         match old {
             Some(value) => std::env::set_var("SV_POWER_SUPPLY_DIR", value),
             None => std::env::remove_var("SV_POWER_SUPPLY_DIR"),
+        }
+        match old_guard {
+            Some(value) => std::env::set_var("SV_TURBO_GUARD", value),
+            None => std::env::remove_var("SV_TURBO_GUARD"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
