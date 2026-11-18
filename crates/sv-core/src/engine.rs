@@ -449,7 +449,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // machine goes through staging first (caps, then the fan, then 0xFF).
                     match self.busy_now() {
                         Some(busy) => {
-                            self.rebuild_vendor(&telemetry, now, "after reconnect", Some(busy));
+                            self.rebuild_vendor(&telemetry, now, "after reconnect", busy);
                         }
                         None => {
                             // No CPU delta yet (a reconnect right after startup): decide on
@@ -525,7 +525,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if self.loop_state.vendor_gate_due {
             if let Some(busy) = self.busy_now() {
                 self.loop_state.vendor_gate_due = false;
-                self.rebuild_vendor(&telemetry, now, "at startup", Some(busy));
+                self.rebuild_vendor(&telemetry, now, "at startup", busy);
             }
         }
         Some(telemetry)
@@ -555,8 +555,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         telemetry: &Telemetry,
         now: crate::BootTime,
         when: &str,
-        busy: Option<bool>,
+        busy: bool,
     ) {
+        // TASKS r128 T220: "in position" is the EXECUTOR'S CLAIM (`override:>=90 %`) plus
+        // VR <= 48 -- never `self.fan.duty()`, which is the governor's memory of the previous
+        // episode. After a `sv-hw` restart the claim is back to `auto` while the old duty still
+        // reads 90 %, and the first fan step then releases `_FSL`: trusting the old duty was
+        // r127's 38 W spike (measured 11:06).
         let claim_duty = telemetry
             .status
             .fan
@@ -564,38 +569,48 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             .and_then(|duty| duty.parse::<u8>().ok())
             .filter(|duty| *duty >= crate::pl::STAGING_READY_DUTY_PCT);
         if let Some(duty) = claim_duty {
-            if self.fan.duty() < duty {
+            if self.fan.duty() != duty {
                 self.fan.note_manual_retake(duty);
             }
         }
-        let in_position = self.fan.duty() >= crate::pl::STAGING_READY_DUTY_PCT
-            && telemetry
-                .vr_c
-                .is_some_and(|vr| vr <= crate::VENDOR_VR_SOFT_C);
-        if busy == Some(true) && !in_position && !self.pl.staging_blocked(now) {
-            self.begin_staging(now);
+        let vr_ok = telemetry
+            .vr_c
+            .is_some_and(|vr| vr <= crate::VENDOR_VR_SOFT_C);
+        if claim_duty.is_some() && vr_ok {
+            self.pl.clear_exit_pending();
+            self.pl.set_mode(crate::pl::PlMode::VendorPerf);
             self.journal.event(&format!(
-                "pl: the EC is in 0xFF {when} but the fan is not in position (duty {}%, \
-                 VR {:?}C); staging first (eco -> 17/20, fan to 100 %)",
-                self.fan.duty(),
-                telemetry.vr_c
+                "pl: rebuilt from the EC {when} (EPLE=0x0: still in the firmware 0xFF policy; \
+                 fan in position: claim {})",
+                telemetry.status.fan
             ));
             return;
         }
-        self.pl.clear_exit_pending();
-        self.pl.set_mode(crate::pl::PlMode::VendorPerf);
-        let why = if in_position {
-            "fan in position"
-        } else if busy == Some(true) {
-            // Busy but staging is blocked by a recent timeout: keep the EC's truth, say it.
-            "staging is blocked by a recent timeout"
-        } else if busy.is_none() {
-            "CPU busy unknown this tick; keeping the EC's truth"
-        } else {
-            "idle: no fan needed"
-        };
+        if !busy {
+            self.pl.clear_exit_pending();
+            self.pl.set_mode(crate::pl::PlMode::VendorPerf);
+            self.journal.event(&format!(
+                "pl: rebuilt from the EC {when} (EPLE=0x0: still in the firmware 0xFF policy; \
+                 idle: no fan needed)"
+            ));
+            return;
+        }
+        if self.pl.staging_blocked(now) {
+            // TASKS r128 T221: a recent staging timeout means the fan could not be put in
+            // position; opening 0xFF now would be the same cold-fan spike. Keep the tier
+            // envelope until the block expires (or the next staging succeeds).
+            self.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+            self.journal.event(&format!(
+                "pl: the EC is in 0xFF {when} with a cold fan, but staging is blocked by a \
+                 recent timeout; keeping the tier envelope (no 0xFF until the gate can run)"
+            ));
+            return;
+        }
+        self.begin_staging(now);
         self.journal.event(&format!(
-            "pl: rebuilt from the EC {when} (EPLE=0x0: still in the firmware 0xFF policy; {why})"
+            "pl: the EC is in 0xFF {when} but the fan is not in position (claim {}, VR {:?}C); \
+             staging first (eco -> 17/20, fan to 100 %)",
+            telemetry.status.fan, telemetry.vr_c
         ));
     }
 
@@ -3080,6 +3095,26 @@ mod tests {
         eple: Option<&str>,
         vr: Option<i32>,
     ) -> crate::Telemetry {
+        reconnect_telemetry_claim("auto:cool", pl, eple, vr)
+    }
+
+    /// As [`reconnect_telemetry`], with an explicit FAN claim (`auto:cool`, `override:95`, …).
+    fn reconnect_telemetry_claim(
+        claim: &str,
+        pl: Option<(Option<&str>, bool)>,
+        eple: Option<&str>,
+        vr: Option<i32>,
+    ) -> crate::Telemetry {
+        let mut telemetry = reconnect_telemetry_body(pl, eple, vr);
+        telemetry.status.fan = claim.to_owned();
+        telemetry
+    }
+
+    fn reconnect_telemetry_body(
+        pl: Option<(Option<&str>, bool)>,
+        eple: Option<&str>,
+        vr: Option<i32>,
+    ) -> crate::Telemetry {
         let mut status = crate::StatusView::new("auto:cool", BTreeMap::new());
         if let Some((mode, known)) = pl {
             status = status.with_pl(mode.map(str::to_owned), known);
@@ -3125,13 +3160,11 @@ mod tests {
         hw.inner.clear_ok.store(true, Ordering::SeqCst);
         let journal = RecordingJournal::default();
         let mut daemon = vendor_perf_daemon(&hw, &journal);
-        // The fan is already in position, so no staging is needed (T219).
-        daemon.fan.set_duty_for_test(95);
-        // The executor restarted: it knows nothing, but the EC is inside 0xFF.
+        // TASKS r128 T220: a TRUE warm fan is the executor's CLAIM, not our old duty.
         reconnect_with(
             &mut daemon,
             &hw,
-            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            reconnect_telemetry_claim("override:95", Some((None, false)), Some("0x0"), Some(40)),
             105,
         );
 
@@ -3157,11 +3190,15 @@ mod tests {
         let hw = TestHw::default();
         let journal = RecordingJournal::default();
         let mut daemon = vendor_perf_daemon(&hw, &journal);
-        daemon.fan.set_duty_for_test(95);
         reconnect_with(
             &mut daemon,
             &hw,
-            reconnect_telemetry(Some((Some("none"), true)), Some("0x0"), Some(40)),
+            reconnect_telemetry_claim(
+                "override:95",
+                Some((Some("none"), true)),
+                Some("0x0"),
+                Some(40),
+            ),
             105,
         );
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
@@ -3386,16 +3423,54 @@ mod tests {
         let mut daemon = vendor_perf_daemon(&hw, &journal);
         daemon.fan.set_duty_for_test(95);
 
+        // TASKS r128 T220: the warm fan must come from the CLAIM; a stale duty is not enough.
         reconnect_with(
             &mut daemon,
             &hw,
-            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(45)),
+            reconnect_telemetry_claim("override:95", Some((None, false)), Some("0x0"), Some(45)),
             105,
         );
 
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
         assert!(journal.has("fan in position"));
         assert!(!journal.has("staging first"));
+    }
+
+    /// TASKS r128 T220: the governor's OLD duty (90 %) with a lost claim (`auto`) must NOT
+    /// count as a warm fan -- that was the 38 W spike: the claim dropped to `auto`, the first
+    /// fan step released `_FSL`, and 0xFF ran on a stopped fan.
+    #[test]
+    fn an_old_duty_does_not_count_as_a_warm_fan() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.fan.set_duty_for_test(95);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            105,
+        );
+
+        assert_eq!(
+            daemon.pl.mode(),
+            crate::pl::PlMode::Staging,
+            "an `auto` claim is not a warm fan, whatever our old duty says"
+        );
+        let mut ctx = ec_ctx(110, Some("0x0"), Some((None, false)));
+        ctx.telemetry.vr_c = Some(44);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst),
+            0,
+            "0xFF is not re-entered on the first staging tick"
+        );
     }
 
     /// Hot VR (55) with a saturated fan cannot satisfy the staging gate: the episode times
@@ -3496,6 +3571,146 @@ mod tests {
         assert!(journal.has("fan in position"));
     }
 
+    /// TASKS r128 T221: a busy reconnect with a COLD fan inside a staging block keeps the
+    /// tier envelope -- opening 0xFF would be the same cold-fan spike the block exists to avoid.
+    #[test]
+    fn a_cold_busy_reconnect_during_the_staging_block_keeps_the_envelope() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        // A recent staging timeout: blocked until 100 + 300 s.
+        daemon.pl.note_staging_timeout(crate::BootTime(100));
+        assert!(daemon.pl.staging_blocked(crate::BootTime(200)));
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            200,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert_eq!(daemon.pl_limits(), crate::PowerLimits::new(17, 20).ok());
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+        assert!(journal.has("keeping the tier envelope"));
+    }
+
+    /// A warm claim during the block still keeps 0xFF (the fan is already in position).
+    #[test]
+    fn a_warm_claim_during_the_staging_block_keeps_0xff() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.note_staging_timeout(crate::BootTime(100));
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry_claim("override:95", Some((None, false)), Some("0x0"), Some(40)),
+            200,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(journal.has("fan in position"));
+    }
+
+    /// Idle during the block also keeps 0xFF (no fan noise either way).
+    #[test]
+    fn an_idle_reconnect_during_the_staging_block_keeps_0xff() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            BusyHost(Some(10)),
+            GovernorConfig {
+                vendor_perf: true,
+                pl_per_tier: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        daemon.pl.note_staging_timeout(crate::BootTime(100));
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            200,
+        );
+
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        assert!(journal.has("idle: no fan needed"));
+    }
+
+    /// A warm claim with a HOT VR still stages (VR <= 48 is not relaxed) and times out at 90 s.
+    #[test]
+    fn a_warm_claim_with_hot_vr_still_stages_then_times_out() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry_claim("override:95", Some((None, false)), Some("0x0"), Some(55)),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+
+        let mut ctx = ec_ctx(196, Some("0x0"), Some((None, false)));
+        ctx.telemetry.vr_c = Some(55);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(daemon.pl.staging_blocked(crate::BootTime(197)));
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.pl_limits(), crate::PowerLimits::new(17, 20).ok());
+    }
+
+    /// A one-tick busy blip starts staging, but staging is not wedged: with the fan never in
+    /// position it still times out on its own gate (90 s) instead of sitting there forever.
+    #[test]
+    fn a_busy_blip_does_not_wedge_staging() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = vendor_perf_daemon(&hw, &journal);
+        daemon.pl.set_mode(crate::pl::PlMode::TierEnvelope);
+        daemon.fan.set_duty_for_test(0);
+
+        reconnect_with(
+            &mut daemon,
+            &hw,
+            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            105,
+        );
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+
+        // The load is gone and the fan never gets there (VR stays hot).
+        let mut ctx = ec_ctx(196, Some("0x0"), Some((None, false)));
+        ctx.telemetry.vr_c = Some(55);
+        daemon.fan.set_duty_for_test(20);
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::TierEnvelope);
+        assert!(daemon.pl.staging_blocked(crate::BootTime(197)));
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+    }
+
     /// The STARTUP rebuild (executor status said `vendor`) gets the same gate.
     #[test]
     fn a_busy_startup_inside_0xff_stages_on_the_first_snapshot() {
@@ -3553,11 +3768,10 @@ mod tests {
                 ..GovernorConfig::default()
             },
         );
-        daemon.fan.set_duty_for_test(95);
         reconnect_with(
             &mut daemon,
             &hw,
-            reconnect_telemetry(Some((None, false)), Some("0x0"), Some(40)),
+            reconnect_telemetry_claim("override:95", Some((None, false)), Some("0x0"), Some(40)),
             105,
         );
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
