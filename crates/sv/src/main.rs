@@ -310,6 +310,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 style,
                 in_place,
                 sv_client::acpi::writer_present,
+                sv_client::cpu_temp_c,
                 &mut next,
             )
             .map(|()| ExitCode::from(EXIT_OK));

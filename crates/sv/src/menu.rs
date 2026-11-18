@@ -148,6 +148,7 @@ enum Step {
 ///
 /// # Errors
 /// Only I/O on the terminal itself (a closed pipe): a policy write error is a note line.
+#[allow(clippy::too_many_arguments)] // the two probes are parameters on purpose (r132/r134)
 pub fn run<W: Write, F: FnMut() -> Event>(
     config: &GovernorConfig,
     socket: &Path,
@@ -155,6 +156,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     style: Style,
     in_place: bool,
     acpi_present: impl Fn() -> bool,
+    cpu_c: impl Fn() -> Option<i32>,
     mut next: F,
 ) -> Result<(), CliError> {
     let text = present::text();
@@ -170,7 +172,15 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     } else {
         DEFAULT_COLS
     };
-    let mut view = cli::present_view_with(config, socket, acpi_present());
+    // TASKS r134 T231: the CPU temperature is a REAL sysfs read in `present_view_with`, so
+    // the menu takes it from the caller too. Otherwise a test's "unchanged frame" depends on
+    // whether the package temperature moved between two reads.
+    let read_view = || {
+        let mut view = cli::present_view_with(config, socket, acpi_present());
+        view.cpu_c = cpu_c();
+        view
+    };
+    let mut view = read_view();
     view.tray_autostart = tray_autostart;
     // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
     // the previous code read a second time inside `apply` for the firmware switch.
@@ -185,7 +195,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
             Event::Timeout => {
                 // A refresh shows the page without the hint/error note: it has had its few
                 // seconds. The stored note is only ever read while building a key's page.
-                view = cli::present_view_with(config, socket, acpi_present());
+                view = read_view();
                 view.tray_autostart = tray_autostart;
                 let new_cols = if in_place {
                     terminal_width().unwrap_or(DEFAULT_COLS)
@@ -234,7 +244,7 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     Step::Stay(next_note) => note = next_note,
                 }
                 // One read per key: the action used the view we already had.
-                view = cli::present_view_with(config, socket, acpi_present());
+                view = read_view();
                 view.tray_autostart = tray_autostart;
                 let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
                 // TASKS r95 T128: the prompt itself may have soft-wrapped while typing.
@@ -704,15 +714,30 @@ mod tests {
         in_place: bool,
         acpi_present: bool,
     ) -> String {
+        drive_with_cpu(config, script, in_place, acpi_present, || Some(33))
+    }
+
+    fn drive_with_cpu<C: Fn() -> Option<i32>>(
+        config: &GovernorConfig,
+        script: Vec<Event>,
+        in_place: bool,
+        acpi_present: bool,
+        cpu_c: C,
+    ) -> String {
         // Every menu run reads the tray's autostart once, and `SV_TRAY_BIN` is process-global:
         // hold the same lock the tray tests use, and point an unset override at a path that
         // does not exist (the read then answers `None` instead of spawning the real tray).
         let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        // TASKS r134 T231: a fake AC node is process-global too; hold the power lock so a
+        // two-frame comparison cannot see the state flip between reads.
+        let _power = crate::cli::POWER
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let restore = std::env::var_os("SV_TRAY_BIN");
         if restore.is_none() {
             std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray");
         }
-        let out = drive_unlocked_probe(config, script, in_place, acpi_present);
+        let out = drive_unlocked_with(config, script, in_place, acpi_present, cpu_c);
         if restore.is_none() {
             std::env::remove_var("SV_TRAY_BIN");
         }
@@ -732,6 +757,17 @@ mod tests {
         in_place: bool,
         acpi_present: bool,
     ) -> String {
+        drive_unlocked_with(config, script, in_place, acpi_present, || Some(33))
+    }
+
+    /// TASKS r134 T231: the CPU provider is injected, so no menu test reads the real sysfs.
+    fn drive_unlocked_with<C: Fn() -> Option<i32>>(
+        config: &GovernorConfig,
+        script: Vec<Event>,
+        in_place: bool,
+        acpi_present: bool,
+        cpu_c: C,
+    ) -> String {
         let mut out = Vec::new();
         let mut script = script.into_iter();
         run(
@@ -741,6 +777,7 @@ mod tests {
             Style::plain(),
             in_place,
             move || acpi_present,
+            cpu_c,
             || script.next().unwrap_or(Event::Eof),
         )
         .expect("menu runs");
@@ -1498,6 +1535,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r134 T231: a CPU change between two frames rewrites ONLY the CPU row; the page
+    /// is not cleared and redrawn. The provider is injected, so this no longer depends on
+    /// whether the host's package temperature happened to move (the r133 flake).
+    #[test]
+    fn a_cpu_change_rewrites_only_the_cpu_row() {
+        let (config, dir) = temp_config();
+        let temps = std::cell::Cell::new(0usize);
+        let provider = move || {
+            let index = temps.get();
+            temps.set(index + 1);
+            if index == 0 {
+                Some(33)
+            } else {
+                Some(34)
+            }
+        };
+        let text = drive_with_cpu(
+            &config,
+            vec![Event::Timeout, Event::Eof],
+            true,
+            true,
+            provider,
+        );
+        // The initial frame plus ONE partial refresh.
+        assert_eq!(
+            text.matches(present::SAVE_CURSOR).count(),
+            2,
+            "one partial refresh: {text:?}"
+        );
+        assert!(
+            text.contains(&format!("\x1b[{}F", MENU_HEIGHT)),
+            "the refresh walks the body: {text:?}"
+        );
+        assert!(
+            !text.contains(&format!("\x1b[{}F\x1b[J", MENU_HEIGHT + 1)),
+            "a CPU change must not clear the whole page: {text:?}"
+        );
+        // Exactly one row is rewritten, and it is the CPU row with the second value.
+        assert_eq!(text.matches("\x1b[2K").count(), 1, "{text:?}");
+        let refreshed = text.split("\x1b[2K").nth(1).expect("one rewritten row");
+        assert!(refreshed.starts_with("  CPU:"), "{refreshed:?}");
+        assert!(refreshed.contains("34 °C"), "{refreshed:?}");
+        // The title is not redrawn.
+        assert_eq!(text.matches("SV Power Utility").count(), 1, "{text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A key clears from above the prompt and draws the new page in full.
     #[test]
     fn a_key_clears_the_page_from_above_the_prompt() {
@@ -1683,7 +1767,10 @@ mod tests {
     fn the_menu_page_carries_the_overview_line() {
         let (config, dir) = temp_config();
         let out = drive_with(&config, events("q\n"), false);
-        let page = cli::present_view_with(&config, &config.socket, true);
+        let mut page = cli::present_view_with(&config, &config.socket, true);
+        // TASKS r134 T231: compare with the SAME injected CPU the menu loop used; the real
+        // sysfs value is not part of this test.
+        page.cpu_c = Some(33);
         let text = present::text();
         // The test env has no executor, so `overview_lines` is short (main + one hint);
         // the page pads the detail area to its fixed three rows. Every line it does have
