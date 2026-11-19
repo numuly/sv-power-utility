@@ -66,6 +66,31 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 - 两处参考（checkout 与 manifest）不一致时：若安装的二进制仍等于 checkout → **warn**
   （manifest 是旧的，重跑 `deploy.sh`）；若安装的二进制不等于 checkout → **fail**。
 
+## 托盘依赖暴露（zbus / ksni）
+
+供应链审计（`scripts/audit.sh`）当前只有 **3 条 unmaintained**，全部在托盘的
+`ksni -> zbus` 链上，**没有 CVE / vulnerability / unsound / yanked**：
+
+| advisory | crate | 说明 |
+|---|---|---|
+| `RUSTSEC-2026-0371` | `zbus_names` | unmaintained；ksni 的 D-Bus 依赖 |
+| `RUSTSEC-2026-0370` | `zvariant` | unmaintained；同上 |
+| `RUSTSEC-2026-0372` | `zvariant_derive` | unmaintained；同上 |
+
+- 现状：`zbus 5.19.0` + `ksni 0.3.6`；索引里 13 个 ksni 版本全部声明 `zbus = "^5"`，
+  没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在本机源码缓存，不能离线 `--locked` 构建。
+- **不跑托盘就没有这条链**：`sv`/`sv-hw`/`sv-epp`/sentinel 不依赖 zbus；即使托盘不上，
+  治理器照常工作。
+- **升级条件**：ksni 发布支持 zbus 6 的版本 **并且** 本机能离线源码构建（`--offline
+  --locked`）。在那之前只记录、不升级；不为了“清掉 unmaintained”去改 `Cargo.lock` 或
+  引入无法离线复现的依赖。
+- **新的 unmaintained 处置**：不是自动豁免。先复核影响（是否在托盘/是否有替代版本）：
+  能升就升；不能升就把 **ID + crate + 原因** 加进 `scripts/audit.sh` 的
+  `KNOWN_UNMAINTAINED`，再跑 `--self-test`。没进名单的新条目会让审计**非零退出**，
+  不会被静默放过。
+- `scripts/audit.sh --self-test` 用内联假 JSON 钉死这条规则：已知 3 条通过；第 4 条
+  unmaintained 失败；vulnerability 失败；osv 同样。
+
 ## 局限（诚实声明）
 
 - **工具链与依赖仍是信任基**：`rustc`、`zbus`/`serde` 等 crate 内部可能含

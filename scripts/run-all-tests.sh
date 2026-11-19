@@ -187,6 +187,11 @@ python3 "$ROOT/scripts/soak-verdict.py" --self-test
 # §7.2: replay each protected unit's REAL sandbox and prove it can still write its state dir.
 # A static `systemd-analyze verify` passed while the empty CapabilityBoundingSet was silently
 # breaking those writes, so this check exists precisely because it is NOT static.
+# TASKS r149 S1: the audit's unmaintained exemption is pinned. The self-test is inline JSON
+# (no network/DB), so it belongs in the offline gate; a new unmaintained must fail.
+echo "== audit exemption self-test (r149 S1)"
+"$ROOT/scripts/audit.sh" --self-test
+
 echo "== doc truth (r116 T189)"
 "$ROOT/scripts/check-doc-truth.sh"
 
