@@ -12,6 +12,11 @@ Python `panafanpwrd` 已退役；回滚默认是**上一版 v2 release**（`roll
 
 **这是真机上的硬件控制器**：写错寄存器会让机器过热或风扇失控。默认假设你的改动会跑到真机上。
 
+**平台支持只有 `CFSV1*`**：AML 路径、命令字节、寄存器、温度表和动作顺序都是 CF-SV1 常量。
+`[platform.<id>.profile.*]` 只选 `fan_profile` 名字，不定义硬件契约；导入配置不能新增机型。
+唯一 allowlist 是 `sv_core::platform::SUPPORTED_PREFIX`，`sv-hw`/`sv`/`sv-epp`/UI 都调用它。
+**不要**在别处再写一份 `CFSV1` 比较。完整说明见 `docs/PLATFORMS.md`。
+
 ## 构建与门禁
 
 唯一验收门禁，不要自创一套：
@@ -23,6 +28,7 @@ sudo scripts/run-all-tests.sh
 它依次执行：`cargo test --offline --locked --all-features` → **hostile-env** 全套（缺
 `acpi_call`、伪电池、临时 HOME/XDG，并行）→ offline locked build → `check-core-layering.sh`
 → **`check-write-sites.sh`（含 --self-test：每个 `hw.<write>(` 必须登记副作用）** →
+**`platform-drill.sh`（不支持机型零写入 + 删掉判定必须失败的反证）** →
 `cargo clippy --all-features --all-targets -- -D warnings` → `cargo fmt --all -- --check` →
 5 套移植的 Python oracle 套件 → `soak-verdict.py --self-test` → `check-doc-truth.sh`
 （含 --self-test）→ `check-gate-lines.sh` → `check-sandbox-write.sh`。

@@ -79,3 +79,18 @@
   **5 min** 后备，主路径是治理器每 5 s 自己比对 `no_turbo`/EPP 后发布的 `lever`/
   `lever-dirty` 事件（外部写者的 5 s 纠正承诺不变）。
 - `/etc/sv-soak-window.conf` 与 `sv-soak-window-verdict.*` 属于旧 24 h 流程，已移除；verdict 改为手动 `sv-soak-verdict --since`。
+
+## 6. 平台（platform）
+
+- **支持范围只有 `CFSV1*`**。AML 路径、命令字节、寄存器、温度表和动作顺序是 CF-SV1 常量，
+  不是配置项；`[platform.<id>.profile.*]` 只选 `fan_profile` 名字，导入配置不能新增机型。
+  详见 `docs/PLATFORMS.md`。
+- **唯一判定**：`sv_core::platform::SUPPORTED_PREFIX` + `platform_support()`。`sv-hw`、治理器、
+  `sv-epp.sh`、CLI、托盘都调用它；不要另写一份前缀比较。
+- **平台记录**：`/run/sv-platform/platform`（0644，`id/supported/forced/boot_id/pid`），由
+  `sv-hw` 在 DMI 判定后、降权前写。旧 boot 的记录无效；缺失时回退本地 DMI；仍未知则
+  **fail-closed**（按不支持，零写入）。
+- **dormant-serving**：不支持且未 `--force-platform` 时，治理器仍服务 `status`、仍写
+  heartbeat，但不请求 EC、不发布 lever、不写 lever-dirty、不写策略文件，原因只记一次。
+- **forced**：`--force-platform` 只用于演练；寄存器含义仍是 CF-SV1，UI 常驻 “forced platform”
+  提示。`platform_id_override` 只选档名，不放宽门槛。

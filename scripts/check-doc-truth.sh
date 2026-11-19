@@ -23,7 +23,7 @@ ALLOW_RE='历史|当时|收紧|tightened|/var/lib/sv|used to|History:|写作时|
 
 LIVE_FILES=(
   README.md AGENTS.md DEPLOYMENT.md REPRODUCIBLE.md
-  docs/README.md docs/man/sv.1 docs/GLOSSARY.md
+  docs/README.md docs/man/sv.1 docs/GLOSSARY.md docs/PLATFORMS.md
   systemd/README.md
   sentinel/sv-sentinel.sh
 )
@@ -166,6 +166,64 @@ check_live_facts() { # <root>; returns 1 on any mismatch
   return "$fail"
 }
 
+# TASKS r147 S3: the platform truth is COMPUTABLE. The code allowlist, the live docs and the
+# `--help` text must name the same range, `docs/PLATFORMS.md` must exist, and the live tree
+# must not contain a "just add a config section/table entry" promise.
+check_platform_truth() { # <root>; returns 1 on any mismatch
+  local root="$1" fail=0 prefix doc
+  prefix=$(sed -nE 's/^pub const SUPPORTED_PREFIX: &str = "([^"]+)";.*$/\1/p' \
+    "$root/crates/sv-core/src/platform.rs" 2>/dev/null | head -1)
+  if [ -z "$prefix" ]; then
+    echo "DOC TRUTH FAILED: cannot read SUPPORTED_PREFIX from sv-core/src/platform.rs" >&2
+    return 1
+  fi
+  doc="$root/docs/PLATFORMS.md"
+  if [ ! -f "$doc" ]; then
+    echo "DOC TRUTH FAILED: docs/PLATFORMS.md is missing" >&2
+    fail=1
+  else
+    if ! grep -qE "(只支持|只有|only) .?${prefix}\\*" "$doc"; then
+      echo "DOC TRUTH FAILED: PLATFORMS.md does not say only ${prefix}*" >&2
+      fail=1
+    fi
+    if ! grep -q "${prefix}\\*" "$doc"; then
+      echo "DOC TRUTH FAILED: PLATFORMS.md does not name ${prefix}*" >&2
+      fail=1
+    fi
+  fi
+  # Every surface that could be read as "supported range" must name the code prefix.
+  local f
+  for f in README.md AGENTS.md docs/GLOSSARY.md \
+    systemd/sv-profiles.conf.example crates/sv-hw/src/main.rs docs/PLATFORMS.md; do
+    [ -f "$root/$f" ] || continue
+    if ! grep -q "${prefix}\\*" "$root/$f"; then
+      echo "DOC TRUTH FAILED: $f does not name the code prefix ${prefix}*" >&2
+      fail=1
+    fi
+    if [ "$f" != "docs/PLATFORMS.md" ] && ! grep -q "PLATFORMS.md" "$root/$f"; then
+      echo "DOC TRUTH FAILED: $f does not point at docs/PLATFORMS.md" >&2
+      fail=1
+    fi
+  done
+  # Live blacklist: a promise that a config/table addition supports new models. A line that
+  # says "not / 不是 / 不能" is the truthful warning, not a promise.
+  local bad='支持 ?SV[1-9]|支持所有 ?SV|加.{0,20}(配置段|表项).{0,30}(就能|即可|可以).{0,20}(机型|支持)|add (a )?(config|table).{0,30}(to )?(add|support)'
+  local line no
+  for f in README.md AGENTS.md docs/GLOSSARY.md docs/PLATFORMS.md \
+    systemd/sv-profiles.conf.example crates/sv-hw/src/main.rs; do
+    [ -f "$root/$f" ] || continue
+    while IFS=: read -r no line; do
+      [ -n "$no" ] || continue
+      if [[ "$line" =~ (不是|不能|not|Not|needs|需要) ]]; then
+        continue
+      fi
+      echo "DOC TRUTH FAILED: $f:$no promises multi-model support: $line" >&2
+      fail=1
+    done < <(grep -nE "$bad" "$root/$f" 2>/dev/null || true)
+  done
+  return "$fail"
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-doc-truth.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
@@ -264,7 +322,38 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: a stale step count passed" >&2; exit 1; }
   printf '`STEPS`（15）步编排\n' > "$tmp/AGENTS.md"
 
-  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts -> checked"
+  # TASKS r147 S3: the platform truth must accept a correct tree and reject EACH drift.
+  mkdir -p "$tmp/crates/sv-core/src" "$tmp/crates/sv-hw/src" "$tmp/systemd" "$tmp/docs"
+  printf 'pub const SUPPORTED_PREFIX: &str = "CFSV1";\n' \
+    > "$tmp/crates/sv-core/src/platform.rs"
+  printf '结论：只有 CFSV1*。\n' > "$tmp/docs/PLATFORMS.md"
+  printf '平台只有 CFSV1*，见 docs/PLATFORMS.md。\n' > "$tmp/README.md"
+  printf '平台只有 CFSV1*，见 docs/PLATFORMS.md。\n' > "$tmp/AGENTS.md"
+  printf '平台只有 CFSV1*，见 docs/PLATFORMS.md。\n' > "$tmp/docs/GLOSSARY.md"
+  printf '# 平台只有 CFSV1*，见 docs/PLATFORMS.md。\n' \
+    > "$tmp/systemd/sv-profiles.conf.example"
+  printf '//! CFSV1* only; docs/PLATFORMS.md\n' > "$tmp/crates/sv-hw/src/main.rs"
+  if ! check_platform_truth "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a correct platform tree was rejected" >&2
+    exit 1
+  fi
+  cp "$tmp/crates/sv-core/src/platform.rs" "$tmp/keep/platform.rs"
+  printf 'pub const SUPPORTED_PREFIX: &str = "CFSV2";\n' \
+    > "$tmp/crates/sv-core/src/platform.rs"
+  check_platform_truth "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a drifted code prefix passed" >&2; exit 1; }
+  cp "$tmp/keep/platform.rs" "$tmp/crates/sv-core/src/platform.rs"
+  mv "$tmp/docs/PLATFORMS.md" "$tmp/keep/PLATFORMS.md"
+  check_platform_truth "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a missing PLATFORMS.md passed" >&2; exit 1; }
+  mv "$tmp/keep/PLATFORMS.md" "$tmp/docs/PLATFORMS.md"
+  cp "$tmp/README.md" "$tmp/keep/README.platform"
+  printf '支持所有 SV 机型。\n' >> "$tmp/README.md"
+  check_platform_truth "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a multi-model promise passed" >&2; exit 1; }
+  cp "$tmp/keep/README.platform" "$tmp/README.md"
+
+  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts -> checked, platform -> checked"
   exit 0
 fi
 
@@ -277,6 +366,9 @@ if ! check_counts "$ROOT"; then
   failed=1
 fi
 if ! check_live_facts "$ROOT"; then
+  failed=1
+fi
+if ! check_platform_truth "$ROOT"; then
   failed=1
 fi
 [ "$failed" -eq 0 ] || exit 1

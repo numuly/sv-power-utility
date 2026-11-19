@@ -10,6 +10,9 @@
 # upstream `panafanpwrd.conf` dialect is also accepted here (unknown keys are
 # warned about, never silently dropped).
 #
+# Platform support is CFSV1* only; a config selects a fan_profile NAME, it does not define
+# the hardware contract and cannot add a model. See docs/PLATFORMS.md.
+#
 # TASKS r145 S2 / r146 S3.1: the model id is SELECTED by the detected DMI
 # `product_name` (CFSV1*), never merged: only `[platform.<detected-id>.profile.*]`
 # is used. A known id with NO matching section is a START FAILURE (lists the ids
