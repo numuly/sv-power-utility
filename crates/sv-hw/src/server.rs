@@ -712,6 +712,10 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 // governs 0xCA/0xCB (TASKS S2).
                 self.limits_known = true;
                 self.pl_mode = Some("none");
+                // TASKS r141 S1: after a clear the EC is on a MIX (SEFM=0 + SEPL=1): the
+                // fields do not describe any Spp, so `status.power_mode` must say unknown
+                // instead of reporting the profile "last applied" (performance) forever.
+                self.applied_mode = None;
                 // TASKS S1: the curve this sequence re-asserted LAST is the one a later
                 // mode change / resume must keep re-asserting. Leaving `ctx.desired_curve`
                 // alone here would put the idle `quiet` back on the next mode change.
@@ -1908,6 +1912,14 @@ mod tests {
         assert_eq!(mode_of(&mut s), "performance");
         s.handle_line(r#"{"command":"apply-system-power-profile","spp":"power-saver"}"#);
         assert_eq!(mode_of(&mut s), "power-saver");
+
+        // TASKS r141 S1: a clear leaves SEFM=0 + SEPL=1 -- no Spp names that mix, so the
+        // reported mode must be unknown (a script must not read `performance` there).
+        s.handle_line(r#"{"command":"clear-power-limits"}"#);
+        assert!(
+            mode_of(&mut s).is_null(),
+            "a cleared power mode is not the last applied profile"
+        );
     }
 
     /// The inverse `set-power-limits` never had: handing the registers back to the firmware.

@@ -42,6 +42,12 @@ echo "== offline locked build"
 echo "== sv-core layering (controllers must not use crate::engine)"
 "$ROOT/scripts/check-core-layering.sh"
 
+# TASKS r141 S1: every hw.<write>( call is registered with its derived effects, so a new
+# one cannot be added without deciding who updates the fan claim / the CEFM-EPLE pair.
+echo "== write-site registry (r141 S1)"
+"$ROOT/scripts/check-write-sites.sh"
+"$ROOT/scripts/check-write-sites.sh" --self-test
+
 # Lint/format are hard gates when the tools are present. When absent they are
 # skipped, but the final message says so explicitly (we do not claim a gate ran
 # if it did not).

@@ -980,13 +980,21 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         outcome
     }
 
-    /// TASKS r138 S3: `set-power-limits` writes `SEPL(1)` only when it has to leave 0xFF --
-    /// and then the pair is `(0x0, 0x1)`. When it stays in the envelope nothing moves and the
-    /// next observation consumes the record harmlessly.
-    fn set_power_limits(&mut self, limits: crate::PowerLimits) -> crate::ApplyOutcome {
+    /// `set-power-limits` writes `SEFM(0)`/`SEPL(1)` ONLY when the executor has to leave the
+    /// firmware 0xFF policy; in the envelope it writes just `0xCA/0xCB`. TASKS r139 S1 made
+    /// every successful set record `(0x0, 0x1)` -- a blanket that swallowed a real external
+    /// `(0x0, 0x1)` after a plain envelope heartbeat. The caller now says whether the write
+    /// is expected to leave 0xFF (`leaves_vendor`), and only then are the derived effects
+    /// recorded (pair + the executor's `auto:<curve>` claim).
+    fn set_power_limits(
+        &mut self,
+        limits: crate::PowerLimits,
+        leaves_vendor: bool,
+    ) -> crate::ApplyOutcome {
         let outcome = self.hw.set_power_limits(limits);
-        if outcome.ok {
+        if outcome.ok && leaves_vendor {
             self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+            self.fan.note_claim_change();
         }
         outcome
     }
@@ -1313,7 +1321,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 self.journal.warn(warning);
             }
             let perf = crate::applied_pl_limits(crate::Spp::Performance.pl_envelope_w(), false);
-            let applied = self.set_power_limits(perf);
+            // The staging caps are written in the ENVELOPE (the clear above already left
+            // 0xFF), so this set changes no pair.
+            let applied = self.set_power_limits(perf, false);
             for warning in &applied.warnings {
                 self.journal.warn(warning);
             }
@@ -1487,7 +1497,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 };
                 self.journal
                     .event(&format!("temp={}C pl={limits} ({why}){dry}", ctx.t));
-                self.reassert_pl(limits, ctx.now);
+                // TASKS r141 S1: would this write leave the firmware 0xFF policy? The
+                // executor decides from the EC truth, so use its reported regime and the
+                // `EPLE` observation as the two signals we have.
+                let leaves_vendor = ctx
+                    .telemetry
+                    .status
+                    .pl
+                    .as_ref()
+                    .is_some_and(|pl| pl.mode.as_deref() == Some("vendor"))
+                    || ctx
+                        .telemetry
+                        .aml
+                        .as_ref()
+                        .and_then(|aml| aml.get("EPLE"))
+                        .is_some_and(|eple| eple == "0x0");
+                self.reassert_pl(limits, ctx.now, leaves_vendor);
             }
         }
     }
@@ -1542,7 +1567,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// config the operator got wrong) cannot become a 5 s retry storm. A refusal
     /// is journalled but never fatal — the worst case is the firmware's own
     /// limit, which is where we started from.
-    fn reassert_pl(&mut self, limits: PowerLimits, now: crate::BootTime) {
+    fn reassert_pl(&mut self, limits: PowerLimits, now: crate::BootTime, leaves_vendor: bool) {
         let ok = self.pl.reassert(
             limits,
             now,
@@ -1550,12 +1575,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
-        if ok {
-            // TASKS r138 S3: a `set-power-limits` that has to leave 0xFF writes `SEFM(0)` +
-            // `SEPL(1)`. A write that stays in the envelope changes no pair, and the next
-            // observation simply consumes the record (equal pair). NOT a wildcard: that
-            // masked a real third-party move in the `claim-mismatch` characterisation trace.
+        if ok && leaves_vendor {
+            // TASKS r138 S3: leaving 0xFF writes `SEFM(0)` + `SEPL(1)` -> pair `(0x0, 0x1)`.
             self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+            // TASKS r141 S1: the executor's planner re-derives the curve on the way out, so
+            // its claim becomes `auto:<curve>` -- the same shape an external release has.
+            // Without this the next `reconcile_claim` dropped the fan we are holding.
+            self.fan.note_claim_change();
+            self.journal
+                .event("pl: the limit write had to leave 0xFF; the executor re-derived the curve");
         }
     }
 
@@ -2055,6 +2083,10 @@ mod tests {
         clear_drops_claim: AtomicBool,
         /// TASKS r86 T110: and so does a durable-curve pin (`SEFM`).
         pin_drops_claim: AtomicBool,
+        /// TASKS r141 S1: a `set-power-limits` that has to leave 0xFF writes `SEFM`/`SEPL`
+        /// and the executor re-derives the curve -- claim + pair both move.
+        set_leaves_vendor: AtomicBool,
+        set_drops_claim: AtomicBool,
         /// Whether `pin_durable_curve` succeeds.
         pin_ok: AtomicBool,
         /// TASKS r138 S3: how many pins were attempted (first known tick, drift, retry).
@@ -2117,8 +2149,16 @@ mod tests {
                 .lock()
                 .expect("order lock")
                 .push("set_power_limits");
+            let ok = self.inner.pl_ok.load(Ordering::SeqCst);
+            if ok && self.inner.set_leaves_vendor.load(Ordering::SeqCst) {
+                // `leave_vendor_with_limits_actions`: SEFM(0) + SEPL(1) + the curve.
+                *self.inner.aml.lock().expect("aml lock") = ("0x0".to_owned(), "0x1".to_owned());
+            }
+            if ok && self.inner.set_drops_claim.load(Ordering::SeqCst) {
+                *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+            }
             ApplyOutcome {
-                ok: self.inner.pl_ok.load(Ordering::SeqCst),
+                ok,
                 warnings: Vec::new(),
             }
         }
@@ -4508,6 +4548,84 @@ mod tests {
             hw.inner.pin_calls.load(Ordering::SeqCst),
             1,
             "only the first known tick pins; our own writes must not"
+        );
+    }
+
+    /// TASKS r141 S1: when the EC is in 0xFF but the governor is in the tier envelope, the
+    /// PL heartbeat's `set-power-limits` makes the executor leave 0xFF (SEFM/SEPL + curve
+    /// re-derive). That changes the claim to `auto:<curve>`; without telling the fan
+    /// controller, the next `reconcile_claim` drops the duty we are holding.
+    #[test]
+    fn a_reassert_that_leaves_zero_ff_keeps_the_fan() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 50, 50);
+        hw.inner.set_leaves_vendor.store(true, Ordering::SeqCst);
+        hw.inner.set_drops_claim.store(true, Ordering::SeqCst);
+        let mut ctx = vendor_ctx(100);
+        ctx.telemetry.aml = Some(BTreeMap::from([
+            ("CEFM".to_owned(), "0x0".to_owned()),
+            ("EPLE".to_owned(), "0x0".to_owned()),
+        ]));
+        ctx.telemetry.status = ctx
+            .telemetry
+            .status
+            .clone()
+            .with_pl(Some("vendor".to_owned()), true);
+
+        daemon.reassert_step(&ctx);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            journal.has("had to leave 0xFF"),
+            "the leave must be journalled: {:?}",
+            journal.0
+        );
+
+        // The executor's claim is now `auto:<curve>`; observing it must not drop our duty.
+        let telemetry = crate::Telemetry {
+            status: daemon.hw.status().expect("status"),
+            ..ctx.telemetry
+        };
+        daemon.observe_step(60, crate::BootTime(101), telemetry);
+        assert!(
+            daemon.fan.duty() > 0,
+            "the fan was dropped by the executor's own curve re-derive"
+        );
+    }
+
+    /// TASKS r141 S1: a `set-power-limits` that stays in the envelope writes only 0xCA/0xCB,
+    /// so it must not record a pair nobody wrote. The old blanket `(0x0,0x1)` swallowed a
+    /// real external `(0,1)` right after such a write.
+    #[test]
+    fn a_set_that_stays_in_the_envelope_does_not_swallow_a_later_external_change() {
+        let hw = TestHw::default();
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        // The pin is refused, so the observed pair stays `(0x1, 0x1)`.
+        hw.inner.pin_ok.store(false, Ordering::SeqCst);
+        *hw.inner.aml.lock().expect("aml lock") = ("0x1".to_owned(), "0x1".to_owned());
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig::default(),
+        );
+        let mut telemetry = aml_telemetry(&hw, 100);
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+
+        // An ordinary envelope heartbeat: no SEFM/SEPL, the pair does not move.
+        daemon.set_power_limits(crate::PowerLimits::new(17, 17).expect("limits"), false);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 1);
+
+        // A third party moves the pair exactly to the old blanket's value.
+        *hw.inner.aml.lock().expect("aml lock") = ("0x0".to_owned(), "0x1".to_owned());
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(105));
+
+        assert_eq!(
+            journal.count("firmware policy moved"),
+            1,
+            "an envelope set wrote no pair; this change is external"
         );
     }
 
