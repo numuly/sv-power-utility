@@ -29,12 +29,6 @@ use sv_core::{
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
 
-/// TASKS r134 T231: `SV_POWER_SUPPLY_DIR` is process-global. The test that fakes an AC node
-/// and the menu tests that compare two policy reads must not overlap, or a menu frame can
-/// change for a reason the test never asked about.
-#[cfg(test)]
-pub(crate) static POWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Success.
 pub const EXIT_OK: u8 = 0;
 /// Runtime failure: I/O, systemd, or a file the CLI could not write.
@@ -3583,7 +3577,7 @@ mod tests {
     /// battery while `auto` stays allowed. `SV_POWER_SUPPLY_DIR` is process-global.
     #[test]
     fn turbo_reads_writes_and_refuses_the_two_unsafe_states() {
-        let _guard = POWER.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let dir = std::env::temp_dir().join(format!(
             "sv-cli-turbo-{}",
             sv_client::policy::unique_suffix()
@@ -4057,6 +4051,7 @@ mod tests {
     /// the old message).
     #[test]
     fn the_unreachable_hint_names_acpi_call_only_when_it_is_missing() {
+        let _env = crate::test_env::lock();
         let dir = std::env::temp_dir().join(format!("sv-cli-hint-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         let absent = dir.join("absent");

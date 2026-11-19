@@ -767,12 +767,9 @@ mod tests {
         // Every menu run reads the tray's autostart once, and `SV_TRAY_BIN` is process-global:
         // hold the same lock the tray tests use, and point an unset override at a path that
         // does not exist (the read then answers `None` instead of spawning the real tray).
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        // TASKS r134 T231: a fake AC node is process-global too; hold the power lock so a
-        // two-frame comparison cannot see the state flip between reads.
-        let _power = crate::cli::POWER
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        // TASKS r141 S2: ONE env lock for the whole test binary (the fake tray binary and
+        // the fake AC node are both process-global).
+        let _env = crate::test_env::lock();
         let restore = std::env::var_os("SV_TRAY_BIN");
         if restore.is_none() {
             std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray");
@@ -827,10 +824,6 @@ mod tests {
     fn drive(config: &GovernorConfig, keys: &str) -> String {
         drive_with(config, events(keys), true)
     }
-
-    /// `SV_TRAY_BIN`/`SV_SYSTEMD_RUN`/`XDG_CONFIG_HOME` are process-global: serialize every
-    /// test that touches them.
-    static TRAY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A fake `sv-tray`: records its argv, keeps the autostart state in a file (so `on` is
     /// visible to the next `status`), and can fail on demand (`FAKE_TRAY_FAIL=1`).
@@ -944,7 +937,7 @@ mod tests {
     /// one note per direction; the menu row follows the state on the next redraw.
     #[test]
     fn t_toggles_the_tray_login_autostart() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
@@ -1005,7 +998,7 @@ mod tests {
     /// it).
     #[test]
     fn the_old_help_and_tray_commands_are_gone() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
@@ -1028,7 +1021,7 @@ mod tests {
     /// refresh must not spawn `sv-tray`.
     #[test]
     fn a_refresh_does_not_spawn_the_tray() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
@@ -1060,7 +1053,7 @@ mod tests {
     /// an unknown key (and writes nothing).
     #[test]
     fn t_on_the_details_page_does_not_toggle() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
@@ -1249,7 +1242,7 @@ mod tests {
     /// TASKS r92 T120: a failed toggle keeps the cached state and shows why.
     #[test]
     fn a_failed_tray_toggle_keeps_the_state() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, _tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);
@@ -1371,7 +1364,7 @@ mod tests {
     /// `sv-tray autostart on|off` for real.
     #[test]
     fn a_dry_run_t_does_not_touch_the_tray_autostart() {
-        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_env::lock();
         let (mut config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
         std::env::set_var("SV_TRAY_BIN", &tray);

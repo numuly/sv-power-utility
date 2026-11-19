@@ -1209,6 +1209,14 @@ fn takes_governor_lock(config: &GovernorConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TASKS r141 S2: this bin's test binary has one env-mutating test; keep one lock here
+    /// too, so a future one cannot race it.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
     use sv::cli::{EXIT_OK, EXIT_REFUSED};
 
     /// TASKS r44 T21: the menu needs BOTH ends on a terminal, and a daemon option always
@@ -1444,6 +1452,7 @@ mod tests {
         // this test is about the status deadline, not the classification.
         let mailbox = dir.join("acpi-call");
         std::fs::write(&mailbox, "").unwrap();
+        let _env = env_guard();
         std::env::set_var("SV_ACPI_CALL", &mailbox);
         let start = Instant::now();
         let err = run(&["--socket", path.to_str().unwrap(), "status"]).unwrap_err();

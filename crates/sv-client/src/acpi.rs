@@ -42,6 +42,7 @@ mod tests {
     /// so the test pins it and restores it.
     #[test]
     fn the_override_decides_missing_and_present() {
+        let _env = crate::test_env::lock();
         let dir = std::env::temp_dir().join(format!("sv-acpi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         let mailbox = dir.join("call");

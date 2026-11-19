@@ -145,16 +145,6 @@ pub fn describe_holder(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    /// TASKS r139 S4: `set_var`/`remove_var` are process-global and the libc environment block
-    /// is not thread-safe (cargo runs the lib tests in parallel threads). The two tests below
-    /// are serialized on this lock; the exclusive one also retries the re-acquire so a rare
-    /// scheduling/FS hiccup cannot turn a correct release into a red build.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
     fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "sv-governor-lock-{name}-{}-{}",
@@ -171,7 +161,7 @@ mod tests {
     /// The lock is exclusive across opens, names the holder, and is released on drop.
     #[test]
     fn governor_lock_is_exclusive_and_names_its_holder() {
-        let _env = env_guard();
+        let _env = crate::test_env::lock();
         let (dir, lock, config) = scratch("exclusive");
         let first = acquire_governor_lock(&lock, &config).expect("the first governor takes it");
         let held = std::fs::read_to_string(&lock).expect("holder record");
@@ -187,8 +177,8 @@ mod tests {
         assert!(describe_holder(&lock).contains(&format!("pid={}", std::process::id())));
 
         drop(first);
-        // The close happens on `drop`; poll a few times instead of trusting one instant, and
-        // report the error kind if it really never frees (that is a lock bug, not a test one).
+        // TASKS r141 S2: the close happens on `drop`; retry ONLY on `WouldBlock` (a real
+        // transient), never on another error -- and name the kind + path when it persists.
         let mut last = None;
         for _ in 0..100 {
             match acquire_governor_lock(&lock, &config) {
@@ -196,16 +186,21 @@ mod tests {
                     last = Some(Ok(file));
                     break;
                 }
-                Err(err) => {
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     last = Some(Err(err));
                     std::thread::yield_now();
+                }
+                Err(err) => {
+                    last = Some(Err(err));
+                    break;
                 }
             }
         }
         let again = last.expect("at least one attempt");
         assert!(
             again.is_ok(),
-            "dropping the lock must release it (a crashed governor leaves no stale lock): {:?}",
+            "dropping the lock must release it ({}): {:?}",
+            lock.display(),
             again.err()
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -214,7 +209,7 @@ mod tests {
     /// The path follows `SV_GOVERNOR_LOCK` when set, and the documented default otherwise.
     #[test]
     fn governor_lock_path_honours_the_override() {
-        let _env = env_guard();
+        let _env = crate::test_env::lock();
         let default = lock_path();
         std::env::set_var(LOCK_ENV, "/tmp/opencode/r67-explicit.lock");
         assert_eq!(

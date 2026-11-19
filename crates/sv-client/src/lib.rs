@@ -30,6 +30,18 @@ pub mod paths;
 pub mod policy;
 pub mod ppd;
 pub mod present;
+/// TASKS r141 S2: one env lock for this crate's tests (see `sv::test_env`).
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
 pub mod render;
 pub mod rpc;
 pub mod sensors;

@@ -35,6 +35,30 @@ export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
 echo "== Rust tests (--all-features)"
 (cd "$ROOT" && cargo test --offline --locked --all-features)
 
+# TASKS r141 S2: the same suite with a HOSTILE environment -- no acpi_call, a fake battery,
+# and throwaway HOME/XDG dirs. This is what catches the "test inherits the host" family
+# (T235, r138 S1, r139 S2) instead of relying on the reviewer's machine. Parallel on
+# purpose: the env race is part of what must not bite.
+echo "== hostile env (r141 S2)"
+HOSTILE=$(mktemp -d "${TMPDIR:-/tmp}/sv-hostile.XXXXXX")
+mkdir -p "$HOSTILE/fakebat/AC" "$HOSTILE/fakebat/BAT0" \
+  "$HOSTILE/home" "$HOSTILE/run" "$HOSTILE/config" "$HOSTILE/state"
+printf 'Mains\n' > "$HOSTILE/fakebat/AC/type"
+printf '0\n' > "$HOSTILE/fakebat/AC/online"
+printf 'Battery\n' > "$HOSTILE/fakebat/BAT0/type"
+printf 'Discharging\n' > "$HOSTILE/fakebat/BAT0/status"
+chmod 700 "$HOSTILE/run"
+REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+(cd "$ROOT" && \
+  SV_ACPI_CALL="$HOSTILE/missing" \
+  SV_POWER_SUPPLY_DIR="$HOSTILE/fakebat" \
+  HOME="$HOSTILE/home" XDG_RUNTIME_DIR="$HOSTILE/run" \
+  XDG_CONFIG_HOME="$HOSTILE/config" XDG_STATE_HOME="$HOSTILE/state" \
+  CARGO_HOME="$REAL_CARGO_HOME" \
+  cargo test --offline --locked --all-features)
+rm -rf "$HOSTILE"
+echo "HOSTILE ENV PASSED"
+
 echo "== offline locked build"
 (cd "$ROOT" && cargo build --offline --locked --all-features -p sv)
 

@@ -51,6 +51,24 @@ pub mod cli;
 pub mod client;
 pub mod clock;
 pub mod config;
+/// TASKS r141 S2: ONE process-wide lock for every test that mutates the environment.
+///
+/// `std::env::set_var`/`remove_var` change the PROCESS environment, and the libc environ
+/// block is not thread-safe; cargo runs the lib tests in parallel threads. The old code
+/// had three separate locks (`POWER`, `TRAY_ENV`, `ENV_LOCK`) that did not serialize each
+/// other, which is the most likely cause of the rare "governor lock was not released"
+/// failure. Every env-mutating test in this crate uses THIS lock.
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialize one env-mutating test.
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
 pub mod daemon;
 pub mod degrade;
 pub mod doctor;

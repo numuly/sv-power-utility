@@ -405,11 +405,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    /// `SV_POWER_SUPPLY_DIR` is process-global, so any test that points it at a fake node
-    /// must hold this lock; otherwise a parallel test reads the other's directory (r67 T85:
-    /// two tests raced exactly that way -- one saw the other's `online=1`).
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// Point `SV_POWER_SUPPLY_DIR` at a fake node; the caller must hold [`crate::test_env::lock`].
     fn pin_ac(dir: &Path) -> AcOnly {
         let supply = dir.join("power");
         let ac = supply.join("AC");
@@ -422,7 +418,7 @@ mod tests {
 
     #[test]
     fn auto_uses_the_published_tier_for_the_lever() {
-        let _env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = crate::test_env::lock();
         let dir = scratch("auto");
         let cfg = config(&dir);
         let _ac = pin_ac(&dir);
@@ -469,7 +465,7 @@ mod tests {
     /// control path already treats that as battery, and the snapshot must agree.
     #[test]
     fn battery_unknown_is_not_displayed_as_ac() {
-        let _env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = crate::test_env::lock();
         let dir = scratch("unknown-ac");
         let cfg = config(&dir);
         let supply = dir.join("power");
