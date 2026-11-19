@@ -10,8 +10,8 @@ use crate::{BootTime, FanSource};
 /// The last published values and the heartbeat error dedup.
 #[derive(Clone, Debug, Default)]
 pub struct PublishState {
-    /// The fan source last published, so the file is rewritten only when it changes.
-    last_fan_source: Option<FanSource>,
+    /// The `(source, duty)` last published, so the file is rewritten only when either changes.
+    last_fan_source: Option<(FanSource, u8)>,
     /// When it was last published (the file carries a freshness stamp).
     last_fan_source_at: Option<BootTime>,
     /// The last heartbeat write error, so a broken beacon is named once.
@@ -119,6 +119,7 @@ impl PublishState {
     pub fn publish<H: Host, J: Journal>(
         &mut self,
         source: FanSource,
+        duty: u8,
         now: BootTime,
         host: &H,
         journal: &mut J,
@@ -127,7 +128,9 @@ impl PublishState {
         if dry_run {
             return;
         }
-        let changed = self.last_fan_source != Some(source);
+        // TASKS r141 S3: the DUTY is part of the record. A reader compares it with the
+        // executor's claim, so a rewrite is due when either half changes.
+        let changed = self.last_fan_source != Some((source, duty));
         let due = self
             .last_fan_source_at
             .is_none_or(|at| now.saturating_since(at) >= crate::FAN_SOURCE_REFRESH_S);
@@ -136,9 +139,9 @@ impl PublishState {
         }
         // TASKS r114 T172: the timestamp is the RETRY clock; move it only after the write
         // landed, or a transient failure hides the file being stale for a whole window.
-        match host.write_fan_source(source.as_str(), now.0) {
+        match host.write_fan_source(source.as_str(), duty, now.0) {
             Ok(()) => {
-                self.last_fan_source = Some(source);
+                self.last_fan_source = Some((source, duty));
                 self.last_fan_source_at = Some(now);
             }
             Err(err) => journal.warn(&format!("cannot publish fan source: {err}")),
@@ -184,7 +187,7 @@ mod tests {
         guard: GuardWrites,
         /// TASKS r114 T172: make the NEXT publish write fail, then accept.
         fail_next: Arc<AtomicBool>,
-        fan_writes: Arc<Mutex<Vec<(String, u64)>>>,
+        fan_writes: Arc<Mutex<Vec<(String, u8, u64)>>>,
         auto_writes: Arc<Mutex<Vec<String>>>,
     }
 
@@ -201,14 +204,14 @@ mod tests {
         fn clear_manual_fan(&self) -> Result<bool, String> {
             Ok(false)
         }
-        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err("disk full (test)".to_owned());
             }
             self.fan_writes
                 .lock()
                 .unwrap()
-                .push((source.to_owned(), boot_time));
+                .push((source.to_owned(), duty, boot_time));
             Ok(())
         }
         fn write_auto_tier(
@@ -354,6 +357,51 @@ mod tests {
 
     /// TASKS r114 T172: a failed publish must not move the retry clock. The very next call
     /// retries (no 60 s / refresh window of silence), and only a landed write is "published".
+    /// TASKS r141 S3: the DUTY is part of the record, and a duty change alone is a rewrite
+    /// (the presenter compares it with the executor's claim).
+    #[test]
+    fn a_duty_change_alone_republishes_the_source() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+        publish.publish(
+            crate::FanSource::Continuous,
+            30,
+            BootTime(100),
+            &host,
+            &mut journal,
+            false,
+        );
+        publish.publish(
+            crate::FanSource::Continuous,
+            30,
+            BootTime(101),
+            &host,
+            &mut journal,
+            false,
+        );
+        assert_eq!(
+            host.fan_writes.lock().unwrap().len(),
+            1,
+            "an unchanged (source, duty) is deduped"
+        );
+        publish.publish(
+            crate::FanSource::Continuous,
+            31,
+            BootTime(102),
+            &host,
+            &mut journal,
+            false,
+        );
+        assert_eq!(
+            host.fan_writes.lock().unwrap().clone(),
+            vec![
+                ("continuous".to_owned(), 30, 100),
+                ("continuous".to_owned(), 31, 102)
+            ]
+        );
+    }
+
     #[test]
     fn a_failed_publish_is_retried_on_the_next_tick() {
         let host = RecordingHost::default();
@@ -363,6 +411,7 @@ mod tests {
         host.fail_next.store(true, Ordering::SeqCst);
         publish.publish(
             crate::FanSource::Released,
+            0,
             BootTime(100),
             &host,
             &mut journal,
@@ -371,6 +420,7 @@ mod tests {
         assert!(host.fan_writes.lock().unwrap().is_empty());
         publish.publish(
             crate::FanSource::Released,
+            0,
             BootTime(101),
             &host,
             &mut journal,
@@ -378,11 +428,12 @@ mod tests {
         );
         assert_eq!(
             host.fan_writes.lock().unwrap().clone(),
-            vec![("released".to_owned(), 101)],
+            vec![("released".to_owned(), 0, 101)],
             "the second tick must retry, not wait for the refresh window"
         );
         publish.publish(
             crate::FanSource::Released,
+            0,
             BootTime(102),
             &host,
             &mut journal,

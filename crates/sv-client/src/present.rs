@@ -787,6 +787,9 @@ pub struct View {
     /// The PROVENANCE of that value (TASKS r43.4 T14): a missing/stale/invalid file is
     /// `unknown`, never "the EC curve" by default.
     pub fan_source_source: Option<PolicySource>,
+    /// TASKS r141 S3: the duty the governor held when it published the source record. The
+    /// claim and this can disagree by one tick at a load edge; `None` = an old file.
+    pub fan_source_duty: Option<u8>,
     /// The auto controller's last measured load and reason (policy snapshot).
     pub auto_load: Option<f64>,
     pub auto_reason: Option<String>,
@@ -967,25 +970,32 @@ impl View {
         if self.manual {
             return claim_duty.map_or(State::ManualUnconfirmed, State::ManualFan);
         }
-        // The governor's own continuous curve writes a non-zero duty, so the executor's claim
-        // is `override:<n>` exactly like a third party's `fan-speed`. `Continuous` (from the
-        // governor's own fan-source record, same boot) says who wrote it; do not call the
-        // governor "manual". The claim still carries the duty; with no number say 0 %.
+        if let Some(duty) = claim_duty {
+            // TASKS r141 S3: MANUAL comes only from the human's marker (handled above) or a
+            // `manual` fan source. A positive claim with a `continuous` record that names a
+            // different duty, a `released` record, `ec`, or no record at all is "the source
+            // is a tick behind" -- the load edge. The old code called every such state
+            // "manual", which contradicted the journal.
+            if self.fan_source == Some(sv_core::FanSource::Manual)
+                && self.fan_source_source == Some(PolicySource::File)
+            {
+                return State::ManualFan(duty);
+            }
+            if self.fan_source == Some(sv_core::FanSource::Continuous)
+                && self.fan_source_source == Some(PolicySource::File)
+                && self
+                    .fan_source_duty
+                    .is_none_or(|source_duty| source_duty == duty)
+            {
+                return State::SvCurve(duty);
+            }
+            return State::Acquiring(duty);
+        }
+        // `auto:<curve>` with no duty: the governor's continuous claim at 0 % is the curve.
         if self.fan_source == Some(sv_core::FanSource::Continuous)
             && self.fan_source_source == Some(PolicySource::File)
         {
-            return State::SvCurve(claim_duty.unwrap_or(0));
-        }
-        if let Some(duty) = claim_duty {
-            // TASKS r138 S4: the load edge. The governor wrote `override:<n>` this tick, but
-            // `fan-source` is still last tick's `released`; calling our own acquisition
-            // "manual" made the UI contradict the journal. Next tick says `continuous`.
-            if self.fan_source == Some(sv_core::FanSource::Released)
-                && self.fan_source_source == Some(PolicySource::File)
-            {
-                return State::Acquiring(duty);
-            }
-            return State::ManualFan(duty);
+            return State::SvCurve(0);
         }
         if self.fan_source == Some(sv_core::FanSource::Manual) {
             return State::ManualUnconfirmed;
@@ -1517,6 +1527,7 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         manual: matches!(policy.manual_fan, sv_core::ManualFanState::Active),
         fan_source: policy.fan_source,
         fan_source_source: Some(policy.fan_source_source),
+        fan_source_duty: policy.fan_source_duty,
         auto_load: policy.auto_load,
         auto_reason: policy.auto_reason.clone(),
         auto_source: Some(policy.auto_source),

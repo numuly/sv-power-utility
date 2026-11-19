@@ -102,6 +102,10 @@ pub struct FanController {
     /// duty once so the claim names us again; until it lands, nothing may treat the claim as
     /// an external takeover. `reconcile_claim` itself is unchanged.
     claim_refresh_pending: bool,
+    /// TASKS r141 S3: when a `set-fan-speed` last LANDED (and at what duty). The fan source
+    /// record is published after the fan step; a write that landed this tick means the
+    /// governor owns the fan NOW, even though `status` still carries the pre-write claim.
+    last_write: Option<(BootTime, u8)>,
 }
 
 impl Default for FanController {
@@ -120,6 +124,7 @@ impl Default for FanController {
             gate: Gate::Load,
             gate_candidate: None,
             claim_refresh_pending: false,
+            last_write: None,
         }
     }
 }
@@ -258,6 +263,13 @@ impl FanController {
         self.duty = 0;
         self.integral = 0;
         true
+    }
+
+    /// TASKS r141 S3: did a `set-fan-speed` land on THIS tick, and at what duty? The source
+    /// record is published after the fan step, and the pre-write claim cannot say "ours".
+    #[must_use]
+    pub fn last_write(&self) -> Option<(BootTime, u8)> {
+        self.last_write
     }
 
     /// TASKS r86 T110: one of OUR requests changed the executor's fan claim. The next `step`
@@ -456,6 +468,7 @@ impl FanController {
                 self.duty, input.skin, input.die, input.trusted
             ));
             self.duty = duty;
+            self.last_write = Some((input.now, duty));
             self.release_pending = false;
             self.refused = 0;
             self.fallback_until = None;

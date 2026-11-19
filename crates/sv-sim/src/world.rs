@@ -787,7 +787,7 @@ impl Host for SimHost {
         Ok(had)
     }
 
-    fn write_fan_source(&self, source: &str, _boot_time: u64) -> Result<(), String> {
+    fn write_fan_source(&self, source: &str, _duty: u8, _boot_time: u64) -> Result<(), String> {
         let mut world = self.0.lock().map_err(|err| err.to_string())?;
         world.fan_source = Some(source.to_owned());
         Ok(())

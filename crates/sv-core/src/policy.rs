@@ -140,6 +140,9 @@ impl TierRead {
 pub struct FanSourceRead {
     /// One of `continuous|manual|released|ec`; `None` when missing/invalid.
     pub value: Option<String>,
+    /// TASKS r141 S3: the duty the governor held when it wrote the record. `None` for a file
+    /// written before this key existed (additive: an old file still classifies).
+    pub duty: Option<u8>,
     pub source: PolicySource,
     pub error: Option<String>,
 }
@@ -148,6 +151,7 @@ impl Default for FanSourceRead {
     fn default() -> Self {
         Self {
             value: None,
+            duty: None,
             source: PolicySource::Missing,
             error: None,
         }
@@ -377,11 +381,13 @@ pub fn classify_fan_source_read(
     match read {
         PolicyRead::Missing => FanSourceRead {
             value: None,
+            duty: None,
             source: PolicySource::Missing,
             error: None,
         },
         PolicyRead::Invalid(reason) => FanSourceRead {
             value: None,
+            duty: None,
             source: PolicySource::Invalid,
             error: Some(format!("fan source file invalid: {reason}")),
         },
@@ -389,6 +395,7 @@ pub fn classify_fan_source_read(
             let mut source = None;
             let mut boottime: Option<Result<u64, ()>> = None;
             let mut boot_id = None;
+            let mut duty = None;
             for line in text.lines() {
                 if let Some(value) = line.strip_prefix("source=") {
                     source = Some(value.trim().to_owned());
@@ -397,11 +404,14 @@ pub fn classify_fan_source_read(
                 } else if let Some(value) = line.strip_prefix("boot_id=") {
                     let value = value.trim();
                     boot_id = (!value.is_empty()).then(|| value.to_owned());
+                } else if let Some(value) = line.strip_prefix("duty=") {
+                    duty = value.trim().parse::<u8>().ok().filter(|duty| *duty <= 100);
                 }
             }
             let Some(source) = source else {
                 return FanSourceRead {
                     value: None,
+                    duty: None,
                     source: PolicySource::Invalid,
                     error: Some("fan source file invalid: missing source".to_owned()),
                 };
@@ -409,6 +419,7 @@ pub fn classify_fan_source_read(
             if FanSource::parse(&source).is_none() {
                 return FanSourceRead {
                     value: None,
+                    duty: None,
                     source: PolicySource::Invalid,
                     error: Some(format!(
                         "fan source file invalid: unknown source {source:?}"
@@ -418,6 +429,7 @@ pub fn classify_fan_source_read(
             let Some(boottime) = boottime else {
                 return FanSourceRead {
                     value: None,
+                    duty: None,
                     source: PolicySource::Invalid,
                     error: Some("fan source file invalid: no boottime".to_owned()),
                 };
@@ -425,6 +437,7 @@ pub fn classify_fan_source_read(
             let Ok(boottime) = boottime else {
                 return FanSourceRead {
                     value: None,
+                    duty: None,
                     source: PolicySource::Invalid,
                     error: Some("fan source file invalid: bad boottime".to_owned()),
                 };
@@ -432,6 +445,7 @@ pub fn classify_fan_source_read(
             if boot_id.is_none() {
                 return FanSourceRead {
                     value: None,
+                    duty: None,
                     source: PolicySource::Invalid,
                     error: Some("fan source file invalid: no boot_id".to_owned()),
                 };
@@ -440,6 +454,7 @@ pub fn classify_fan_source_read(
                 if boottime > now.saturating_add(2) {
                     return FanSourceRead {
                         value: None,
+                        duty: None,
                         source: PolicySource::Missing,
                         error: None,
                     };
@@ -449,6 +464,7 @@ pub fn classify_fan_source_read(
                 if stamp != current {
                     return FanSourceRead {
                         value: None,
+                        duty: None,
                         source: PolicySource::Missing,
                         error: None,
                     };
@@ -458,6 +474,7 @@ pub fn classify_fan_source_read(
                 if now.saturating_sub(boottime) > max_age {
                     return FanSourceRead {
                         value: None,
+                        duty: None,
                         source: PolicySource::Missing,
                         error: None,
                     };
@@ -465,6 +482,7 @@ pub fn classify_fan_source_read(
             }
             FanSourceRead {
                 value: Some(source),
+                duty,
                 source: PolicySource::File,
                 error: None,
             }
@@ -681,6 +699,9 @@ pub struct PolicySnapshot {
     pub auto_age: Option<u64>,
     pub manual_fan: ManualFanState,
     pub fan_source: Option<FanSource>,
+    /// TASKS r141 S3: the duty the governor held when it wrote `fan-source` (additive;
+    /// `None` for an old file, so a reader must degrade, not guess).
+    pub fan_source_duty: Option<u8>,
     pub fan_source_source: PolicySource,
     pub fan_source_error: Option<String>,
     /// `None` = unknown. TASKS r66 T73: the CONTROL path treats unknown as battery (10 W,
@@ -790,6 +811,7 @@ impl PolicySnapshot {
     pub fn fan_source_read(&self) -> FanSourceRead {
         FanSourceRead {
             value: self.fan_source.map(|source| source.as_str().to_owned()),
+            duty: self.fan_source_duty,
             source: self.fan_source_source,
             error: self.fan_source_error.clone(),
         }
@@ -934,6 +956,11 @@ impl PolicySnapshot {
                     .map_or_else(|| "unknown".to_owned(), |s| s.as_str().to_owned()),
             ),
             (
+                "fan_source_duty".to_owned(),
+                self.fan_source_duty
+                    .map_or_else(String::new, |duty| duty.to_string()),
+            ),
+            (
                 "fan_source_source".to_owned(),
                 self.fan_source_source.as_str().to_owned(),
             ),
@@ -1012,6 +1039,7 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("auto_age", &self.auto_age)?;
         st.serialize_field("manual_fan", self.manual_fan.name())?;
         st.serialize_field("fan_source", &self.fan_source.map(|source| source.as_str()))?;
+        st.serialize_field("fan_source_duty", &self.fan_source_duty)?;
         st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
         st.serialize_field("fan_source_error", &self.fan_source_error)?;
         st.serialize_field("on_ac", &self.on_ac)?;
@@ -1366,6 +1394,7 @@ mod tests {
             snapshot.intent_source = tier.source;
             snapshot.intent_error = tier.error.clone();
             snapshot.fan_source = source.value.as_deref().and_then(FanSource::parse);
+            snapshot.fan_source_duty = source.duty;
             snapshot.fan_source_source = source.source;
             snapshot.fan_source_error = source.error.clone();
 
@@ -1527,6 +1556,7 @@ mod tests {
             auto_age: None,
             manual_fan: ManualFanState::Inactive,
             fan_source: Some(crate::skin_trust::FanSource::Released),
+            fan_source_duty: Some(0),
             fan_source_source: PolicySource::File,
             fan_source_error: None,
             on_ac: Some(true),
@@ -1565,6 +1595,7 @@ mod tests {
                 "auto_age",
                 "manual_fan",
                 "fan_source",
+                "fan_source_duty",
                 "fan_source_source",
                 "fan_source_error",
                 "on_ac",
@@ -1625,6 +1656,7 @@ mod tests {
             auto_age: Some(4),
             manual_fan: ManualFanState::Invalid,
             fan_source: None,
+            fan_source_duty: None,
             fan_source_source: PolicySource::Missing,
             fan_source_error: None,
             on_ac: None,
@@ -1683,6 +1715,7 @@ mod tests {
             auto_age: None,
             manual_fan: ManualFanState::Inactive,
             fan_source: Some(FanSource::Released),
+            fan_source_duty: Some(0),
             fan_source_source: PolicySource::File,
             fan_source_error: None,
             on_ac: None,

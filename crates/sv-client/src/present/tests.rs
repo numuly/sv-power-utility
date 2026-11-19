@@ -439,8 +439,8 @@ fn the_status_sentence_table() {
         }),
         "风扇刚拉到 5 %，来源记录下一拍更新"
     );
-    // A source that is NOT `released` (stale/unknown) keeps the old manual wording: there is
-    // no acquisition story to tell.
+    // TASKS r141 S3: an unknown/missing source is also NOT manual (manual needs the marker or
+    // a `manual` source); it is "the record is missing/lagging".
     assert_eq!(
         sentence(&View {
             manual: false,
@@ -448,7 +448,7 @@ fn the_status_sentence_table() {
             fan_source: None,
             ..view_at(true)
         }),
-        "风扇手动钉在 5 %，风扇曲线让位，档位和功耗上限照常"
+        "风扇刚拉到 5 %，来源记录下一拍更新"
     );
     assert_eq!(
         sentence(&View {
@@ -609,6 +609,60 @@ fn our_own_acquisition_is_not_called_manual() {
     let sentence = view.status_sentence(&t);
     assert!(!sentence.contains("手动"), "{sentence}");
     assert!(sentence.contains("30 %"), "{sentence}");
+}
+
+/// TASKS r141 S3: with the source published AFTER the fan write, a load edge is
+/// `claim override:30` + `continuous duty=30` -> sv's curve, never "manual". A source record
+/// that still names a different duty is one tick behind -> acquiring, never "manual".
+#[test]
+fn the_load_edge_source_duty_decides_sv_curve_or_acquiring() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = |source_duty: Option<u8>| View {
+        claim: "override:30".to_owned(),
+        fan_source: Some(sv_core::FanSource::Continuous),
+        fan_source_source: Some(PolicySource::File),
+        fan_source_duty: source_duty,
+        manual: false,
+        ..view_at(true)
+    };
+
+    let matched = view(Some(30)).status_sentence(&t);
+    assert!(matched.contains("风扇由 sv 曲线控制"), "{matched}");
+    assert!(!matched.contains("手动"), "{matched}");
+
+    let behind = view(Some(25)).status_sentence(&t);
+    assert!(!behind.contains("手动"), "{behind}");
+    assert!(behind.contains("来源记录下一拍更新"), "{behind}");
+
+    // An old record without the key degrades to the previous behaviour (sv curve).
+    let old_file = view(None).status_sentence(&t);
+    assert!(old_file.contains("风扇由 sv 曲线控制"), "{old_file}");
+}
+
+/// TASKS r141 S3: manual needs the marker or a `manual` source -- a positive claim alone is
+/// not proof of a human takeover.
+#[test]
+fn a_manual_source_is_the_only_non_marker_manual() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = |source: sv_core::FanSource| View {
+        claim: "override:30".to_owned(),
+        fan_source: Some(source),
+        fan_source_source: Some(PolicySource::File),
+        fan_source_duty: None,
+        manual: false,
+        ..view_at(true)
+    };
+    assert!(view(sv_core::FanSource::Manual)
+        .status_sentence(&t)
+        .contains("手动"));
+    for source in [
+        sv_core::FanSource::Released,
+        sv_core::FanSource::Ec,
+        sv_core::FanSource::Continuous,
+    ] {
+        let sentence = view(source).status_sentence(&t);
+        assert!(!sentence.contains("手动"), "{source:?}: {sentence}");
+    }
 }
 
 /// TASKS r138 S4: `override:0` is the executor's "released" (model.rs erratum B3), and a bare

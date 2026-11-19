@@ -2517,6 +2517,7 @@ mod tests {
     fn fan_source(value: Option<&str>) -> FanSourceRead {
         FanSourceRead {
             value: value.map(str::to_owned),
+            duty: None,
             source: if value.is_some() {
                 PolicySource::File
             } else {

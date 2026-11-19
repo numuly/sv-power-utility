@@ -191,6 +191,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
             .value
             .as_deref()
             .and_then(sv_core::FanSource::parse),
+        fan_source_duty: fan_source.duty,
         fan_source_source: fan_source.source,
         fan_source_error: fan_source.error,
         on_ac: power.map(|on_battery| !on_battery),

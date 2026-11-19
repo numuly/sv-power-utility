@@ -74,6 +74,9 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     publish: crate::publish_state::PublishState,
     /// TASKS r109 T151: the turbo guard's hysteresis state.
     guard: crate::TurboGuardState,
+    /// TASKS r141 S3: the executor's fan claim as observed THIS tick (before our writes).
+    /// The source record is published after the fan step, where it needs this value.
+    observed_claim: String,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -164,6 +167,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             handback: crate::sensor_runtime::HandbackState::default(),
             publish: crate::publish_state::PublishState::default(),
             guard: crate::TurboGuardState::default(),
+            observed_claim: String::new(),
         }
     }
 
@@ -345,6 +349,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.fan_step(&mut ctx);
         // Step 14: PL re-assert.
         self.reassert_step(&ctx);
+        // Step 15: publish the fan source with what the controllers hold NOW (TASKS r141 S3).
+        // It has to be last: the pre-write claim cannot describe a duty this tick turned on.
+        self.publish_step(&ctx);
         Ok(())
     }
 
@@ -672,7 +679,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &claim,
             self.policy.manual_active,
         );
-        self.publish_fan_source(fan_source, now);
+        // TASKS r141 S3: the source file is published AFTER the fan step (see
+        // `publish_step`): at a load edge the pre-write claim is `auto:<curve>`, the fan step
+        // turns the duty on, and only then can the record say `continuous duty=<n>`.
+        let _ = fan_source;
+        self.observed_claim = claim;
         let skin_sample = crate::SkinSample {
             skin1: telemetry.skin1,
             skin2: telemetry.skin2,
@@ -1517,6 +1528,23 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
     }
 
+    /// Step 15: publish `fan-source` (TASKS r141 S3).
+    ///
+    /// The record carries the DUTY the fan controller holds after this tick's write. A landed
+    /// write is proof of ownership even though `status` still reports the pre-write claim, so
+    /// that case publishes `continuous` directly; otherwise the observed claim classifies it.
+    fn publish_step(&mut self, ctx: &TickContext) {
+        let source = match self.fan.last_write() {
+            Some((at, duty)) if at == ctx.now && duty > 0 => crate::FanSource::Continuous,
+            _ => self.fan.source(
+                self.config.fan_continuous,
+                &self.observed_claim,
+                self.policy.manual_active,
+            ),
+        };
+        self.publish_fan_source(source, ctx.now, self.fan.duty());
+    }
+
     /// The PL the governor currently wants, if PL control is enabled at all.
     ///
     /// `None` (the default) means the governor never touches `0xCA`/`0xCB`. With
@@ -1550,9 +1578,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// file lives under `/run` (already writable by `sv.service`; no sandbox change), is
     /// written atomically with the policy-file helper (no symlink follow, 0644), and carries
     /// the boot time so a reader can reject a file from an earlier boot.
-    fn publish_fan_source(&mut self, source: crate::FanSource, now: crate::BootTime) {
+    fn publish_fan_source(&mut self, source: crate::FanSource, now: crate::BootTime, duty: u8) {
         self.publish.publish(
             source,
+            duty,
             now,
             &self.host,
             &mut self.journal,
@@ -1746,7 +1775,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // marker outranks both: the human owns the fan, and saying `ec`/`released` would be the
         // `manual` + `_FSL=0` lie (TASKS S1b).
         let source = self.handback.source(manual_fan);
-        self.publish_fan_source(source, now);
+        self.publish_fan_source(source, now, self.fan.duty());
     }
 
     /// Act on a temperature sensor that has stopped answering (TASKS S4).
@@ -1807,7 +1836,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // manual marker no longer describes the fan.
             self.note_governor_released_manual("sensor lost: fail-safe cool + release");
             self.journal.event("sensor lost: fail-safe cool + release");
-            self.publish_fan_source(crate::FanSource::Ec, now);
+            self.publish_fan_source(crate::FanSource::Ec, now, self.fan.duty());
         } else {
             // Truthful pending state: the release may not have landed, so the fan source
             // cannot claim the EC owns it. Retried on the cool heartbeat.
@@ -1816,7 +1845,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal.warn(
                 "sensor lost: fail-safe cool + release was REFUSED; retrying on the cool heartbeat",
             );
-            self.publish_fan_source(crate::FanSource::Released, now);
+            self.publish_fan_source(crate::FanSource::Released, now, self.fan.duty());
         }
     }
 
@@ -1973,7 +2002,12 @@ mod tests {
         fn clear_manual_fan(&self) -> Result<bool, String> {
             Ok(false)
         }
-        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+        fn write_fan_source(
+            &self,
+            _source: &str,
+            _duty: u8,
+            _boot_time: u64,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn write_auto_tier(
@@ -2018,8 +2052,8 @@ mod tests {
         fn clear_manual_fan(&self) -> Result<bool, String> {
             TestHost.clear_manual_fan()
         }
-        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
-            TestHost.write_fan_source(source, boot_time)
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
         }
         #[allow(clippy::too_many_arguments)]
         fn write_auto_tier(
@@ -2050,6 +2084,62 @@ mod tests {
         }
         fn cpu_busy_pct(&self) -> Option<u8> {
             self.0
+        }
+    }
+
+    /// TASKS r141 S3: a host that records the published `(source, duty)` pairs.
+    #[derive(Clone, Default)]
+    struct SourceHost(Arc<std::sync::Mutex<Vec<(String, u8)>>>);
+
+    impl Host for SourceHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("source lock")
+                .push((source.to_owned(), duty));
+            TestHost.write_fan_source(source, duty, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            Some(100)
         }
     }
 
@@ -4591,6 +4681,45 @@ mod tests {
         );
     }
 
+    /// TASKS r141 S3: at a load edge the fan step turns the duty on, and the source record is
+    /// published AFTER it with that duty. Publishing before the write (the old order) recorded
+    /// `released` while the claim already said `override:<n>` -- the UI then called our own
+    /// acquisition "manual".
+    #[test]
+    fn the_source_is_published_after_the_fan_write_with_the_new_duty() {
+        let hw = TestHw::default();
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        let host = SourceHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.fan.set_duty_for_test(0);
+        let mut ctx = vendor_ctx(100);
+        ctx.skin_for_fan = Some(46.0);
+        ctx.skin_control = Some(46);
+        ctx.trusted = true;
+
+        daemon.fan_step(&mut ctx);
+        let duty = daemon.fan.duty();
+        assert!(duty > 0, "the hot skin must ask for a duty");
+        daemon.publish_step(&ctx);
+
+        let writes = host.0.lock().expect("source lock").clone();
+        assert_eq!(
+            writes.last(),
+            Some(&("continuous".to_owned(), duty)),
+            "the record must name the duty the fan step just landed: {writes:?}"
+        );
+    }
+
     /// TASKS r141 S1: a `set-power-limits` that stays in the envelope writes only 0xCA/0xCB,
     /// so it must not record a pair nobody wrote. The old blanket `(0x0,0x1)` swallowed a
     /// real external `(0,1)` right after such a write.
@@ -4743,7 +4872,12 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
-        fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+        fn write_fan_source(
+            &self,
+            _source: &str,
+            _duty: u8,
+            _boot_time: u64,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn write_auto_tier(
@@ -4941,8 +5075,8 @@ mod tests {
         fn clear_manual_fan(&self) -> Result<bool, String> {
             TestHost.clear_manual_fan()
         }
-        fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
-            TestHost.write_fan_source(source, boot_time)
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
         }
         #[allow(clippy::too_many_arguments)]
         fn write_auto_tier(

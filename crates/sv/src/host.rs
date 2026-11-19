@@ -90,11 +90,14 @@ impl Host for FileHost {
         clear_manual_fan(&self.manual_fan_file).map_err(|err| err.to_string())
     }
 
-    fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+    fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
         // TASKS S9/S13: the boot id is what lets a reader reject a file from an earlier boot
         // (BOOTTIME alone restarts at zero, so a stamp is not a boot identity).
+        // TASKS r141 S3: `duty=` is what the GOVERNOR holds after this tick's fan write, so a
+        // reader can compare it with the executor's claim instead of trusting a one-tick-stale
+        // source word.
         let boot_id = self.boot_id().unwrap_or_default();
-        let text = format!("source={source}\nboottime={boot_time}\nboot_id={boot_id}");
+        let text = format!("source={source}\nduty={duty}\nboottime={boot_time}\nboot_id={boot_id}");
         sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
     }

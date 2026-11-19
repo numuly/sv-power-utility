@@ -327,11 +327,14 @@ impl Host for FakeHost {
         }
     }
 
-    fn write_fan_source(&self, source: &str, boot_time: u64) -> Result<(), String> {
+    fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
         let mut state = self.0.lock().unwrap();
         let path = state.mode_file.with_extension("fan-source");
-        std::fs::write(path, format!("source={source}\nboottime={boot_time}"))
-            .map_err(|err| err.to_string())?;
+        std::fs::write(
+            path,
+            format!("source={source}\nduty={duty}\nboottime={boot_time}"),
+        )
+        .map_err(|err| err.to_string())?;
         state.fan_source_writes += 1;
         Ok(())
     }

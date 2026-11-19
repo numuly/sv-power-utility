@@ -315,7 +315,7 @@ impl Host for ReplayHost {
         Ok(false)
     }
 
-    fn write_fan_source(&self, _source: &str, _boot_time: u64) -> Result<(), String> {
+    fn write_fan_source(&self, _source: &str, _duty: u8, _boot_time: u64) -> Result<(), String> {
         Ok(())
     }
 
