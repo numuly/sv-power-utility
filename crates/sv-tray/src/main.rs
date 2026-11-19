@@ -308,6 +308,7 @@ mod tests {
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
 
         let (label, checked, enabled, activate) = tray
@@ -618,6 +619,9 @@ struct Tray {
     /// TASKS r146 S1: the last policy-write failure, shown as a disabled menu row (an
     /// eprintln alone is invisible to someone clicking a radio button).
     last_error: Arc<Mutex<Option<String>>>,
+    /// TASKS r147 S2: tests pin the platform decision (the production tray reads the same
+    /// record -> DMI chain as `sv`); `None` = read it.
+    platform_override: Option<sv_core::platform::PlatformRead>,
 }
 
 impl Tray {
@@ -737,6 +741,52 @@ impl Tray {
             self.note_write(result);
         }
         self.refresh();
+    }
+
+    /// TASKS r147 S2: the menu callbacks go through these. The plain `set_tier`/`set_mode`
+    /// stay unguarded (tests drive them directly); the CLICK path refuses on an unsupported
+    /// platform, so a disabled item plus a stale click cannot write a policy file.
+    fn set_tier_guarded(&mut self, tier: &str) {
+        if let Some(notice) = self.platform_refusal() {
+            self.note_write(Err(notice));
+            self.refresh();
+            return;
+        }
+        self.set_tier(tier);
+    }
+
+    fn toggle_firmware_guarded(&mut self) {
+        if let Some(notice) = self.platform_refusal() {
+            self.note_write(Err(notice));
+            self.refresh();
+            return;
+        }
+        self.toggle_firmware();
+    }
+
+    fn cycle_turbo_guarded(&mut self) {
+        if let Some(notice) = self.platform_refusal() {
+            self.note_write(Err(notice));
+            self.refresh();
+            return;
+        }
+        self.cycle_turbo();
+    }
+
+    /// The platform decision (test override, else the real chain).
+    fn platform_state(&self) -> sv_core::platform::PlatformRead {
+        self.platform_override
+            .clone()
+            .unwrap_or_else(sv_client::platform::read)
+    }
+
+    /// The platform sentence when this build may not drive the machine.
+    fn platform_refusal(&self) -> Option<String> {
+        let platform = self.platform_state();
+        (!platform.may_drive()).then(|| {
+            present::platform_notice(&platform, &text())
+                .unwrap_or_else(|| "unsupported-platform".to_owned())
+        })
     }
 
     /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
@@ -933,18 +983,6 @@ fn radio(label: impl Into<String>, enabled: bool) -> RadioItem {
     }
 }
 
-/// The firmware toggle: checked = `mode=system`; clicking writes the mode file (a policy write,
-/// never hardware -- the same file `sv mode` writes).
-fn check(label: impl Into<String>, checked: bool, enabled: bool) -> MenuItem<Tray> {
-    MenuItem::Checkmark(ksni::menu::CheckmarkItem {
-        label: label.into(),
-        checked,
-        enabled,
-        activate: Box::new(Tray::toggle_firmware),
-        ..Default::default()
-    })
-}
-
 fn submenu(label: impl Into<String>, submenu: Vec<MenuItem<Tray>>) -> MenuItem<Tray> {
     MenuItem::SubMenu(ksni::menu::SubMenu {
         label: label.into(),
@@ -1018,6 +1056,11 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let view = self.snapshot();
         let t = text();
+        // TASKS r147 S2: ONE platform decision (the executor's record -> DMI -> unknown),
+        // the same module the terminal and `sv status` use.
+        let platform = self.platform_state();
+        let platform_ok = platform.may_drive();
+        let platform_notice = present::platform_notice(&platform, &t);
         let smart = view.control.source == PolicySource::File && view.control.name() == Some("sv");
         // TASKS r118 T199: the SAME predicate as the click below, so a checked box cannot
         // write "sv" (they used to disagree for an invalid mode file).
@@ -1042,12 +1085,16 @@ impl ksni::Tray for Tray {
         if let Some(err) = self.write_error() {
             items.push(item(format!("⚠ {err}"), false, |_| {}));
         }
+        // TASKS r147 S2: the reason stays visible; the write items below are disabled.
+        if let Some(notice) = &platform_notice {
+            items.push(info(notice.clone()));
+        }
         items.extend(vec![
             RadioGroup {
                 selected,
                 select: Box::new(|tray: &mut Tray, i: usize| {
                     if let Some(tier) = TIERS.get(i) {
-                        tray.set_tier(tier);
+                        tray.set_tier_guarded(tier);
                     }
                 }),
                 options: TIERS
@@ -1062,19 +1109,31 @@ impl ksni::Tray for Tray {
                         } else {
                             (*label).to_owned()
                         };
-                        radio(text, smart)
+                        radio(text, smart && platform_ok)
                     })
                     .collect(),
             }
             .into(),
-            check(firmware_label, firmware, !firmware_inert),
+            MenuItem::Checkmark(ksni::menu::CheckmarkItem {
+                label: firmware_label,
+                checked: firmware,
+                enabled: !firmware_inert && platform_ok,
+                activate: Box::new(Tray::toggle_firmware_guarded),
+                ..Default::default()
+            }),
             item(
                 turbo_menu_label(&view, &t),
-                matches!(turbo_action(&view), TurboAction::Cycle),
-                Tray::cycle_turbo,
+                matches!(turbo_action(&view), TurboAction::Cycle) && platform_ok,
+                Tray::cycle_turbo_guarded,
             ),
             MenuItem::Separator,
-            submenu(t.details, details(&view, &t)),
+            submenu(t.details, {
+                let mut rows = details(&view, &t);
+                if let Some(notice) = &platform_notice {
+                    rows.insert(0, info(notice.clone()));
+                }
+                rows
+            }),
             item(t.quit, true, |tray| {
                 tray.signal(Signal::Quit(QuitSource::Menu))
             }),
@@ -1737,6 +1796,7 @@ fn spawn_tray(
         signals,
         stamps,
         last_error: Arc::new(Mutex::new(None)),
+        platform_override: None,
     }
     .spawn()
     .map_err(|err| err.to_string())
@@ -2498,7 +2558,78 @@ mod menu_refresh_tests {
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         }
+    }
+
+    /// TASKS r147 S2: the tray reads the same decision as the terminal. Unsupported disables
+    /// every write item (tiers / firmware / turbo), keeps details+quit, and names the model;
+    /// forced keeps the items enabled but shows a permanent note.
+    #[test]
+    fn an_unsupported_platform_disables_the_write_items() {
+        use sv_core::platform::{PlatformRead, PlatformSource};
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-platform-{}-{}",
+            std::process::id(),
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut tray = tray_with(view_at(true), &dir.join("none.sock"));
+        tray.config.intent_file = dir.join("tier");
+        tray.platform_override = Some(PlatformRead::new("XPS-13", false, PlatformSource::Dmi));
+
+        let items = tray.menu();
+        let labels = top_labels(&tray);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("unsupported-platform") && label.contains("XPS-13")),
+            "{labels:?}"
+        );
+        let group = items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::RadioGroup(group) => Some(group),
+                _ => None,
+            })
+            .expect("the tier radio");
+        assert!(
+            group.options.iter().all(|option| !option.enabled),
+            "every tier is disabled"
+        );
+        let firmware = items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => Some(item),
+                _ => None,
+            })
+            .expect("the firmware toggle");
+        assert!(!firmware.enabled, "firmware is disabled");
+        assert!(
+            items.iter().any(|item| matches!(item, MenuItem::Standard(row) if row.label.contains("睿频") && !row.enabled)),
+            "the turbo row is disabled"
+        );
+        // The click path is guarded too: a stale callback cannot write the intent file.
+        tray.set_tier_guarded("performance");
+        assert!(!tray.config.intent_file.exists(), "no intent write");
+
+        // forced: drives, but the note stays and the items are enabled.
+        tray.platform_override = Some(PlatformRead::new("XPS-13", true, PlatformSource::Record));
+        let labels = top_labels(&tray);
+        assert!(
+            labels.iter().any(|label| label.contains("forced platform")),
+            "{labels:?}"
+        );
+        let group = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::RadioGroup(group) => Some(group),
+                _ => None,
+            })
+            .expect("the tier radio");
+        assert!(group.options.iter().all(|option| option.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every visible TOP-LEVEL label, with the radio options flattened (r43: the menu is now a
@@ -2757,6 +2888,7 @@ mod menu_refresh_tests {
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
 
         let groups: Vec<RadioGroup<Tray>> = tray
@@ -2787,6 +2919,7 @@ mod menu_refresh_tests {
             signals: tray.signals.clone(),
             stamps: Arc::clone(&tray.stamps),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
         let checked = |tray: &Tray| {
             tray.menu()
@@ -2919,6 +3052,7 @@ mod menu_refresh_tests {
             signals,
             stamps,
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
         tray.menu_about_to_show();
         {
@@ -2940,6 +3074,7 @@ mod menu_refresh_tests {
             config: test_config(&path),
             signals: mpsc::channel().0,
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
             stamps: Arc::new(Mutex::new(CarryStamps {
                 temp: Some(Instant::now()),
                 power: Some(Instant::now() - POWER_STALE_AFTER - Duration::from_secs(1)),
@@ -2986,6 +3121,7 @@ mod menu_refresh_tests {
             config,
             signals,
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
             stamps: Arc::new(Mutex::new(CarryStamps {
                 temp: Some(now),
                 power: Some(now),
@@ -3083,6 +3219,7 @@ mod menu_refresh_tests {
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
         let snap = tray.snapshot();
         assert!(!snap.reachable);
@@ -3163,6 +3300,7 @@ mod menu_refresh_tests {
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
             last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
 
         let start = Instant::now();

@@ -27,6 +27,17 @@ use sv_client::present::{self, Style, Text, View};
 use sv_core::GovernorConfig;
 
 use crate::cli::{self, CliError};
+
+/// TASKS r147 S2: the platform decision. Test builds assume an SV1 unless a test explicitly
+/// points `SV_PLATFORM_RECORD` at a fake record, so the menu's existing fixtures do not depend
+/// on the developer machine's DMI. Production always reads the real chain.
+fn platform_state() -> sv_core::platform::PlatformRead {
+    #[cfg(test)]
+    if std::env::var_os("SV_PLATFORM_RECORD").is_none() {
+        return sv_core::platform::PlatformRead::assumed();
+    }
+    sv_client::platform::read()
+}
 use crate::service;
 
 /// The menu's `1`-`4`, in the same order as the presenter's `tier_labels`.
@@ -187,9 +198,21 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     };
     let mut view = read_view();
     view.tray_autostart = tray_autostart;
+    // TASKS r147 S2: the same platform decision (and the same sentence) the tray uses.
+    let platform_of = || present::platform_notice(&platform_state(), &text);
+    let mut platform_note = platform_of();
+    let mut platform_blocked = !platform_state().may_drive();
     // TASKS r60 T56: hold the current view. A key acts on THIS view and then re-reads once;
     // the previous code read a second time inside `apply` for the firmware switch.
-    let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
+    let body = page_body(
+        &page,
+        &view,
+        &text,
+        style,
+        note.as_deref().or(platform_note.as_deref()),
+        cols,
+        platform_blocked,
+    );
     let mut height = physical_height(&body, cols);
     let mut last_body = body.clone();
     draw_first(out, &body, present::PROMPT, in_place)?;
@@ -202,12 +225,22 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // seconds. The stored note is only ever read while building a key's page.
                 view = read_view();
                 view.tray_autostart = tray_autostart;
+                platform_note = platform_of();
+                platform_blocked = !platform_state().may_drive();
                 let new_cols = if in_place {
                     terminal_width().unwrap_or(DEFAULT_COLS)
                 } else {
                     DEFAULT_COLS
                 };
-                let body = page_body(&page, &view, &text, style, None, new_cols);
+                let body = page_body(
+                    &page,
+                    &view,
+                    &text,
+                    style,
+                    platform_note.as_deref(),
+                    new_cols,
+                    platform_blocked,
+                );
                 if new_cols != cols {
                     // TASKS r95 T128: the old height belongs to the old width. Do not walk
                     // up by it; erase the body from the prompt and redraw.
@@ -251,7 +284,17 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                 // One read per key: the action used the view we already had.
                 view = read_view();
                 view.tray_autostart = tray_autostart;
-                let body = page_body(&page, &view, &text, style, note.as_deref(), cols);
+                platform_note = platform_of();
+                platform_blocked = !platform_state().may_drive();
+                let body = page_body(
+                    &page,
+                    &view,
+                    &text,
+                    style,
+                    note.as_deref().or(platform_note.as_deref()),
+                    cols,
+                    platform_blocked,
+                );
                 // TASKS r95 T128: the prompt itself may have soft-wrapped while typing.
                 let prompt_width = (present::PROMPT.len() + present::display_width(&line)).max(1);
                 let prompt_lines = prompt_width.div_ceil(cols.max(1)).max(1);
@@ -305,6 +348,12 @@ fn act(
             // TASKS r98 T134: `r` cycles the turbo policy, but only when sv owns the lever on
             // AC. The other two states are shown AND explained, never written.
             if key.eq_ignore_ascii_case("r") {
+                // TASKS r147 S2: a write action on an unsupported platform is refused with
+                // the same sentence; the key stays inert instead of writing a policy file.
+                let platform = platform_state();
+                if !platform.may_drive() {
+                    return Step::Stay(present::platform_notice(&platform, text));
+                }
                 return Step::Stay(Some(run_turbo(config, view, text)));
             }
             if key.eq_ignore_ascii_case("d") {
@@ -356,6 +405,20 @@ fn apply(
     let mut parts = key.split_whitespace();
     let verb = parts.next().unwrap_or("");
     let args: Vec<&str> = parts.collect();
+    // TASKS r147 S2: the only write keys here are the tier digits, `f` (firmware) and any
+    // typed write command; all of them are refused (with the reason) on a platform this
+    // build does not drive. `t` (tray login autostart) is not a machine write.
+    if matches!(verb, "1" | "2" | "3" | "4" | "f")
+        || crate::cli::writes_machine(
+            verb,
+            &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        )
+    {
+        let platform = platform_state();
+        if !platform.may_drive() {
+            return present::platform_notice(&platform, text);
+        }
+    }
     if needs_root(verb, &args) {
         // The `/etc/sudoers.d` line says `sudo sv …`; keep the typed text verbatim.
         return Some(format!("{}{}sudo sv {key}", text.needs_root, ""));
@@ -421,9 +484,10 @@ fn page_body(
     style: Style,
     note: Option<&str>,
     cols: usize,
+    blocked: bool,
 ) -> Vec<String> {
     match page {
-        Page::Menu => menu_page(view, text, style, note, cols),
+        Page::Menu => menu_page_platform(view, text, style, note, cols, blocked),
         Page::Details => details_page(view, text, style, cols),
     }
 }
@@ -431,12 +495,24 @@ fn page_body(
 /// `Menu`: 11 lines (TASKS r57): title, blank, the status SENTENCE, blank, the three
 /// readings, blank, the two menu rows, blank. The height never moves; a note (a key hint or
 /// an error) takes the blank line before the menu.
+#[cfg(test)]
 fn menu_page(
     view: &View,
     text: &Text,
     style: Style,
     note: Option<&str>,
     cols: usize,
+) -> Vec<String> {
+    menu_page_platform(view, text, style, note, cols, false)
+}
+
+fn menu_page_platform(
+    view: &View,
+    text: &Text,
+    style: Style,
+    note: Option<&str>,
+    cols: usize,
+    blocked: bool,
 ) -> Vec<String> {
     // TASKS r102 T140: title, the four readings, then the bold state sentence, the note,
     // then the action rows. `sv overview` and the tray keep status-first (they do not use
@@ -454,7 +530,9 @@ fn menu_page(
         cols - 2,
     )));
     lines.push(note.map_or_else(String::new, |note| indent(&fit_line(note, cols - 2))));
-    lines.extend(present::menu_lines_in(view, text, style, cols));
+    lines.extend(present::menu_lines_platform(
+        view, text, style, cols, blocked,
+    ));
     lines.push(String::new());
     debug_assert_eq!(lines.len(), MENU_HEIGHT);
     lines
@@ -1246,6 +1324,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TASKS r147 S2: unsupported -> the same sentence as status/overview/tray, every write
+    /// key refused (files untouched), and the tier row loses its selection marker.
+    #[test]
+    fn an_unsupported_platform_refuses_the_write_keys() {
+        let _env = crate::test_env::lock();
+        let (config, dir) = temp_config();
+        let record = dir.join("platform");
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("boot id")
+            .trim()
+            .to_owned();
+        std::fs::write(
+            &record,
+            format!(
+                "id=XPS-13
+supported=no
+forced=no
+boot_id={boot}
+"
+            ),
+        )
+        .expect("record");
+        std::env::set_var("SV_PLATFORM_RECORD", &record);
+
+        let text = present::text_for("zh_CN.UTF-8");
+        let view = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+            turbo: sv_core::Turbo::Auto,
+            ..View::default()
+        };
+        let before_mode = std::fs::read_to_string(&config.mode_file).ok();
+        for key in ["1", "2", "3", "4", "f", "fan-speed 40", "turbo on"] {
+            let note = apply(&config, &view, key, &text, false).expect("a refusal note");
+            assert!(note.contains("unsupported-platform"), "{key}: {note}");
+            assert!(note.contains("XPS-13"), "{key}: {note}");
+        }
+        let mut page = Page::Menu;
+        let mut autostart = None;
+        match act(&config, &view, &mut page, "r", &text, &mut autostart, 80) {
+            Step::Stay(Some(note)) => assert!(note.contains("unsupported-platform"), "{note}"),
+            _ => panic!("r must be refused"),
+        }
+        assert!(!dir.join("tier").exists(), "no tier write");
+        assert!(!dir.join("turbo").exists(), "no turbo write");
+        assert_eq!(
+            std::fs::read_to_string(&config.mode_file).ok(),
+            before_mode,
+            "no mode write"
+        );
+
+        // The menu page carries the notice; the blocked tier row has no selection marker.
+        let notice = present::platform_notice(&platform_state(), &text).expect("notice");
+        let normal = menu_page(&view, &text, Style::plain(), None, DEFAULT_COLS).join(
+            "
+",
+        );
+        let blocked = menu_page_platform(
+            &view,
+            &text,
+            Style::plain(),
+            Some(&notice),
+            DEFAULT_COLS,
+            true,
+        )
+        .join(
+            "
+",
+        );
+        assert!(blocked.contains("unsupported-platform"), "{blocked}");
+        assert!(normal.contains('●'), "{normal}");
+        assert!(!blocked.contains('●'), "{blocked}");
+
+        std::env::remove_var("SV_PLATFORM_RECORD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r92 T120: a failed toggle keeps the cached state and shows why.
     #[test]
     fn a_failed_tray_toggle_keeps_the_state() {
@@ -1643,7 +1798,13 @@ q
         let view = cli::present_view_with(&config, &config.socket, true);
         for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
             let text = present::text_for(lang);
-            for cols in [64, 70, 76, 79, 80] {
+            let platform = sv_core::platform::PlatformRead::new(
+                "XPS-13",
+                false,
+                sv_core::platform::PlatformSource::Dmi,
+            );
+            let notice = present::platform_notice(&platform, &text).expect("notice");
+            for cols in [64, 70, 76, 79, 80, 83] {
                 for page in [
                     menu_page(
                         &view,
@@ -1653,6 +1814,7 @@ q
                         cols,
                     ),
                     menu_page(&view, &text, Style::plain(), None, cols),
+                    menu_page_platform(&view, &text, Style::plain(), Some(&notice), cols, true),
                     details_page(&view, &text, Style::plain(), cols),
                 ] {
                     for line in &page {
