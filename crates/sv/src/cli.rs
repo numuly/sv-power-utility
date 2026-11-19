@@ -1297,7 +1297,11 @@ pub fn format_status_dark(
 /// error: the local CPU temperature and WHY the EC telemetry is missing. It deliberately
 /// does not pretend to be an `EcState`: the shape says `degraded` and nothing else.
 #[must_use]
-pub fn degraded_sensors_json(no_ec_writer: bool, cpu_c: Option<i32>) -> serde_json::Value {
+pub fn degraded_sensors_json(
+    no_ec_writer: bool,
+    detail: Option<&str>,
+    cpu_c: Option<i32>,
+) -> serde_json::Value {
     let (degraded, reason) = if no_ec_writer {
         (
             "no-ec-writer",
@@ -1309,10 +1313,17 @@ pub fn degraded_sensors_json(no_ec_writer: bool, cpu_c: Option<i32>) -> serde_js
     } else {
         (
             "executor-unreachable",
-            "the executor did not answer state".to_owned(),
+            detail.map_or_else(
+                || "the executor did not answer state".to_owned(),
+                str::to_owned,
+            ),
         )
     };
+    // TASKS r138 S1: this object IS the failure envelope. `ok:false` lets a script tell a
+    // degraded answer from a healthy `EcState` without guessing from the missing keys; the
+    // caller must not print a second envelope on top of it.
     serde_json::json!({
+        "ok": false,
         "degraded": degraded,
         "reason": reason,
         "cpu_c": cpu_c,
@@ -3960,7 +3971,8 @@ mod tests {
     /// reason; it is not an `EcState` with null keys.
     #[test]
     fn the_sensors_degraded_json_says_what_is_still_readable() {
-        let dark = degraded_sensors_json(true, Some(34));
+        let dark = degraded_sensors_json(true, None, Some(34));
+        assert_eq!(dark["ok"], false);
         assert_eq!(dark["degraded"], "no-ec-writer");
         assert_eq!(
             dark["reason"],
@@ -3975,12 +3987,16 @@ mod tests {
             "a degraded answer must not fake the EC structure: {dark}"
         );
 
-        let broken = degraded_sensors_json(false, Some(40));
+        let broken = degraded_sensors_json(false, Some("did not answer on /x"), Some(40));
         assert_eq!(broken["degraded"], "executor-unreachable");
-        assert_eq!(broken["reason"], "the executor did not answer state");
+        assert_eq!(broken["reason"], "did not answer on /x");
         assert_eq!(broken["cpu_c"], 40);
+        assert_eq!(
+            degraded_sensors_json(false, None, Some(40))["reason"],
+            "the executor did not answer state"
+        );
 
-        assert!(degraded_sensors_json(true, None)["cpu_c"].is_null());
+        assert!(degraded_sensors_json(true, None, None)["cpu_c"].is_null());
     }
 
     /// TASKS r130 T225: the nine EC commands share `CliError::unreachable`, so the hint is

@@ -20,7 +20,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK};
+use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK, EXIT_UNREACHABLE};
 use sv::client::unix_client;
 use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
@@ -726,7 +726,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             if !extra.is_empty() {
                 return Err(CliError::usage("sensors takes no arguments"));
             }
-            sensors(socket_override.unwrap_or_else(|| config.socket.clone()))
+            sensors(
+                socket_override.unwrap_or_else(|| config.socket.clone()),
+                json,
+            )
         }
         Action::Probe => {
             // TASKS r42 S7: the default is ONE `status` (no EC read); `--ec` keeps the old
@@ -1045,7 +1048,7 @@ fn reply_outcome(reply: &Reply) -> Result<(), CliError> {
 /// `EC50` readings; `null` means the register reported invalid, never a guess. The `aml`
 /// block is the executor's view of its own state variables -- a claim, not EC confirmation
 /// (DESIGN.md §4.3/B1).
-fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
+fn sensors(socket: PathBuf, json: bool) -> Result<ExitCode, CliError> {
     let client = unix_client(&socket);
     match client.state() {
         Some(state) => {
@@ -1055,17 +1058,22 @@ fn sensors(socket: PathBuf) -> Result<ExitCode, CliError> {
         None => {
             // TASKS r135 T233: keep the EC-telemetry contract (exit 3) but say what is still
             // readable locally and why the EC part is missing.
-            say!(
-                "{}",
-                cli::degraded_sensors_json(
-                    !sv_client::acpi::writer_present(),
-                    sv_client::cpu_temp_c()
-                )
+            // TASKS r138 S1: this degraded object is the WHOLE failure answer -- main must
+            // not add a second `--json` envelope, or `json.load` dies with `Extra data`.
+            let why = format!(
+                "the executor did not answer `state` on {socket:?} (is sv-hw.service running \
+                 the current build?)"
             );
-            Err(CliError::unreachable(format!(
-                "EC telemetry unavailable -- the executor did not answer `state` on {socket:?} \
-                 (is sv-hw.service running the current build?)"
-            )))
+            let degraded = cli::degraded_sensors_json(
+                !sv_client::acpi::writer_present(),
+                Some(&why),
+                sv_client::cpu_temp_c(),
+            );
+            say!("{}", degraded);
+            if !json {
+                say_err!("sv: EC telemetry unavailable -- {why}");
+            }
+            Ok(ExitCode::from(EXIT_UNREACHABLE))
         }
     }
 }
