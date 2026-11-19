@@ -1373,13 +1373,48 @@ pub fn present_view_with(
     socket: &std::path::Path,
     acpi_present: bool,
 ) -> sv_client::present::View {
+    present_view_deadline(
+        config,
+        socket,
+        acpi_present,
+        std::time::Duration::from_secs(5),
+        true,
+    )
+}
+
+/// How long an INTERACTIVE read may take (TASKS r138 S5). The tray's menu uses the same
+/// order (140 ms); a wedged executor must not freeze a keypress for the CLI's 5 s + `busctl`.
+pub const MENU_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The menu's read: a SHORT socket deadline and NO `busctl` (the terminal menu never shows
+/// the PPD row, and a wedged D-Bus would otherwise add its own delay).
+#[must_use]
+pub fn present_view_quick(
+    config: &GovernorConfig,
+    socket: &std::path::Path,
+    acpi_present: bool,
+) -> sv_client::present::View {
+    present_view_deadline(config, socket, acpi_present, MENU_READ_TIMEOUT, false)
+}
+
+fn present_view_deadline(
+    config: &GovernorConfig,
+    socket: &std::path::Path,
+    acpi_present: bool,
+    timeout: std::time::Duration,
+    read_ppd: bool,
+) -> sv_client::present::View {
     let policy = sv_client::read_policy_snapshot(config);
-    let mut view = match sv_client::snapshot::read_lean(socket, std::time::Duration::from_secs(5)) {
+    let mut view = match sv_client::snapshot::read_lean(socket, timeout) {
         Ok(snapshot) => {
             // PPD is read locally (busctl), exactly as `sv status` does; it is not an
             // executor request.
-            let ppd = sv_client::read_active_profile();
-            sv_client::present::view(&snapshot, &policy, ppd.profile)
+            let ppd = if read_ppd {
+                sv_client::read_active_profile().profile
+            } else {
+                None
+            };
+            sv_client::present::view(&snapshot, &policy, ppd)
         }
         Err(err) => sv_client::present::View {
             tier: policy.tier_read(),

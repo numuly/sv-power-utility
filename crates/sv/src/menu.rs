@@ -27,6 +27,7 @@ use sv_client::present::{self, Style, Text, View};
 use sv_core::GovernorConfig;
 
 use crate::cli::{self, CliError};
+use crate::service;
 
 /// The menu's `1`-`4`, in the same order as the presenter's `tier_labels`.
 const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance"];
@@ -175,8 +176,11 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     // TASKS r134 T231: the CPU temperature is a REAL sysfs read in `present_view_with`, so
     // the menu takes it from the caller too. Otherwise a test's "unchanged frame" depends on
     // whether the package temperature moved between two reads.
+    // TASKS r138 S5: an interactive read must not block the menu for the CLI's 5 s (plus a
+    // 2 s `busctl`). The tray's menu uses the same 140 ms budget; 250 ms is the same order
+    // and still covers a healthy executor (one status + one state).
     let read_view = || {
-        let mut view = cli::present_view_with(config, socket, acpi_present());
+        let mut view = cli::present_view_quick(config, socket, acpi_present());
         view.cpu_c = cpu_c();
         view
     };
@@ -293,7 +297,7 @@ fn act(
             // system units, which need root). Only the menu shows it, so only the menu acts
             // on it; elsewhere it is just another unknown key.
             if key.eq_ignore_ascii_case("t") {
-                let (state, note) = toggle_tray_autostart(*tray_autostart, text, cols);
+                let (state, note) = toggle_tray_autostart(config, *tray_autostart, text, cols);
                 *tray_autostart = state;
                 return Step::Stay(Some(note));
             }
@@ -324,24 +328,49 @@ fn act(
     }
 }
 
-/// TASKS r89 T111: commands the menu will NOT run. They need root, and the menu never
+/// TASKS r89 T111: commands the menu will NOT run because they need root. The menu never
 /// escalates: it prints the exact `sudo sv …` line instead (a stray keypress must not write).
-const ROOT_COMMANDS: &[&str] = &[
-    "pl",
-    "fan-profile",
-    "fan-speed",
-    "restore",
-    "off",
-    "on",
-    "autostart",
-];
+///
+/// TASKS r138 S5: only the WRITE forms need root. `sv pl`, `sv fan-profile`,
+/// `sv fan-profile list`, `sv autostart [status]` are ordinary reads that a normal user can
+/// run (measured); the old first-word check refused them all.
+fn needs_root(verb: &str, args: &[&str]) -> bool {
+    match verb {
+        "fan-speed" | "restore" | "off" | "on" => true,
+        "pl" => !args.is_empty(),
+        "fan-profile" => !matches!(args, [] | ["list"]),
+        "autostart" => !matches!(args, [] | ["status"]),
+        _ => false,
+    }
+}
 
 /// The one action layer: the same functions the subcommands use.
 fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option<String> {
-    let verb = key.split_whitespace().next().unwrap_or("");
-    if ROOT_COMMANDS.contains(&verb) {
+    let mut parts = key.split_whitespace();
+    let verb = parts.next().unwrap_or("");
+    let args: Vec<&str> = parts.collect();
+    if needs_root(verb, &args) {
         // The `/etc/sudoers.d` line says `sudo sv …`; keep the typed text verbatim.
         return Some(format!("{}{}sudo sv {key}", text.needs_root, ""));
+    }
+    // TASKS r138 S5: the read-only forms answer from the view the menu already holds -- no
+    // root prompt, no new EC read. `autostart status` is system-manager state, not the view.
+    match (verb, args.as_slice()) {
+        ("pl", []) => {
+            let known = view.limits.is_some() || view.pl_mode.is_some();
+            return Some(cli::format_pl(view.limits, view.pl_mode.as_deref(), known));
+        }
+        ("fan-profile", []) => return Some(cli::format_fan_claim(&view.claim)),
+        ("fan-profile", ["list"]) => {
+            return Some(format!("{} · {}", text.quiet, text.cool));
+        }
+        ("autostart", []) | ("autostart", ["status"]) => {
+            return Some(match service::autostart(Some("status"), config.dry_run) {
+                Ok(report) => report.lines.join(" · "),
+                Err(err) => err.to_string(),
+            });
+        }
+        _ => {}
     }
     match key {
         "1" | "2" | "3" | "4" => {
@@ -633,11 +662,22 @@ fn turbo_note(value: sv_core::Turbo, text: &Text) -> &'static str {
 /// Flip the tray's login autostart and return the new cached state + the note row.
 /// A failed command keeps the old state and shows the reason (TASKS r92 T120).
 fn toggle_tray_autostart(
+    config: &GovernorConfig,
     current: Option<bool>,
     text: &Text,
     cols: usize,
 ) -> (Option<bool>, String) {
     let want = !current.unwrap_or(false);
+    // TASKS r138 S5: `--dry-run` must cover EVERY key. `f`/`r`/`1-4` obeyed it; `t` ran
+    // `sv-tray autostart` for real.
+    if config.dry_run {
+        let note = if want {
+            text.tray_autostart_dry_on
+        } else {
+            text.tray_autostart_dry_off
+        };
+        return (current, note.to_owned());
+    }
     let verb = if want { "on" } else { "off" };
     match run_program(&tray_bin(), &["autostart", verb]) {
         Ok(_) => {
@@ -1325,6 +1365,113 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// TASKS r138 S5: `[T]` obeys `--dry-run` like `f`/`r`/`1-4`. It used to run
+    /// `sv-tray autostart on|off` for real.
+    #[test]
+    fn a_dry_run_t_does_not_touch_the_tray_autostart() {
+        let _guard = TRAY_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let (mut config, dir) = temp_config();
+        let (tray, tray_log) = fake_tray(&dir);
+        std::env::set_var("SV_TRAY_BIN", &tray);
+        config.dry_run = true;
+        let out = drive_unlocked(
+            &config,
+            events(
+                "t
+q
+",
+            ),
+            true,
+        );
+        std::env::remove_var("SV_TRAY_BIN");
+
+        let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line == "autostart on" || line == "autostart off"),
+            "a dry run must not change the tray autostart: {calls}"
+        );
+        assert!(out.contains("[dry-run]"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r138 S5: only the WRITE forms need root. `pl`, `fan-profile`,
+    /// `fan-profile list` and `autostart status` are ordinary reads.
+    #[test]
+    fn read_only_forms_are_not_refused_as_root() {
+        let root_needed = |key: &str| {
+            let mut parts = key.split_whitespace();
+            let verb = parts.next().unwrap_or("");
+            needs_root(verb, &parts.collect::<Vec<_>>())
+        };
+        for key in [
+            "pl",
+            "fan-profile",
+            "fan-profile list",
+            "autostart",
+            "autostart status",
+        ] {
+            assert!(!root_needed(key), "{key} is a read");
+        }
+        for key in [
+            "pl 10",
+            "pl --reset",
+            "pl --clear",
+            "fan-profile cool",
+            "fan-speed 40",
+            "autostart on",
+            "autostart off",
+            "restore",
+            "off",
+            "on",
+        ] {
+            assert!(root_needed(key), "{key} writes");
+        }
+
+        // The read-only forms answer from the view the menu holds (no root note, no EC read).
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let view = View {
+            claim: "auto:cool".to_owned(),
+            limits: Some((17, 17)),
+            pl_mode: Some("envelope".to_owned()),
+            ..View::default()
+        };
+        let pl = apply(&config, &view, "pl", &text).expect("a note");
+        assert!(pl.contains("17/17 W"), "{pl}");
+        let fan = apply(&config, &view, "fan-profile", &text).expect("a note");
+        assert!(fan.contains("auto:cool"), "{fan}");
+        let list = apply(&config, &view, "fan-profile list", &text).expect("a note");
+        assert!(
+            list.contains(text.quiet) && list.contains(text.cool),
+            "{list}"
+        );
+        // The write form still gets the sudo line.
+        let write = apply(&config, &view, "fan-profile cool", &text).expect("a note");
+        assert!(write.contains("sudo sv fan-profile cool"), "{write}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r138 S5: a wedged executor must not freeze a keypress. The menu reads with the
+    /// tray's short budget (250 ms) instead of the CLI's 5 s + a 2 s `busctl`.
+    #[test]
+    fn a_silent_executor_does_not_block_the_menu() {
+        let (config, dir) = temp_config();
+        // Bound but never accepting: connect() succeeds, the reply never comes.
+        let listener = std::os::unix::net::UnixListener::bind(&config.socket).expect("bind");
+        let started = std::time::Instant::now();
+        let out = drive_with(&config, events("pl\nq\n"), true);
+        let elapsed = started.elapsed();
+        drop(listener);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "one page + one key took {elapsed:?}"
+        );
+        assert!(out.contains("SV Power Utility"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

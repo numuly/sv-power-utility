@@ -163,6 +163,10 @@ pub struct Text {
     pub tier_inert_invalid: &'static str,
     /// `需要 root: ` / `needs root: ` -- the menu's reply to a command it will not run.
     pub needs_root: &'static str,
+    /// TASKS r138 S5: the dry-run note for the `t` toggle -- `[T]` must never write when the
+    /// menu was started with `--dry-run`.
+    pub tray_autostart_dry_on: &'static str,
+    pub tray_autostart_dry_off: &'static str,
     /// TASKS r89 T114: the desktop notification a sentinel trip raises.
     pub trip_title: &'static str,
     /// The body template; `{}` is the trip time.
@@ -178,7 +182,7 @@ const EN: Text = Text {
     tier_labels: ["Auto", "Power saver", "Balanced", "Performance"],
     quit: "Quit tray",
     details: "Details",
-    firmware_toggle: "Firmware control (sv dormant)",
+    firmware_toggle: "Firmware control",
     firmware_inert_note: "fan and power already belong to the firmware; this switch does not \
                          apply (use `sv mode` to change who owns the CPU policy)",
     not_applicable: "n/a",
@@ -233,6 +237,8 @@ const EN: Text = Text {
     exec_unknown: "unknown",
     stale_word: "expired",
     needs_root: "needs root: ",
+    tray_autostart_dry_on: "[dry-run] would enable the tray autostart",
+    tray_autostart_dry_off: "[dry-run] would disable the tray autostart",
     trip_title: "sv: thermal sentinel tripped",
     trip_body: "the fan was handed back to cool at {}",
 
@@ -271,7 +277,7 @@ const ZH: Text = Text {
     tier_labels: ["自动", "省电", "平衡", "性能"],
     quit: "退出托盘",
     details: "详情",
-    firmware_toggle: "由固件管理(sv 休眠)",
+    firmware_toggle: "由固件管理",
     firmware_inert_note: "风扇/功耗已由固件管，这个开关不适用; 要改 CPU 策略归属仍可用 sv mode",
     not_applicable: "不适用",
     recommended: "推荐",
@@ -279,6 +285,8 @@ const ZH: Text = Text {
     hot_word: "热",
     record_stale: "记录过期",
     needs_root: "需要 root: ",
+    tray_autostart_dry_on: "[dry-run] 将打开托盘自启",
+    tray_autostart_dry_off: "[dry-run] 将关闭托盘自启",
     trip_title: "sv: 温控哨兵已触发",
     trip_body: "风扇已交回 cool，时间 {}",
 

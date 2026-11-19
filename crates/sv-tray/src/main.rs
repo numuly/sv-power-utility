@@ -1111,15 +1111,22 @@ fn write_state(path: &Path, hidden: bool, quit: Option<(QuitSource, u64)>) -> st
     let mut body = format!("hidden={}\n", u8::from(hidden));
     if let Some((source, at)) = quit {
         body.push_str(&format!("quit={}\nquit_at={at}\n", source.as_str()));
+        // TASKS r138 S5: `quit_at` is CLOCK_BOOTTIME, so it is only meaningful within the
+        // boot that wrote it. Record which boot that was; `--status` must not print an old
+        // boot's instant as "now".
+        if let Some(boot) = sv_client::state::boot_id() {
+            body.push_str(&format!("boot_id={boot}\n"));
+        }
     }
     sv_client::policy::write_user_file(path, &body)
 }
 
 /// The last clean exit, when the state file still has it (cleared on the next start).
-fn read_quit(path: &Path) -> Option<(String, u64)> {
+fn read_quit(path: &Path) -> Option<(String, u64, Option<String>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut source = None;
     let mut at = None;
+    let mut boot = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(value) = line.strip_prefix("quit=") {
@@ -1128,9 +1135,30 @@ fn read_quit(path: &Path) -> Option<(String, u64)> {
             }
         } else if let Some(value) = line.strip_prefix("quit_at=") {
             at = value.parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("boot_id=") {
+            if !value.is_empty() {
+                boot = Some(value.to_owned());
+            }
         }
     }
-    Some((source?, at?))
+    Some((source?, at?, boot))
+}
+
+/// TASKS r138 S5: when the last exit happened, in words. `quit_at` is BOOTTIME; comparing it
+/// across boots with `saturating_sub` produced 0 and printed the CURRENT time as the quit
+/// time. A record without a boot id (older file) is caught by `quit_at > uptime`, which this
+/// boot cannot have produced.
+fn quit_when(at: u64, recorded_boot: Option<&str>) -> String {
+    let current = sv_client::state::boot_id();
+    let same_boot = match recorded_boot {
+        Some(boot) => current.as_deref() == Some(boot),
+        None => sv_client::state::uptime_seconds().is_some_and(|now| at <= now),
+    };
+    if same_boot {
+        wall_clock(at)
+    } else {
+        "previous boot (time not comparable)".to_owned()
+    }
 }
 
 fn persist(hidden: bool) {
@@ -1711,7 +1739,8 @@ fn main() {
         Invocation::Status => {
             let running = send_command(&token, "status").is_some();
             let path = state_path();
-            let quit = read_quit(&path).map(|(source, at)| (source, wall_clock(at)));
+            let quit =
+                read_quit(&path).map(|(source, at, boot)| (source, quit_when(at, boot.as_deref())));
             let quit = quit
                 .as_ref()
                 .map(|(source, at)| (source.as_str(), at.as_str()));
@@ -1952,14 +1981,37 @@ mod invocation_tests {
         let path = dir.join("tray.state");
         assert_eq!(read_quit(&path), None);
         write_state(&path, false, Some((QuitSource::Menu, 1234))).unwrap();
-        assert_eq!(read_quit(&path), Some(("menu".to_owned(), 1234)));
+        let recorded = read_quit(&path).expect("a quit record");
+        assert_eq!(recorded.0, "menu");
+        assert_eq!(recorded.1, 1234);
         assert!(!read_hidden(&path), "hidden= is unchanged");
         write_state(&path, true, Some((QuitSource::Ipc, 9))).unwrap();
-        assert_eq!(read_quit(&path), Some(("ipc".to_owned(), 9)));
+        let recorded = read_quit(&path).expect("a quit record");
+        assert_eq!(recorded.0, "ipc");
+        assert_eq!(recorded.1, 9);
         assert!(read_hidden(&path));
         write_state(&path, false, None).unwrap();
         assert_eq!(read_quit(&path), None, "a start clears the record");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r138 S5: `quit_at` is CLOCK_BOOTTIME and only comparable within one boot. The
+    /// old code did `uptime.saturating_sub(quit_at)` -> 0 and printed the CURRENT time as the
+    /// quit time of a previous boot.
+    #[test]
+    fn a_quit_from_an_earlier_boot_does_not_print_the_current_time() {
+        let stale = "previous boot (time not comparable)";
+        // A record that names a different boot.
+        assert_eq!(quit_when(u64::MAX - 1, Some("some-old-boot-id")), stale);
+        // An older record with no boot id: `quit_at` in the future of this boot is proof.
+        assert_eq!(quit_when(u64::MAX - 1, None), stale);
+        // The current boot still gets a real time, never the stale phrase.
+        if let (Some(boot), Some(now)) = (
+            sv_client::state::boot_id(),
+            sv_client::state::uptime_seconds(),
+        ) {
+            assert_ne!(quit_when(now, Some(&boot)), stale);
+        }
     }
 
     /// TASKS r59: `--status` has three not-running forms.
@@ -1987,9 +2039,14 @@ mod invocation_tests {
         let path = dir.join("tray.state");
         write_state(&path, false, None).unwrap();
         record_quit_at(&path, QuitSource::Ipc).unwrap();
-        let (source, at) = read_quit(&path).expect("a quit record");
+        let (source, at, boot) = read_quit(&path).expect("a quit record");
         assert_eq!(source, "ipc");
         assert!(at > 0, "the boottime is recorded");
+        assert_eq!(
+            boot,
+            sv_client::state::boot_id(),
+            "the record names the boot it belongs to"
+        );
         assert!(!read_hidden(&path));
         let _ = std::fs::remove_dir_all(&dir);
     }

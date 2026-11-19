@@ -536,6 +536,24 @@ fn the_status_sentence_table() {
     assert_eq!(sentence(&hot).matches(t.hot_word).count(), 1);
 }
 
+/// TASKS r138 S5: the tray's switch label must not claim `sv` is dormant while it runs.
+#[test]
+fn the_firmware_switch_label_does_not_claim_sv_is_asleep() {
+    for t in [EN, ZH] {
+        assert!(
+            !t.firmware_toggle.contains("dormant"),
+            "{}",
+            t.firmware_toggle
+        );
+        assert!(!t.firmware_toggle.contains("休眠"), "{}", t.firmware_toggle);
+        assert!(
+            t.firmware_toggle.starts_with("Firmware") || t.firmware_toggle.starts_with("由固件"),
+            "{}",
+            t.firmware_toggle
+        );
+    }
+}
+
 /// TASKS r138 S4: the state sentence must not keep saying "reading" for the normal steady
 /// state. 7-13 W is where an idle-to-medium laptop lives all day.
 #[test]
