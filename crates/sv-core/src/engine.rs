@@ -1022,6 +1022,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if !self.pl.note_staging(self.fan.duty(), ctx.telemetry.vr_c) {
             return;
         }
+        // TASKS r138 S2: a REFUSED entry used to re-run `clear + enter` on every tick -- a
+        // write storm that also released (and then lost) the fan we had just brought into
+        // position. The first attempt is immediate; a refusal waits `RETRY_BACKOFF_S`.
+        if !self.pl.staging_write_due(ctx.now) {
+            return;
+        }
+        self.pl.note_staging_write_attempt(ctx.now);
         let cleared = if self.config.dry_run {
             crate::ApplyOutcome {
                 ok: true,
@@ -1034,9 +1041,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal.warn(warning);
         }
         if !cleared.ok {
-            self.journal
-                .warn("vendor perf: clearing the custom limits failed; staying staged");
+            self.journal.warn(&format!(
+                "vendor perf: clearing the custom limits failed; staying staged (retrying in \
+                 {} s)",
+                crate::RETRY_BACKOFF_S
+            ));
             return;
+        }
+        // TASKS r138 S2: the successful clear re-derived the curve, so the executor's claim is
+        // `auto:<curve>` -- exactly the shape an external release produces. WITHOUT this the
+        // very next `reconcile_claim` dropped the duty we had just established.
+        if !self.config.dry_run {
+            self.fan.note_claim_change();
         }
         let outcome = if self.config.dry_run {
             self.journal
@@ -1063,6 +1079,14 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.journal.event(&format!(
                 "vendor perf: fan in position (duty {}%), entered the firmware 0xFF policy",
                 self.fan.duty()
+            ));
+        } else {
+            // Once per ATTEMPT (the backoff above spaces them): staying in `Staging` keeps the
+            // tier cap and the fan leaned, which is the fail-safe direction.
+            self.journal.warn(&format!(
+                "vendor perf: entering the 0xFF policy was refused; staying staged (retrying \
+                 in {} s)",
+                crate::RETRY_BACKOFF_S
             ));
         }
     }
@@ -2605,6 +2629,59 @@ mod tests {
         daemon.vendor_step(&mut ctx);
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
         assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// TASKS r138 S2: a REFUSED 0xFF entry is bounded and must not throw away the fan the
+    /// staging gate just brought into position. The old code re-ran `clear + enter` every tick
+    /// (a write storm), and the clear's `auto:<curve>` claim made `reconcile_claim` drop the
+    /// duty on the next tick.
+    #[test]
+    fn a_refused_vendor_entry_is_bounded_and_keeps_the_fan() {
+        let (mut daemon, hw, journal) = busy_daemon(Some(100), 95, 50);
+        hw.inner.vendor_ok.store(false, Ordering::SeqCst);
+        // The clear LANDS and re-derives the curve: the executor's claim becomes `auto:*`.
+        hw.inner.clear_drops_claim.store(true, Ordering::SeqCst);
+        let mut ctx = vendor_ctx(100);
+        for at in 100..=110 {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+        let clears = hw.inner.clear_calls.load(Ordering::SeqCst);
+        let vendors = hw.inner.vendor_calls.load(Ordering::SeqCst);
+        assert!(vendors >= 1, "the entry was attempted");
+        assert_eq!(
+            journal.count("staying staged"),
+            1,
+            "one line per ATTEMPT, not per tick"
+        );
+
+        // Our own clear changed the claim; observing it must not be read as an external
+        // release (the duty is the fan that was put in position for 0xFF).
+        let telemetry = crate::Telemetry {
+            status: daemon.hw.status().expect("status"),
+            ..vendor_ctx(112).telemetry
+        };
+        daemon.observe_step(ctx.t, crate::BootTime(112), telemetry);
+        assert!(
+            daemon.fan.duty() > 0,
+            "the staged fan was dropped by our own claim change"
+        );
+
+        // Inside the backoff bound: no new clear/enter per tick.
+        for at in [115, 120, 125] {
+            ctx.now = crate::BootTime(at);
+            daemon.vendor_step(&mut ctx);
+        }
+        assert!(
+            hw.inner.clear_calls.load(Ordering::SeqCst) <= clears + 1,
+            "the refused entry must not re-clear every tick"
+        );
+        assert!(
+            hw.inner.vendor_calls.load(Ordering::SeqCst) <= vendors + 1,
+            "the refused entry must not re-enter every tick"
+        );
+        assert_eq!(journal.count("staying staged"), 1);
     }
 
     /// TASKS r86 T110: drive one fan step that CANNOT write on its own -- the PI's target duty

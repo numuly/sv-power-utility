@@ -108,6 +108,9 @@ pub struct PlController {
     last_write_attempt: Option<BootTime>,
     /// TASKS r41 S2: when the staging caps were last ATTEMPTED (same bound).
     last_caps_attempt: Option<BootTime>,
+    /// TASKS r138 S2: when the staging `clear + enter 0xFF` was last ATTEMPTED. A refused
+    /// entry used to re-clear and re-enter on EVERY tick (and the clear dropped the duty).
+    last_stage_attempt: Option<BootTime>,
     /// When VR first went <= 50 in the fallback (the 60 s restore timer).
     vr50_since: Option<BootTime>,
     /// TASKS r66 T70: the hand-back out of `Staging`/`VendorPerf` was REFUSED. The EC may
@@ -161,6 +164,7 @@ impl PlController {
             staging_caps_written: false,
             last_write_attempt: None,
             last_caps_attempt: None,
+            last_stage_attempt: None,
             vr50_since: None,
             exit_pending: false,
             last_exit_attempt: None,
@@ -284,6 +288,20 @@ impl PlController {
         self.last_caps_attempt = Some(now);
     }
 
+    /// TASKS r138 S2: whether the staging `clear + enter 0xFF` may be ATTEMPTED this tick.
+    /// The first attempt is immediate; a refusal is retried on [`crate::RETRY_BACKOFF_S`].
+    #[must_use]
+    pub fn staging_write_due(&self, now: BootTime) -> bool {
+        self.last_stage_attempt
+            .is_none_or(|last| now.saturating_since(last) >= crate::RETRY_BACKOFF_S)
+    }
+
+    /// TASKS r138 S2: record the attempt (not its success) so a refusing executor cannot
+    /// become a per-tick `clear` + `enter` storm.
+    pub fn note_staging_write_attempt(&mut self, now: BootTime) {
+        self.last_stage_attempt = Some(now);
+    }
+
     /// Enter/leave a mode (the caller performs the EC sequence; this only resets state).
     pub fn set_mode(&mut self, mode: PlMode) {
         if self.mode != mode {
@@ -295,6 +313,7 @@ impl PlController {
             // A new episode may write at once: the backoff bounds RETRIES, not the first try.
             self.last_write_attempt = None;
             self.last_caps_attempt = None;
+            self.last_stage_attempt = None;
             self.vr50_since = None;
             self.last_send = None;
             self.exit_pending = false;

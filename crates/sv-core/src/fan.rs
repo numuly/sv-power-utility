@@ -236,9 +236,19 @@ impl FanController {
     /// requires `!release_pending`, which a refused release leaves false). While our own write
     /// is being refused, a claim returning to `auto` is OUR doing, not an external release.
     ///
+    /// TASKS r138 S2: `claim_refresh_pending` is the same statement for a write that LANDED
+    /// (the staging clear / pin / 0xFF entry): the claim is `auto:<curve>` because of us, and
+    /// the fan step is about to write the duty again. Dropping it here lost the fan the
+    /// staging gate had just brought into position.
+    ///
     /// Returns true when the stale duty was dropped (the caller journals it).
     pub fn reconcile_claim(&mut self, fan_continuous: bool, claim: &str, manual: bool) -> bool {
-        if !fan_continuous || manual || self.duty == 0 || self.refused > 0 {
+        if !fan_continuous
+            || manual
+            || self.duty == 0
+            || self.refused > 0
+            || self.claim_refresh_pending
+        {
             return false;
         }
         if self.own_duty(true, claim, manual) {
