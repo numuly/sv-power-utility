@@ -103,8 +103,6 @@ pub struct Text {
     pub exec_unknown: &'static str,
     /// `已过期` / `expired` (only shown when the auto record is stale).
     pub stale_word: &'static str,
-    /// `已过期` / `expired` (only shown when the auto record is stale).
-    pub record_stale: &'static str,
     /// TASKS r146 S1: the record comes from another boot (its age is not comparable).
     pub previous_boot: &'static str,
     /// TASKS r146 S1: no auto record at all.
@@ -217,7 +215,6 @@ const EN: Text = Text {
     band_hint: "settable",
     exec_unknown: "unknown",
     stale_word: "expired",
-    record_stale: "record stale",
     previous_boot: "previous boot",
     no_record: "no record",
     needs_root: "needs root: ",
@@ -331,7 +328,6 @@ const ZH: Text = Text {
     band_hint: "本档可设",
     exec_unknown: "状态未知",
     stale_word: "已过期",
-    record_stale: "记录过期",
     previous_boot: "上一开机",
     no_record: "无记录",
     unreachable_readings: "读数暂时不可用",
@@ -1744,9 +1740,10 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
     lines
 }
 
-/// The details page's rows (TASKS r62): a labeled two-column table. Six rows normally, a
-/// seventh (`记录: 已过期`) only when the auto record is stale, and ONE row when the
-/// executor is unreachable (`读数暂时不可用`). The page handles the height change.
+/// The details page's rows (TASKS r62): a labeled two-column table. Eight rows normally, a
+/// ninth only when the auto record cannot be used (invalid/missing/other-boot/stale, each
+/// named), and two rows when the executor is unreachable (the LOCAL CPU reading plus
+/// `读数暂时不可用`). The page handles the height change.
 #[must_use]
 pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
     if !view.reachable {
