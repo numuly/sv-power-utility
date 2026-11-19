@@ -31,6 +31,10 @@ fn run(dmi: &std::path::Path, extra: &[&str]) -> std::process::Output {
         .args(["--shadow", "--acpi", "/nonexistent/sv-acpi"])
         .args(extra)
         .env("SV_HW_DMI_DIR", dmi)
+        // NEVER let a test replace the live record (`/run/sv-platform/platform`): the
+        // governor reads it every tick, and a fake `supported=no` would put the real machine
+        // into dormant-serving. Each fake DMI gets its own record file.
+        .env("SV_PLATFORM_RECORD", dmi.join("platform"))
         .output()
         .expect("run sv-hw")
 }
