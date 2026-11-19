@@ -33,7 +33,6 @@ authors = ["sv v2"]
 sv-core = { path = "crates/sv-core" }
 sv-client = { path = "crates/sv-client" }
 sv-ipc = { path = "crates/sv-ipc" }
-sv-sim = { path = "crates/sv-sim" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.20"

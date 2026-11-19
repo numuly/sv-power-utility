@@ -910,6 +910,11 @@ fn check_deploy(snap: &Snapshot) -> Check {
     let mut running_notes = Vec::new();
     let mut running_unverified = Vec::new();
     let mut checked = 0usize;
+    // TASKS r138 S7: WHICH reference the installed hash was compared with. A manifest proves
+    // "unchanged since deploy.sh wrote it", not "equals the current build"; calling both
+    // "deployed == built" is the over-claim this counter removes.
+    let mut checked_built = 0usize;
+    let mut checked_manifest = 0usize;
     for bin in &snap.binary_hashes {
         let Some(installed) = &bin.installed else {
             problems.push(format!("{} not installed", bin.name));
@@ -936,6 +941,7 @@ fn check_deploy(snap: &Snapshot) -> Check {
                     problems.push(format!("{} deployed != built", bin.name));
                 } else {
                     checked += 1;
+                    checked_built += 1;
                 }
             }
             (None, Some(manifest)) => {
@@ -943,6 +949,7 @@ fn check_deploy(snap: &Snapshot) -> Check {
                     problems.push(format!("{} deployed != manifest", bin.name));
                 } else {
                     checked += 1;
+                    checked_manifest += 1;
                 }
             }
             (None, None) => unverified.push(format!(
@@ -1008,7 +1015,14 @@ fn check_deploy(snap: &Snapshot) -> Check {
     }
     // Round 29 S2: describe the ACTUAL number of live writers; "one executor process" was a
     // lie when the executor was stopped and only a shadow was running.
-    let mut detail = format!("deployed == built ({} binaries); ", checked);
+    let basis = if checked_built == 0 {
+        "deployed == manifest (build not compared)"
+    } else if checked_manifest == 0 {
+        "deployed == built"
+    } else {
+        "deployed == built (some binaries only match the manifest)"
+    };
+    let mut detail = format!("{basis} ({checked} binaries); ");
     match snap.executor_processes {
         0 => detail.push_str("no live executor"),
         1 => detail.push_str("1 live executor process"),
@@ -2389,5 +2403,50 @@ mod tests {
             hash("sv-hw", "b", None, None),
         ];
         assert_eq!(level(&snap, "deploy"), Level::Warn);
+    }
+
+    /// TASKS r138 S7: a manifest-only comparison says exactly what it proves. The manifest
+    /// records "the file deploy.sh installed is still there"; it says nothing about the
+    /// current checkout, so "deployed == built" was an over-claim for an unprivileged run.
+    #[test]
+    fn a_manifest_only_deploy_does_not_claim_deployed_equals_built() {
+        let mut snap = healthy();
+        snap.binary_hashes = vec![
+            hash("sv", "a", Some("a"), None),
+            hash("sv-hw", "b", Some("b"), None),
+            hash("sv-tray", "c", Some("c"), None),
+        ];
+        let deploy = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy row");
+        assert_eq!(deploy.level, Level::Ok);
+        assert!(
+            !deploy.detail.contains("deployed == built"),
+            "{}",
+            deploy.detail
+        );
+        assert!(
+            deploy
+                .detail
+                .contains("deployed == manifest (build not compared)"),
+            "{}",
+            deploy.detail
+        );
+        // A real checkout comparison keeps the stronger wording.
+        snap.binary_hashes = vec![
+            hash("sv", "a", Some("a"), Some("a")),
+            hash("sv-hw", "b", Some("b"), Some("b")),
+            hash("sv-tray", "c", Some("c"), Some("c")),
+        ];
+        let deploy = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy row");
+        assert!(
+            deploy.detail.contains("deployed == built"),
+            "{}",
+            deploy.detail
+        );
     }
 }
