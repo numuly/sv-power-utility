@@ -646,15 +646,16 @@ impl PlController {
         hw: &mut H,
         journal: &mut J,
         dry_run: bool,
-    ) {
+    ) -> bool {
         self.last_send = Some(now);
         if dry_run {
-            return;
+            return false;
         }
         let outcome = hw.set_power_limits(limits);
         for warning in &outcome.warnings {
             journal.warn(warning);
         }
+        outcome.ok
     }
 }
 

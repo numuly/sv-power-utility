@@ -3,6 +3,7 @@
     "quiet",
     "quiet",
     "quiet",
+    "cool",
     "cool"
   ],
   "clear_curves": [],
@@ -55,19 +56,15 @@
       "text": "temp=62C periodic re-assert: forcing desired=quiet"
     },
     {
-      "at": 305,
-      "text": "firmware policy moved (CEFM=\"0x0\" EPLE=\"0x0\"); re-pinning and reconciling"
-    },
-    {
-      "at": 305,
-      "text": "durable curve pinned: CEFM=0 (ok=true)"
-    },
-    {
       "at": 335,
       "text": "skin-first: skin=Some(42)C die=62C trusted=true: quiet -> cool"
     },
     {
-      "at": 600,
+      "at": 360,
+      "text": "temp=62C reconcile: cur=quiet -> desired=cool"
+    },
+    {
+      "at": 660,
       "text": "temp=62C periodic re-assert: forcing desired=cool"
     }
   ],
@@ -757,10 +754,10 @@
     },
     {
       "at": 310,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.23959599829002,
@@ -768,10 +765,10 @@
     },
     {
       "at": 315,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.29659351282239,
@@ -779,10 +776,10 @@
     },
     {
       "at": 320,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.351548328355406,
@@ -790,10 +787,10 @@
     },
     {
       "at": 325,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.40453365192688,
@@ -801,10 +798,10 @@
     },
     {
       "at": 330,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.45562006695246,
@@ -812,10 +809,10 @@
     },
     {
       "at": 335,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.50487562725201,
@@ -823,10 +820,10 @@
     },
     {
       "at": 340,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.55236594770625,
@@ -834,10 +831,10 @@
     },
     {
       "at": 345,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.59815429166437,
@@ -845,10 +842,10 @@
     },
     {
       "at": 350,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.64230165521917,
@@ -856,10 +853,10 @@
     },
     {
       "at": 355,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.68486684846185,
@@ -867,10 +864,10 @@
     },
     {
       "at": 360,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.72590657382479,

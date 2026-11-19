@@ -27,6 +27,12 @@ pub struct FirmwareState {
     /// The last COMPLETE `(CEFM, EPLE)` pair read from the EC. `None` = nothing complete yet; a
     /// partial read leaves the previous pair in place (TASKS S4).
     last: Option<(String, String)>,
+    /// TASKS r138 S3: the pair OUR OWN successful write just left behind (or a wildcard for a
+    /// field we cannot predict). The next observation that matches it is adopted silently:
+    /// the firmware re-derives `CEFM`/`EPLE` on every `SEFM`/`SEPL`, so without this the
+    /// governor reported its own `clear`/0xFF entry as "an external writer moved the policy"
+    /// and re-pinned after every episode (244 lines in 14 days, ~2 per entry/exit).
+    expected: Option<(Option<String>, Option<String>)>,
     /// Whether the last pin failed (retried on the cool heartbeat, never silently skipped).
     pub pin_failed: bool,
     /// When the pin was last attempted, for the retry bound.
@@ -34,6 +40,23 @@ pub struct FirmwareState {
 }
 
 impl FirmwareState {
+    /// TASKS r138 S3: remember the `(CEFM, EPLE)` pair one of OUR OWN writes leaves behind.
+    /// `None` is a wildcard for a field the write cannot change or the caller cannot predict
+    /// (`pin_durable_curve` leaves `EPLE` alone; a `set-power-limits` may or may not leave
+    /// the 0xFF policy). One observation consumes the record: if the very next complete pair
+    /// differs and matches, it was ours; anything else is a third party or a wake.
+    pub fn note_own_pair(&mut self, cefm: Option<&str>, eple: Option<&str>) {
+        self.expected = Some((cefm.map(str::to_owned), eple.map(str::to_owned)));
+    }
+
+    fn takes_expected(&self, cur: &(String, String)) -> bool {
+        let Some((cefm, eple)) = &self.expected else {
+            return false;
+        };
+        cefm.as_ref().is_none_or(|want| want == &cur.0)
+            && eple.as_ref().is_none_or(|want| want == &cur.1)
+    }
+
     /// Observe the AML map: a change from the last tick is a drift; the first KNOWN tick and a
     /// drift pin. A failed pin is retried on the cool heartbeat (bounded by `reassert_cool`).
     pub fn observe<J: Journal>(
@@ -53,16 +76,20 @@ impl FirmwareState {
             }
         });
         if let Some(cur) = firmware {
-            observation.drift = self.last.as_ref().is_some_and(|prev| *prev != cur);
+            let own = self.takes_expected(&cur);
+            observation.drift = self.last.as_ref().is_some_and(|prev| *prev != cur && !own);
             if observation.drift {
                 journal.event(&format!(
                     "firmware policy moved (CEFM={:?} EPLE={:?}); re-pinning and reconciling",
                     cur.0, cur.1
                 ));
             }
-            // Pin on the first KNOWN tick and on any drift. Only a DRIFT forces the reconcile:
-            // at startup the cold-boot bootstrap already re-applies the curve.
+            // Pin on the first KNOWN tick and on any EXTERNAL drift. Only a drift forces the
+            // reconcile: at startup the cold-boot bootstrap already re-applies the curve.
             observation.pin_now = self.last.is_none() || observation.drift;
+            // One observation consumes the record, matched or not: an own write that changed
+            // nothing must not mask a third party's change two ticks later.
+            self.expected = None;
             self.last = Some(cur);
         }
         if self.pin_failed
@@ -98,6 +125,8 @@ impl FirmwareState {
         }
         if outcome.ok {
             self.pin_failed = false;
+            // TASKS r138 S3: `SEFM(0)` is OUR write; the next `CEFM` read is not a drift.
+            self.note_own_pair(Some("0x0"), None);
             journal.event("durable curve pinned: CEFM=0 (ok=true)");
         } else {
             self.pin_failed = true;

@@ -840,6 +840,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // `Fsl(0)`, i.e. it released the fan by itself. The CLI's marker no longer
             // describes the hardware, so drop it here instead of claiming `manual` forever.
             self.note_governor_released_manual("vendor perf trip: eco 10 W + fan release");
+            // TASKS r138 S3: that clear is OUR write; the next `(CEFM, EPLE)` read is not a
+            // third-party drift. (The PL controller writes through `hw` directly, so the
+            // engine has to record the expectation here.)
+            if !self.config.dry_run {
+                self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+            }
         }
         // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
         // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
@@ -952,6 +958,39 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         false
     }
 
+    /// TASKS r138 S3: OUR OWN `clear-power-limits` re-derives `SEFM`/`SEPL`, so the next
+    /// `(CEFM, EPLE)` observation is `(0x0, 0x1)` because of this call -- not a third party.
+    /// Recording the expected pair here covers every caller (staging, vendor exit, mode
+    /// hand-back, sensor loss) instead of trusting each one to remember.
+    fn clear_power_limits(&mut self, curve: Option<Curve>) -> crate::ApplyOutcome {
+        let outcome = self.hw.clear_power_limits(curve);
+        if outcome.ok {
+            self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+        }
+        outcome
+    }
+
+    /// TASKS r138 S3: entering the firmware 0xFF policy is `SEFM(0)` + `SEPL(0)`, i.e. the
+    /// expected pair `(0x0, 0x0)`.
+    fn enter_vendor_perf(&mut self) -> crate::ApplyOutcome {
+        let outcome = self.hw.enter_vendor_perf();
+        if outcome.ok {
+            self.curve.firmware.note_own_pair(Some("0x0"), Some("0x0"));
+        }
+        outcome
+    }
+
+    /// TASKS r138 S3: `set-power-limits` writes `SEPL(1)` only when it has to leave 0xFF --
+    /// and then the pair is `(0x0, 0x1)`. When it stays in the envelope nothing moves and the
+    /// next observation consumes the record harmlessly.
+    fn set_power_limits(&mut self, limits: crate::PowerLimits) -> crate::ApplyOutcome {
+        let outcome = self.hw.set_power_limits(limits);
+        if outcome.ok {
+            self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+        }
+        outcome
+    }
+
     /// Advance a staging episode (TASKS r84 T107 / r39.1): timeout, the caps, the fan-in-
     /// position gate, then the 0xFF entry. The decision layer guarantees `mode == Staging`.
     fn staging_step(&mut self, ctx: &mut TickContext) {
@@ -989,7 +1028,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 warnings: Vec::new(),
             }
         } else {
-            self.hw.clear_power_limits(None)
+            self.clear_power_limits(None)
         };
         for warning in &cleared.warnings {
             self.journal.warn(warning);
@@ -1007,7 +1046,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 warnings: Vec::new(),
             }
         } else {
-            self.hw.enter_vendor_perf()
+            self.enter_vendor_perf()
         };
         for warning in &outcome.warnings {
             self.journal.warn(warning);
@@ -1099,7 +1138,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 warnings: Vec::new(),
             }
         } else {
-            self.hw.clear_power_limits(Some(Curve::Cool))
+            self.clear_power_limits(Some(Curve::Cool))
         };
         for warning in &outcome.warnings {
             self.journal.warn(warning);
@@ -1245,12 +1284,12 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         if !self.config.dry_run {
             self.pl.note_staging_caps_attempt(now);
-            let cleared = self.hw.clear_power_limits(Some(Curve::Cool));
+            let cleared = self.clear_power_limits(Some(Curve::Cool));
             for warning in &cleared.warnings {
                 self.journal.warn(warning);
             }
             let perf = crate::applied_pl_limits(crate::Spp::Performance.pl_envelope_w(), false);
-            let applied = self.hw.set_power_limits(perf);
+            let applied = self.set_power_limits(perf);
             for warning in &applied.warnings {
                 self.journal.warn(warning);
             }
@@ -1480,13 +1519,20 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// is journalled but never fatal — the worst case is the firmware's own
     /// limit, which is where we started from.
     fn reassert_pl(&mut self, limits: PowerLimits, now: crate::BootTime) {
-        self.pl.reassert(
+        let ok = self.pl.reassert(
             limits,
             now,
             &mut self.hw,
             &mut self.journal,
             self.config.dry_run,
         );
+        if ok {
+            // TASKS r138 S3: a `set-power-limits` that has to leave 0xFF writes `SEFM(0)` +
+            // `SEPL(1)`. A write that stays in the envelope changes no pair, and the next
+            // observation simply consumes the record (equal pair). NOT a wildcard: that
+            // masked a real third-party move in the `claim-mismatch` characterisation trace.
+            self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
+        }
     }
 
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path
@@ -1575,7 +1621,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // so a successful call covers the fan too; `set_fan_speed(0)` is only the fan-half
         // fallback when it fails. (The old code always sent both, a double fan release.)
         if release_fan && release_pl {
-            let pl = self.hw.clear_power_limits(Some(Curve::Cool));
+            let pl = self.clear_power_limits(Some(Curve::Cool));
             for warning in &pl.warnings {
                 self.journal.warn(warning);
             }
@@ -1619,7 +1665,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // TASKS S1: hand the registers back with the durable curve, never the idle
             // `quiet` the governor happened to be pinning -- a crash/hand-back must not
             // leave the machine hotter than the fail-safe baseline.
-            let pl = self.hw.clear_power_limits(Some(Curve::Cool));
+            let pl = self.clear_power_limits(Some(Curve::Cool));
             for warning in &pl.warnings {
                 self.journal.warn(warning);
             }
@@ -1692,7 +1738,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Round 30 S8: `clear_power_limits(Some(Cool))` already starts with `Fsl(0)`,
         // re-derives `SEFM`/`SEPL` and re-asserts the cool curve -- one sequence, not two.
         // Only a failed hand-back needs the curve write as the fan-half fallback.
-        let pl = self.hw.clear_power_limits(Some(Curve::Cool));
+        let pl = self.clear_power_limits(Some(Curve::Cool));
         for warning in &pl.warnings {
             self.journal.warn(warning);
         }
@@ -1987,6 +2033,8 @@ mod tests {
         pin_drops_claim: AtomicBool,
         /// Whether `pin_durable_curve` succeeds.
         pin_ok: AtomicBool,
+        /// TASKS r138 S3: how many pins were attempted (first known tick, drift, retry).
+        pin_calls: AtomicUsize,
         /// TASKS r67 T84: the PL regime this executor reports (a real executor always does).
         status_pl: std::sync::Mutex<Option<crate::PlStateView>>,
         /// TASKS r67 T84: the per-tick snapshot, for reconnect tests. `None` = the mock does
@@ -2002,6 +2050,10 @@ mod tests {
         /// TASKS r120 T209: the duty of the last `set-fan-speed`, so "the manual fan was
         /// re-taken" is asserted as a value, not just as a call count.
         fan_pct: std::sync::Mutex<Option<u8>>,
+        /// TASKS r138 S3: the EC's `(CEFM, EPLE)` pair this executor would report. Every
+        /// successful profile write updates it the way the firmware does, so the governor's
+        /// own writes and a third party's can be told apart.
+        aml: std::sync::Mutex<(String, String)>,
     }
 
     impl HwClient for TestHw {
@@ -2068,6 +2120,10 @@ mod tests {
                 .push("clear_power_limits");
             let refused_once = self.inner.clear_fail_first.swap(false, Ordering::SeqCst);
             let ok = !refused_once && self.inner.clear_ok.load(Ordering::SeqCst);
+            if ok {
+                // `SEFM(0)` + `SEPL(1)`: the firmware's own re-derivation after a release.
+                *self.inner.aml.lock().expect("aml lock") = ("0x0".to_owned(), "0x1".to_owned());
+            }
             if ok && self.inner.clear_drops_claim.load(Ordering::SeqCst) {
                 *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
             }
@@ -2077,7 +2133,12 @@ mod tests {
             }
         }
         fn pin_durable_curve(&self) -> ApplyOutcome {
+            self.inner.pin_calls.fetch_add(1, Ordering::SeqCst);
             let ok = self.inner.pin_ok.load(Ordering::SeqCst);
+            if ok {
+                // `SEFM(0)` only: `CEFM=0`, `EPLE` is left exactly as it was.
+                self.inner.aml.lock().expect("aml lock").0 = "0x0".to_owned();
+            }
             if ok && self.inner.pin_drops_claim.load(Ordering::SeqCst) {
                 *self.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
             }
@@ -2094,6 +2155,10 @@ mod tests {
                 .expect("order lock")
                 .push("enter_vendor_perf");
             let ok = self.inner.vendor_ok.load(Ordering::SeqCst);
+            if ok {
+                // `SEFM(0)` + `SEPL(0)`: the firmware 0xFF policy.
+                *self.inner.aml.lock().expect("aml lock") = ("0x0".to_owned(), "0x0".to_owned());
+            }
             if ok && self.inner.vendor_drops_claim.load(Ordering::SeqCst) {
                 // TASKS r85 T109: the system profile re-derives 0x79, so the claim becomes
                 // `auto:<curve>` and no longer names our duty.
@@ -2104,6 +2169,15 @@ mod tests {
                 warnings: Vec::new(),
             }
         }
+    }
+
+    /// TASKS r138 S3: the AML map this executor would report right now.
+    fn aml_of(hw: &TestHw) -> BTreeMap<String, String> {
+        let (cefm, eple) = hw.inner.aml.lock().expect("aml lock").clone();
+        let mut aml = BTreeMap::new();
+        aml.insert("CEFM".to_owned(), cefm);
+        aml.insert("EPLE".to_owned(), eple);
+        aml
     }
 
     fn hand_back(
@@ -4283,6 +4357,110 @@ mod tests {
             ],
             "vendor entry/trip order changed"
         );
+    }
+
+    /// The AML map a fake executor reports right now (both keys, so the observation is
+    /// complete -- a partial pair is "unknown", never a drift).
+    fn aml_telemetry(hw: &TestHw, now: u64) -> crate::Telemetry {
+        let mut telemetry = vendor_ctx(now).telemetry;
+        telemetry.aml = Some(aml_of(hw));
+        telemetry.power_watts = Some(20.0);
+        telemetry
+    }
+
+    /// TASKS r138 S3: a full 0xFF entry + exit is OUR OWN writing. The firmware re-derives
+    /// `(CEFM, EPLE)` on every `SEFM`/`SEPL`, so the next read differs every time -- it must
+    /// not be journalled as "an external writer moved the policy" and must not re-pin.
+    #[test]
+    fn our_own_vendor_episode_is_not_reported_as_firmware_drift() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        hw.inner.vendor_ok.store(true, Ordering::SeqCst);
+        hw.inner.pin_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                vendor_perf: true,
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.loop_state.battery_now = Some(false);
+
+        // First known pair: the pin, not a drift.
+        let mut telemetry = aml_telemetry(&hw, 100);
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 1);
+
+        // Stage and enter 0xFF: clear -> (0x0, 0x1), enter -> (0x0, 0x0).
+        let mut ctx = vendor_ctx(100);
+        ctx.telemetry.power_watts = Some(20.0);
+        daemon.fan.set_duty_for_test(95);
+        for at in 100..108 {
+            ctx.now = crate::BootTime(at);
+            ctx.telemetry.aml = Some(aml_of(&hw));
+            daemon.vendor_step(&mut ctx);
+        }
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::VendorPerf);
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(110));
+
+        // The VR hard line trips it: clear -> (0x0, 0x1) again.
+        ctx.now = crate::BootTime(200);
+        ctx.telemetry.vr_c = Some(60);
+        ctx.telemetry.aml = Some(aml_of(&hw));
+        daemon.vendor_step(&mut ctx);
+        assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(205));
+
+        assert_eq!(
+            journal.count("firmware policy moved"),
+            0,
+            "our own SEFM/SEPL writes are not a third-party drift"
+        );
+        assert_eq!(
+            hw.inner.pin_calls.load(Ordering::SeqCst),
+            1,
+            "only the first known tick pins; our own writes must not"
+        );
+    }
+
+    /// TASKS r138 S3 (the other half): a pair changed by someone else is still a drift -- one
+    /// line and one pin, not silence.
+    #[test]
+    fn a_third_party_pair_change_is_still_a_drift() {
+        let hw = TestHw::default();
+        hw.inner.pin_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig::default(),
+        );
+
+        let mut telemetry = aml_telemetry(&hw, 100);
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 1);
+
+        // A hand-back from an external writer: `CEFM=1`, `EPLE=0`.
+        *hw.inner.aml.lock().expect("aml lock") = ("0x1".to_owned(), "0x0".to_owned());
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(105));
+
+        assert_eq!(journal.count("firmware policy moved"), 1);
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 2);
     }
 
     /// TASKS r118 T193: a host whose manual marker is ACTIVE and which counts the governor's
