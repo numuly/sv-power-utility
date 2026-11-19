@@ -57,15 +57,16 @@ success
 error (a step failed; the reason is printed)
 .TP
 .B 2
-usage error
+usage error, including an out-of-range value (\fBsv pl 99\fR) -- the CLI refuses it before
+anything is sent
 .TP
 .B 3
 executor unreachable (is \fBsv-hw.service\fR running? did it lose the accessor lock?)
 .TP
 .B 4
 refused by the executor: a write from a peer that is neither root nor the \fBsv\fR account,
-and also an out-of-range value, a partial/unknown request, or a request refused while the
-executor is shadowing (the reason is printed)
+a partial/unknown request, or a request refused while the executor is shadowing (the reason
+is printed)
 .SH FILES
 .TP
 .I /etc/sv.conf

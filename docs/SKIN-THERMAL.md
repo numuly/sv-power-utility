@@ -747,10 +747,13 @@ quiet 锚、busy-loop 负载（本机 quiet 锚下封装被 EC 限到 ~5–10 W�
 | loads=8 | 8.0 W | 41.73 | −0.115 | 0.87 |
 
 b 在 5.4–8 W 近乎平坦（0.11–0.12）。更早的 settle-300 扫描给出 **b=−0.19**（保守最大）。
-**决定：`fan_kp_pct_c = 5`**，使 `Kp·b_max = 5·0.19 = 0.95 ≤ 1`。证据：
+**当时（2026-10-10）的决定是 `fan_kp_pct_c = 5`**（`Kp·b_max = 5·0.19 = 0.95 ≤ 1`），
+上面的稳定性数据也是在 Kp=5 上测的。**现行生产值是 `fan_kp_pct_c = 6`**
+（`systemd/sv.conf.example` 与 `/etc/sv.conf`；配 `fan_ki_centi_pct_c = 20` 和
+`fan_deadband_c = 1`），Kp=4 是更早的软回路默认。证据：
 `ec/evidence/fan-kp-2026-10-10-load{2,4,8}.jsonl`、`fan-kp-byload.jsonl`。
 
 ### 6.2 满载稳定性
 
-`mode=sv` + `fan_continuous=true`，8 线程 busy-loop 持续负载。无死区（Kp=5）时：皮肤收敛到 41.5–41.9 且全程 <46、die<92，**但闭环 duty 在目标附近 0↔5% 抖动 ~43 次/时**（非大幅极限环）→ 按文档**加死区**（`fan_deadband_c = 1`）。
+`mode=sv` + `fan_continuous=true`，8 线程 busy-loop 持续负载。无死区（当时 Kp=5）时：皮肤收敛到 41.5–41.9 且全程 <46、die<92，**但闭环 duty 在目标附近 0↔5% 抖动 ~43 次/时**（非大幅极限环）→ 按文档**加死区**（`fan_deadband_c = 1`）。
 定稿复验（target 41，480 s 空闲进 quiet 再加 37.5 min 负载）：skin 31.6/41.2/42.4、die≤59、曲线切换 0、尾部收敛 41.5–41.9、**duty 抖动 0** → **PASS**。证据：`ec/evidence/qa-kp-steady-*.jsonl`、`qa-kp-steady-*`（含无死区基线与 target=31 强制介入两组）。

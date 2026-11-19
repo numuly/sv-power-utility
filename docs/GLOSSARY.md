@@ -65,7 +65,8 @@
 
 - 托盘和 CLI 共用执行器协议（`/run/sv/control.sock` 的 `status`/`state`）和策略文件（`/var/lib/sv/{tier,mode}`）。托盘**不依赖 `sv` crate**（不起子进程），但它和 CLI 一样走 `sv-client` 的 typed 客户端（`sv-tray/src/main.rs` 的 import 就是证据）；裸 JSON 解析是历史做法。
 - **现行做法**：共享 `sv-client` 的 typed 客户端，托盘不 shell out `sv status --json`（避免多一个子进程/错误路径）。
-- 可选 E1（治理器发布完整 `Snapshot`）只在 A 的实测还不够时做；届时托盘改用 `sv-ipc` 的共享类型。
+- E1 已落地：托盘/CLI 读取的是 `sv-client` 的 `Snapshot`（`status` + 一次 lean `state`），
+  两边共用同一套 typed 客户端；不再有“等 A 的实测”这回事。
 
 ## 5. 配置面（别当重复删）
 

@@ -8,8 +8,8 @@
 - 机器：Panasonic CFSV1-2 / BIOS V2.00L23 / kernel 7.0.0-38
 - 日期：2026-10-06
 - 工具：`acpica-tools`(acpidump/iasl)、`acpi_call`、`ec_sys`(debugfs, 只读)
-- 反编译产物：`/root/sv1/ec/tables/*.dat`、`/root/sv1/ec/dsl/*.dsl`
-- 探测脚本：`/root/sv1/ec/scripts/ecprobe.py`
+- 反编译产物与一次性探测脚本在归档仓 `mint/sv-legacy`（`ec/tables/`、`ec/dsl/`、`ec/scripts/`）；
+  本工作区 `/root/sv1/ec/` 只有当前的活采样数据（`evidence/soak.jsonl` 等），没有这些脚本。
 
 > **修订说明（AI）**：本文件由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06
 > 对照反编译源码（`dsl/*.dsl`）与本机现场实测逐条复核后修订。核心结论未变，
@@ -116,14 +116,13 @@ EC0 = `PNP0C09`，I/O 0x62/0x66，`OperationRegion (ECR, EmbeddedControl, 0, 0xF
 - 未定位：电池充电阈值（80% 限制）的寄存器/方法。
 - 复现：
   ```sh
-  sudo apt-get install -y acpica-tools
-  modprobe ec_sys
-  python3 /root/sv1/ec/scripts/ecprobe.py sensors      # EC50 读全部温度
-  python3 /root/sv1/ec/scripts/ecprobe.py correlate    # RAM ↔ EC50 关联
-  python3 /root/sv1/ec/scripts/ec_bank.py              # 0xC0 命令空间探测（探索性，可能扰动 EC；非只读）
+  # 需要 acpica-tools + ec_sys；脚本本身在 mint/sv-legacy 的 ec/scripts/（本机未 clone）
+  <sv-legacy>/ec/scripts/ecprobe.py sensors      # EC50 读全部温度
+  <sv-legacy>/ec/scripts/ecprobe.py correlate    # RAM ↔ EC50 关联
+  <sv-legacy>/ec/scripts/ec_bank.py              # 0xC0 命令空间探测（探索性，可能扰动 EC；非只读）
   ```
 
-## 6b. 自定义 PL1/PL2（本轮重大成果；完整规格见 `/root/sv1/docs/sv-spec.md`）
+## 6b. 自定义 PL1/PL2（本轮重大成果；完整规格见 `docs/sv-spec.md`）
 
 - `EC88(0xB5, 0xCA, PL1, EPLT)` + `EC88(0xB5, 0xCB, PL2, 0)`，**单位 1W**（eco 表值 10 ↔ 实测 9.97W）。
 - RAPL 实测（满载封装功率，原始 log `pl-experiment-2026-10-06.log`）：
@@ -139,7 +138,7 @@ EC0 = `PNP0C09`，I/O 0x62/0x66，`OperationRegion (ECR, EmbeddedControl, 0, 0xF
 
 方法：隔离执行层（停 `panafanpwrd-ppd.service`，`sv.service` 保持运行）→ 直写 `PL=5W` /
 曲线 `0x00` / `_FSL 10` → 8 线程满载 RAPL 定窗 → `rtcwake -m mem` → 复测。
-脚本 `ec/scripts/wak_reapply_probe.py`，证据 `ec/evidence/wak-reapply-2026-10-06.log`。
+脚本 `ec/scripts/wak_reapply_probe.py`（归档仓），证据 `ec/evidence/wak-reapply-2026-10-06.log`。
 
 | 量 | 挂起前 | 唤醒后 | 判定 |
 |---|---|---|---|

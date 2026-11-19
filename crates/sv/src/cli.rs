@@ -1631,10 +1631,14 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
         ),
         format!("socket         {}", snapshot.socket.display()),
     ];
+    // TASKS r138 S6: a policy FILE that cannot be used is a fact about the machine, not a
+    // `--kv`-only detail. The turbo and auto-record errors used to be invisible here.
     for error in [
         &snapshot.control_error,
         &snapshot.intent_error,
         &snapshot.fan_source_error,
+        &snapshot.turbo_error,
+        &snapshot.auto_error,
     ]
     .into_iter()
     .flatten()
@@ -2185,8 +2189,9 @@ pub fn set_firmware(config: &GovernorConfig, on: bool) -> Result<ControlMode, Cl
 ///
 /// With no argument it prints the EFFECTIVE policy: a missing file reads as `auto`, an
 /// unreadable/unparsable one as `off (file invalid: ...)` (TASKS r114 T169). Setting
-/// `on`/`off` is refused under `mode=system`, on battery, and when the file is invalid: the
-/// firmware/battery safe direction and the error own the lever there. `auto` is always
+/// `on`/`off` is refused on battery, under a `tier auto` intent, and when the file is
+/// invalid: the battery safe direction and the error own the lever there. `mode=system` on
+/// AC still allows `on`/`off` (sv keeps the turbo bit; TASKS r110 T156). `auto` is always
 /// writable and is also how an invalid file is repaired.
 ///
 /// # Errors
@@ -3550,6 +3555,24 @@ mod tests {
             .expect("json ack")
             .expect("envelope")
             .contains("\"reply\": \"ack\""));
+    }
+
+    /// TASKS r138 S6: a policy FILE that cannot be used is named in the human `sv policy`
+    /// output too -- `turbo_error` and `auto_error` used to be `--kv`-only.
+    #[test]
+    fn a_bad_policy_file_is_named_in_the_human_policy_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-cli-policy-files-{}",
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = temp_config(&dir);
+        std::fs::write(&config.turbo_file, "of\n").unwrap();
+        std::fs::write(&config.auto_tier_file, "not a record\n").unwrap();
+        let text = format_policy(&sv_client::read_policy_snapshot(&config));
+        assert!(text.contains("turbo file invalid"), "{text}");
+        assert!(text.contains("auto-tier file invalid"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_config(dir: &std::path::Path) -> GovernorConfig {

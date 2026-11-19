@@ -515,9 +515,11 @@ claim 在动、`t_max` mean 36.1 / **max 50.4 ℃**（<60）。**15/16 中所有
 - **(c) 同址共模残留**：skin1/skin2 同址（`SKIN-THERMAL §6.5`），票 3 抓不住「两点一起错」，由 ①②④⑤ 接管。
 - **(d) `SKIN_LATCH_MAX_S = 60` 的有界锁存**；`τ_skin ≈ 137 s` 的「皮肤只是慢」面（L1 覆盖不到）。
 
-**5. 不再做的事**
-不开 soak 窗；不改码；不加功能（沿既有原则「以后只修回归、不加功能」）。参数见 `SV-TASKS §1`（冻结）。
-**`sv-soak.timer` 继续每 5 min 采样**（`ec/evidence/soak.jsonl`，约 0.3 MB/天）——**保留理由**：它是唯一一条跨天温度/风扇轨迹记录（唯一可用的长期趋势证据），而停掉它本身就是一次改动，与本轮「不再改」的纪律冲突。历史证据一律不删。
+**5.（历史）2026-10-13 的冻结决定**：那一次收尾曾写着「不开 soak 窗、不改码、不加功能」。
+它只描述当时那一轮；**2026-11 起恢复按任务书（`mint/sv-tasks`）逐轮修改**，当前现状与轮次看
+`README.md`。仍然有效的部分：**24 h 窗口须 owner 明确批准**；参数变更要留证据；历史证据不删。
+**`sv-soak.timer` 继续每 5 min 采样**（`ec/evidence/soak.jsonl`，约 0.3 MB/天）：它是唯一一条
+跨天温度/风扇轨迹记录（长期趋势证据）。
 
 **6. 如何解封（给未来的自己；2026-11-07 C3 更新）**
 **手动 verdict（当前唯一路径）**：`sv-soak-verdict --since <UTC>`（默认 `--min-hours 24`）。窗口必须晚于任何
@@ -527,12 +529,12 @@ claim 在动、`t_max` mean 36.1 / **max 50.4 ℃**（<60）。**15/16 中所有
 或换一个 `--since`。历史窗口的结论保留，不重算。
 **回退**：`skin_trust=false`（整层皮肤信任）；冷侧泄放 `fan_release_bleed_centi_pct=0`（逐位回 v2.0.5，再叠 `fan_ki_centi_pct_c=0` = 热修前纯 P）。
 
-> **活文档 = 6**：本文（状态 + 索引）、`GLOSSARY.md`（当前词汇）、`SKIN-THERMAL.md`（热设计正本）、
-> `OWNERSHIP.md`（EC 所有权协议）、`sv-spec.md`（寄存器契约）、`FINDINGS.md`（EC 逆向实测）。其余（历史 / 基准 / 施工图 / 界面）在 `docs/archive/`。
-> 代码文档：`sv/DESIGN.md`（架构，被代码引用 39×）、`sv/{README,DEPLOYMENT,REPRODUCIBLE}.md`。
+> **这份“活文档 = 6”的清单是 2026-10-13 的快照，已过时。** 当前哪些文档是“当前”、哪些是
+> “历史”，以 `docs/README.md` 的时效列为准；代码文档：`sv/AGENTS.md`、`sv/README.md`、
+> `sv/DESIGN.md`、`sv/DEPLOYMENT.md`、`sv/REPRODUCIBLE.md`。
 >
-> **状态（2026-10-13）**：技术终点已达成（Rust 治理器 + Rust 执行器 + typed 契约 + 连续风扇 + 皮肤优先）。
-> 当前阶段 = **减法 / 收尾**——不再新增功能；能删就删。
+> **状态（2026-10-13 原文，保留为历史）**：技术终点已达成（Rust 治理器 + Rust 执行器 + typed
+> 契约 + 连续风扇 + 皮肤优先）。当前状态请读 `README.md` 顶部的现状行。
 
 ## 系统一句话
 

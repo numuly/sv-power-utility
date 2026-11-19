@@ -16,6 +16,8 @@
 | `ROADMAP.md` | 历史（阶段计划/实验记录；**不是当前状态**） | 阶段计划、实验记录、窗口叙事；当前状态看 `README.md`，当前任务看任务书 |
 | `SKIN-THERMAL.md` | 半当前 | 皮肤温度控制、风扇常数标定、硬线依据 |
 | `sv-spec.md` | 历史 | 早期规格草案（部分已被 Rust 实现取代） |
+| `GATES.md` | 当前 | 门禁与验收判据（`scripts/run-all-tests.sh` 跑什么、最后一行意味着什么） |
+| `man/sv.1` | 当前 | hand-written man page（`deploy.sh` 安装；选项以 `sv help` 的实际输出为准） |
 | `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
 | `archive/upstream-patches/` | 历史 | 上游 `panasonic-laptop` platform_profile 补丁系列（2026-10） |
 

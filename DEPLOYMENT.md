@@ -34,12 +34,14 @@ scripts/run-all-tests.sh                          # 全门禁绿
 
 ## Phase 1 — 纯离线等价（已由测试覆盖）
 
-`cargo test` 中的 `oracle.rs` 用 `scripts/gen_oracle.py` 从**部署中的**
-`/usr/local/bin/sv.py` 生成的随机语料对拍 `step`/`plan_action`/
-`due_bootstrap`/`reassert_period`。fixture 在
-`crates/sv-core/tests/fixtures/oracle.json`。
+当前的对拍网是**移植过来的 Python 套件**：`scripts/run-all-tests.sh` 直接跑
+`mint/sv-legacy` 里的 `test_fan_gov` / `test_bootstrap` / `test_preconditions` /
+`test_robustness` / `test_loop_integration`（`PY_ORACLE_DIR` 指向 clone），另外
+`crates/sv-sim/traces/` 是 Rust 侧的 characterization 基线。
 
-（生成脚本 `scripts/gen_oracle.py` 已随 Python oracle 退役删除；fixture 现为静态回归网。）
+历史上的 `crates/sv-core/tests/oracle.rs` 与 `fixtures/oracle.json`（由
+`scripts/gen_oracle.py` 从部署中的 `sv.py` 生成）已随 Python oracle 退役一并删除；
+本仓库现在没有这两个文件。
 
 ## Phase 2 — 影子模式（不写寄存器）
 

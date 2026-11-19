@@ -79,7 +79,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 1. **durable 曲线 = cool**：任何提权者/写者/唤醒之后，最坏落在 cool（安全曲线），绝不落在无保护的 quiet。
 2. **PL 有界**：自定义 PL 的失效方向是**固件表值**（回退，不是无限）；漂移窗 ≤ 1 tick。
 3. **`_FSL` 可释放**：执行器死 → 哨兵直写 `_FSL=0`（现状），风扇回无覆盖曲线。
-4. **单 EC 写者**：全部写入仍经 `sv-hw`（不得引入第二写者；唯一例外见 `README.md`「安全网」）。
+4. **单 EC 写者**：全部写入仍经 `sv-hw`（不得引入第二写者；唯一例外见 `README.md`「安全 / fail-safe」）。
 
 ## 4. 实现清单（给执行者；**改码 → soak 窗内**）
 
@@ -90,7 +90,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 5. 本文件 + `docs/`：登记第二写者（§2.5）。
 6. **不动**：`reassert_cool/quiet` 心跳语义、哨兵释放逻辑、`mode=system` 一次性让位。
 
-## 4. PPD/tuned 的 `no_turbo` 写入（TASKS r110 T156）
+## 4b. PPD/tuned 的 `no_turbo` 写入（TASKS r110 T156）
 
 `tuned` 的 `balanced`/`balanced-battery` profile 带 `boost=1`，切 profile 时会写
 `no_turbo=0`；PPD 也可能写。它不是动态调度器。`mode=system` 下 sv 只让出

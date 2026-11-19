@@ -4,9 +4,9 @@
 
 **落地范围：完整的两进程系统。** 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）
 驱动特权执行层 `sv-hw`；`sv-hw` 是唯一的 EC 写者（唯一例外：热哨兵在**确认执行器已停止**后
-直写释放，见「安全网」一段），上游 Python `panafanpwrd` 已退役。
+直写释放，见「安全 / fail-safe」一段），上游 Python `panafanpwrd` 已退役。
 
-> **现状（2026-11-17，r115）：真机常态运行，收尾/证据化仍在进行（未认证）。** 两进程系统在真机运行
+> **现状（2026-11-19，r138）：真机常态运行，收尾/证据化仍在进行（未认证）。** 两进程系统在真机运行
 > （连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
 > 对外部写者（PPD / 内核 `platform_profile`）已有**所有权协议**（`docs/OWNERSHIP.md`）。
 > **与上游 `panafanpwr` 的关系：借鉴其 EC 接口认知、独立实现——不依赖、不反哺。**
@@ -59,7 +59,8 @@ cargo build --release --offline --locked -p sv
 
 ## 使用
 
-命令细节以 `man sv` / `sv help --all` 为准（`deploy.sh` 会安装 man page；两者与命令表同源）。
+命令细节以 `man sv` / `sv help --all` 为准（`deploy.sh` 会安装 hand-written 的 man page；
+它与 `sv help` 各写一份，选项以 `sv help` 的实际输出为准，man 只是速查）。
 这里只列日常入口：
 
 ```sh
@@ -67,8 +68,8 @@ sv status                  # 人话摘要（10 行）：control/executor/fan cla
                            # cpu/ppd/tier/temps；ppd 是本地 busctl 读，失败=unknown（不沿用旧值）
 sv policy --kv             # 策略文件唯一读取入口（mode/tier/turbo/guard/AC/EPP/实际值）
 sv intent [auto|...]       # 默认 auto：AC 上 entry 13 W/5 s、exit 7 W/60 s；电池强制省电
-sv turbo [auto|on|off]     # 睿频策略；mode=system / 电池 / 非法文件 / auto 档下写入被拒绝
-                           # （拒绝理由见 `sv help turbo`；AC + 手动档可以设置）
+sv turbo [auto|on|off]     # 睿频策略；电池 / 非法文件 / auto 档下写入被拒绝
+                           # （拒绝理由见 `sv help turbo`；mode=system 的 AC 上 sv 仍管睿频）
 sv mode [sv|system]        # 控制方式；system 把风扇/PL/EPP 交还固件/PPD
 sv --dry-run --once        # 影子跑一拍：只决策、不写 EC（`--once`/`--max-ticks N` 均隐含 --dry-run）
 sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、cool、mode/tier/turbo 归位
@@ -122,7 +123,9 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 （`0x77/0x79/0xCA/0xCB`）永不入表——它们的唯一读法会先写 0。零 EC 写入、零 await。
 
 **守卫（pl）**：`pl1/pl2` 必须在 `[3, 20] W` 内，越界**拒绝而不是钳位**（且拒绝时零寄存器写入）；
-`0x00` 永不写入；非 SV1 平台直接拒绝。守卫在**特权侧**独立执行一遍——不信任客户端。
+`0x00` 永不写入。守卫在**特权侧**独立执行一遍——不信任客户端。
+（没有 DMI/平台检查：在非 SV1 上这些寄存器本来就写不进去，`sv-hw` 会报 EC 错误，而不是
+先“拒绝平台”。）
 
 **PL 为什么有独立心跳**：`0xCA/0xCB` 是直写（绕过 `SEPL`），会被 `REPL` 冲掉——而冲掉它的
 不止唤醒：`panafanpwrd-resume.service` 在**每次**唤醒都会重应用功率档（与睡眠长短无关），
@@ -209,7 +212,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 
 - 治理器 `#![forbid(unsafe_code)]`，无特权，沿用 `10-hardening.conf` 沙箱。
 - 基线 cool；`ExecStopPost` 拉回 cool；`RestartSteps` 防抖；`panic=abort`。
-- 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线并实测**：
+- 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线**（温度、`failed`、心跳超时都
+  有断言用例；温度那条是**阈值置 0 的隔离演练**，真实 90 °C 过热未做 —— 见 `DEPLOYMENT.md`）：
   1. 温度 ≥ `SV_SENTINEL_CEIL_C`（默认 90）持续 N 次；
   2. `systemctl is-active <unit>` 进入 `failed`；
   3. **心跳超时**（`sv --heartbeat PATH` 每 tick 写；路径由 `sv.service` 传
@@ -225,7 +229,9 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   hung-alive / healthy / 心跳新鲜 / **resume 宽限** / **冷却抑制** / **执行器死了会拉起** /
   **拉起冷却** / **执行器 crash loop（`activating/auto-restart` 算死）** /
   **缺 `acpi_call` 时点名原因** / **执行器活着时拒绝直写 `_FSL`** / **streak 损坏不崩**）。
-- 执行器 `sv-hw` 硬绑定 `/proc/acpi/call`，模块不在时 systemd 直接 `226/NAMESPACE`。
+- 执行器 `sv-hw` 硬绑定 `/proc/acpi/call`，模块不在时**二进制**报
+  `/proc/acpi/call not found -- is the acpi_call module loaded?`（单元的
+  `ReadWritePaths=-/proc/acpi/call` 带 `-`，systemd 不会在启动命名空间时失败成 `226/NAMESPACE`）。
   2026-11-04 的 F44→F45 升级把 dkms 源码删了，`sv-hw` 因此重启 4291 次且无人发现；
   现在由 `sv-acpi-guard.service`（排在 `sv-hw` 之前，模块已在则跳过）用本地缓存的
   `acpi_call-dkms` 包重建并加载，哨兵也会在 crash loop 时点名「acpi_call 没加载」。
@@ -268,9 +274,8 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 
 ---
 
-## 修订记录（AI）
+## 修订记录
 
-> 本文件由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 修订：
-> 把 M4 的定位由"可选、推荐不做"同步为"既定目标"（与 `DESIGN.md` §13 一致），
-> 涉及顶部"落地范围"、状态表、仓库结构注释、偏差 #4。其余未改。
+逐轮的改动与证据在 git 历史、任务书（`mint/sv-tasks`）和 `ec/evidence/` 里，
+本文只保留当前事实；不再维护“AI 修订记录”一节（会腐，且与 git 重复）。
 
