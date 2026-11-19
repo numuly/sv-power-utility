@@ -28,6 +28,10 @@ pub struct Event {
 pub struct Assert {
     /// When set, the value assertions look at the sample at (or immediately after) this time.
     pub at: Option<u64>,
+    /// TASKS r139 S3: how long after `at` a `*_after` assertion may wait for the expected
+    /// state. Unset = 10 s. A correction that only lands later must FAIL: "happens at some
+    /// point" was how a 60 s delay passed the claim-mismatch trace.
+    pub within: Option<u64>,
     pub kind: String,
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -137,6 +141,7 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
             "[[assert]]" => {
                 scenario.asserts.push(Assert {
                     at: None,
+                    within: None,
                     kind: String::new(),
                     min: None,
                     max: None,
@@ -244,6 +249,13 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
                             .as_str()
                             .ok_or_else(|| err("kind must be a string"))?
                             .to_owned()
+                    }
+                    "within" => {
+                        assert.within = Some(
+                            value
+                                .as_u64()
+                                .ok_or_else(|| err("within must be a non-negative integer"))?,
+                        )
                     }
                     "min" => {
                         assert.min =

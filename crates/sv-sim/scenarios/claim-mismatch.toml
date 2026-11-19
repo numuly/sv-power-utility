@@ -1,5 +1,14 @@
 # §4.4 #2 — state lies: the executor's claim says cool while the EC was moved to quiet.
 # No code may treat the claim as truth; only the actual write restores the EC curve.
+#
+# TASKS r139 S3 — what "restored" means here, explicitly: at this ambient the governor's
+# DESIRED curve at the 300 s move is QUIET (the skin crosses the 42 C line only at ~335 s).
+# The moved EC curve (quiet) already equals the desired one, so the recovery to check is:
+#   1. the governor stays on QUIET in the same tick (it must NOT follow the claim's cool);
+#   2. it does not flip to cool while the desired is still quiet (the old spurious pin did,
+#      which is exactly why this trace exists);
+#   3. when the skin-first decision turns cool at 335 s, the write must land within 30 s
+#      (the reconcile backoff is 60 s, so "60 s late" fails).
 duration = 900
 ambient_c = 25
 [init]
@@ -25,9 +34,19 @@ at = 300
 kind = "ec_curve_is"
 text = "quiet"
 [[assert]]
-at = 305
+at = 300
+kind = "applied_after"
+text = "quiet"
+within = 5
+[[assert]]
+at = 320
+kind = "ec_curve_is"
+text = "quiet"
+[[assert]]
+at = 335
 kind = "applied_after"
 text = "cool"
+within = 30
 [[assert]]
 kind = "journal_contains"
 text = "firmware policy moved"

@@ -453,18 +453,24 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
         }
         "applied_after" => {
             let at = assert.at.unwrap_or(0);
+            // TASKS r139 S3: the correction has a DEADLINE. "Some sample after `at`" let a
+            // write that only landed 60 s later pass; the trace exists to catch exactly that.
+            let within = assert.within.unwrap_or(10);
+            let deadline = at.saturating_add(within);
             let curve = assert.text.as_deref().ok_or("applied_after needs text")?;
             let applied = outcome
                 .samples
                 .iter()
-                .filter(|s| s.at >= at)
+                .filter(|s| s.at >= at && s.at <= deadline)
                 .any(|s| s.ec_curve.name() == curve);
             // `ec_curve` is the executor's truth, so this also catches a write that was
             // refused or never requested.
             if applied {
                 Ok(())
             } else {
-                Err(format!("the EC curve was never {curve} after {at}s"))
+                Err(format!(
+                    "the EC curve was not {curve} between {at}s and {deadline}s"
+                ))
             }
         }
         "trust_lost_at_most" => {
