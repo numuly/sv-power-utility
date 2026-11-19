@@ -21,7 +21,7 @@ pub const DEFAULT_PATH: &str = "/etc/sv-hw.conf";
 /// The section the executor reads (same name the upstream daemon uses).
 const SECTION: &str = "daemon";
 /// Keys this slice implements. Anything else in `[daemon]` becomes a warning.
-const KNOWN: [&str; 7] = [
+const KNOWN: [&str; 8] = [
     "socket",
     "acpi",
     "log",
@@ -29,6 +29,7 @@ const KNOWN: [&str; 7] = [
     "other_executor_socket",
     "socket_group",
     "run_as",
+    "platform_id_override",
 ];
 
 /// Keys that used to be understood and are now deliberately retired (TASKS S6/F2).
@@ -58,6 +59,10 @@ pub struct Config {
     /// refuses a live executor that would stay root. The historical Python executor ran as
     /// root, which is exactly what this knob exists to stop.
     pub run_as: Option<String>,
+    /// TASKS r145 S2: pick `[platform.<id>.profile.*]` by this id instead of the detected
+    /// DMI model (a drill/development seam; it does NOT bypass the platform check --
+    /// `--force-platform` does that).
+    pub platform_id_override: Option<String>,
     /// Options that were present but not implemented (or mistyped).
     pub warnings: Vec<String>,
 }
@@ -76,6 +81,7 @@ impl Default for Config {
             other_executor_socket: PathBuf::from("/run/panafanpwr.sock"),
             socket_group: "sv-ctl".to_owned(),
             run_as: None,
+            platform_id_override: None,
             warnings: Vec::new(),
         }
     }
@@ -167,6 +173,11 @@ impl Config {
                 cfg.run_as = Some(v.to_owned());
             }
         }
+        if let Some(v) = ini.get(SECTION, "platform_id_override") {
+            if !v.is_empty() {
+                cfg.platform_id_override = Some(v.to_owned());
+            }
+        }
         for key in ini.keys(SECTION) {
             if !KNOWN.contains(&key) && !RETIRED.contains(&key) {
                 cfg.warnings.push(format!(
@@ -239,8 +250,11 @@ fn load_ini(path: &Path) -> Ini {
 /// firmware REFM overwrite `0x79` on a profile switch, and the governor warns loudly
 /// about it.
 #[must_use]
-pub fn load_profile_config(path: &Path) -> std::collections::BTreeMap<String, ProfileFanConfig> {
-    profile_config_from(&load_ini(path))
+pub fn load_profile_config(
+    path: &Path,
+    platform_id: Option<&str>,
+) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+    profile_config_from(&load_ini(path), platform_id)
 }
 
 /// The governor's policy-file paths (`intent`, `mode`) for the executor's DISPLAY-only
@@ -263,15 +277,27 @@ pub fn governor_policy_paths(path: &Path) -> (PathBuf, PathBuf) {
 
 /// The pure part, so the mapping is testable without a file.
 #[must_use]
-pub fn profile_config_from(ini: &Ini) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+pub fn profile_config_from(
+    ini: &Ini,
+    platform_id: Option<&str>,
+) -> std::collections::BTreeMap<String, ProfileFanConfig> {
     let mut map = std::collections::BTreeMap::new();
     for section in ini.sections() {
         let Some(rest) = section.strip_prefix("platform.") else {
             continue;
         };
-        let Some((_id, spp)) = rest.split_once(".profile.") else {
+        let Some((id, spp)) = rest.split_once(".profile.") else {
             continue;
         };
+        // TASKS r145 S2: the id used to be DROPPED, so every `[platform.*]` section merged
+        // by Spp and the last one won. Select the detected/overridden model only; `None`
+        // (a forced/dev start with no id) keeps the historical all-sections behaviour so a
+        // drill is not left with an empty map.
+        if let Some(wanted) = platform_id {
+            if !id.eq_ignore_ascii_case(wanted) {
+                continue;
+            }
+        }
         // An absent or empty value is reported as `None` -- the dangerous case must be
         // visible, never smoothed over into a default.
         let fan_profile = ini
@@ -295,7 +321,7 @@ mod profile_tests {
              [platform.CFSV1-2.profile.balanced]\nfan_profile = cool\n\n\
              [platform.CFSV1-2.profile.power-saver]\nfan_profile = cool\n",
         );
-        let map = profile_config_from(&ini);
+        let map = profile_config_from(&ini, None);
         assert_eq!(map.len(), 3, "{map:?}");
         assert_eq!(map["performance"].fan_profile.as_deref(), Some("cool"));
         assert_eq!(map["power-saver"].fan_profile.as_deref(), Some("cool"));
@@ -309,15 +335,34 @@ mod profile_tests {
             "[platform.CFSV1-2.profile.performance]\npower_mode = perf\n\n\
              [platform.CFSV1-2.profile.balanced]\nfan_profile = \n",
         );
-        let map = profile_config_from(&ini);
+        let map = profile_config_from(&ini, None);
         assert_eq!(map["performance"].fan_profile, None, "absent");
         assert_eq!(map["balanced"].fan_profile, None, "empty string");
+    }
+
+    /// TASKS r145 S2: the platform id used to be dropped, so two models' sections merged
+    /// and the last one won. A detected id must select exactly its own sections.
+    #[test]
+    fn selects_only_the_detected_platform() {
+        let ini = Ini::parse(
+            "[platform.CFSV1-2.profile.performance]\nfan_profile = cool\n\n\
+             [platform.CFSV1-2.profile.balanced]\nfan_profile = cool\n\n\
+             [platform.OTHER-1.profile.performance]\nfan_profile = quiet\n\n\
+             [platform.OTHER-1.profile.balanced]\nfan_profile = quiet\n",
+        );
+        let mine = profile_config_from(&ini, Some("CFSV1-2"));
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        assert_eq!(mine["performance"].fan_profile.as_deref(), Some("cool"));
+        let other = profile_config_from(&ini, Some("OTHER-1"));
+        assert_eq!(other["performance"].fan_profile.as_deref(), Some("quiet"));
+        // A forced/dev start with no id keeps the historical all-sections behaviour.
+        assert_eq!(profile_config_from(&ini, None).len(), 2);
     }
 
     #[test]
     fn ignores_sections_that_are_not_a_platform_profile() {
         let ini = Ini::parse("[daemon]\nfan_profile = cool\n[platform.x]\nfan_profile = cool\n");
-        assert!(profile_config_from(&ini).is_empty());
+        assert!(profile_config_from(&ini, None).is_empty());
     }
 }
 
@@ -413,11 +458,10 @@ mod tests {
         // the operator must be able to see they are not in effect.
         let c = cfg("[daemon]\nsocket = /run/x.sock\nplatform_id_override = CFSV1-2\nexperimental = false\n");
         assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
-        assert!(c
-            .warnings
-            .iter()
-            .any(|w| w.contains("platform_id_override")));
+        // TASKS r145 S2: `platform_id_override` is IMPLEMENTED now; only `experimental`
+        // still warns.
+        assert_eq!(c.platform_id_override.as_deref(), Some("CFSV1-2"));
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
         assert!(c.warnings.iter().any(|w| w.contains("experimental")));
         assert!(
             c.validate().is_ok(),

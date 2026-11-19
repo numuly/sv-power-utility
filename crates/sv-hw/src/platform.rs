@@ -14,6 +14,35 @@
 use crate::acpi::AcpiAction;
 use sv_core::{Curve, PowerLimits, Spp};
 
+/// TASKS r145 S2: the model this build targets. `detect` accepts this prefix; every
+/// register sequence below is CF-SV1-specific, so starting on another model would write
+/// unknown meanings into a write-then-read mailbox.
+pub const SUPPORTED_PREFIX: &str = "CFSV1";
+
+/// TASKS r145 S2: read `/sys/class/dmi/id/product_name` (or a drill directory) and decide
+/// whether this is an SV1.
+///
+/// # Errors
+/// The file is unreadable/empty, or the model is not `CFSV1*`.
+pub fn detect(dmi_dir: &std::path::Path) -> Result<String, String> {
+    let path = dmi_dir.join("product_name");
+    let name = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return Err(format!("{} is empty", path.display()));
+    }
+    if name.starts_with(SUPPORTED_PREFIX) {
+        Ok(name)
+    } else {
+        Err(format!(
+            "unsupported platform {name:?} (this build writes the {SUPPORTED_PREFIX} EC \
+             contract)"
+        ))
+    }
+}
+
 /// The EC namespace (DSDT-defined).
 pub const EC_PATH: &str = r"\_SB.PC00.LPCB.EC0";
 /// The fan-speed override path; `0` releases the curve.
@@ -250,4 +279,25 @@ pub fn state_actions() -> Vec<AcpiAction> {
     actions.extend(AML_STATE_VARIABLES.iter().map(|n| AcpiAction::EcRead(n)));
     actions.extend(ROOT_FLAGS.iter().map(|n| AcpiAction::RootRead(n)));
     actions
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::detect;
+
+    #[test]
+    fn accepts_the_sv1_family_and_refuses_anything_else() {
+        let dir = std::env::temp_dir().join(format!("sv-dmi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        std::fs::write(dir.join("product_name"), "CFSV1-2\n").expect("product");
+        assert_eq!(detect(&dir).expect("an SV1"), "CFSV1-2");
+        std::fs::write(dir.join("product_name"), "XPS-13-9310\n").expect("product");
+        let err = detect(&dir).expect_err("another vendor");
+        assert!(err.contains("unsupported platform"), "{err}");
+        std::fs::write(dir.join("product_name"), "   \n").expect("product");
+        assert!(detect(&dir).is_err(), "an empty model is not an SV1");
+        std::fs::remove_file(dir.join("product_name")).expect("remove");
+        assert!(detect(&dir).is_err(), "a missing model is not an SV1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

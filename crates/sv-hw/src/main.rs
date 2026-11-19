@@ -45,6 +45,8 @@ OPTIONS:
     --shadow        decide and read, never write (still takes the single-accessor lock:
                     a shadow reader interleaved with a live writer reads its answers)
     --live          perform the planned writes
+    --force-platform  skip the DMI platform check (drills/development; the EC contract is
+                    still the CF-SV1 one)
     --other-socket PATH  refuse to start in live mode while this socket still answers
                          (default: /run/panafanpwr.sock; empty disables the guard)
     (PPD is not observed here: TASKS S6 moved it to the unprivileged side, because this
@@ -74,6 +76,9 @@ fn main() -> ExitCode {
     let mut log_raw_writes = false;
     // TASKS r130 T226: the per-write EC trail is off unless asked for (flag or unit env).
     let mut trace_ec = std::env::var_os("SV_HW_TRACE_EC").is_some_and(|value| value == "1");
+    // TASKS r145 S2: the DMI check below refuses an unknown model; this flag is the
+    // documented drill/development bypass.
+    let mut force_platform = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -104,6 +109,7 @@ fn main() -> ExitCode {
             },
             "--log-raw-writes" => log_raw_writes = true,
             "--trace-ec" => trace_ec = true,
+            "--force-platform" => force_platform = true,
             "--shadow" => overrides.mode = Some(RunMode::Shadow),
             "--live" => overrides.mode = Some(RunMode::Live),
             "--other-socket" => match args.next() {
@@ -134,6 +140,27 @@ fn main() -> ExitCode {
     for warning in &cfg.warnings {
         eprintln!("sv-hw: warning: {warning}");
     }
+    // TASKS r145 S2: refuse an unknown platform BEFORE opening the ACPI mailbox or the
+    // accessor lock. The register meanings are CF-SV1-specific; the AML-path failure was the
+    // old "safety net", not a decision. `--force-platform` is the drill bypass and
+    // `SV_HW_DMI_DIR` a test seam.
+    let mut detected_platform = None;
+    if !force_platform {
+        let dmi_dir = std::env::var_os("SV_HW_DMI_DIR")
+            .map_or_else(|| PathBuf::from("/sys/class/dmi/id"), PathBuf::from);
+        match sv_hw::platform::detect(&dmi_dir) {
+            Ok(id) => detected_platform = Some(id),
+            Err(err) => {
+                eprintln!("sv-hw: {err}; use --force-platform to override (drill/development)");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let platform_id = cfg
+        .platform_id_override
+        .clone()
+        .or_else(|| detected_platform.clone());
+
     // §7.1 #3: `--live` with no `run_as` would silently run the EC writer AS ROOT. Refuse
     // rather than quietly keep privileges; the deployed unit sets `run_as` in sv-hw.conf.
     if cfg.mode == RunMode::Live && cfg.run_as.is_none() {
@@ -247,7 +274,7 @@ fn main() -> ExitCode {
         },
         None => FileJournal::to_stderr(),
     };
-    let profile_config = config::load_profile_config(&profile_config_path);
+    let profile_config = config::load_profile_config(&profile_config_path, platform_id.as_deref());
     // TASKS r66 T75: read these while still privileged (same reason as the profile map): the
     // status field must follow the SAME mode/tier files `sv --config` uses, not the defaults.
     let (governor_tier_file, governor_mode_file) =

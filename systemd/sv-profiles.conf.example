@@ -9,6 +9,12 @@
 # deploy.sh installs this template only when the file is absent. The full
 # upstream `panafanpwrd.conf` dialect is also accepted here (unknown keys are
 # warned about, never silently dropped).
+#
+# TASKS r145 S2: the model id is SELECTED by the detected DMI `product_name`
+# (CFSV1*), not merged: only `[platform.<detected-id>.profile.*]` is used, so
+# several models can share this file. `[daemon] platform_id_override = <id>` in
+# sv-hw.conf picks another id for a drill (it does not bypass the platform check;
+# `sv-hw --force-platform` does).
 
 [platform.CFSV1-2.profile.performance]
 fan_profile = cool
