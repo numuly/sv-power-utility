@@ -20,9 +20,12 @@ Python `panafanpwrd` 已退役；回滚默认是**上一版 v2 release**（`roll
 sudo scripts/run-all-tests.sh
 ```
 
-它依次执行：`cargo test --offline --locked --all-features` → offline locked build →
+它依次执行：`cargo test --offline --locked --all-features` → **hostile-env** 全套（缺
+`acpi_call`、伪电池、临时 HOME/XDG，并行）→ offline locked build → `check-core-layering.sh`
+→ **`check-write-sites.sh`（含 --self-test：每个 `hw.<write>(` 必须登记副作用）** →
 `cargo clippy --all-features --all-targets -- -D warnings` → `cargo fmt --all -- --check` →
-5 套移植的 Python oracle 套件 → `soak-verdict.py --self-test` → `check-sandbox-write.sh`。
+5 套移植的 Python oracle 套件 → `soak-verdict.py --self-test` → `check-doc-truth.sh`
+（含 --self-test）→ `check-gate-lines.sh` → `check-sandbox-write.sh`。
 最后一行必须是 `ALL GATES PASSED`。
 
 - 所有 cargo 调用一律 `--offline --locked --all-features`。**没有网络**，`cargo add` 不可能成功。
