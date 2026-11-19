@@ -1,0 +1,32 @@
+# TASKS r141 S4 — the pin's exact EPLE: a third party entering 0xFF right after a pin.
+#
+# `pin_durable_curve` writes `SEFM(0)` only and leaves `EPLE` alone, so the expected pair is
+# the one just observed. r139 S1 fixed the wildcard; this scenario keeps it honest: `EPLE`
+# moves to 0x0 (the 0xFF policy) on the tick after a pin, which is NOT ours and must be a
+# drift (one line + one more pin), not silence.
+duration = 400
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = true
+
+# The first known pair pins once at startup (t=0). The third party enters 0xFF BEFORE the
+# next observation (t=5), which is exactly the window a wildcard `EPLE` expectation hides.
+[[events]]
+at = 1
+kind = "firmware_eple"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_count"
+text = "firmware policy moved"
+min = 1
+max = 1
+[[assert]]
+kind = "journal_count"
+text = "durable curve pinned"
+min = 2
+max = 2

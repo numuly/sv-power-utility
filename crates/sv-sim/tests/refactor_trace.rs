@@ -20,7 +20,7 @@ use std::path::Path;
 
 use sv_sim::{parse, trace};
 
-const CASES: [&str; 11] = [
+const CASES: [&str; 13] = [
     "load-step",
     "external-release",
     "sensor-loss",
@@ -32,6 +32,8 @@ const CASES: [&str; 11] = [
     "auto-battery",
     "auto-manual",
     "auto-telemetry-none",
+    "vendor-refusal",
+    "firmware-eple",
 ];
 
 fn scenario_text(name: &str) -> &'static str {
@@ -47,6 +49,8 @@ fn scenario_text(name: &str) -> &'static str {
         "auto-battery" => include_str!("../scenarios/auto-battery.toml"),
         "auto-manual" => include_str!("../scenarios/auto-manual.toml"),
         "auto-telemetry-none" => include_str!("../scenarios/auto-telemetry-none.toml"),
+        "vendor-refusal" => include_str!("../scenarios/vendor-refusal.toml"),
+        "firmware-eple" => include_str!("../scenarios/firmware-eple.toml"),
         other => panic!("unknown trace scenario {other}"),
     }
 }

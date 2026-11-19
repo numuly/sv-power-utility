@@ -105,6 +105,42 @@ fn an_unreachable_executor_is_survived_and_reconciled() {
     check("unreachable", include_str!("../scenarios/unreachable.toml"));
 }
 
+/// TASKS r141 S4: a refused 0xFF entry is bounded and keeps the staged fan (the r138 S2
+/// defect class, now characterised offline instead of only in a unit test).
+#[test]
+fn a_refused_vendor_entry_is_bounded_and_keeps_the_fan() {
+    let outcome = check(
+        "vendor-refusal",
+        include_str!("../scenarios/vendor-refusal.toml"),
+    );
+    assert_eq!(outcome.vendor_calls, 0, "every entry was refused");
+    assert!(
+        outcome.vendor_refusals <= 6,
+        "refusals must be bounded, got {}",
+        outcome.vendor_refusals
+    );
+}
+
+/// TASKS r141 S4: the pin records the EPLE it observed; a third party moving `EPLE` on the
+/// next tick is a drift, not silence (the r139 S1 defect class).
+#[test]
+fn a_third_party_eple_change_after_the_pin_is_a_drift() {
+    let outcome = check(
+        "firmware-eple",
+        include_str!("../scenarios/firmware-eple.toml"),
+    );
+    let moved = outcome
+        .journal_events
+        .iter()
+        .filter(|event| event.text.contains("firmware policy moved"))
+        .count();
+    assert_eq!(
+        moved, 1,
+        "one external move, one line: {:#?}",
+        outcome.journal
+    );
+}
+
 #[test]
 fn a_ppd_switch_re_asserts_the_curve() {
     check("ppd-change", include_str!("../scenarios/ppd-change.toml"));

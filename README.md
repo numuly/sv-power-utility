@@ -172,7 +172,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 覆盖（DESIGN.md §7）：
 
 - **状态机**：转移逐行测试 + `plan_action` 决策表 + 心跳周期（`crates/sv-core/src/governor.rs` 内测）。
-- **行为保持**：`cargo test -p sv-sim refactor_trace` 把 11 个场景（含 `system-handback`）的逐拍行为与
+- **行为保持**：`cargo test -p sv-sim refactor_trace` 把 13 个场景（含 `system-handback`）的逐拍行为与
   `crates/sv-sim/traces/` 比对；重构不得改变它（`UPDATE_TRACE=1` 是唯一的显式再生成入口）。
 - **协议**：claim 解析、握手、覆盖率前提、指纹、`Request` 线形/未知字段拒绝（`sv-ipc` 内测）。
 - **客户端**：`fan-speed 0 → fan-profile → status` 顺序、失败与并发告警。

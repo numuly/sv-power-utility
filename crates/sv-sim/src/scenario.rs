@@ -46,6 +46,13 @@ pub struct Init {
     pub tier: String,
     pub fan_continuous: bool,
     pub pl_per_tier: bool,
+    /// TASKS r141 S4: the CPU-busy sample the governor sees. `None` (default) = the sim has
+    /// no sampler, which keeps the 0xFF staging gate closed exactly as before; a vendor
+    /// scenario sets it so the busy gate can open.
+    pub busy_pct: Option<u8>,
+    /// TASKS r141 S4: enable the 0xFF vendor path (the shipped config deliberately has it
+    /// off, so only scenarios that model it turn it on).
+    pub vendor_perf: bool,
 }
 
 impl Default for Init {
@@ -56,6 +63,8 @@ impl Default for Init {
             tier: "balanced".to_owned(),
             fan_continuous: true,
             pl_per_tier: false,
+            busy_pct: None,
+            vendor_perf: false,
         }
     }
 }
@@ -197,6 +206,20 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
                         init.pl_per_tier = value
                             .as_bool()
                             .ok_or_else(|| err("pl_per_tier must be a boolean"))?
+                    }
+                    "vendor_perf" => {
+                        init.vendor_perf = value
+                            .as_bool()
+                            .ok_or_else(|| err("vendor_perf must be a boolean"))?
+                    }
+                    "busy_pct" => {
+                        let pct = value
+                            .as_u64()
+                            .ok_or_else(|| err("busy_pct must be an integer"))?;
+                        if pct > 100 {
+                            return Err(err("busy_pct must be 0-100"));
+                        }
+                        init.busy_pct = Some(pct as u8);
                     }
                     _ => return Err(err(&format!("unknown [init] key `{key}`"))),
                 }

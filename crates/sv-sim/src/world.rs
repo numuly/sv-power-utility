@@ -19,6 +19,8 @@ use crate::scenario::{Assert, Event, Scenario};
 
 /// The firmware's own power limit, used when the governor clears its custom limits.
 pub const FIRMWARE_PL_W: u8 = 15;
+/// What the firmware 0xFF policy means for the model: no cap (a high number the plant can use).
+pub const VENDOR_PL_W: u8 = 60;
 
 /// One recorded tick, for the assertions.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +66,9 @@ pub struct Outcome {
     pub fan_calls: Vec<u8>,
     /// The last published fan source (`continuous`/`manual`/`released`/`ec`).
     pub fan_source: Option<String>,
+    /// TASKS r141 S4: successful `enter-vendor-perf` calls, and the refused ones.
+    pub vendor_calls: u32,
+    pub vendor_refusals: u32,
     /// How many heartbeat writes the governor made (round 30 S1: the characterization trace).
     pub heartbeat_writes: u64,
     /// Assertions that failed; empty means the scenario passed.
@@ -106,6 +111,13 @@ struct World {
     journal_events: Vec<JournalEvent>,
     samples: Vec<Sample>,
     fan_source: Option<String>,
+    /// TASKS r141 S4: the firmware 0xFF regime this executor models (PL unlocked, `EPLE=0`).
+    vendor: bool,
+    vendor_refuse_until: u64,
+    vendor_calls: u32,
+    vendor_refusals: u32,
+    /// The CPU-busy sample the governor sees (`None` = the sim has no sampler).
+    busy_pct: Option<u8>,
     /// The last published auto tier (`tier=...` text), for the trace/tests (round 33 S3).
     auto_tier: Option<String>,
     /// Sim-only: report `power_watts = None` (round 33 S3's unknown-evidence hold).
@@ -155,6 +167,11 @@ impl World {
             journal_events: Vec::new(),
             samples: Vec::new(),
             fan_source: None,
+            vendor: false,
+            vendor_refuse_until: 0,
+            vendor_calls: 0,
+            vendor_refusals: 0,
+            busy_pct: scenario.init.busy_pct,
             auto_tier: None,
             power_none: false,
             heartbeat_writes: 0,
@@ -222,6 +239,14 @@ impl World {
                 self.aml.insert("CEFM".to_owned(), "0x1".to_owned());
                 self.aml.insert("EPLE".to_owned(), "0x0".to_owned());
             }
+            // TASKS r141 S4: a third party enters the 0xFF policy behind the governor's back
+            // -- only `EPLE` moves (the pin's exact-pair expectation must not swallow it).
+            "firmware_eple" => {
+                self.aml.insert("EPLE".to_owned(), "0x0".to_owned());
+            }
+            // TASKS r141 S4: make `enter_vendor_perf` fail for `seconds`, but leave clear/set
+            // working -- the selective refusal a global `ec_refuse` cannot model.
+            "vendor_refuse" => self.vendor_refuse_until = self.now.saturating_add(seconds),
             // Sim-only (round 31 S1): flip the control mode so the hand-back and the resume
             // out of it are covered by the characterization trace. Production reads the file.
             "mode_system" => self.mode = "system".to_owned(),
@@ -288,6 +313,8 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "tier_power_saver"
                 | "power_none"
                 | "power_ok"
+                | "firmware_eple"
+                | "vendor_refuse"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -305,6 +332,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
         },
         fan_continuous: scenario.init.fan_continuous,
         pl_per_tier: scenario.init.pl_per_tier,
+        vendor_perf: scenario.init.vendor_perf,
         max_ticks: Some(ticks),
         // The sim host serves these from memory; the paths exist only so the config is complete.
         mode_file: PathBuf::from("/sim/mode"),
@@ -334,6 +362,8 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
         clear_curves: world.clear_curves.clone(),
         fan_calls: world.fan_calls.clone(),
         fan_source: world.fan_source.clone(),
+        vendor_calls: world.vendor_calls,
+        vendor_refusals: world.vendor_refusals,
         heartbeat_writes: world.heartbeat_writes,
         failures: Vec::new(),
     };
@@ -393,8 +423,27 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
                 .text
                 .as_deref()
                 .ok_or("journal_contains needs text")?;
-            if outcome.journal.contains(text) {
+            // TASKS r141 S4: `at` restricts the search to that tick onward, and `within` adds
+            // a deadline (a line that only appears 60 s late must fail).
+            let from = assert.at.unwrap_or(0);
+            let until = assert
+                .within
+                .map(|within| from.saturating_add(within))
+                .unwrap_or(u64::MAX);
+            let found = if assert.at.is_some() {
+                outcome
+                    .journal_events
+                    .iter()
+                    .any(|event| event.text.contains(text) && event.at >= from && event.at <= until)
+            } else {
+                outcome.journal.contains(text)
+            };
+            if found {
                 Ok(())
+            } else if assert.at.is_some() {
+                Err(format!(
+                    "journal does not contain {text:?} between {from}s and {until}s"
+                ))
             } else {
                 Err(format!("journal does not contain {text:?}"))
             }
@@ -515,7 +564,17 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
             }
         }
         "ec_curve_is" => {
-            let sample = sample_at(assert.at.unwrap_or(0))?;
+            let at = assert.at.unwrap_or(0);
+            // TASKS r141 S4: the sample must exist inside `[at, at+within]` (default 10 s), so
+            // a sparse/coarse run cannot "pass" on a much later sample.
+            let within = assert.within.unwrap_or(10);
+            let sample = sample_at(at)?;
+            if sample.at > at.saturating_add(within) {
+                return Err(format!(
+                    "no sample within {within}s of {at}s (first is {}s)",
+                    sample.at
+                ));
+            }
             let want = assert.text.as_deref().ok_or("ec_curve_is needs text")?;
             if sample.ec_curve.name() == want {
                 Ok(())
@@ -532,6 +591,37 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
             assert.min,
             assert.max,
         ),
+        "clear_calls_between" => between(
+            "clear-power-limits count",
+            outcome.clear_curves.len() as f64,
+            assert.min,
+            assert.max,
+        ),
+        "vendor_calls_between" => between(
+            "enter-vendor-perf successes",
+            f64::from(outcome.vendor_calls),
+            assert.min,
+            assert.max,
+        ),
+        "vendor_refusals_between" => between(
+            "enter-vendor-perf refusals",
+            f64::from(outcome.vendor_refusals),
+            assert.min,
+            assert.max,
+        ),
+        "duty_at_least" => {
+            let at = assert.at.unwrap_or(0);
+            let min = assert.min.ok_or("duty_at_least needs min")?;
+            match outcome
+                .samples
+                .iter()
+                .filter(|sample| sample.at >= at)
+                .find(|sample| f64::from(sample.duty) >= min)
+            {
+                Some(_) => Ok(()),
+                None => Err(format!("duty never reached {min:.0} after {at}s")),
+            }
+        }
         "fan_source_is" => {
             let want = assert.text.as_deref().ok_or("fan_source_is needs text")?;
             match outcome.fan_source.as_deref() {
@@ -663,6 +753,11 @@ impl HwClient for SimHw {
         if world.refused() {
             return Self::outcome(false, "set-power-limits");
         }
+        if world.vendor {
+            // `leave_vendor_with_limits_actions`: SEFM(0) + SEPL(1) before the cap.
+            world.vendor = false;
+            world.aml.insert("EPLE".to_owned(), "0x1".to_owned());
+        }
         world.pl_w = limits.pl1();
         world.plant.pl_w = limits.pl1();
         world.pl_writes.push(limits.pl1());
@@ -677,6 +772,8 @@ impl HwClient for SimHw {
             return Self::outcome(false, "clear-power-limits");
         }
         world.clear_curves.push(curve);
+        world.vendor = false;
+        world.aml.insert("EPLE".to_owned(), "0x1".to_owned());
         world.pl_w = FIRMWARE_PL_W;
         world.plant.pl_w = FIRMWARE_PL_W;
         // TASKS S5: `release_to_firmware_actions` starts with `Fsl(0)` and ends by re-asserting
@@ -703,6 +800,30 @@ impl HwClient for SimHw {
         // TASKS S5: the claim follows the write (`SetFanSpeed{0}` is `override:0`, not `auto`).
         world.claim = format!("override:{pct}");
         Self::outcome(true, "set-fan-speed")
+    }
+
+    /// TASKS r141 S4: the firmware 0xFF performance policy (`SEFM(0)` + `SEPL(0)`): the PL is
+    /// unlocked, `EPLE=0x0`, and the executor re-derives the curve. `vendor_refuse` models a
+    /// REFUSED entry without breaking clear/set (the r138 S2 defect class).
+    fn enter_vendor_perf(&self) -> ApplyOutcome {
+        let Ok(mut world) = self.0.lock() else {
+            return Self::outcome(false, "enter-vendor-perf");
+        };
+        if world.refused() {
+            return Self::outcome(false, "enter-vendor-perf");
+        }
+        if world.now < world.vendor_refuse_until {
+            world.vendor_refusals += 1;
+            return Self::outcome(false, "enter-vendor-perf");
+        }
+        world.vendor_calls += 1;
+        world.vendor = true;
+        world.pl_w = VENDOR_PL_W;
+        world.plant.pl_w = VENDOR_PL_W;
+        world.ec_curve = Curve::Cool;
+        world.claim = "auto:cool".to_owned();
+        world.aml.insert("EPLE".to_owned(), "0x0".to_owned());
+        Self::outcome(true, "enter-vendor-perf")
     }
 
     fn pin_durable_curve(&self) -> ApplyOutcome {
@@ -785,6 +906,12 @@ impl Host for SimHost {
         let mut world = self.0.lock().map_err(|err| err.to_string())?;
         let had = world.manual_marker.take().is_some();
         Ok(had)
+    }
+
+    fn cpu_busy_pct(&self) -> Option<u8> {
+        // TASKS r141 S4: the vendor staging gate needs a busy sample; the sim has no CPU
+        // sampler, so scenarios that exercise 0xFF set `busy_pct` explicitly.
+        self.0.lock().ok().and_then(|world| world.busy_pct)
     }
 
     fn write_fan_source(&self, source: &str, _duty: u8, _boot_time: u64) -> Result<(), String> {
