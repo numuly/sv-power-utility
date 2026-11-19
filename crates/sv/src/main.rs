@@ -518,26 +518,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 let mut value = serde_json::to_value(&reply).map_err(|err| {
                     CliError::error(format!("cannot encode the status reply: {err}"))
                 })?;
+                cli::add_status_policy_fields(&mut value, &control, &intent, &source);
                 if let Some(object) = value.as_object_mut() {
                     let text = |value: Option<&str>| {
                         value.map_or(serde_json::Value::Null, |text| {
                             serde_json::Value::String(text.to_owned())
                         })
                     };
-                    object.insert("control".to_owned(), text(control.name()));
-                    object.insert(
-                        "control_source".to_owned(),
-                        serde_json::Value::String(control.source.as_str().to_owned()),
-                    );
-                    object.insert("control_error".to_owned(), text(control.error.as_deref()));
-                    object.insert("intent".to_owned(), text(intent.name()));
-                    object.insert(
-                        "intent_source".to_owned(),
-                        serde_json::Value::String(intent.source.as_str().to_owned()),
-                    );
-                    object.insert("intent_error".to_owned(), text(intent.error.as_deref()));
-                    object.insert("fan_source".to_owned(), text(source.value.as_deref()));
-                    object.insert("fan_source_error".to_owned(), text(source.error.as_deref()));
                     // TASKS S6 (F2): the reply's `ppd` is constant `null` now (the executor
                     // does not observe PPD); these additive fields are the local read.
                     let ppd = sv_client::read_active_profile();

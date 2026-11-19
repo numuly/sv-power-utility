@@ -18,6 +18,15 @@
 #   enter_vendor_perf  -> SEFM(0)+SEPL(0), pair (0,0), claim `auto:cool`      | engine wrapper
 #   set_power_limits   -> leaves 0xFF only when asked: (SEFM/SEPL, pair (0,1))| engine wrapper
 #                         in the envelope it writes 0xCA/0xCB only
+# Per-file notes:
+#   * pl.rs:set_fan_speed is the VENDOR ECO-FALLBACK RE-TAKE at 100 % after the cut was not
+#     confirmed by measurement -- NOT the staging pre-spin (that is the fan step's
+#     `duty_floor`, in engine.rs -> fan.rs). The same tick's fan step rewrites the PI duty
+#     (`claim_refresh_pending`/needs_write), and step 15 then publishes `continuous duty=<n>`
+#     from the landed write, so the re-take cannot leak into the UI as "manual".
+#   * engine.rs:set_fan_speed x3 = the manual/auto re-take path, the mode=system fan-half
+#     fallback and the sensor-loss fallback; each of them is followed by `on_system_release`
+#     or the next fan step, which owns the published source.
 # Usage: scripts/check-write-sites.sh [--self-test] [tree]
 set -euo pipefail
 

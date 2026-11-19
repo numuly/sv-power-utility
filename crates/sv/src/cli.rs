@@ -1364,9 +1364,51 @@ pub fn degraded_status_json(
         "control": control.name(),
         "intent": intent.name(),
         "fan_source": fan_source.value,
+        "fan_source_duty": fan_source.duty,
         "turbo": { "guard": guard.name(), "reason": guard_reason },
         "cpu_c": cpu_c,
     })
+}
+
+/// TASKS r142 S3: the additive policy fields of `sv status --json`.
+///
+/// They are NOT on the wire (the protocol is unchanged); `main` layers them onto the
+/// executor's reply. Kept here so a test can assert the shape without a socket, and so the
+/// duty the governor published (`fan_source_duty`) is visible to scripts next to the source.
+pub fn add_status_policy_fields(
+    value: &mut serde_json::Value,
+    control: &ControlRead,
+    intent: &TierRead,
+    source: &FanSourceRead,
+) {
+    if let Some(object) = value.as_object_mut() {
+        let text = |value: Option<&str>| {
+            value.map_or(serde_json::Value::Null, |text| {
+                serde_json::Value::String(text.to_owned())
+            })
+        };
+        object.insert("control".to_owned(), text(control.name()));
+        object.insert(
+            "control_source".to_owned(),
+            serde_json::Value::String(control.source.as_str().to_owned()),
+        );
+        object.insert("control_error".to_owned(), text(control.error.as_deref()));
+        object.insert("intent".to_owned(), text(intent.name()));
+        object.insert(
+            "intent_source".to_owned(),
+            serde_json::Value::String(intent.source.as_str().to_owned()),
+        );
+        object.insert("intent_error".to_owned(), text(intent.error.as_deref()));
+        object.insert("fan_source".to_owned(), text(source.value.as_deref()));
+        // TASKS r142 S3: the duty is additive and nullable (an old file / unknown has none).
+        object.insert(
+            "fan_source_duty".to_owned(),
+            source.duty.map_or(serde_json::Value::Null, |duty| {
+                serde_json::Value::from(duty)
+            }),
+        );
+        object.insert("fan_source_error".to_owned(), text(source.error.as_deref()));
+    }
 }
 
 /// The presented view for `sv overview` and the terminal menu (TASKS r44 T21): ONE lean
@@ -4073,6 +4115,42 @@ mod tests {
     /// the old message).
     /// TASKS r141 S10: a command that printed its own failure answer marks the error, so
     /// `main` only exits with the code; every other failure keeps the single envelope.
+    /// TASKS r142 S3: `sv status --json` exposes the same `fan_source_duty` as `sv policy`
+    /// (null for an old file / unknown), without changing the wire reply.
+    #[test]
+    fn the_status_json_carries_the_fan_source_duty() {
+        let mut value = serde_json::json!({"reply": "status"});
+        let with = FanSourceRead {
+            value: Some("continuous".to_owned()),
+            duty: Some(18),
+            source: PolicySource::File,
+            error: None,
+        };
+        add_status_policy_fields(
+            &mut value,
+            &control("sv"),
+            &classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            &with,
+        );
+        assert_eq!(value["fan_source"], "continuous");
+        assert_eq!(value["fan_source_duty"], 18);
+
+        let mut old = serde_json::json!({"reply": "status"});
+        let old_file = FanSourceRead {
+            value: Some("released".to_owned()),
+            duty: None,
+            source: PolicySource::File,
+            error: None,
+        };
+        add_status_policy_fields(
+            &mut old,
+            &control("sv"),
+            &classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            &old_file,
+        );
+        assert!(old["fan_source_duty"].is_null(), "{old}");
+    }
+
     #[test]
     fn a_reported_error_owns_its_stdout() {
         let plain = CliError::unreachable("no answer");
