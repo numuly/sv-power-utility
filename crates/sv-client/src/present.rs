@@ -35,8 +35,6 @@ pub struct Text {
     /// `不适用` / `n/a`: a control that cannot act in this state.
     pub not_applicable: &'static str,
     pub recommended: &'static str,
-    /// `自动`/`Auto`: the status line's intent word (the old `智能` overlapped with the tier).
-    pub auto_word: &'static str,
     pub hot_word: &'static str,
     pub record_stale: &'static str,
     /// Labels; the separator printed after a label lives in `colon` (`: `).
@@ -49,19 +47,8 @@ pub struct Text {
     pub pl_vendor: &'static str,
     pub pl_cleared: &'static str,
     pub fan_label: &'static str,
-    /// `sv 休眠` / `sv dormant`: the terminal's `固件管理 · sv 休眠`.
-    pub sv_dormant: &'static str,
     /// `手动风扇` / `manual fan` (the terminal composes `手动风扇 · 45 %`).
     pub manual_fan: &'static str,
-    /// `手动档` / `manual tier`.
-    pub manual_tier: &'static str,
-    /// `空闲` / `idle`: the short form in `自动 → 平衡 · 空闲`.
-    pub idle_word: &'static str,
-    /// `无功率读数` / `no power reading`.
-    pub no_power_word: &'static str,
-    /// `传感器失联` / `sensor lost`.
-    pub sensor_lost_word: &'static str,
-    pub hint: &'static str,
     pub colon: &'static str,
     pub skin: &'static str,
     /// `vr` is the processor supply temperature; the user word is `供电`.
@@ -113,8 +100,6 @@ pub struct Text {
     pub back_word: &'static str,
     /// `本档可设` / `settable` (the power row's range hint).
     pub band_hint: &'static str,
-    /// `，` / `, ` between two clauses on one row.
-    pub clause_sep: &'static str,
     /// `状态未知` / `unknown` (the executor mode is neither live nor shadow).
     pub exec_unknown: &'static str,
     /// `已过期` / `expired` (only shown when the auto record is stale).
@@ -187,7 +172,6 @@ const EN: Text = Text {
                          apply (use `sv mode` to change who owns the CPU policy)",
     not_applicable: "n/a",
     recommended: "recommended",
-    auto_word: "Auto",
     hot_word: "hot",
     record_stale: "record stale",
     power_label: "Power",
@@ -196,13 +180,7 @@ const EN: Text = Text {
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "firmware table (cleared)",
     fan_label: "Fan",
-    sv_dormant: "sv dormant",
     manual_fan: "manual fan",
-    manual_tier: "manual tier",
-    idle_word: "idle",
-    no_power_word: "no power reading",
-    sensor_lost_word: "sensor lost",
-    hint: "Notice",
     colon: ": ",
     skin: "Skin",
     supply: "Supply",
@@ -233,7 +211,6 @@ const EN: Text = Text {
     charger_label: "Charger",
     back_word: "Back",
     band_hint: "settable",
-    clause_sep: ", ",
     exec_unknown: "unknown",
     stale_word: "expired",
     needs_root: "needs root: ",
@@ -281,7 +258,6 @@ const ZH: Text = Text {
     firmware_inert_note: "风扇/功耗已由固件管，这个开关不适用; 要改 CPU 策略归属仍可用 sv mode",
     not_applicable: "不适用",
     recommended: "推荐",
-    auto_word: "自动",
     hot_word: "热",
     record_stale: "记录过期",
     needs_root: "需要 root: ",
@@ -316,13 +292,7 @@ const ZH: Text = Text {
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "固件表(已释放)",
     fan_label: "风扇",
-    sv_dormant: "sv 休眠",
     manual_fan: "手动风扇",
-    manual_tier: "手动档",
-    idle_word: "空闲",
-    no_power_word: "无功率读数",
-    sensor_lost_word: "传感器失联",
-    hint: "提示",
     colon: ": ",
     skin: "皮肤",
     supply: "供电",
@@ -353,7 +323,6 @@ const ZH: Text = Text {
     charger_label: "充电",
     back_word: "返回",
     band_hint: "本档可设",
-    clause_sep: "，",
     exec_unknown: "状态未知",
     stale_word: "已过期",
     unreachable_readings: "读数暂时不可用",
@@ -378,7 +347,6 @@ impl Text {
             self.firmware_inert_note,
             self.not_applicable,
             self.recommended,
-            self.auto_word,
             self.hot_word,
             self.record_stale,
             self.power_label,
@@ -387,13 +355,7 @@ impl Text {
             self.pl_vendor,
             self.pl_cleared,
             self.fan_label,
-            self.sv_dormant,
             self.manual_fan,
-            self.manual_tier,
-            self.idle_word,
-            self.no_power_word,
-            self.sensor_lost_word,
-            self.hint,
             self.skin,
             self.supply,
             self.fan_sv,
@@ -1830,8 +1792,9 @@ pub fn tier_inert(view: &View, t: &Text) -> Option<&'static str> {
 
 /// The menu's three action rows (TASKS r102 T140): tiers, `[F]/[T]/[R]`, `[D]/[Q]`.
 ///
-/// On a wide enough terminal all three share the tier columns: `[F]/[D]` under `[1]`,
-/// `[T]` under `[2]`, `[R]` under `[3]`, `[Q]` under `[4]`. The zh layout fits 68 cells and
+/// On a wide enough terminal the action rows share the tier columns: `[F]` under `[1]`,
+/// `[T]` under `[2]`, `[R]` under `[3]` on the first row; `[D]` under `[1]` and `[Q]` under
+/// `[2]` on the second. The zh layout fits 68 cells and
 /// the English one (compact action words) 83; below that, the 3+2 fallback puts
 /// `[F]/[T]/[R]` on one row and `[D]/[Q]` on the next with compact words. The tier row itself
 /// keeps its own 46/64-cell grid in the fallback.
@@ -1927,7 +1890,7 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
     };
 
     // The 4+1 aligned layout: columns are as wide as the tier cell OR the widest action
-    // cell that lands there, plus the two-cell gap. `[Q]` sits at the `[4]` start.
+    // cell that lands there, plus the two-cell gap. `[Q]` starts the second row's `[2]`.
     let build_aligned = |compact: bool| {
         let (f, tr, r, d, q, fw_label, tray_label) = parts(compact);
         let fw = |state: &str| format!("[F] {fw_label}{}({state})", t.paren_gap);

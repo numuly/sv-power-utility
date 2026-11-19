@@ -36,7 +36,8 @@ const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance
 pub const REFRESH_S: u64 = 5;
 
 /// The narrowest terminal the menu draws on: the English tier row is exactly this wide
-/// (TASKS r95 T128). Below it, print one line and exit 2.
+/// (TASKS r95 T128). Below it, print the READ-ONLY overview instead (r131 T221), not the
+/// menu -- the command still answers.
 pub const MIN_COLS: usize = 64;
 
 /// Width used for pipes and for a terminal that will not answer `TIOCGWINSZ`.
@@ -454,8 +455,8 @@ fn menu_page(
 }
 
 /// `Details` (TASKS r62): title, blank, the status sentence, blank, the labeled rows,
-/// blank, the `[D]/[Q]` row, blank. The row count varies (6 normally, 7 with a stale
-/// record, 1 when unreachable), and the run loop's tracked height handles the erase.
+/// blank, the `[D]/[Q]` row, blank. The labeled rows are 8 (9 with a stale record) and 1
+/// when the executor is unreachable; the run loop's tracked height handles the erase.
 fn details_page(view: &View, text: &Text, style: Style, cols: usize) -> Vec<String> {
     let rows = present::details_page_rows(view, text);
     let mut lines = vec![
