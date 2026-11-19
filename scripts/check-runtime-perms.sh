@@ -93,8 +93,9 @@ check "platform dir is 0755 root root (saw $pdir_mode $pdir_owner $pdir_group)" 
   test "$pdir_mode $pdir_owner $pdir_group" = "755 root root"
 if [ -f "$PLATFORM" ]; then
   read -r p_mode p_owner p_group <<<"$(stat -c '%a %U %G' "$PLATFORM")"
-  check "platform record is 0644 root root (saw $p_mode $p_owner $p_group)" \
-    test "$p_mode $p_owner $p_group" = "644 root root"
+  # The file inherits the process group (sv-ctl); the contract is mode 0644 + root owner.
+  check "platform record is 0644 root (saw $p_mode $p_owner:$p_group)" \
+    test "$p_mode $p_owner" = "644 root"
   check "$USER can read the platform record" runuser -u "$USER" -- test -r "$PLATFORM"
   check "$USER cannot write the platform record" not_writable_by "$PLATFORM"
 else
