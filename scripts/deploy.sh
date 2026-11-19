@@ -437,6 +437,10 @@ systemctl enable sv-hw.service sv.service
 systemctl enable --now sv-sentinel.timer || restart_ok=0
 systemctl enable --now sv-epp.timer || restart_ok=0
 systemctl enable --now sv-epp.path || restart_ok=0
+# TASKS r144 S1: `sv` writes the lever on its first tick, but the path unit is started
+# AFTER that, so its inotify watch misses the change and the machine can disagree for up to
+# the 5 min backstop. Apply the lever once here so a deploy lands consistent immediately.
+systemctl start sv-epp.service || restart_ok=0
 systemctl enable --now sv-soak.timer || restart_ok=0
 sleep 1
 systemctl --no-pager --lines=8 status sv.service || true

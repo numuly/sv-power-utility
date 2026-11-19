@@ -635,38 +635,60 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
     }
 }
 
+/// TASKS r143 S1 / r144 S1: the ONE expected-lever algorithm.
+///
+/// `PolicySnapshot::lever()` and the governor's per-tick check both call this; r143 had a
+/// second copy in `engine::lever_step` that used the RAW turbo file, so on this machine
+/// (`turbo=on` residue + `intent=auto` + `balanced`) the governor published `no_turbo=0`
+/// while `sv policy` said 1 -- turbo was opened by accident.
+///
+/// `tier` is the effective tier, `on_ac` already has the battery fail-safe applied.
+#[must_use]
+pub fn desired_lever(
+    control: ControlMode,
+    control_source: PolicySource,
+    intent: Intent,
+    tier: Spp,
+    on_ac: bool,
+    turbo: Turbo,
+    turbo_source: PolicySource,
+) -> (u8, &'static str) {
+    // TASKS r108 T150: an invalid/empty mode file is an ERROR, not a hand-back.
+    if control_source == PolicySource::Invalid {
+        return (1, "balance_performance");
+    }
+    // TASKS r105 T145: on the auto tier sv owns turbo (the effective tier decides); a manual
+    // on/off is preserved in the file but ignored. TASKS r114 T169: an INVALID file is not a
+    // request -- forced off, even on the auto tier.
+    let turbo = if turbo_source == PolicySource::Invalid {
+        Turbo::Off
+    } else if control == ControlMode::Sv && intent == Intent::Auto {
+        Turbo::Auto
+    } else {
+        turbo
+    };
+    epp_for(control, tier, on_ac, turbo)
+}
+
 /// TASKS r143 S1: what the OS lever should be, and whether the machine disagrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeverCheck {
-    /// The `no_turbo` the governor wants (the guard already applied).
     pub desired_no_turbo: u8,
-    /// The EPP personality the governor wants (`mode=system` still names one, but does not
-    /// compare it -- PPD owns it there).
     pub desired_epp: &'static str,
     /// `Some("no_turbo")` / `Some("epp")` when the actual machine disagrees (or is unknown).
     pub dirty: Option<&'static str>,
 }
 
-/// TASKS r143 S1: compare the lever `epp_for` implies with what the machine actually has.
-///
-/// The governor runs every 5 s and reads `no_turbo` + the EPP consensus anyway; only a
-/// mismatch (or an unreadable value) needs the root applier, so the 5 s promise survives
-/// without a 5 s root process. `mode=system` compares `no_turbo` only: EPP there belongs to
-/// PPD and fighting it would be the old bug.
+/// TASKS r143 S1: compare a desired lever with the machine. `desired.0` must already be the
+/// guarded value the lever publishes. `mode=system` compares `no_turbo` only.
 #[must_use]
 pub fn lever_check(
     control: ControlMode,
-    intent: Spp,
-    on_ac: bool,
-    turbo: Turbo,
-    guard_allow: bool,
+    desired: (u8, &'static str),
     actual_no_turbo: Option<u8>,
     actual_epp: Option<&str>,
 ) -> LeverCheck {
-    let (mut no_turbo, epp) = epp_for(control, intent, on_ac, turbo);
-    if no_turbo == 0 && !guard_allow {
-        no_turbo = 1;
-    }
+    let (no_turbo, epp) = desired;
     let dirty = if actual_no_turbo != Some(no_turbo) {
         Some("no_turbo")
     } else if control == ControlMode::Sv && actual_epp.is_none_or(|actual| actual != epp) {
@@ -880,29 +902,15 @@ impl PolicySnapshot {
     /// The OS lever this snapshot implies: `(no_turbo, epp)`.
     #[must_use]
     pub fn lever(&self) -> (u8, &'static str) {
-        // Round 33 S3: the lever follows the EFFECTIVE tier, not the raw intent. With
-        // `intent=auto` the governor may have selected `performance` from the load; writing
-        // balanced's EPP there would be a lie (and would fight the PL it just applied).
-        // TASKS r66 T73: an unknown AC state must not produce the performance lever
-        // (`no_turbo=1`, `epp=performance`). It falls to the battery lever -- the neutral,
-        // cooler one -- and the display still reports `on_ac=\"\"` (unknown), so nothing
-        // claims the machine is on battery.
-        // TASKS r108 T150: an invalid/empty mode file is an ERROR, not a valid "hand it to
-        // the firmware" decision. Keep the old safe direction: turbo off, EPP balance.
-        if self.control_source == PolicySource::Invalid {
-            return (1, "balance_performance");
-        }
-        // TASKS r105 T145: on the auto tier sv manages turbo itself (effective tier:
-        // performance unlocks, everything else keeps it off). A manual on/off request is
-        // preserved in the file, but ignored until tiers 2-4.
-        // TASKS r114 T169: an INVALID file is not a request. It is forced `off` even on the
-        // auto tier, because "we could not read the user's policy" must not unlock boost.
-        let turbo = self.effective_turbo();
-        epp_for(
+        // TASKS r144 S1: ONE algorithm, shared with the governor's per-tick check.
+        desired_lever(
             self.control,
+            self.control_source,
+            self.intent,
             self.effective_tier,
             self.on_ac.unwrap_or(false),
-            turbo,
+            self.turbo,
+            self.turbo_source,
         )
     }
 
@@ -1780,49 +1788,120 @@ mod tests {
     /// TASKS r109 T151: the guard only ever turns a requested 0 into 1.
     /// TASKS r143 S1: the computed lever and the mismatch classification (incl. the guard,
     /// unknown reads and the `mode=system` EPP hand-back).
+    /// TASKS r143 S1 / r144 S1: the computed lever and the mismatch classification (incl.
+    /// the guard, unknown reads and the `mode=system` EPP hand-back).
     #[test]
     fn the_lever_check_names_the_disagreeing_half() {
         use ControlMode::{Sv, System};
-        let check = |control, turbo, guard, no_turbo, epp| {
-            lever_check(
+        let desired = |control, turbo| {
+            desired_lever(
                 control,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
                 Spp::Balanced,
                 true,
                 turbo,
-                guard,
-                no_turbo,
-                Some(epp),
+                PolicySource::File,
             )
         };
+        assert_eq!(desired(Sv, Turbo::Auto), (1, "balance_performance"));
+        assert_eq!(desired(Sv, Turbo::On), (0, "balance_performance"));
+        // The live machine's r143 combination: auto tier + a residual `turbo=on` file.
         assert_eq!(
-            check(Sv, Turbo::Auto, true, Some(1), "balance_performance").dirty,
+            desired_lever(
+                Sv,
+                PolicySource::File,
+                Intent::Auto,
+                Spp::Balanced,
+                true,
+                Turbo::On,
+                PolicySource::File,
+            ),
+            (1, "balance_performance"),
+            "auto tier ignores the manual on/off"
+        );
+        // An invalid mode file is the neutral direction.
+        assert_eq!(
+            desired_lever(
+                Sv,
+                PolicySource::Invalid,
+                Intent::Auto,
+                Spp::Balanced,
+                true,
+                Turbo::On,
+                PolicySource::File,
+            ),
+            (1, "balance_performance")
+        );
+        // An invalid turbo file is not a request.
+        assert_eq!(
+            desired_lever(
+                Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                Spp::Performance,
+                true,
+                Turbo::On,
+                PolicySource::Invalid,
+            )
+            .0,
+            1
+        );
+        // Unknown AC -> battery fail-safe (the old engine treated `None` as AC).
+        assert_eq!(
+            desired_lever(
+                Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                Spp::Performance,
+                false,
+                Turbo::On,
+                PolicySource::File,
+            ),
+            (1, "power")
+        );
+
+        let check =
+            |control, desired, no_turbo, epp| lever_check(control, desired, no_turbo, Some(epp));
+        assert_eq!(
+            check(
+                Sv,
+                (1, "balance_performance"),
+                Some(1),
+                "balance_performance"
+            )
+            .dirty,
             None
         );
-        // A requested `no_turbo=0` needs a fresh allow guard.
-        let denied = check(Sv, Turbo::On, false, Some(0), "balance_performance");
-        assert_eq!(denied.desired_no_turbo, 1);
-        assert_eq!(denied.dirty, Some("no_turbo"));
-        // Unreadable nodes are a mismatch (the applier should run and write).
         assert_eq!(
-            check(Sv, Turbo::Auto, true, None, "balance_performance").dirty,
+            check(
+                Sv,
+                (1, "balance_performance"),
+                Some(0),
+                "balance_performance"
+            )
+            .dirty,
             Some("no_turbo")
         );
         assert_eq!(
-            lever_check(Sv, Spp::Balanced, true, Turbo::Auto, true, Some(1), None).dirty,
+            check(Sv, (1, "balance_performance"), None, "balance_performance").dirty,
+            Some("no_turbo")
+        );
+        assert_eq!(
+            lever_check(Sv, (1, "balance_performance"), Some(1), None).dirty,
             Some("epp")
         );
-        // A mixed consensus is not "balance_performance".
         assert_eq!(
-            check(Sv, Turbo::Auto, true, Some(1), "mixed").dirty,
+            check(Sv, (1, "balance_performance"), Some(1), "mixed").dirty,
             Some("epp")
         );
         // system mode: EPP belongs to PPD, no_turbo is still ours.
         assert_eq!(
-            check(System, Turbo::Auto, true, Some(0), "power").dirty,
+            check(System, (0, "balance_performance"), Some(0), "power").dirty,
             None
         );
         assert_eq!(
-            check(System, Turbo::Auto, true, Some(1), "power").dirty,
+            check(System, (0, "balance_performance"), Some(1), "power").dirty,
             Some("no_turbo")
         );
     }

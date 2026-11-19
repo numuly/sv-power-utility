@@ -37,6 +37,66 @@ const EPP_GLOB: &str = "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_
 const LEVER_PATH: &str = "/run/sv-sentinel/lever";
 const LEVER_DIRTY_PATH: &str = "/run/sv-sentinel/lever-dirty";
 
+/// TASKS r144 S1: the live `no_turbo` (same overrides as the governor's Host impl).
+pub(crate) fn sysfs_no_turbo() -> Option<u8> {
+    let path = std::env::var_os("SV_NO_TURBO_PATH")
+        .map_or_else(|| PathBuf::from(NO_TURBO_PATH), PathBuf::from);
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// TASKS r144 S1: the live EPP consensus (`mixed`/`missing` are answers).
+pub(crate) fn sysfs_epp() -> Option<String> {
+    let glob = std::env::var("SV_EPP_GLOB").unwrap_or_else(|_| EPP_GLOB.to_owned());
+    let (dir, prefix, suffix) = split_glob(&glob)?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut first: Option<String> = None;
+    let mut mixed = false;
+    let mut n = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
+            continue;
+        }
+        let path = entry.path().join("cpufreq/energy_performance_preference");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let value = text.trim().to_owned();
+        n += 1;
+        match &first {
+            None => first = Some(value),
+            Some(seen) if *seen != value => mixed = true,
+            _ => {}
+        }
+    }
+    if n == 0 {
+        return Some("missing".to_owned());
+    }
+    Some(if mixed {
+        "mixed".to_owned()
+    } else {
+        first.unwrap_or_else(|| "missing".to_owned())
+    })
+}
+
+/// TASKS r144 S1: the governor's published lever (`no_turbo`, `epp`); `None` = absent/short.
+pub(crate) fn read_lever_file() -> Option<(Option<u8>, Option<String>)> {
+    let text = std::fs::read_to_string(lever_path()).ok()?;
+    let mut no_turbo = None;
+    let mut epp = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("no_turbo=") {
+            no_turbo = value.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix("epp=") {
+            epp = Some(value.trim().to_owned());
+        }
+    }
+    if no_turbo.is_none() && epp.is_none() {
+        return None;
+    }
+    Some((no_turbo, epp))
+}
+
 fn lever_path() -> PathBuf {
     std::env::var_os("SV_LEVER_PATH").map_or_else(|| PathBuf::from(LEVER_PATH), PathBuf::from)
 }
@@ -118,44 +178,11 @@ impl Host for FileHost {
     }
 
     fn read_no_turbo(&self) -> Option<u8> {
-        let path = std::env::var_os("SV_NO_TURBO_PATH")
-            .map_or_else(|| PathBuf::from(NO_TURBO_PATH), PathBuf::from);
-        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+        sysfs_no_turbo()
     }
 
     fn read_epp(&self) -> Option<String> {
-        // `mixed` and `missing` are ANSWERS (the machine is inconsistent), not read failures.
-        let glob = std::env::var("SV_EPP_GLOB").unwrap_or_else(|_| EPP_GLOB.to_owned());
-        let (dir, prefix, suffix) = split_glob(&glob)?;
-        let entries = std::fs::read_dir(dir).ok()?;
-        let mut first: Option<String> = None;
-        let mut mixed = false;
-        let mut n = 0usize;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
-                continue;
-            }
-            let path = entry.path().join("cpufreq/energy_performance_preference");
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let value = text.trim().to_owned();
-            n += 1;
-            match &first {
-                None => first = Some(value),
-                Some(seen) if *seen != value => mixed = true,
-                _ => {}
-            }
-        }
-        if n == 0 {
-            return Some("missing".to_owned());
-        }
-        Some(if mixed {
-            "mixed".to_owned()
-        } else {
-            first.unwrap_or_else(|| "missing".to_owned())
-        })
+        sysfs_epp()
     }
 
     fn write_lever(

@@ -245,6 +245,21 @@ pub struct Snapshot {
     pub turbo_guard: sv_core::TurboGuard,
     pub turbo_guard_reason: String,
     pub turbo_guard_age: Option<u64>,
+    /// TASKS r144 S1: expected vs published vs live OS lever (the `epp` check compares them).
+    pub lever: Option<LeverView>,
+}
+
+/// TASKS r144 S1: the three values the `epp` check must show side by side.
+#[derive(Debug, Clone)]
+pub struct LeverView {
+    pub expected_no_turbo: u8,
+    pub expected_epp: &'static str,
+    /// `(no_turbo, epp)` from `/run/sv-sentinel/lever`; `None` = absent/short.
+    pub lever: Option<(Option<u8>, Option<String>)>,
+    pub actual_no_turbo: Option<u8>,
+    pub actual_epp: Option<String>,
+    /// `mode=system` hands EPP to PPD: compare `no_turbo` only.
+    pub system: bool,
 }
 
 /// Gather the snapshot. Read-only: one status request, one `systemctl show`, file reads,
@@ -264,6 +279,17 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
     });
     let (executor_processes, executor_shadows) = count_executor_processes();
     let (turbo_guard, turbo_guard_reason, turbo_guard_age) = sv_client::state::read_turbo_guard();
+    // TASKS r144 S1: the SAME algorithm `sv policy` uses, plus the governor's published file
+    // and the live sysfs nodes. Read-only; the environment overrides are shared with FileHost.
+    let policy = sv_client::read_policy_snapshot(config);
+    let lever = Some(LeverView {
+        expected_no_turbo: policy.no_turbo_guarded(),
+        expected_epp: policy.lever().1,
+        lever: crate::host::read_lever_file(),
+        actual_no_turbo: crate::host::sysfs_no_turbo(),
+        actual_epp: crate::host::sysfs_epp(),
+        system: policy.control == sv_core::ControlMode::System,
+    });
     let executor_ppd_flag = live_executor_asks_for_ppd();
     Snapshot {
         status,
@@ -299,6 +325,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         turbo_guard,
         turbo_guard_reason,
         turbo_guard_age,
+        lever,
         acpi_writer_present: sv_client::acpi::writer_present(),
     }
 }
@@ -399,6 +426,43 @@ fn check_epp(snap: &Snapshot) -> Check {
             "epp",
             "sv-epp.service is failed; the OS lever may be stale (see journalctl -u sv-epp)",
         );
+    }
+    // TASKS r144 S1: the applied record alone is not enough -- r143 published a lever with
+    // `no_turbo=0` while `sv policy` said 1 and doctor stayed green. Compare expected vs the
+    // published lever vs the machine's actual values FIRST, and name all three.
+    if let Some(view) = &snap.lever {
+        let lever = view.lever.as_ref();
+        let lever_text = lever.map_or_else(
+            || "absent".to_owned(),
+            |(no_turbo, epp)| {
+                format!(
+                    "no_turbo={} epp={}",
+                    no_turbo.map_or_else(|| "?".to_owned(), |v| v.to_string()),
+                    epp.as_deref().unwrap_or("?")
+                )
+            },
+        );
+        let machine_text = format!(
+            "no_turbo={} epp={}",
+            view.actual_no_turbo
+                .map_or_else(|| "?".to_owned(), |v| v.to_string()),
+            view.actual_epp.as_deref().unwrap_or("?")
+        );
+        let bad_no_turbo = view.actual_no_turbo != Some(view.expected_no_turbo);
+        let bad_epp = !view.system && view.actual_epp.as_deref() != Some(view.expected_epp);
+        let lever_differs = lever.is_some_and(|(no_turbo, epp)| {
+            no_turbo.is_some_and(|v| v != view.expected_no_turbo)
+                || (!view.system && epp.as_deref().is_some_and(|v| v != view.expected_epp))
+        });
+        if bad_no_turbo || bad_epp || lever_differs {
+            return warn(
+                "epp",
+                format!(
+                    "OS lever mismatch: expected no_turbo={} epp={}; lever file {}; machine {}",
+                    view.expected_no_turbo, view.expected_epp, lever_text, machine_text
+                ),
+            );
+        }
     }
     use sv_core::policy::EppApplied;
     let actual = |no_turbo: &Option<String>, epp: &Option<String>| {
@@ -1662,6 +1726,7 @@ mod tests {
             turbo_guard: sv_core::TurboGuard::Allow,
             turbo_guard_reason: "ok".to_owned(),
             turbo_guard_age: Some(1),
+            lever: None,
             acpi_writer_present: true,
         }
     }
@@ -2403,6 +2468,64 @@ mod tests {
             hash("sv-hw", "b", None, None),
         ];
         assert_eq!(level(&snap, "deploy"), Level::Warn);
+    }
+
+    /// TASKS r144 S1: the epp check names expected vs lever file vs machine, and warns when
+    /// the governor published a lever that contradicts `sv policy` (the r143 live bug).
+    #[test]
+    fn the_epp_check_names_a_lever_mismatch() {
+        let mut snap = healthy();
+        snap.lever = Some(LeverView {
+            expected_no_turbo: 1,
+            expected_epp: "balance_performance",
+            lever: Some((Some(0), Some("balance_performance".to_owned()))),
+            actual_no_turbo: Some(0),
+            actual_epp: Some("balance_performance".to_owned()),
+            system: false,
+        });
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "epp")
+            .expect("epp row");
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.detail.contains("expected no_turbo=1"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("lever file no_turbo=0"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("machine no_turbo=0"),
+            "{}",
+            check.detail
+        );
+        // The machine fixed -> ok again (the applied record is already ok in `healthy`).
+        snap.lever.as_mut().expect("lever").actual_no_turbo = Some(1);
+        snap.lever.as_mut().expect("lever").lever =
+            Some((Some(1), Some("balance_performance".to_owned())));
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "epp")
+            .expect("epp row");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+        // `mode=system` compares no_turbo only.
+        snap.lever = Some(LeverView {
+            expected_no_turbo: 0,
+            expected_epp: "balance_performance",
+            lever: Some((Some(0), Some("balance_performance".to_owned()))),
+            actual_no_turbo: Some(0),
+            actual_epp: Some("power".to_owned()),
+            system: true,
+        });
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "epp")
+            .expect("epp row");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
     }
 
     /// TASKS r138 S7: a manifest-only comparison says exactly what it proves. The manifest

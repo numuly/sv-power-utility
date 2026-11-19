@@ -86,6 +86,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     last_lever: Option<(crate::ControlMode, u8, &'static str)>,
     /// When `lever-dirty` was last written (the 60 s retry bound while a mismatch holds).
     last_dirty_attempt: Option<crate::BootTime>,
+    /// When `lever` was last attempted after a FAILED write (same bound).
+    last_lever_attempt: Option<crate::BootTime>,
     /// Whether the current mismatch was already journalled (once per episode).
     dirty_logged: bool,
 }
@@ -181,6 +183,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             observed_claim: String::new(),
             last_lever: None,
             last_dirty_attempt: None,
+            last_lever_attempt: None,
             dirty_logged: false,
         }
     }
@@ -1576,9 +1579,6 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             return;
         }
         let control = self.policy.mode;
-        let intent = self.policy.effective_tier(self.loop_state.battery_now);
-        let on_ac = self.loop_state.battery_now != Some(true);
-        let turbo = crate::policy::classify_turbo(self.host.read_turbo()).value;
         let actual_no_turbo = self.host.read_no_turbo();
         let actual_epp = self.host.read_epp();
         // A Host that models no lever at all (every test/sim mock, by the trait defaults)
@@ -1586,27 +1586,52 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if actual_no_turbo.is_none() && actual_epp.is_none() {
             return;
         }
+        // TASKS r144 S1: the SAME algorithm `sv policy` uses (invalid mode, auto-tier turbo,
+        // battery fail-safe for an unknown AC state).
+        let on_ac = !crate::battery_failsafe(self.loop_state.battery_now);
+        let tier = self.policy.effective_tier(self.loop_state.battery_now);
+        let turbo = crate::policy::classify_turbo(self.host.read_turbo());
+        let (mut no_turbo, epp) = crate::policy::desired_lever(
+            control,
+            self.policy.mode_source,
+            self.policy.intent,
+            tier,
+            on_ac,
+            turbo.value,
+            turbo.source,
+        );
+        if no_turbo == 0 && !self.guard.is_allow() {
+            no_turbo = 1;
+        }
         let check = crate::policy::lever_check(
             control,
-            intent,
-            on_ac,
-            turbo,
-            self.guard.is_allow(),
+            (no_turbo, epp),
             actual_no_turbo,
             actual_epp.as_deref(),
         );
         let key = (control, check.desired_no_turbo, check.desired_epp);
         if self.last_lever != Some(key) {
-            match self.host.write_lever(
-                control.name(),
-                check.desired_no_turbo,
-                check.desired_epp,
-                now.0,
-            ) {
-                Ok(()) => self.last_lever = Some(key),
-                Err(err) => self
-                    .journal
-                    .warn(&format!("cannot publish the OS lever: {err}")),
+            // TASKS r144 S1: a failed `lever` write retries on the same 60 s bound as the
+            // dirty marker, and warns once per attempt instead of every tick.
+            let due = self
+                .last_lever_attempt
+                .is_none_or(|last| now.saturating_since(last) >= crate::RETRY_BACKOFF_S);
+            if due {
+                self.last_lever_attempt = Some(now);
+                match self.host.write_lever(
+                    control.name(),
+                    check.desired_no_turbo,
+                    check.desired_epp,
+                    now.0,
+                ) {
+                    Ok(()) => {
+                        self.last_lever = Some(key);
+                        self.last_lever_attempt = None;
+                    }
+                    Err(err) => self
+                        .journal
+                        .warn(&format!("cannot publish the OS lever: {err}")),
+                }
             }
         }
         match check.dirty {
@@ -4948,6 +4973,38 @@ mod tests {
 
         daemon.lever_step(crate::BootTime(160));
         assert_eq!(host.dirty.lock().expect("dirty").len(), 2, "60 s retry");
+    }
+
+    /// TASKS r144 S1: the LIVE r143 combination -- `turbo=on` residue + `intent=auto` +
+    /// balanced on AC -- must publish `no_turbo=1` (the auto tier ignores the manual file).
+    #[test]
+    fn the_live_turbo_on_auto_tier_combination_publishes_turbo_off() {
+        let host = LeverHost {
+            turbo: crate::PolicyRead::Value("on".to_owned()),
+            no_turbo: Some(0),
+            epp: Some("balance_performance".to_owned()),
+            ..LeverHost::default()
+        };
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Auto;
+        daemon.loop_state.battery_now = Some(false);
+
+        daemon.lever_step(crate::BootTime(100));
+        assert_eq!(
+            host.levers.lock().expect("levers").clone(),
+            vec![("sv".to_owned(), 1, "balance_performance".to_owned())],
+            "an auto-tier machine ignores the residual `turbo=on` file"
+        );
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
     }
 
     /// TASKS r143 S1: a consistent machine writes no dirty file, and the lever file is
