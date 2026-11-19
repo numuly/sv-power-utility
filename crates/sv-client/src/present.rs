@@ -164,8 +164,10 @@ pub struct Text {
     pub platform_unsupported: &'static str,
     /// TASKS r147 S1: the model could not be read (fail-closed).
     pub platform_unknown: &'static str,
-    /// TASKS r147 S1: `{}` is the detected id (a drill started with `--force-platform`).
+    /// TASKS r147 S1: `{id}` is the detected id (a drill started with `--force-platform`).
     pub platform_forced: &'static str,
+    /// TASKS r148 S1: forced AND unsupported -- must say both, not just "forced".
+    pub platform_forced_unsupported: &'static str,
     /// TASKS r147 S2: the tier row's dim reason on an unsupported platform.
     pub platform_blocked: &'static str,
 }
@@ -236,6 +238,7 @@ const EN: Text = Text {
     platform_unknown:
         "platform-unknown: the model could not be read; nothing was written (fail-closed)",
     platform_forced: "forced platform {id}: drill only; the register meanings are still CF-SV1",
+    platform_forced_unsupported: "forced platform {id}: not supported (this build drives {prefix}* only); a drill: the register meanings are still CF-SV1",
     platform_blocked: "unsupported platform: takes no effect",
 
     control_label: "Control",
@@ -284,10 +287,12 @@ const ZH: Text = Text {
     trip_title: "sv: 温控哨兵已触发",
     trip_body: "风扇已交回 cool，时间 {}",
     platform_unsupported:
-        "unsupported-platform：本版本只支持 {prefix}*；检测到 {id}；未写入任何寄存器",
-    platform_unknown: "platform-unknown：无法读取机型；未写入任何寄存器（fail-closed）",
-    platform_forced: "forced platform {id}：仅演练，寄存器含义仍是 CF-SV1",
-    platform_blocked: "不支持的平台：不生效",
+        "unsupported-platform: 本版本只支持 {prefix}*; 检测到 {id}; 未写入任何寄存器",
+    platform_unknown: "platform-unknown: 无法读取机型; 未写入任何寄存器 (fail-closed)",
+    platform_forced: "forced platform {id}: 仅演练, 寄存器含义仍是 CF-SV1",
+    platform_forced_unsupported:
+        "forced platform {id}: 不受支持 (本版本只支持 {prefix}*); 仅演练, 寄存器含义仍是 CF-SV1",
+    platform_blocked: "不支持的平台: 不生效",
 
     control_label: "控制",
     control_sv: "由 sv 接管",
@@ -436,6 +441,11 @@ impl Text {
             self.needs_root,
             self.trip_title,
             self.trip_body,
+            self.platform_unsupported,
+            self.platform_unknown,
+            self.platform_forced,
+            self.platform_forced_unsupported,
+            self.platform_blocked,
         ]
     }
 
@@ -693,7 +703,17 @@ impl Text {
 #[must_use]
 pub fn platform_notice(platform: &sv_core::platform::PlatformRead, t: &Text) -> Option<String> {
     if platform.forced {
-        return Some(t.platform_forced.replace("{id}", platform.id_text()));
+        // TASKS r148 S1: a forced start on an UNSUPPORTED model must say BOTH ("not
+        // supported" and "forced"), never let "forced" hide the unsupported fact.
+        let text = if platform.supported == Some(false) {
+            t.platform_forced_unsupported
+        } else {
+            t.platform_forced
+        };
+        return Some(
+            text.replace("{id}", platform.id_text())
+                .replace("{prefix}", sv_core::platform::SUPPORTED_PREFIX),
+        );
     }
     match platform.supported {
         Some(true) => None,

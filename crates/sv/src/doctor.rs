@@ -371,11 +371,21 @@ fn check_platform(snap: &Snapshot) -> Check {
         read.source.as_str(),
         if read.forced { ", forced" } else { "" }
     );
+    // TASKS r148 S1: forced is checked FIRST. A forced start DOES drive (may_drive()), so a
+    // `fail`/`nothing is written` line here was the opposite of the machine's behaviour.
+    if read.forced {
+        let detail = if read.supported == Some(false) {
+            format!(
+                "{core}; forced start (not a supported model); it drives the CF-SV1 contract \
+                 anyway (the {} EC allowlist) -- drill only",
+                sv_core::platform::SUPPORTED_PREFIX
+            )
+        } else {
+            format!("{core}; forced start (a drill; no platform check was applied)")
+        };
+        return warn("platform", detail);
+    }
     match read.supported {
-        Some(true) if read.forced => warn(
-            "platform",
-            format!("{core}; forced start (a drill: not a supported model)"),
-        ),
         Some(true) => ok("platform", core),
         Some(false) => fail(
             "platform",
@@ -1771,6 +1781,71 @@ mod tests {
             acpi_writer_present: true,
             platform: sv_core::platform::PlatformRead::assumed(),
         }
+    }
+
+    /// TASKS r148 S1: forced is decided FIRST. A forced start drives (may_drive()), so the
+    /// line must not claim "every writer refuses / nothing is written"; an unforced mismatch
+    /// still must.
+    #[test]
+    fn the_platform_line_is_honest_about_forced_and_unsupported() {
+        use sv_core::platform::{PlatformRead, PlatformSource};
+        let mut snap = healthy();
+
+        snap.platform = PlatformRead::assumed();
+        assert_eq!(level(&snap, "platform"), Level::Ok);
+
+        snap.platform = PlatformRead::new("CFSV1-2", true, PlatformSource::Record);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "platform")
+            .expect("platform");
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(check.detail.contains("forced start"), "{}", check.detail);
+
+        snap.platform = PlatformRead::new("XPS-13-9310", false, PlatformSource::Record);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "platform")
+            .expect("platform");
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.detail.contains("nothing is written"),
+            "{}",
+            check.detail
+        );
+
+        // The r148 defect: this used to be a FAIL saying "nothing is written".
+        snap.platform = PlatformRead::new("XPS-13-9310", true, PlatformSource::Record);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "platform")
+            .expect("platform");
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(
+            !check.detail.contains("nothing is written"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("every writer refuses"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("not a supported model"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("CF-SV1"), "{}", check.detail);
+        assert!(check.detail.contains("forced start"), "{}", check.detail);
+
+        snap.platform = PlatformRead::unknown();
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "platform")
+            .expect("platform");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("fail-closed"), "{}", check.detail);
     }
 
     fn level(snap: &Snapshot, name: &str) -> Level {

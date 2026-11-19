@@ -2039,6 +2039,16 @@ fn the_platform_notice_covers_four_states() {
         line.contains("forced platform") && line.contains("XPS-13"),
         "{line}"
     );
+    // TASKS r148 S1: forced must not swallow "unsupported".
+    assert!(line.contains("不受支持"), "{line}");
+    assert!(line.contains("仅演练"), "{line}");
+    assert!(line.contains("CF-SV1"), "{line}");
+
+    // Forced on a SUPPORTED model is just the drill note (no false "not supported").
+    let forced_ok = PlatformRead::new("CFSV1-2", true, PlatformSource::Record);
+    let line = platform_notice(&forced_ok, &zh).expect("forced is visible");
+    assert!(line.contains("forced platform"), "{line}");
+    assert!(!line.contains("不受支持"), "{line}");
 
     let other = PlatformRead::new("XPS-13", false, PlatformSource::Dmi);
     let line = platform_notice(&other, &zh).expect("unsupported is visible");
@@ -2055,6 +2065,10 @@ fn the_platform_notice_covers_four_states() {
     let en = text_for("en_US.UTF-8");
     let line = platform_notice(&other, &en).expect("visible");
     assert!(line.contains("this build drives CFSV1* only"), "{line}");
+
+    let line = platform_notice(&forced, &en).expect("visible");
+    assert!(line.contains("not supported"), "{line}");
+    assert!(!line.contains("nothing was written"), "{line}");
     assert!(
         !line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
         "{line}"
