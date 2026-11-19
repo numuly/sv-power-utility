@@ -84,6 +84,25 @@ else
   fail=1
 fi
 
+# TASKS r147 S1: the platform record. Its own root-owned directory (sv-hw has no
+# CAP_DAC_OVERRIDE), 0644 so the unprivileged CLI/tray can read the decision.
+PLATFORM_DIR=/run/sv-platform
+PLATFORM="$PLATFORM_DIR/platform"
+read -r pdir_mode pdir_owner pdir_group <<<"$(stat -c '%a %U %G' "$PLATFORM_DIR" 2>/dev/null || echo '? ? ?')"
+check "platform dir is 0755 root root (saw $pdir_mode $pdir_owner $pdir_group)" \
+  test "$pdir_mode $pdir_owner $pdir_group" = "755 root root"
+if [ -f "$PLATFORM" ]; then
+  read -r p_mode p_owner p_group <<<"$(stat -c '%a %U %G' "$PLATFORM")"
+  check "platform record is 0644 root root (saw $p_mode $p_owner $p_group)" \
+    test "$p_mode $p_owner $p_group" = "644 root root"
+  check "$USER can read the platform record" runuser -u "$USER" -- test -r "$PLATFORM"
+  check "$USER cannot write the platform record" not_writable_by "$PLATFORM"
+else
+  # Version skew: an OLD sv-hw has not written it yet. The gate must still pass before the
+  # deploy; the post-deploy check in the evidence asserts the real file.
+  echo "skip platform record not written yet (old executor; post-deploy check asserts it)" 
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "RUNTIME PERMS FAILED" >&2
   exit 1

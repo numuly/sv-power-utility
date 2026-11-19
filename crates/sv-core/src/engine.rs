@@ -90,6 +90,8 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     last_lever_attempt: Option<crate::BootTime>,
     /// Whether the current mismatch was already journalled (once per episode).
     dirty_logged: bool,
+    /// TASKS r147 S1: the unsupported-platform line was journalled once.
+    platform_logged: bool,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -185,6 +187,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             last_dirty_attempt: None,
             last_lever_attempt: None,
             dirty_logged: false,
+            platform_logged: false,
         }
     }
 
@@ -250,15 +253,43 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // The user's tier is an INPUT to the single decision maker, not a second writer
             // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
             // own curve/limit choice.
+            // Liveness beacon for the external sentinel (§11.3(a)): touch it
+            // every tick so a stale file means this process is hung, not merely
+            // quiet. Best-effort — never let it disturb the control loop. It runs BEFORE
+            // the platform gate: a dormant-serving governor is alive, just not driving.
+            self.touch_heartbeat(now);
+
+            // TASKS r147 S1: the platform decision gates EVERY writer. Unsupported (or
+            // unknown) without `--force-platform` -> dormant-serving: no EC request, no
+            // lever/dirty, no policy write; the heartbeat above keeps the sentinel calm.
+            let platform = self.host.platform();
+            if !platform.may_drive() {
+                if !self.platform_logged {
+                    let reason = match platform.supported {
+                        Some(false) => format!("platform {} is not supported", platform.id_text()),
+                        _ => "the platform could not be determined".to_owned(),
+                    };
+                    self.journal.event(&format!(
+                        "{reason} (this build drives the {} EC contract); serving without \
+                         driving: no EC request, no lever, no policy write",
+                        crate::platform::SUPPORTED_PREFIX
+                    ));
+                    self.platform_logged = true;
+                }
+                ticks += 1;
+                if self.config.once {
+                    break;
+                }
+                self.clock
+                    .sleep(Duration::from_secs(self.curve.params().interval));
+                continue;
+            }
+            self.platform_logged = false;
+
             self.refresh_intent();
             self.refresh_mode();
             self.refresh_manual(now.0);
             self.note_effective_tier();
-
-            // Liveness beacon for the external sentinel (§11.3(a)): touch it
-            // every tick so a stale file means this process is hung, not merely
-            // quiet. Best-effort — never let it disturb the control loop.
-            self.touch_heartbeat(now);
 
             match self.temps.read() {
                 None => {
@@ -2221,6 +2252,7 @@ mod tests {
     /// TASKS r143 S1: a host with a scripted OS lever and recorded writes.
     #[derive(Clone)]
     struct LeverHost {
+        platform: crate::platform::PlatformRead,
         turbo: crate::PolicyRead,
         mode: crate::PolicyRead,
         intent: crate::PolicyRead,
@@ -2233,6 +2265,7 @@ mod tests {
     impl Default for LeverHost {
         fn default() -> Self {
             Self {
+                platform: crate::platform::PlatformRead::assumed(),
                 turbo: crate::PolicyRead::Missing,
                 mode: crate::PolicyRead::Missing,
                 intent: crate::PolicyRead::Missing,
@@ -2245,6 +2278,9 @@ mod tests {
     }
 
     impl Host for LeverHost {
+        fn platform(&self) -> crate::platform::PlatformRead {
+            self.platform.clone()
+        }
         fn read_mode(&self) -> PolicyRead {
             self.mode.clone()
         }
@@ -5236,6 +5272,80 @@ mod tests {
             "system: EPP is PPD's"
         );
         assert_eq!(host.levers.lock().expect("levers")[0].0, "system");
+    }
+
+    /// TASKS r147 S1: an unsupported platform (no `--force-platform`) puts the loop in
+    /// dormant-serving: the heartbeat is written, but no EC request, no lever, no policy
+    /// write, and the reason is journalled ONCE.
+    #[test]
+    fn an_unsupported_platform_serves_but_does_not_drive() {
+        let hw = TestHw::default();
+        let host = LeverHost {
+            platform: crate::platform::PlatformRead::new(
+                "XPS-13",
+                false,
+                crate::platform::PlatformSource::Dmi,
+            ),
+            mode: crate::PolicyRead::Value("sv".to_owned()),
+            intent: crate::PolicyRead::Value("balanced".to_owned()),
+            ..LeverHost::default()
+        };
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                once: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("one dormant tick");
+
+        assert_eq!(hw.inner.clear_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.pl_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.vendor_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hw.inner.fan_calls.load(Ordering::SeqCst), 0);
+        assert!(host.levers.lock().expect("levers").is_empty());
+        assert!(host.dirty.lock().expect("dirty").is_empty());
+        assert_eq!(journal.count("is not supported"), 1);
+        assert_eq!(journal.count("serving without driving"), 1);
+    }
+
+    /// TASKS r147 S1: `--force-platform` proceeds (the record says forced), so the normal
+    /// tick runs -- the operator asked for a drill and the UI will mark it.
+    #[test]
+    fn a_forced_platform_still_drives() {
+        let host = LeverHost {
+            platform: crate::platform::PlatformRead::new(
+                "XPS-13",
+                true,
+                crate::platform::PlatformSource::Record,
+            ),
+            mode: crate::PolicyRead::Value("sv".to_owned()),
+            intent: crate::PolicyRead::Value("balanced".to_owned()),
+            ..LeverHost::default()
+        };
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig {
+                once: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("one forced tick");
+        assert_eq!(journal.count("is not supported"), 0);
+        assert!(
+            !host.levers.lock().expect("levers").is_empty(),
+            "forced drives"
+        );
     }
 
     /// TASKS r145 S1: the temperature-source-lost branch returns early -- it must still

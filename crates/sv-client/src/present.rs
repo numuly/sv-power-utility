@@ -159,6 +159,15 @@ pub struct Text {
     pub trip_title: &'static str,
     /// The body template; `{}` is the trip time.
     pub trip_body: &'static str,
+    /// TASKS r147 S1: `{}` is the allowlist prefix, `{}` the detected id. The
+    /// `unsupported-platform` token is stable for scripts.
+    pub platform_unsupported: &'static str,
+    /// TASKS r147 S1: the model could not be read (fail-closed).
+    pub platform_unknown: &'static str,
+    /// TASKS r147 S1: `{}` is the detected id (a drill started with `--force-platform`).
+    pub platform_forced: &'static str,
+    /// TASKS r147 S2: the tier row's dim reason on an unsupported platform.
+    pub platform_blocked: &'static str,
 }
 
 const EN: Text = Text {
@@ -222,6 +231,12 @@ const EN: Text = Text {
     tray_autostart_dry_off: "[dry-run] would disable the tray autostart",
     trip_title: "sv: thermal sentinel tripped",
     trip_body: "the fan was handed back to cool at {}",
+    platform_unsupported:
+        "unsupported-platform: this build drives {prefix}* only; detected {id}; nothing was written",
+    platform_unknown:
+        "platform-unknown: the model could not be read; nothing was written (fail-closed)",
+    platform_forced: "forced platform {id}: drill only; the register meanings are still CF-SV1",
+    platform_blocked: "unsupported platform: takes no effect",
 
     control_label: "Control",
     control_sv: "managed by sv",
@@ -268,6 +283,11 @@ const ZH: Text = Text {
     tray_autostart_dry_off: "[dry-run] 将关闭托盘自启",
     trip_title: "sv: 温控哨兵已触发",
     trip_body: "风扇已交回 cool，时间 {}",
+    platform_unsupported:
+        "unsupported-platform：本版本只支持 {prefix}*；检测到 {id}；未写入任何寄存器",
+    platform_unknown: "platform-unknown：无法读取机型；未写入任何寄存器（fail-closed）",
+    platform_forced: "forced platform {id}：仅演练，寄存器含义仍是 CF-SV1",
+    platform_blocked: "不支持的平台：不生效",
 
     control_label: "控制",
     control_sv: "由 sv 接管",
@@ -663,6 +683,26 @@ impl Text {
         } else {
             ", watch the heat"
         }
+    }
+}
+
+/// TASKS r147 S1: the ONE platform sentence both surfaces use (terminal status/overview/menu
+/// and the tray). `None` on a normal supported machine: the line is for exceptions only.
+///
+/// `unsupported-platform` / `platform-unknown` / `forced platform` are stable tokens.
+#[must_use]
+pub fn platform_notice(platform: &sv_core::platform::PlatformRead, t: &Text) -> Option<String> {
+    if platform.forced {
+        return Some(t.platform_forced.replace("{id}", platform.id_text()));
+    }
+    match platform.supported {
+        Some(true) => None,
+        Some(false) => Some(
+            t.platform_unsupported
+                .replace("{prefix}", sv_core::platform::SUPPORTED_PREFIX)
+                .replace("{id}", platform.id_text()),
+        ),
+        None => Some(t.platform_unknown.to_owned()),
     }
 }
 
@@ -1858,7 +1898,24 @@ pub fn menu_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 /// [`menu_lines`] for a terminal of `width` display cells.
 #[must_use]
 pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<String> {
-    let inert = tier_inert(view, t);
+    menu_lines_platform(view, t, style, width, false)
+}
+
+/// [`menu_lines_in`] with the platform gate: `blocked` dims the tier row and hides its
+/// marker (TASKS r147 S2). The menu still refuses the key in `act`; this is the visual half.
+#[must_use]
+pub fn menu_lines_platform(
+    view: &View,
+    t: &Text,
+    style: Style,
+    width: usize,
+    blocked: bool,
+) -> Vec<String> {
+    let inert = if blocked {
+        tier_inert(view, t).or(Some(t.platform_blocked))
+    } else {
+        tier_inert(view, t)
+    };
     // TASKS r132 T228: a dark machine shows `(不适用)` instead of on/off -- the switch
     // cannot hand over a fan the firmware already owns.
     let fw_inert = firmware_inert(view, t).is_some();

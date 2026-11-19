@@ -35,6 +35,7 @@ pub mod ini;
 pub mod model;
 pub mod observe;
 pub mod pl;
+pub mod platform;
 pub mod policy;
 pub mod policy_state;
 pub mod port;

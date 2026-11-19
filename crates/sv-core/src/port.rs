@@ -156,6 +156,13 @@ pub trait HwClient: Send + Sync {
 /// default mode", never a reason to stop the loop (`Option`/`Result` keep the distinction so a
 /// warning can still be journalled).
 pub trait Host: Send + Sync {
+    /// TASKS r147 S1: the platform decision for this machine. Defaulted to an assumed SV1 so
+    /// every existing test/sim double stays ACTIVE (the sim models the SV1 hardware); the real
+    /// host reads the executor's record, then the DMI, and fails closed.
+    fn platform(&self) -> crate::platform::PlatformRead {
+        crate::platform::PlatformRead::assumed()
+    }
+
     /// TASKS r143 S1: the user's turbo policy, for the expected OS lever. Defaulted to
     /// `Missing` (= `auto`) so every existing test/sim Host keeps its current behaviour.
     fn read_turbo(&self) -> crate::PolicyRead {

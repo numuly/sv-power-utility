@@ -29,7 +29,7 @@ use sv_hw::planner::Context;
 use sv_hw::server::{FileJournal, Server};
 
 const USAGE: &str = "\
-sv-hw — the SV1 privileged EC executor
+sv-hw — the SV1 privileged EC executor (this build drives CFSV1* only; see docs/PLATFORMS.md)
 
 USAGE:
     sv-hw [OPTIONS]
@@ -45,6 +45,8 @@ OPTIONS:
     --shadow        decide and read, never write (still takes the single-accessor lock:
                     a shadow reader interleaved with a live writer reads its answers)
     --live          perform the planned writes
+    --check-platform  read-only platform probe (no config, ACPI, socket or accessor lock):
+                    prints `id=...` + `supported=yes|no`; exit 1 when unsupported
     --force-platform  skip the DMI platform check (drills/development; the EC contract is
                     still the CF-SV1 one). With no platform id the `[platform.*]` profile
                     sections are IGNORED (with a warning), never merged
@@ -80,6 +82,8 @@ fn main() -> ExitCode {
     // TASKS r145 S2: the DMI check below refuses an unknown model; this flag is the
     // documented drill/development bypass.
     let mut force_platform = false;
+    // TASKS r147 S1: a read-only platform probe for `sv-epp.sh` when the record is missing.
+    let mut check_platform = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -111,6 +115,7 @@ fn main() -> ExitCode {
             "--log-raw-writes" => log_raw_writes = true,
             "--trace-ec" => trace_ec = true,
             "--force-platform" => force_platform = true,
+            "--check-platform" => check_platform = true,
             "--shadow" => overrides.mode = Some(RunMode::Shadow),
             "--live" => overrides.mode = Some(RunMode::Live),
             "--other-socket" => match args.next() {
@@ -129,6 +134,23 @@ fn main() -> ExitCode {
         }
     }
 
+    // TASKS r147 S1: `--check-platform` is read-only: no config, no ACPI, no socket, no
+    // accessor lock. It is the fallback `sv-epp.sh` uses when no record exists.
+    if check_platform {
+        let dmi = sv_hw::platform::dmi_dir();
+        let id = sv_hw::platform::product_name(&dmi).unwrap_or_else(|_| "unknown".to_owned());
+        match sv_hw::platform::detect(&dmi) {
+            Ok(id) => {
+                println!("id={id}\nsupported=yes");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                println!("id={id}\nsupported=no");
+                eprintln!("sv-hw: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let cfg = Config::resolve(&config_path, &overrides);
     if let Err(errors) = cfg.validate() {
         for err in &errors {
@@ -141,26 +163,33 @@ fn main() -> ExitCode {
     for warning in &cfg.warnings {
         eprintln!("sv-hw: warning: {warning}");
     }
-    // TASKS r145 S2: refuse an unknown platform BEFORE opening the ACPI mailbox or the
-    // accessor lock. The register meanings are CF-SV1-specific; the AML-path failure was the
-    // old "safety net", not a decision. `--force-platform` is the drill bypass and
-    // `SV_HW_DMI_DIR` a test seam.
-    let mut detected_platform = None;
-    if !force_platform {
-        let dmi_dir = std::env::var_os("SV_HW_DMI_DIR")
-            .map_or_else(|| PathBuf::from("/sys/class/dmi/id"), PathBuf::from);
-        match sv_hw::platform::detect(&dmi_dir) {
-            Ok(id) => detected_platform = Some(id),
-            Err(err) => {
-                eprintln!("sv-hw: {err}; use --force-platform to override (drill/development)");
-                return ExitCode::from(1);
-            }
-        }
-    }
+    // TASKS r145 S2 / r147 S1: decide the platform BEFORE opening the ACPI mailbox or the
+    // accessor lock, and record the decision for EVERY other writer (governor, sv-epp,
+    // CLI/tray). The record is written even on refusal (`supported=no`) and is the only
+    // thing the other writers need to agree with; `--force-platform` proceeds but is never
+    // recorded as supported.
+    let dmi = sv_hw::platform::dmi_dir();
+    let probe = sv_hw::platform::detect(&dmi);
+    let supported = probe.is_ok();
+    let detected_platform = probe.as_ref().ok().cloned();
     let platform_id = cfg
         .platform_id_override
         .clone()
         .or_else(|| detected_platform.clone());
+    // The RECORD names the model even when it is unsupported (the operator/UI needs the id).
+    let record_id = platform_id
+        .clone()
+        .or_else(|| sv_hw::platform::product_name(&dmi).ok());
+    if let Err(err) = sv_hw::platform::write_record(record_id.as_deref(), supported, force_platform)
+    {
+        eprintln!("sv-hw: warning: {err}");
+    }
+    if !supported && !force_platform {
+        if let Err(err) = probe {
+            eprintln!("sv-hw: {err}; use --force-platform to override (drill/development)");
+        }
+        return ExitCode::from(1);
+    }
 
     // §7.1 #3: `--live` with no `run_as` would silently run the EC writer AS ROOT. Refuse
     // rather than quietly keep privileges; the deployed unit sets `run_as` in sv-hw.conf.

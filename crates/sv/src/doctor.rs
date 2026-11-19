@@ -247,6 +247,9 @@ pub struct Snapshot {
     pub turbo_guard_age: Option<u64>,
     /// TASKS r144 S1: expected vs published vs live OS lever (the `epp` check compares them).
     pub lever: Option<LeverView>,
+    /// TASKS r147 S1: the platform decision every writer consumes (executor record -> DMI ->
+    /// unknown). Read through the SAME module as the governor and the tray.
+    pub platform: sv_core::platform::PlatformRead,
 }
 
 /// TASKS r144 S1: the three values the `epp` check must show side by side.
@@ -327,6 +330,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         turbo_guard_age,
         lever,
         acpi_writer_present: sv_client::acpi::writer_present(),
+        platform: sv_client::platform::read(),
     }
 }
 
@@ -347,7 +351,44 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_versions(snap),
         check_config(snap),
         check_turbo_guard(snap),
+        check_platform(snap),
     ]
+}
+
+/// TASKS r147 S1: the platform line. `supported=yes` is ok; a supported model started with
+/// `--force-platform` is a warning (it drives, but the UI must say forced); an unsupported or
+/// undeterminable machine is a FAILURE, because this build writes nothing there by design.
+fn check_platform(snap: &Snapshot) -> Check {
+    let read = &snap.platform;
+    let core = format!(
+        "{} ({}), source={}{}",
+        read.id_text(),
+        match read.supported {
+            Some(true) => "supported",
+            Some(false) => "unsupported",
+            None => "undetermined",
+        },
+        read.source.as_str(),
+        if read.forced { ", forced" } else { "" }
+    );
+    match read.supported {
+        Some(true) if read.forced => warn(
+            "platform",
+            format!("{core}; forced start (a drill: not a supported model)"),
+        ),
+        Some(true) => ok("platform", core),
+        Some(false) => fail(
+            "platform",
+            format!(
+                "{core}; every writer refuses (this build drives {} only), nothing is written",
+                sv_core::platform::SUPPORTED_PREFIX
+            ),
+        ),
+        None => warn(
+            "platform",
+            format!("{core}; fail-closed: nothing is written"),
+        ),
+    }
 }
 
 /// TASKS r109 T153: the turbo guard is a SAFETY record, not a health verdict. `deny` is the
@@ -1728,6 +1769,7 @@ mod tests {
             turbo_guard_age: Some(1),
             lever: None,
             acpi_writer_present: true,
+            platform: sv_core::platform::PlatformRead::assumed(),
         }
     }
 
@@ -1742,10 +1784,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 13);
+        assert_eq!(checks.len(), 14);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (13, 0, 0));
-        assert!(render(&checks, true).ends_with("13 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (14, 0, 0));
+        assert!(render(&checks, true).ends_with("14 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -1753,7 +1795,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 13);
+        assert_eq!(checks.len(), 14);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1770,7 +1812,7 @@ mod tests {
         snap.acpi_writer_present = false;
         snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 13);
+        assert_eq!(checks.len(), 14);
         assert_eq!(level(&snap, "executor"), Level::Warn);
         assert_eq!(level(&snap, "writer"), Level::Ok);
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1953,7 +1995,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 13);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 14);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -2103,23 +2145,23 @@ mod tests {
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "13 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "14 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
         // Round 33.2: the units detail now also names the EPP path trigger, so the --all
         // view wraps it to one more line.
-        assert_eq!(render(&checks, true).lines().count(), 15);
+        assert_eq!(render(&checks, true).lines().count(), 16);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (11, 1, 1));
+        assert_eq!(counts(&checks), (12, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("11 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("12 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
@@ -2300,7 +2342,7 @@ mod tests {
         // The default (problems-only) view stays empty apart from the summary.
         let out = render(&diagnose(&snap), false);
         assert!(!out.lines().any(|line| line.starts_with("warn ")), "{out}");
-        assert!(out.contains("13 ok · 0 warn · 0 fail"), "{out}");
+        assert!(out.contains("14 ok · 0 warn · 0 fail"), "{out}");
     }
 
     /// Round 29 S2: the detail must describe the actual live count, including zero.

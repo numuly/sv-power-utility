@@ -330,6 +330,16 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         return run_daemon(config, &config_path, socket_override, heartbeat, once);
     };
 
+    // TASKS r147 S1: ONE platform decision for every surface. A write command exits 3
+    // (the "no writer" code) and names the reason; the read commands below still answer.
+    let platform = sv_client::platform::read();
+    let text = sv_client::present::text();
+    if !platform.may_drive() && cli::writes_machine(command.name, &extra) {
+        let why = sv_client::present::platform_notice(&platform, &text)
+            .unwrap_or_else(|| "unsupported-platform".to_owned());
+        return Err(CliError::unreachable(why));
+    }
+
     match &command.action {
         Action::Daemon => {
             if !extra.is_empty() {
@@ -479,6 +489,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 ) {
                     say!("{line}");
                 }
+                if let Some(notice) = sv_client::present::platform_notice(&platform, &text) {
+                    say!("  {notice}");
+                }
             }
             // The block still prints; the exit code is the contract for scripts. TASKS r146
             // S1: no acpi_call mailbox is a WORKING firmware machine (the same rule `status`
@@ -505,17 +518,18 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     Err(_) if no_ec_writer() => {
                         let policy = sv_client::read_policy_snapshot(&config);
                         let (guard, reason, _) = sv_client::state::read_turbo_guard();
-                        say!(
-                            "{}",
-                            cli::degraded_status_json(
-                                &policy.control_read(),
-                                &policy.tier_read(),
-                                &policy.fan_source_read(),
-                                &guard,
-                                &reason,
-                                sv_client::cpu_temp_c(),
-                            )
+                        let mut value = cli::degraded_status_json(
+                            &policy.control_read(),
+                            &policy.tier_read(),
+                            &policy.fan_source_read(),
+                            &guard,
+                            &reason,
+                            sv_client::cpu_temp_c(),
                         );
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("platform".to_owned(), cli::platform_json(&platform));
+                        }
+                        say!("{value}");
                         return Ok(ExitCode::from(EXIT_OK));
                     }
                     Err(err) => return Err(err),
@@ -530,6 +544,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 })?;
                 cli::add_status_policy_fields(&mut value, &control, &intent, &source);
                 if let Some(object) = value.as_object_mut() {
+                    // TASKS r147 S1: the same decision the write commands use.
+                    object.insert("platform".to_owned(), cli::platform_json(&platform));
                     let text = |value: Option<&str>| {
                         value.map_or(serde_json::Value::Null, |text| {
                             serde_json::Value::String(text.to_owned())
@@ -599,6 +615,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                                 sv_client::cpu_temp_c(),
                             )
                         );
+                        if let Some(notice) = sv_client::present::platform_notice(&platform, &text)
+                        {
+                            say!("{notice}");
+                        }
                         return Ok(ExitCode::from(EXIT_OK));
                     }
                     Err(err) => return Err(CliError::unreachable(err)),
@@ -622,6 +642,9 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 sv_client::cpu_temp_c(),
             ) {
                 say!("{text}");
+            }
+            if let Some(notice) = sv_client::present::platform_notice(&platform, &text) {
+                say!("{notice}");
             }
             reply_outcome(&reply)?;
             Ok(ExitCode::from(EXIT_OK))

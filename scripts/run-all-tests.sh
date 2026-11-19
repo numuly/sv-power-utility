@@ -96,6 +96,11 @@ fi
 echo "== epp drill (isolated, 13 cases)"
 "$ROOT/scripts/epp-drill.sh"
 
+# TASKS r147 S1: the platform gate's zero-write proof and its counter-test (remove the block
+# and the same unsupported record writes, so the drill can see what it is testing).
+echo "== platform drill (isolated, 6 cases)"
+"$ROOT/scripts/platform-drill.sh"
+
 echo "== policy single source (TASKS C3) + self-test (TASKS S4)"
 "$ROOT/scripts/check-policy-single-source.sh"
 "$ROOT/scripts/check-policy-single-source.sh" --self-test

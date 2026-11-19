@@ -1370,6 +1370,41 @@ pub fn degraded_status_json(
     })
 }
 
+/// TASKS r147 S1: the `platform` object of `sv status --json` (additive; the wire protocol
+/// is unchanged). `supported` is `null` when the model could not be read (fail-closed).
+#[must_use]
+pub fn platform_json(read: &sv_core::platform::PlatformRead) -> serde_json::Value {
+    serde_json::json!({
+        "id": read.id,
+        "supported": read.supported,
+        "forced": read.forced,
+        "source": read.source.as_str(),
+    })
+}
+
+/// TASKS r147 S1: does this command write the machine (hardware or the policy files it
+/// claims to control)? Those commands exit 3 on an unsupported platform with the reason.
+///
+/// The read forms (`sv pl`, `sv fan-profile`, `sv tier`, `sv firmware status`, …) are NOT
+/// gated: a user must still be able to see the reason.
+#[must_use]
+pub fn writes_machine(name: &str, args: &[String]) -> bool {
+    let value = |arg: &String| !arg.starts_with('-');
+    match name {
+        "fan-speed" | "restore" | "preset" => true,
+        "pl" | "tier" | "intent" | "turbo" => args.iter().any(value),
+        "fan-profile" => args
+            .iter()
+            .filter(|arg| value(arg))
+            .any(|arg| arg.as_str() != "list"),
+        "firmware" | "mode" => args
+            .iter()
+            .filter(|arg| value(arg))
+            .any(|arg| arg.as_str() != "status"),
+        _ => false,
+    }
+}
+
 /// TASKS r142 S3: the additive policy fields of `sv status --json`.
 ///
 /// They are NOT on the wire (the protocol is unchanged); `main` layers them onto the

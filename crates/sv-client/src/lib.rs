@@ -27,6 +27,7 @@
 pub mod acpi;
 pub mod config;
 pub mod paths;
+pub mod platform;
 pub mod policy;
 pub mod ppd;
 pub mod present;

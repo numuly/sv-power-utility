@@ -14,17 +14,13 @@
 use crate::acpi::AcpiAction;
 use sv_core::{Curve, PowerLimits, Spp};
 
-/// TASKS r145 S2: the model this build targets. `detect` accepts this prefix; every
-/// register sequence below is CF-SV1-specific, so starting on another model would write
-/// unknown meanings into a write-then-read mailbox.
-pub const SUPPORTED_PREFIX: &str = "CFSV1";
-
-/// TASKS r145 S2: read `/sys/class/dmi/id/product_name` (or a drill directory) and decide
-/// whether this is an SV1.
+/// TASKS r145 S2 / r147 S1: read `/sys/class/dmi/id/product_name` (or a drill directory) and
+/// decide whether this is a supported model. The ALLOWLIST lives in
+/// [`sv_core::platform`] -- this is only the I/O half.
 ///
 /// # Errors
-/// The file is unreadable/empty, or the model is not `CFSV1*`.
-pub fn detect(dmi_dir: &std::path::Path) -> Result<String, String> {
+/// The file is unreadable/empty, or the model is outside the allowlist.
+pub fn product_name(dmi_dir: &std::path::Path) -> Result<String, String> {
     let path = dmi_dir.join("product_name");
     let name = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?
@@ -33,14 +29,79 @@ pub fn detect(dmi_dir: &std::path::Path) -> Result<String, String> {
     if name.is_empty() {
         return Err(format!("{} is empty", path.display()));
     }
-    if name.starts_with(SUPPORTED_PREFIX) {
+    Ok(name)
+}
+
+pub fn detect(dmi_dir: &std::path::Path) -> Result<String, String> {
+    let name = product_name(dmi_dir)?;
+    if sv_core::platform::platform_support(&name) {
         Ok(name)
     } else {
         Err(format!(
-            "unsupported platform {name:?} (this build writes the {SUPPORTED_PREFIX} EC \
-             contract)"
+            "unsupported platform {name:?} (this build writes the {} EC contract)",
+            sv_core::platform::SUPPORTED_PREFIX
         ))
     }
+}
+
+/// TASKS r147 S1: where the executor records its platform decision, for every OTHER writer
+/// (the governor, `sv-epp`, the CLI/tray). 0644 so an unprivileged reader can see WHY the
+/// machine is not driven. `SV_PLATFORM_RECORD` is the test/drill seam.
+pub const RECORD_PATH: &str = "/run/sv-platform/platform";
+/// Default DMI directory (`SV_HW_DMI_DIR` overrides it for tests/drills).
+pub const DMI_DIR: &str = "/sys/class/dmi/id";
+
+/// The DMI directory this process checks.
+#[must_use]
+pub fn dmi_dir() -> std::path::PathBuf {
+    std::env::var_os("SV_HW_DMI_DIR").map_or_else(
+        || std::path::PathBuf::from(DMI_DIR),
+        std::path::PathBuf::from,
+    )
+}
+
+/// The record path (`SV_PLATFORM_RECORD` overrides).
+#[must_use]
+pub fn record_path() -> std::path::PathBuf {
+    std::env::var_os("SV_PLATFORM_RECORD").map_or_else(
+        || std::path::PathBuf::from(RECORD_PATH),
+        std::path::PathBuf::from,
+    )
+}
+
+/// Write the platform record (atomic rename, 0644). Best-effort: the caller journals a
+/// warning, but a record failure must not change the platform DECISION.
+///
+/// # Errors
+/// The file could not be written/renamed.
+pub fn write_record(id: Option<&str>, supported: bool, forced: bool) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = record_path();
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let text = format!(
+        "id={}\nsupported={}\nforced={}\npid={}\nboot_id={boot_id}\n",
+        id.unwrap_or("unknown"),
+        if supported { "yes" } else { "no" },
+        if forced { "yes" } else { "no" },
+        std::process::id(),
+    );
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.flush()?;
+        Ok(())
+    };
+    if let Err(err) = write().and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// The EC namespace (DSDT-defined).

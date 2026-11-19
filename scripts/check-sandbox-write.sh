@@ -19,6 +19,9 @@ TMPFILES="$SYSTEMD_DIR/sv-sentinel.tmpfiles.conf"
 CASES=(
   "sv-sentinel.service:/run/sv-sentinel/.sandbox-probe-sentinel"
   "sv-epp.service:/run/sv-sentinel/.sandbox-probe-epp"
+  # TASKS r147 S1: the executor records its platform decision here before it drops
+  # privileges; every other writer reads it. Same /run exemption as the governor's files.
+  "sv-hw.service:/run/sv-platform/.sandbox-probe-hw"
   # 2026-11-07 R2: the governor publishes its fan source here. `/run` is exempt from
   # ProtectSystem=strict, and the governor already writes the heartbeat in this directory;
   # this probe proves the real `User=sv`/`Group=sv-ctl` identity can create the file.
@@ -104,7 +107,7 @@ fi
 #     ExecStart ever runs (2026-11-04: 4291 restarts);
 #   * ProtectKernelTunables is why the hole is needed (it makes /proc read-only; /proc is
 #     exempt from ProtectSystem=strict, so the hole is NOT about that).
-if grep -qE '^ReadWritePaths=-/proc/acpi/call$' "$SYSTEMD_DIR/sv-hw.service"; then
+if grep -qE '^ReadWritePaths=-/proc/acpi/call -/run/sv-platform$' "$SYSTEMD_DIR/sv-hw.service"; then
   echo "PASS: sv-hw.service exposes /proc/acpi/call with the tolerant '-' prefix"
 else
   echo "FAIL: sv-hw.service must set ReadWritePaths=-/proc/acpi/call (the '-': a missing" >&2

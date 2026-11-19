@@ -9,6 +9,9 @@
 > **现状（2026-11-19，r141）：真机常态运行，收尾/证据化仍在进行（未认证）。** 两进程系统在真机运行
 > （连续风扇 `0x77` + VR/die/皮肤 PL 回路）；
 > 对外部写者（PPD / 内核 `platform_profile`）已有**所有权协议**（`docs/OWNERSHIP.md`）。
+>
+> **平台支持：只有 `CFSV1*`**（CF-SV1 系列）。配置只选风扇档名，不能新增机型；完整说明
+> 和“新机型真正需要什么”见 `docs/PLATFORMS.md`。
 > **与上游 `panafanpwr` 的关系：借鉴其 EC 接口认知、独立实现——不依赖、不反哺。**
 
 ## 状态
@@ -76,7 +79,7 @@ sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、c
 sv restore                 # 真跑；不停服务、不改 autostart、不删配置
 sv off / sv on             # 停/起整套（off 不改 turbo；autostart 不动）
 sv autostart status        # 六个系统单元 + 托盘 user unit 的 enablement
-sv doctor [--all|--json]   # 13 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
+sv doctor [--all|--json]   # 14 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
 ```
 
 机器可读：成功时 `--json` 是原 envelope；**失败时 stdout 恰好一个**
@@ -124,8 +127,8 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 
 **守卫（pl）**：`pl1/pl2` 必须在 `[3, 20] W` 内，越界**拒绝而不是钳位**（且拒绝时零寄存器写入）；
 `0x00` 永不写入。守卫在**特权侧**独立执行一遍——不信任客户端。
-（没有 DMI/平台检查：在非 SV1 上这些寄存器本来就写不进去，`sv-hw` 会报 EC 错误，而不是
-先“拒绝平台”。）
+（平台判定在**打开 EC 邮箱之前**：`sv-hw` 只驱动 `CFSV1*`，其他机型写记录并 exit 1；
+治理器/`sv-epp`/CLI 读同一份记录，见 `docs/PLATFORMS.md`。`--force-platform` 只用于演练。）
 
 **PL 为什么有独立心跳**：`0xCA/0xCB` 是直写（绕过 `SEPL`），会被 `REPL` 冲掉——而冲掉它的
 不止唤醒：`panafanpwrd-resume.service` 在**每次**唤醒都会重应用功率档（与睡眠长短无关），

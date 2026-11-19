@@ -165,6 +165,11 @@ fn read_boot_id() -> Option<String> {
 }
 
 impl Host for FileHost {
+    /// TASKS r147 S1: the executor's record (same boot) -> the local DMI -> fail-closed.
+    fn platform(&self) -> sv_core::platform::PlatformRead {
+        sv_client::platform::read()
+    }
+
     fn read_mode(&self) -> PolicyRead {
         PolicyRead::from_io(std::fs::read_to_string(&self.mode_file))
     }

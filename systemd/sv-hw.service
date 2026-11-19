@@ -80,6 +80,12 @@ RestartSec=5
 RuntimeDirectory=sv
 RuntimeDirectoryMode=0750
 
+# TASKS r147 S1: the platform record (`/run/sv-platform/platform`, 0644) is written BEFORE
+# privileges drop, so the governor / sv-epp / CLI / tray all read the executor's decision.
+# It gets its OWN root-owned directory: /run/sv-sentinel is `sv:sv-ctl 0755` (T114 T168
+# deliberately not group-writable), and this unit has no CAP_DAC_OVERRIDE -- root would get
+# EACCES there. The runtime probe in scripts/check-sandbox-write.sh replays this sandbox.
+
 # Minimal sandbox (verify with `systemd-analyze security`).
 User=root
 # Group= is what lets the control socket be born in the right group WITHOUT a capability:
@@ -100,7 +106,10 @@ ProtectSystem=strict
 # (226/NAMESPACE) BEFORE ExecStart ever runs -- an opaque restart loop that says nothing about
 # the real cause. With `-`, a missing mailbox is ignored and the binary itself reports
 # "/proc/acpi/call not found -- is the acpi_call module loaded?".
-ReadWritePaths=-/proc/acpi/call
+# TASKS r147 S1: the platform record is written here before the privilege drop. The `-`
+# prefix has the same load-bearing reason as the mailbox entry (a missing path must not kill
+# the start); measured by scripts/check-sandbox-write.sh.
+ReadWritePaths=-/proc/acpi/call -/run/sv-platform
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes

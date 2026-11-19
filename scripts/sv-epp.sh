@@ -23,6 +23,10 @@ APPLIED_FILE="${SV_EPP_APPLIED:-/run/sv-sentinel/epp-applied}"
 NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
 EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
 SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
+# TASKS r147 S1: the executor's platform record (same boot) and the read-only probe used when
+# it is missing/stale. Both are overridable for the zero-write drill.
+SV_HW_BIN="${SV_HW_BIN:-/usr/local/bin/sv-hw}"
+PLATFORM_RECORD="${SV_PLATFORM_RECORD:-/run/sv-platform/platform}"
 # TASKS r66 T75: the SAME governor config the CLI/tray use. Passing no `--config` made this
 # read the default `/etc/sv.conf` even when the stack was configured elsewhere, so the lever
 # could be written from a different mode/tier pair than the one governing.
@@ -190,6 +194,63 @@ set_epp() {
   return $rc
 }
 
+# >>> platform gate (r147 S1) -- scripts/platform-drill.sh removes this block for its
+# counter-test; keep the markers.
+# TASKS r147 S1: the SAME platform decision the executor and the governor use. A record from
+# THIS boot is authoritative; a missing/old-boot record falls back to `sv-hw --check-platform`
+# (read-only: no ACPI, no socket, no accessor lock). Prints `<allowed> <id>`.
+platform_decision() {
+  local id="" supported="" forced="" bid="" cur
+  if [ -r "$PLATFORM_RECORD" ]; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        id) id="$value" ;;
+        supported) supported="$value" ;;
+        forced) forced="$value" ;;
+        boot_id) bid="$value" ;;
+      esac
+    done < "$PLATFORM_RECORD"
+    cur="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    if [ -n "$bid" ] && [ "$bid" = "$cur" ]; then
+      if [ "$forced" = yes ] || [ "$supported" = yes ]; then
+        printf 'yes %s\n' "${id:-unknown}"
+      else
+        printf 'no %s\n' "${id:-unknown}"
+      fi
+      return 0
+    fi
+  fi
+  if [ -x "$SV_HW_BIN" ]; then
+    local out sid ssup
+    out="$("$SV_HW_BIN" --check-platform 2>/dev/null)" || {
+      printf 'no unknown\n'
+      return 0
+    }
+    while IFS='=' read -r key value; do
+      case "$key" in
+        id) sid="$value" ;;
+        supported) ssup="$value" ;;
+      esac
+    done <<< "$out"
+    if [ "$ssup" = yes ]; then
+      printf 'yes %s\n' "${sid:-unknown}"
+    else
+      printf 'no %s\n' "${sid:-unknown}"
+    fi
+    return 0
+  fi
+  printf 'no unknown\n'
+}
+
+read -r platform_ok platform_id < <(platform_decision)
+if [ "$platform_ok" != yes ]; then
+  # ZERO writes (TASKS r147 S1): no sysfs, no applied record, no policy spawn. Exit 0 so the
+  # timer does not mark the unit failed for a machine this build never claimed to drive.
+  log "skipped: unsupported platform (${platform_id:-unknown})"
+  exit 0
+fi
+
+# <<< platform gate (r147 S1)
 # TASKS C2: the mode, the tier, the AC state and the lever they imply come from `sv policy`,
 # the ONE reader of the policy files. The three-case mapping that used to live here moved to
 # `sv_core::policy::epp_for`, so sv-epp can no longer disagree with the governor.

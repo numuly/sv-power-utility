@@ -2024,3 +2024,39 @@ fn an_unreachable_view_keeps_the_local_cpu_temperature() {
     };
     assert!(readings_rows(&live, &en)[1].ends_with("48 °C"));
 }
+
+/// TASKS r147 S1/S2: the ONE platform sentence, four states. Supported machines get no line
+/// (nothing changed); forced is always visible (a drill); unsupported/unknown name the reason.
+#[test]
+fn the_platform_notice_covers_four_states() {
+    use sv_core::platform::{PlatformRead, PlatformSource};
+    let zh = text_for("zh_CN.UTF-8");
+    assert!(platform_notice(&PlatformRead::assumed(), &zh).is_none());
+
+    let forced = PlatformRead::new("XPS-13", true, PlatformSource::Record);
+    let line = platform_notice(&forced, &zh).expect("forced is visible");
+    assert!(
+        line.contains("forced platform") && line.contains("XPS-13"),
+        "{line}"
+    );
+
+    let other = PlatformRead::new("XPS-13", false, PlatformSource::Dmi);
+    let line = platform_notice(&other, &zh).expect("unsupported is visible");
+    assert!(line.contains("unsupported-platform"), "{line}");
+    assert!(line.contains("CFSV1"), "the allowlist is named: {line}");
+    assert!(line.contains("XPS-13"), "the model is named: {line}");
+    assert!(line.contains("未写入"), "nothing written: {line}");
+
+    let unknown = PlatformRead::unknown();
+    let line = platform_notice(&unknown, &zh).expect("unknown is visible");
+    assert!(line.contains("platform-unknown"), "{line}");
+
+    // English says the same thing and never leaks CJK.
+    let en = text_for("en_US.UTF-8");
+    let line = platform_notice(&other, &en).expect("visible");
+    assert!(line.contains("this build drives CFSV1* only"), "{line}");
+    assert!(
+        !line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "{line}"
+    );
+}
