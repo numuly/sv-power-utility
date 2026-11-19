@@ -635,6 +635,52 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
     }
 }
 
+/// TASKS r143 S1: what the OS lever should be, and whether the machine disagrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeverCheck {
+    /// The `no_turbo` the governor wants (the guard already applied).
+    pub desired_no_turbo: u8,
+    /// The EPP personality the governor wants (`mode=system` still names one, but does not
+    /// compare it -- PPD owns it there).
+    pub desired_epp: &'static str,
+    /// `Some("no_turbo")` / `Some("epp")` when the actual machine disagrees (or is unknown).
+    pub dirty: Option<&'static str>,
+}
+
+/// TASKS r143 S1: compare the lever `epp_for` implies with what the machine actually has.
+///
+/// The governor runs every 5 s and reads `no_turbo` + the EPP consensus anyway; only a
+/// mismatch (or an unreadable value) needs the root applier, so the 5 s promise survives
+/// without a 5 s root process. `mode=system` compares `no_turbo` only: EPP there belongs to
+/// PPD and fighting it would be the old bug.
+#[must_use]
+pub fn lever_check(
+    control: ControlMode,
+    intent: Spp,
+    on_ac: bool,
+    turbo: Turbo,
+    guard_allow: bool,
+    actual_no_turbo: Option<u8>,
+    actual_epp: Option<&str>,
+) -> LeverCheck {
+    let (mut no_turbo, epp) = epp_for(control, intent, on_ac, turbo);
+    if no_turbo == 0 && !guard_allow {
+        no_turbo = 1;
+    }
+    let dirty = if actual_no_turbo != Some(no_turbo) {
+        Some("no_turbo")
+    } else if control == ControlMode::Sv && actual_epp.is_none_or(|actual| actual != epp) {
+        Some("epp")
+    } else {
+        None
+    };
+    LeverCheck {
+        desired_no_turbo: no_turbo,
+        desired_epp: epp,
+        dirty,
+    }
+}
+
 /// The manual-fan marker's state, flattened for the snapshot vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManualFanState {
@@ -1732,6 +1778,55 @@ mod tests {
     }
 
     /// TASKS r109 T151: the guard only ever turns a requested 0 into 1.
+    /// TASKS r143 S1: the computed lever and the mismatch classification (incl. the guard,
+    /// unknown reads and the `mode=system` EPP hand-back).
+    #[test]
+    fn the_lever_check_names_the_disagreeing_half() {
+        use ControlMode::{Sv, System};
+        let check = |control, turbo, guard, no_turbo, epp| {
+            lever_check(
+                control,
+                Spp::Balanced,
+                true,
+                turbo,
+                guard,
+                no_turbo,
+                Some(epp),
+            )
+        };
+        assert_eq!(
+            check(Sv, Turbo::Auto, true, Some(1), "balance_performance").dirty,
+            None
+        );
+        // A requested `no_turbo=0` needs a fresh allow guard.
+        let denied = check(Sv, Turbo::On, false, Some(0), "balance_performance");
+        assert_eq!(denied.desired_no_turbo, 1);
+        assert_eq!(denied.dirty, Some("no_turbo"));
+        // Unreadable nodes are a mismatch (the applier should run and write).
+        assert_eq!(
+            check(Sv, Turbo::Auto, true, None, "balance_performance").dirty,
+            Some("no_turbo")
+        );
+        assert_eq!(
+            lever_check(Sv, Spp::Balanced, true, Turbo::Auto, true, Some(1), None).dirty,
+            Some("epp")
+        );
+        // A mixed consensus is not "balance_performance".
+        assert_eq!(
+            check(Sv, Turbo::Auto, true, Some(1), "mixed").dirty,
+            Some("epp")
+        );
+        // system mode: EPP belongs to PPD, no_turbo is still ours.
+        assert_eq!(
+            check(System, Turbo::Auto, true, Some(0), "power").dirty,
+            None
+        );
+        assert_eq!(
+            check(System, Turbo::Auto, true, Some(1), "power").dirty,
+            Some("no_turbo")
+        );
+    }
+
     #[test]
     fn the_guarded_lever_only_denies() {
         let mut snapshot = bare_snapshot();

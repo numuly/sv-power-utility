@@ -116,6 +116,13 @@ pub struct TurboGuardState {
 }
 
 impl TurboGuardState {
+    /// TASKS r143 S1: the state the last `step` decided (a fresh process starts allowing --
+    /// the lever step runs before any guard verdict and must not force turbo off).
+    #[must_use]
+    pub fn is_allow(&self) -> bool {
+        !self.blocked
+    }
+
     /// Evaluate one tick. Pure: no clock, no file.
     pub fn step(&mut self, input: TurboGuardInput) -> TurboGuardOutcome {
         let skin = match (input.skin1, input.skin2) {

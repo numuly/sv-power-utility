@@ -25,7 +25,7 @@ pub use crate::RETRY_BACKOFF_S;
 /// TASKS r142 S1: the number of ordered steps one tick runs. It is a CONSTANT because the
 /// docs (`AGENTS.md`, `docs/README.md`, `curve.rs`) and `scripts/check-doc-truth.sh` quote it;
 /// a new step must update one number, not four prose lines.
-pub const STEPS: usize = 15;
+pub const STEPS: usize = 16;
 
 /// Everything one tick's later steps need, filled in step by step (round 30 S7).
 ///
@@ -82,6 +82,12 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// TASKS r141 S3: the executor's fan claim as observed THIS tick (before our writes).
     /// The source record is published after the fan step, where it needs this value.
     observed_claim: String,
+    /// TASKS r143 S1: the last `(control, no_turbo, epp)` published to `lever`.
+    last_lever: Option<(crate::ControlMode, u8, &'static str)>,
+    /// When `lever-dirty` was last written (the 60 s retry bound while a mismatch holds).
+    last_dirty_attempt: Option<crate::BootTime>,
+    /// Whether the current mismatch was already journalled (once per episode).
+    dirty_logged: bool,
 }
 
 impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> std::fmt::Debug
@@ -173,6 +179,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             publish: crate::publish_state::PublishState::default(),
             guard: crate::TurboGuardState::default(),
             observed_claim: String::new(),
+            last_lever: None,
+            last_dirty_attempt: None,
+            dirty_logged: false,
         }
     }
 
@@ -305,6 +314,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         if system {
             let telemetry = self.hw.telemetry();
             self.guard_step(Some(t), now, telemetry.as_ref());
+            // TASKS r143 S1: system mode still owns `no_turbo`; EPP belongs to PPD.
+            self.lever_step(now);
         }
         if self.system_step(now) {
             return Ok(());
@@ -357,6 +368,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // Step 15: publish the fan source with what the controllers hold NOW (TASKS r141 S3).
         // It has to be last: the pre-write claim cannot describe a duty this tick turned on.
         self.publish_step(&ctx);
+        // Step 16: publish the OS lever and ask the root applier only when the machine
+        // disagrees (TASKS r143 S1). Last, so the auto tier chosen this tick is reflected.
+        self.lever_step(now);
         Ok(())
     }
 
@@ -1550,6 +1564,78 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.publish_fan_source(source, ctx.now, self.fan.duty());
     }
 
+    /// Step 16 (TASKS r143 S1): check the OS lever the governor wants against the machine.
+    ///
+    /// The governor already wakes every 5 s, so this REPLACES the 5 s root `sv-epp` poll: a
+    /// consistent lever writes nothing, a mismatch (or an unreadable node) writes
+    /// `lever-dirty` for `sv-epp.path` to act on, bounded to one attempt per
+    /// [`crate::RETRY_BACKOFF_S`] and journalled once per episode. `mode=system` compares
+    /// `no_turbo` only -- EPP is PPD's there.
+    fn lever_step(&mut self, now: crate::BootTime) {
+        if self.config.dry_run {
+            return;
+        }
+        let control = self.policy.mode;
+        let intent = self.policy.effective_tier(self.loop_state.battery_now);
+        let on_ac = self.loop_state.battery_now != Some(true);
+        let turbo = crate::policy::classify_turbo(self.host.read_turbo()).value;
+        let actual_no_turbo = self.host.read_no_turbo();
+        let actual_epp = self.host.read_epp();
+        // A Host that models no lever at all (every test/sim mock, by the trait defaults)
+        // must stay inert: "the mock cannot tell" is not "the machine disagrees".
+        if actual_no_turbo.is_none() && actual_epp.is_none() {
+            return;
+        }
+        let check = crate::policy::lever_check(
+            control,
+            intent,
+            on_ac,
+            turbo,
+            self.guard.is_allow(),
+            actual_no_turbo,
+            actual_epp.as_deref(),
+        );
+        let key = (control, check.desired_no_turbo, check.desired_epp);
+        if self.last_lever != Some(key) {
+            match self.host.write_lever(
+                control.name(),
+                check.desired_no_turbo,
+                check.desired_epp,
+                now.0,
+            ) {
+                Ok(()) => self.last_lever = Some(key),
+                Err(err) => self
+                    .journal
+                    .warn(&format!("cannot publish the OS lever: {err}")),
+            }
+        }
+        match check.dirty {
+            Some(reason) => {
+                let due = self
+                    .last_dirty_attempt
+                    .is_none_or(|last| now.saturating_since(last) >= crate::RETRY_BACKOFF_S);
+                if due {
+                    self.last_dirty_attempt = Some(now);
+                    if let Err(err) = self.host.write_lever_dirty(now.0, reason) {
+                        self.journal
+                            .warn(&format!("cannot write lever-dirty: {err}"));
+                    }
+                    if !self.dirty_logged {
+                        self.journal.event(&format!(
+                            "os lever: {reason} differs from the desired lever                              (no_turbo={} epp={}); asking sv-epp to apply it",
+                            check.desired_no_turbo, check.desired_epp
+                        ));
+                        self.dirty_logged = true;
+                    }
+                }
+            }
+            None => {
+                self.last_dirty_attempt = None;
+                self.dirty_logged = false;
+            }
+        }
+    }
+
     /// The PL the governor currently wants, if PL control is enabled at all.
     ///
     /// `None` (the default) means the governor never touches `0xCA`/`0xCB`. With
@@ -2089,6 +2175,106 @@ mod tests {
         }
         fn cpu_busy_pct(&self) -> Option<u8> {
             self.0
+        }
+    }
+
+    /// TASKS r143 S1: a host with a scripted OS lever and recorded writes.
+    #[derive(Clone)]
+    struct LeverHost {
+        turbo: crate::PolicyRead,
+        no_turbo: Option<u8>,
+        epp: Option<String>,
+        levers: Arc<std::sync::Mutex<Vec<(String, u8, String)>>>,
+        dirty: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Default for LeverHost {
+        fn default() -> Self {
+            Self {
+                turbo: crate::PolicyRead::Missing,
+                no_turbo: Some(1),
+                epp: Some("balance_performance".to_owned()),
+                levers: Arc::default(),
+                dirty: Arc::default(),
+            }
+        }
+    }
+
+    impl Host for LeverHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn read_turbo(&self) -> crate::PolicyRead {
+            self.turbo.clone()
+        }
+        fn read_no_turbo(&self) -> Option<u8> {
+            self.no_turbo
+        }
+        fn read_epp(&self) -> Option<String> {
+            self.epp.clone()
+        }
+        fn write_lever(
+            &self,
+            control: &str,
+            no_turbo: u8,
+            epp: &str,
+            _boot_time: u64,
+        ) -> Result<(), String> {
+            self.levers.lock().expect("lever lock").push((
+                control.to_owned(),
+                no_turbo,
+                epp.to_owned(),
+            ));
+            Ok(())
+        }
+        fn write_lever_dirty(&self, _boot_time: u64, reason: &str) -> Result<(), String> {
+            self.dirty
+                .lock()
+                .expect("dirty lock")
+                .push(reason.to_owned());
+            Ok(())
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            Some(100)
         }
     }
 
@@ -4723,6 +4909,100 @@ mod tests {
             Some(&("continuous".to_owned(), duty)),
             "the record must name the duty the fan step just landed: {writes:?}"
         );
+    }
+
+    /// TASKS r143 S1: the lever check asks the root applier only on a mismatch, once per
+    /// episode, and re-asks on the 60 s bound while the mismatch holds -- never per tick.
+    #[test]
+    fn the_lever_check_asks_epp_once_per_mismatch() {
+        let host = LeverHost {
+            no_turbo: Some(0),
+            epp: Some("balance_performance".to_owned()),
+            ..LeverHost::default()
+        };
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal.clone(),
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.loop_state.battery_now = Some(false);
+
+        daemon.lever_step(crate::BootTime(100));
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
+        assert_eq!(journal.count("differs from the desired lever"), 1);
+        assert_eq!(host.levers.lock().expect("levers").len(), 1);
+
+        daemon.lever_step(crate::BootTime(105));
+        assert_eq!(
+            host.dirty.lock().expect("dirty").len(),
+            1,
+            "no per-tick storm"
+        );
+        assert_eq!(journal.count("differs from the desired lever"), 1);
+
+        daemon.lever_step(crate::BootTime(160));
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 2, "60 s retry");
+    }
+
+    /// TASKS r143 S1: a consistent machine writes no dirty file, and the lever file is
+    /// republished only when the desired triple changes.
+    #[test]
+    fn a_consistent_lever_writes_no_dirty_request() {
+        let host = LeverHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.loop_state.battery_now = Some(false);
+
+        daemon.lever_step(crate::BootTime(100));
+        daemon.lever_step(crate::BootTime(105));
+        assert!(host.dirty.lock().expect("dirty").is_empty());
+        assert_eq!(
+            host.levers.lock().expect("levers").clone(),
+            vec![("sv".to_owned(), 1, "balance_performance".to_owned())]
+        );
+    }
+
+    /// TASKS r143 S1: `mode=system` hands EPP to PPD, so a different personality is NOT a
+    /// mismatch; `no_turbo` still is.
+    #[test]
+    fn system_mode_checks_only_no_turbo() {
+        let host = LeverHost {
+            no_turbo: Some(0),
+            epp: Some("power".to_owned()),
+            ..LeverHost::default()
+        };
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = crate::ControlMode::System;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.loop_state.battery_now = Some(false);
+
+        daemon.lever_step(crate::BootTime(100));
+        assert!(
+            host.dirty.lock().expect("dirty").is_empty(),
+            "system: EPP is PPD's"
+        );
+        assert_eq!(host.levers.lock().expect("levers")[0].0, "system");
     }
 
     /// TASKS r141 S1: a `set-power-limits` that stays in the envelope writes only 0xCA/0xCB,

@@ -72,5 +72,7 @@
 
 - `/etc/sv.conf`（治理器）、`/etc/sv-hw.conf`（执行器）、`/etc/sv-profiles.conf`（三档安全映射）。
 - `RETIRED_KEYS` 7 个：兼容旧配置，只警告、不静默删。
-- `sv-epp.timer` + udev 规则是“事件 + 后备”，不是重复；保留。
+- `sv-epp.path` + `sv-epp.timer` 是“事件 + 后备”，不是重复；TASKS r143 起 timer 是
+  **5 min** 后备，主路径是治理器每 5 s 自己比对 `no_turbo`/EPP 后发布的 `lever`/
+  `lever-dirty` 事件（外部写者的 5 s 纠正承诺不变）。
 - `/etc/sv-soak-window.conf` 与 `sv-soak-window-verdict.*` 属于旧 24 h 流程，已移除；verdict 改为手动 `sv-soak-verdict --since`。

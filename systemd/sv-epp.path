@@ -1,23 +1,25 @@
 # SV EPP/turbo applier path trigger (round 33.2 S2).
 #
-# The governor publishes the tier it selected to /run/sv-sentinel/auto-tier (atomic rename).
-# This path unit starts the existing oneshot applier the moment that file changes, so a tier
-# switch reaches the OS lever in well under a second instead of waiting for the 5 s timer.
-# It is a trigger, NOT a daemon: sv-epp.service stays the only writer and keeps its sandbox,
-# and sv-epp.timer remains the 5 s backstop (a missed trigger, a cold boot, an external write).
+# The governor publishes the LEVER it wants (`/run/sv-sentinel/lever`) and a dirty marker when
+# the machine disagrees; this path unit starts the oneshot applier the moment either changes.
+# It is a trigger, NOT a daemon: sv-epp.service stays the only writer, and sv-epp.timer is the
+# 5 min backstop (a stopped/stuck governor, a cold boot).
+#
+# TASKS r143 S1: the `auto-tier` trigger was REMOVED on purpose. That file is a UI/soak record
+# refreshed every 60 s, so its atomic rewrite started the applier ~60x/hour even when nothing
+# had changed. The lever only changes when the desired lever actually changes; a tier change
+# changes the lever, so no coverage is lost.
 [Unit]
-Description=SV EPP/turbo applier path (event trigger on the auto tier)
+Description=SV EPP/turbo applier path (event trigger on the lever)
 
 [Path]
-PathChanged=/run/sv-sentinel/auto-tier
-# TASKS r112 T160: mode/tier changes (`sv mode`, `sv firmware`, `sv intent`) apply in <1 s,
-# not after the 5 s timer.
+# TASKS r112 T160: mode/tier changes (`sv mode`, `sv firmware`, `sv intent`) apply in <1 s.
 PathChanged=/var/lib/sv/mode
 PathModified=/var/lib/sv/mode
 PathChanged=/var/lib/sv/tier
 PathModified=/var/lib/sv/tier
 # TASKS r98 T135: the user's turbo override. `sv turbo` writes it via a same-directory
-# rename, so PathChanged (the event the auto-tier trigger already uses) is the reliable one;
+# rename, so PathChanged (the event the lever trigger already uses) is the reliable one;
 # PathModified stays for a direct in-place write (an editor, a hand test).
 PathChanged=/var/lib/sv/turbo
 PathModified=/var/lib/sv/turbo
@@ -25,6 +27,12 @@ PathModified=/var/lib/sv/turbo
 # refresh does not wake the applier.
 PathChanged=/run/sv-sentinel/turbo-guard-flip
 PathModified=/run/sv-sentinel/turbo-guard-flip
+# TASKS r143 S1: the governor publishes the desired lever (changed only) and a dirty marker
+# when the machine disagrees with it. Both are event triggers; the timer is the 5 min backstop.
+PathChanged=/run/sv-sentinel/lever
+PathModified=/run/sv-sentinel/lever
+PathChanged=/run/sv-sentinel/lever-dirty
+PathModified=/run/sv-sentinel/lever-dirty
 Unit=sv-epp.service
 
 [Install]

@@ -3,10 +3,11 @@ Description=SV EPP/turbo applier timer
 
 [Timer]
 OnBootSec=20s
-OnUnitActiveSec=5s
-# TASKS r110 T156: PPD/tuned may write no_turbo=0 on a profile switch and it is not a
-# dynamic scheduler; the 5 s timer is the backstop that corrects it within a few seconds.
-# The path triggers (auto-tier/turbo/flip) remain the <1 s main path.
+# TASKS r143 S1: the governor wakes every 5 s, reads `no_turbo`/EPP and publishes
+# `lever`/`lever-dirty`, so the applier runs ON DEMAND (path triggers). This timer is only
+# the backstop for a stopped/stuck governor: 5 min, not 5 s. The 5 s correction promise is
+# unchanged -- it now rides the governor's tick instead of a 5 s root process.
+OnUnitActiveSec=300s
 AccuracySec=1s
 
 [Install]

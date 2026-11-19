@@ -23,7 +23,7 @@
 
 代码结构（2026-11-09 重构后）：`sv-core` 的运行时状态在
 `fan`/`pl`/`curve`/`policy_state`/`publish_state`/`sensor_runtime` 六个控制器里，`engine` 只是
-`sv_core::engine::STEPS`（15）步编排器；行为基线是 `crates/sv-sim/traces/`（平时只比较，`UPDATE_TRACE=1` 才改写）。
+`sv_core::engine::STEPS`（16）步编排器；行为基线是 `crates/sv-sim/traces/`（平时只比较，`UPDATE_TRACE=1` 才改写）。
 
 不在本目录的东西：
 

@@ -95,7 +95,9 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 `tuned` 的 `balanced`/`balanced-battery` profile 带 `boost=1`，切 profile 时会写
 `no_turbo=0`；PPD 也可能写。它不是动态调度器。`mode=system` 下 sv 只让出
 **EPP/风扇/PL**，`no_turbo` 仍由 sv 的 `sv turbo` + turbo guard 决定：
-`sv-epp.timer` 已缩到 5 s，`sv-epp.path` 的 flip/auto-tier/turbo 触发是主路径；
+TASKS r143 S1: 治理器每 5 s **自己**读 `no_turbo`/EPP 比对期望，只在不一致时发布
+`lever-dirty` 让 root `sv-epp` 动手（5 s 承诺不变）；`sv-epp.path` 的 lever/dirty/
+auto-tier/turbo/flip 触发是主路径，`sv-epp.timer` 只做 **5 min 后备**（治理器停/卡）。
 `system + off`/电池在外部写 0 后会在 ≤5 s 内被写回 1。`sv` 停止时 guard 文件过期，
 同样按 deny 写回 1。
 

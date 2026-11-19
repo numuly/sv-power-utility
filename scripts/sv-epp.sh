@@ -27,6 +27,10 @@ SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
 # read the default `/etc/sv.conf` even when the stack was configured elsewhere, so the lever
 # could be written from a different mode/tier pair than the one governing.
 GOVERNOR_CONF="${SV_EPP_GOVERNOR_CONF:-/etc/sv.conf}"
+# TASKS r143 S1: the governor publishes the lever every tick it changes (and
+# `/run/sv-sentinel/lever-dirty` when the machine disagrees). Reading it replaces a
+# `sv policy --kv` spawn on every 5 s run; the old reader stays as the upgrade fallback.
+LEVER="${SV_LEVER:-/run/sv-sentinel/lever}"
 log() { logger -t sv-epp -- "$*" 2>/dev/null || echo "sv-epp: $*"; }
 # TASKS r41.1 S14: a write/confirm failure is a real problem and must reach the soak's
 # `journal_errors` (`journalctl -p warning`); a TEXT prefix does not set the priority
@@ -69,18 +73,25 @@ consensus_epp() {
 # never existed. One explicit mode is better than a fallback nobody can observe.
 write_applied() { # <status> <control> <got_turbo> <got_epp> [reason]
   local status="$1" control="$2" got_turbo="$3" got_epp="$4" reason="${5:-}"
-  local tmp
-  tmp="$(mktemp "${APPLIED_FILE}.XXXXXX" 2>/dev/null)" || {
-    log_warn "ERROR: cannot create $APPLIED_FILE"
-    return 1
-  }
-  {
+  local tmp body
+  body="$(
     printf 'applied=%s\n' "$status"
     printf 'control=%s\n' "$control"
     printf 'no_turbo=%s\n' "$got_turbo"
     printf 'epp=%s\n' "$got_epp"
     if [ -n "$reason" ]; then printf 'reason=%s\n' "$reason"; fi
-  } > "$tmp" || {
+  )"
+  # TASKS r143 S1: an unchanged record needs no mktemp/rename (this runs on every applier
+  # start; the content is what `sv policy`/`doctor` read).
+  if [ "$(cat "$APPLIED_FILE" 2>/dev/null)" = "$body" ]; then
+    [ "$status" = ok ] || [ "$status" = delegated ]
+    return
+  fi
+  tmp="$(mktemp "${APPLIED_FILE}.XXXXXX" 2>/dev/null)" || {
+    log_warn "ERROR: cannot create $APPLIED_FILE"
+    return 1
+  }
+  printf '%s' "$body" > "$tmp" || {
     rm -f "$tmp"
     log_warn "ERROR: cannot write $APPLIED_FILE"
     return 1
@@ -186,14 +197,37 @@ control=""
 no_turbo_want=""
 no_turbo_guarded=""
 epp_want=""
-while IFS='=' read -r key value; do
-  case "$key" in
-    control) control="$value" ;;
-    no_turbo) no_turbo_want="$value" ;;
-    no_turbo_guarded) no_turbo_guarded="$value" ;;
-    epp) epp_want="$value" ;;
-  esac
-done < <("$SV_BIN" --config "$GOVERNOR_CONF" policy --kv 2>/dev/null)
+# TASKS r143 S1: the governor's lever file wins; a missing file, an OLD BOOT's record or a
+# short record falls back to `sv policy --kv` (upgrade compatibility).
+read_lever() {
+  [ -r "$LEVER" ] || return 1
+  local lcontrol="" lno="" lepp="" lboot="" lbid="" cur
+  while IFS='=' read -r key value; do
+    case "$key" in
+      control) lcontrol="$value" ;;
+      no_turbo) lno="$value" ;;
+      epp) lepp="$value" ;;
+      boot_id) lbid="$value" ;;
+    esac
+  done < "$LEVER"
+  cur="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+  [ -n "$lcontrol" ] && [ -n "$lno" ] && [ -n "$lepp" ] && [ -n "$lbid" ] || return 1
+  [ "$lbid" = "$cur" ] || return 1
+  control="$lcontrol"
+  no_turbo_want="$lno"
+  epp_want="$lepp"
+  return 0
+}
+if ! read_lever; then
+  while IFS='=' read -r key value; do
+    case "$key" in
+      control) control="$value" ;;
+      no_turbo) no_turbo_want="$value" ;;
+      no_turbo_guarded) no_turbo_guarded="$value" ;;
+      epp) epp_want="$value" ;;
+    esac
+  done < <("$SV_BIN" --config "$GOVERNOR_CONF" policy --kv 2>/dev/null)
+fi
 
 # An unreadable policy snapshot means the governor's state cannot be established. The neutral
 # hand-back is the safe direction (EPP affects efficiency, not thermals): apply it once and say

@@ -17,6 +17,7 @@ use crate::cli::clear_manual_fan;
 pub struct FileHost {
     mode_file: PathBuf,
     intent_file: PathBuf,
+    turbo_file: PathBuf,
     manual_fan_file: PathBuf,
     fan_source_file: PathBuf,
     auto_tier_file: PathBuf,
@@ -29,6 +30,35 @@ pub struct FileHost {
     cpu_sample: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
 }
 
+/// TASKS r143 S1: the sysfs nodes the governor checks every tick (read-only).
+const NO_TURBO_PATH: &str = "/sys/devices/system/cpu/intel_pstate/no_turbo";
+const EPP_GLOB: &str = "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference";
+/// What the governor PUBLISHES for the root applier.
+const LEVER_PATH: &str = "/run/sv-sentinel/lever";
+const LEVER_DIRTY_PATH: &str = "/run/sv-sentinel/lever-dirty";
+
+fn lever_path() -> PathBuf {
+    std::env::var_os("SV_LEVER_PATH").map_or_else(|| PathBuf::from(LEVER_PATH), PathBuf::from)
+}
+
+fn lever_dirty_path() -> PathBuf {
+    std::env::var_os("SV_LEVER_DIRTY_PATH")
+        .map_or_else(|| PathBuf::from(LEVER_DIRTY_PATH), PathBuf::from)
+}
+
+/// Split a one-star pattern into `(dir, prefix, suffix)` for the CPU-entry name.
+fn split_glob(pattern: &str) -> Option<(PathBuf, String, String)> {
+    let star = pattern.find('*')?;
+    let (head, tail) = pattern.split_at(star);
+    let slash = head.rfind('/')?;
+    let dir = PathBuf::from(&head[..slash]);
+    let prefix = head[slash + 1..].to_owned();
+    // The suffix is only the rest of the ENTRY NAME (the first path segment after the star).
+    let rest = tail.trim_start_matches('*');
+    let segment = rest.split('/').next().unwrap_or("");
+    Some((dir, prefix, segment.to_owned()))
+}
+
 impl FileHost {
     /// Capture the paths from the (already loaded) configuration.
     #[must_use]
@@ -36,6 +66,7 @@ impl FileHost {
         Self {
             mode_file: config.mode_file.clone(),
             intent_file: config.intent_file.clone(),
+            turbo_file: config.turbo_file.clone(),
             manual_fan_file: config.manual_fan_file.clone(),
             fan_source_file: config.fan_source_file.clone(),
             auto_tier_file: config.auto_tier_file.clone(),
@@ -80,6 +111,84 @@ impl Host for FileHost {
 
     fn read_intent(&self) -> PolicyRead {
         PolicyRead::from_io(std::fs::read_to_string(&self.intent_file))
+    }
+
+    fn read_turbo(&self) -> PolicyRead {
+        PolicyRead::from_io(std::fs::read_to_string(&self.turbo_file))
+    }
+
+    fn read_no_turbo(&self) -> Option<u8> {
+        let path = std::env::var_os("SV_NO_TURBO_PATH")
+            .map_or_else(|| PathBuf::from(NO_TURBO_PATH), PathBuf::from);
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn read_epp(&self) -> Option<String> {
+        // `mixed` and `missing` are ANSWERS (the machine is inconsistent), not read failures.
+        let glob = std::env::var("SV_EPP_GLOB").unwrap_or_else(|_| EPP_GLOB.to_owned());
+        let (dir, prefix, suffix) = split_glob(&glob)?;
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut first: Option<String> = None;
+        let mut mixed = false;
+        let mut n = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
+                continue;
+            }
+            let path = entry.path().join("cpufreq/energy_performance_preference");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let value = text.trim().to_owned();
+            n += 1;
+            match &first {
+                None => first = Some(value),
+                Some(seen) if *seen != value => mixed = true,
+                _ => {}
+            }
+        }
+        if n == 0 {
+            return Some("missing".to_owned());
+        }
+        Some(if mixed {
+            "mixed".to_owned()
+        } else {
+            first.unwrap_or_else(|| "missing".to_owned())
+        })
+    }
+
+    fn write_lever(
+        &self,
+        control: &str,
+        no_turbo: u8,
+        epp: &str,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        let path = lever_path();
+        let boot_id = self.boot_id().unwrap_or_default();
+        let text = format!(
+            "control={control}\nno_turbo={no_turbo}\nepp={epp}\nboottime={boot_time}\nboot_id={boot_id}"
+        );
+        sv_client::policy::write_policy_file(&path, &text)
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    fn write_lever_dirty(&self, boot_time: u64, reason: &str) -> Result<(), String> {
+        let path = lever_dirty_path();
+        let seq = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("seq="))
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+            .saturating_add(1);
+        let boot_id = self.boot_id().unwrap_or_default();
+        let text = format!("boottime={boot_time}\nreason={reason}\nseq={seq}\nboot_id={boot_id}");
+        sv_client::policy::write_policy_file(&path, &text)
+            .map_err(|err| format!("{}: {err}", path.display()))
     }
 
     fn manual_fan(&self, now: u64) -> ManualFan {

@@ -64,6 +64,9 @@ export SV_NO_TURBO_PATH="$SB/sys/no_turbo"
 export SV_EPP_GLOB="$SB/sys/cpu*/cpufreq/energy_performance_preference"
 export SV_EPP_STATE="$SB/state/epp-state"
 export SV_EPP_APPLIED="$SB/state/epp-applied"
+# TASKS r143 S1: the governor's lever file. Nonexistent by default -> the `sv policy --kv`
+# fallback, which is what the existing cases assert; the lever cases write it explicitly.
+export SV_LEVER="$SB/state/lever"
 # TASKS r66 T75: the script reads the governor config named by this variable; pin it to the
 # drill's config so the classifier runs against the temp mode/tier files.
 export SV_EPP_GOVERNOR_CONF="$CONFIG"
@@ -439,6 +442,33 @@ else
   fail "the policy read does not pass --config"
   sed 's/^/     policy: /' "$DRILL_POLICY_LOG" >&2 || true
 fi
+
+# TASKS r143 S1: a matching lever is used DIRECTLY -- no `sv policy --kv` spawn -- and an
+# old-boot lever is rejected (fallback must read the policy).
+write_lever() { # <boot_id>
+  printf 'control=sv\nno_turbo=1\nepp=balance_performance\nboottime=%s\nboot_id=%s\n' \
+    "$(awk '{printf "%d", $1}' /proc/uptime)" "$1" > "$SV_LEVER"
+}
+echo 1 > "$SV_NO_TURBO_PATH"
+for f in $SV_EPP_GLOB; do echo balance_performance > "$f"; done
+if ! env SV_POWER_SUPPLY_DIR="$SB/power" bash -c : ; then fail "noop"; fi
+reset_case
+write_lever "$DRILL_BOOT_ID"
+CASES=$((CASES + 1))
+echo "== case: a matching lever skips sv policy"
+: > "$DRILL_POLICY_LOG"
+if ! env bash "$SCRIPT"; then fail "lever case exited non-zero"; fi
+if [ -s "$DRILL_POLICY_LOG" ]; then fail "a matching lever still spawned sv policy"; fi
+if ! grep -q '^applied=ok$' "$SV_EPP_APPLIED"; then fail "lever case did not apply"; fi
+
+reset_case
+write_lever "00000000-0000-0000-0000-000000000000"
+CASES=$((CASES + 1))
+echo "== case: an old-boot lever falls back to sv policy"
+: > "$DRILL_POLICY_LOG"
+if ! env bash "$SCRIPT"; then fail "old-boot lever case exited non-zero"; fi
+if [ ! -s "$DRILL_POLICY_LOG" ]; then fail "an old-boot lever did not fall back"; fi
+rm -f "$SV_LEVER"
 
 if [ "$FAILS" -ne 0 ]; then
   echo "EPP DRILL FAILED ($FAILS); sandbox: $SB" >&2

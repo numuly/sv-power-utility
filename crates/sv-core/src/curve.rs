@@ -1,7 +1,7 @@
 //! The curve/firmware controller (round 30 S5).
 //!
 //! Owns the desired-curve ledger, the reconcile/bootstrap bookkeeping and the durable-curve pin
-//! state. The step order ([`crate::STEPS`], 15) is unchanged: the orchestrator still
+//! state. The step order ([`crate::STEPS`], 16) is unchanged: the orchestrator still
 //! decides the skin-first `want`
 //! (step 9) and calls [`CurveController::set_desired`]; this module owns steps 5 (firmware),
 //! 10 (fingerprint/preflight) and 11 (N1 deferral + bootstrap/periodic/external + apply).

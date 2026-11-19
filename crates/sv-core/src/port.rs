@@ -156,6 +156,47 @@ pub trait HwClient: Send + Sync {
 /// default mode", never a reason to stop the loop (`Option`/`Result` keep the distinction so a
 /// warning can still be journalled).
 pub trait Host: Send + Sync {
+    /// TASKS r143 S1: the user's turbo policy, for the expected OS lever. Defaulted to
+    /// `Missing` (= `auto`) so every existing test/sim Host keeps its current behaviour.
+    fn read_turbo(&self) -> crate::PolicyRead {
+        crate::PolicyRead::Missing
+    }
+
+    /// TASKS r143 S1: the actual `intel_pstate/no_turbo` value. `None` = unreadable.
+    fn read_no_turbo(&self) -> Option<u8> {
+        None
+    }
+
+    /// TASKS r143 S1: the actual EPP consensus (`mixed`/`missing` are real answers, not
+    /// `None`; `None` = the reads themselves failed).
+    fn read_epp(&self) -> Option<String> {
+        None
+    }
+
+    /// TASKS r143 S1: publish the lever the governor wants (`/run/sv-sentinel/lever`).
+    /// Defaulted to a no-op so mocks do not need a file system.
+    ///
+    /// # Errors
+    /// The file could not be written.
+    fn write_lever(
+        &self,
+        _control: &str,
+        _no_turbo: u8,
+        _epp: &str,
+        _boot_time: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// TASKS r143 S1: ask the root applier to run because the machine disagrees with the
+    /// lever (`/run/sv-sentinel/lever-dirty`).
+    ///
+    /// # Errors
+    /// The file could not be written.
+    fn write_lever_dirty(&self, _boot_time: u64, _reason: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The control-mode file, classified (missing / value / invalid).
     fn read_mode(&self) -> crate::PolicyRead;
 
