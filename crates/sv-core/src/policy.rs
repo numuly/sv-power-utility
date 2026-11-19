@@ -1786,6 +1786,162 @@ mod tests {
     }
 
     /// TASKS r109 T151: the guard only ever turns a requested 0 into 1.
+    /// TASKS r145 S1: the matrix -- `PolicySnapshot::lever()` and the governor's
+    /// `desired_lever` must agree for every control / AC / turbo / intent / guard shape.
+    #[test]
+    fn the_snapshot_lever_is_the_single_algorithm_across_the_matrix() {
+        // (control, on_ac, turbo, turbo_source, intent, guard_allow, tier)
+        let cases = [
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::Auto,
+                PolicySource::File,
+                Intent::Auto,
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::On,
+                PolicySource::File,
+                Intent::Auto,
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::On,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::Off,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::On,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                true,
+                Spp::Performance,
+            ),
+            (
+                ControlMode::Sv,
+                Some(false),
+                Turbo::On,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                true,
+                Spp::PowerSaver,
+            ),
+            (
+                ControlMode::Sv,
+                None,
+                Turbo::On,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                true,
+                Spp::Performance,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::On,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                false,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::Sv,
+                Some(true),
+                Turbo::On,
+                PolicySource::Invalid,
+                Intent::Manual(Spp::Performance),
+                true,
+                Spp::Performance,
+            ),
+            (
+                ControlMode::System,
+                Some(true),
+                Turbo::Auto,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::System,
+                Some(false),
+                Turbo::Off,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                true,
+                Spp::Balanced,
+            ),
+            (
+                ControlMode::System,
+                Some(true),
+                Turbo::Off,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                true,
+                Spp::Balanced,
+            ),
+        ];
+        for (control, on_ac, turbo, turbo_source, intent, guard_allow, tier) in cases {
+            let mut snap = bare_snapshot();
+            snap.control = control;
+            snap.control_source = PolicySource::File;
+            snap.intent = intent;
+            snap.effective_tier = tier;
+            snap.on_ac = on_ac;
+            snap.turbo = turbo;
+            snap.turbo_source = turbo_source;
+            snap.turbo_guard = if guard_allow {
+                crate::TurboGuard::Allow
+            } else {
+                crate::TurboGuard::Deny("test".to_owned())
+            };
+            let expected = desired_lever(
+                control,
+                PolicySource::File,
+                intent,
+                tier,
+                on_ac.unwrap_or(false),
+                turbo,
+                turbo_source,
+            );
+            assert_eq!(
+                snap.lever(),
+                expected,
+                "{control:?} {intent:?} {turbo:?} {on_ac:?}"
+            );
+            let guarded = if expected.0 == 0 && !guard_allow {
+                1
+            } else {
+                expected.0
+            };
+            assert_eq!(
+                snap.no_turbo_guarded(),
+                guarded,
+                "{control:?} {intent:?} {turbo:?} guard={guard_allow}"
+            );
+        }
+    }
+
     /// TASKS r143 S1: the computed lever and the mismatch classification (incl. the guard,
     /// unknown reads and the `mode=system` EPP hand-back).
     /// TASKS r143 S1 / r144 S1: the computed lever and the mismatch classification (incl.

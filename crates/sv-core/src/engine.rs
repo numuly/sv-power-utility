@@ -273,6 +273,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // whatever state it was in -- including quiet + 0 % duty, which is not a
                     // fail-safe. The loss itself is the emergency; act on it.
                     self.handle_sensor_loss(now, first);
+                    // TASKS r145 S1: the guard just denied (no die reading), and the root
+                    // applier now trusts the LEVER -- publish it here too, or the file keeps
+                    // the pre-loss `no_turbo=0` while `sv policy` says 1.
+                    self.lever_step(now);
                 }
                 Some(t) => {
                     if self.sensor.is_down() {
@@ -328,6 +332,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             if !system {
                 self.guard_step(Some(t), now, None);
             }
+            // TASKS r145 S1: an unreachable executor is a guard-deny path too; the lever must
+            // carry that verdict (the applier no longer re-derives it from `sv policy`).
+            self.lever_step(now);
             return Ok(());
         };
         if !system {
@@ -2060,6 +2067,14 @@ mod tests {
         fn sleep(&self, _d: Duration) {}
     }
 
+    /// TASKS r145 S1: a temperature source that is gone (the degraded loop path).
+    struct NoTemps;
+    impl TempSource for NoTemps {
+        fn read(&self) -> Option<i32> {
+            None
+        }
+    }
+
     struct TestTemps;
     impl TempSource for TestTemps {
         fn read(&self) -> Option<i32> {
@@ -2207,6 +2222,8 @@ mod tests {
     #[derive(Clone)]
     struct LeverHost {
         turbo: crate::PolicyRead,
+        mode: crate::PolicyRead,
+        intent: crate::PolicyRead,
         no_turbo: Option<u8>,
         epp: Option<String>,
         levers: Arc<std::sync::Mutex<Vec<(String, u8, String)>>>,
@@ -2217,6 +2234,8 @@ mod tests {
         fn default() -> Self {
             Self {
                 turbo: crate::PolicyRead::Missing,
+                mode: crate::PolicyRead::Missing,
+                intent: crate::PolicyRead::Missing,
                 no_turbo: Some(1),
                 epp: Some("balance_performance".to_owned()),
                 levers: Arc::default(),
@@ -2227,10 +2246,10 @@ mod tests {
 
     impl Host for LeverHost {
         fn read_mode(&self) -> PolicyRead {
-            TestHost.read_mode()
+            self.mode.clone()
         }
         fn read_intent(&self) -> PolicyRead {
-            TestHost.read_intent()
+            self.intent.clone()
         }
         fn read_turbo(&self) -> crate::PolicyRead {
             self.turbo.clone()
@@ -5060,6 +5079,78 @@ mod tests {
             "system: EPP is PPD's"
         );
         assert_eq!(host.levers.lock().expect("levers")[0].0, "system");
+    }
+
+    /// TASKS r145 S1: the temperature-source-lost branch returns early -- it must still
+    /// publish the GUARDED lever (the guard denies with no die reading), or `sv-epp` keeps
+    /// applying the pre-loss `no_turbo=0`.
+    #[test]
+    fn a_missing_temperature_source_publishes_the_guarded_lever() {
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let host = LeverHost {
+            mode: crate::PolicyRead::Value("sv".to_owned()),
+            intent: crate::PolicyRead::Value("balanced".to_owned()),
+            no_turbo: Some(0),
+            epp: Some("balance_performance".to_owned()),
+            ..LeverHost::default()
+        };
+        let mut daemon = Daemon::new(
+            TestClock,
+            NoTemps,
+            hw,
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig {
+                once: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("one degraded tick");
+
+        assert_eq!(
+            host.levers.lock().expect("levers").last(),
+            Some(&("sv".to_owned(), 1, "balance_performance".to_owned()))
+        );
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
+        // The 60 s bound still holds on this path.
+        daemon.lever_step(crate::BootTime(100_000));
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 2);
+        daemon.lever_step(crate::BootTime(100_005));
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 2);
+    }
+
+    /// TASKS r145 S1: the executor-unreachable branch is the other early return; the guard
+    /// denies there too, so the lever must say 1 and the dirty marker must be written.
+    #[test]
+    fn an_unreachable_executor_publishes_the_guarded_lever() {
+        let hw = TestHw::default();
+        hw.inner.telemetry_down.store(true, Ordering::SeqCst);
+        let host = LeverHost {
+            mode: crate::PolicyRead::Value("sv".to_owned()),
+            intent: crate::PolicyRead::Value("balanced".to_owned()),
+            no_turbo: Some(0),
+            epp: Some("balance_performance".to_owned()),
+            ..LeverHost::default()
+        };
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig {
+                once: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("one unreachable tick");
+
+        assert_eq!(
+            host.levers.lock().expect("levers").last(),
+            Some(&("sv".to_owned(), 1, "balance_performance".to_owned()))
+        );
+        assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
     }
 
     /// TASKS r141 S1: a `set-power-limits` that stays in the envelope writes only 0xCA/0xCB,
