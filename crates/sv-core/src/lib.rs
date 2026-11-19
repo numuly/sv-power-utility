@@ -27,6 +27,7 @@
 pub mod config;
 pub mod curve;
 pub mod engine;
+pub use engine::STEPS;
 pub mod error;
 pub mod fan;
 pub mod governor;

@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SELF="$ROOT/scripts/check-doc-truth.sh"
 
 # The stale phrases from the r116 task book. Keep this list literal: it is the contract.
-STALE_RE='MSRV 1\.85|菜单里只有|五步计划|five steps|秒级回到 Python|Python sv\.py stays|roll back to Python|at most nine|第三十二轮|项目完结|(^|[^-])-C remap-path-prefix|八项|entry 30 s|nothing but the four lines|deployed Python executor does|Python executor is still the only writer|0775'
+STALE_RE='MSRV 1\.85|14 步|14-step|菜单里只有|五步计划|five steps|秒级回到 Python|Python sv\.py stays|roll back to Python|at most nine|第三十二轮|项目完结|(^|[^-])-C remap-path-prefix|八项|entry 30 s|nothing but the four lines|deployed Python executor does|Python executor is still the only writer|0775'
 
 # A live-line exemption: it must NAME the history/exception in the same line.
 ALLOW_RE='历史|当时|收紧|tightened|/var/lib/sv|used to|History:|写作时|已解决|阶段完结|历史规格|历史审计'
@@ -104,6 +104,68 @@ check_counts() { # <root>; returns 1 on any mismatch
   return "$fail"
 }
 
+# TASKS r142 S1: COMPUTABLE facts. Each was a hand-maintained prose number that could drift
+# from the code without any gate noticing (r141's "14 steps" survived a new step; the r138
+# doctor count, the command table, the unit list and the envelopes had the same exposure).
+check_live_facts() { # <root>; returns 1 on any mismatch
+  local root="$1" fail=0 readme claimed checks commands cmd units_n want got steps
+  local f n
+  readme="$root/README.md"
+
+  # README "N 项只读自检" == the number of check_* items in doctor::diagnose().
+  claimed=$(grep -oE '[0-9]+ 项只读自检' "$readme" 2>/dev/null | head -1 | grep -oE '^[0-9]+' || true)
+  checks=$(sed -n '/^pub fn diagnose/,/^}/p' "$root/crates/sv/src/doctor.rs" 2>/dev/null \
+    | grep -cE '^[[:space:]]+check_[a-z0-9_]+\(snap\),' || true)
+  if [ -z "$claimed" ] || [ "$claimed" != "$checks" ]; then
+    echo "DOC TRUTH FAILED: README says '${claimed:-?} 项只读自检', doctor has ${checks:-?}" >&2
+    fail=1
+  fi
+
+  # Every `sv <command>` example in README must be a real command.
+  commands=$(grep -oE 'name: "[a-z-]+"' "$root/crates/sv/src/cli.rs" 2>/dev/null \
+    | sed -E 's/name: "([a-z-]+)"/\1/' | sort -u)
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    case "$cmd" in -*) continue ;; esac
+    if ! printf '%s\n' "$commands" | grep -Fqx -- "$cmd"; then
+      echo "DOC TRUTH FAILED: README uses 'sv $cmd', which is not in the command table" >&2
+      fail=1
+    fi
+  done < <(grep -E '^sv [a-z-]+' "$readme" 2>/dev/null | awk '{print $2}' | sort -u)
+
+  # "六个系统单元" == START_UNITS.
+  if grep -q '六个系统单元' "$readme" 2>/dev/null; then
+    units_n=$(sed -n '/pub const START_UNITS/,/];/p' "$root/crates/sv/src/service.rs" 2>/dev/null \
+      | grep -c '"')
+    if [ "${units_n:-0}" -ne 6 ]; then
+      echo "DOC TRUTH FAILED: README says 六个系统单元, START_UNITS has ${units_n:-0}" >&2
+      fail=1
+    fi
+  fi
+
+  # The envelope triple in README == Spp::pl_envelope_w().
+  want=$(grep -oE '10/17/20 W' "$readme" 2>/dev/null | head -1 | sed 's/ W$//' || true)
+  got=$(sed -n '/pub const fn pl_envelope_w/,/^    }/p' "$root/crates/sv-core/src/model.rs" 2>/dev/null \
+    | grep -oE '=> [0-9]+' | grep -oE '[0-9]+' | paste -sd/ -)
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "DOC TRUTH FAILED: README envelope is '${want:-?}', model.rs has '${got:-?}'" >&2
+    fail=1
+  fi
+
+  # engine::STEPS == the number quoted in AGENTS/docs/README/curve.rs.
+  steps=$(grep -oE 'pub const STEPS: usize = [0-9]+' "$root/crates/sv-core/src/engine.rs" 2>/dev/null \
+    | grep -oE '[0-9]+$' || true)
+  for f in AGENTS.md docs/README.md crates/sv-core/src/curve.rs; do
+    [ -f "$root/$f" ] || continue
+    n=$(grep -oE 'STEPS[^0-9]{0,30}[0-9]+' "$root/$f" 2>/dev/null | head -1 | grep -oE '[0-9]+$' || true)
+    if [ -z "$steps" ] || [ "$n" != "$steps" ]; then
+      echo "DOC TRUTH FAILED: $f quotes step count '${n:-?}', engine::STEPS is '${steps:-?}'" >&2
+      fail=1
+    fi
+  done
+  return "$fail"
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-doc-truth.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
@@ -141,7 +203,68 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: a missing test path passed" >&2
     exit 1
   fi
-  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked"
+  # TASKS r142 S1: the computable facts must accept a correct tree and reject EACH drift.
+  mkdir -p "$tmp/crates/sv/src" "$tmp/crates/sv-core/src" "$tmp/systemd"
+  printf 'sv doctor  # 13 项只读自检\n```sh\nsv status\nsv policy --kv\n```\n六个系统单元\n包络 10/17/20 W\n' \
+    > "$tmp/README.md"
+  {
+    for i in $(seq 1 13); do printf '        check_thing%s(snap),\n' "$i"; done
+  } > /tmp/.sv-doc-checks.$$
+  {
+    printf 'pub fn diagnose(snap: &Snapshot) -> Vec<Check> {\n    vec![\n'
+    cat /tmp/.sv-doc-checks.$$
+    printf '    ]\n}\n'
+  } > "$tmp/crates/sv/src/doctor.rs"
+  rm -f /tmp/.sv-doc-checks.$$
+  printf 'const COMMANDS: &[Command] = &[\n    Command { name: "status", .. },\n    Command { name: "policy", .. },\n    Command { name: "doctor", .. },\n];\n' \
+    > "$tmp/crates/sv/src/cli.rs"
+  printf 'pub const START_UNITS: &[&str] = &[\n    "a",\n    "b",\n    "c",\n    "d",\n    "e",\n    "f",\n];\n' \
+    > "$tmp/crates/sv/src/service.rs"
+  printf 'pub const fn pl_envelope_w(self) -> u8 {\n    match self {\n        A => 10,\n        B => 17,\n        C => 20,\n    }\n}\n' \
+    > "$tmp/crates/sv-core/src/model.rs"
+  printf 'pub const STEPS: usize = 15;\n' > "$tmp/crates/sv-core/src/engine.rs"
+  printf '`STEPS`（15）步编排\n' > "$tmp/AGENTS.md"
+  printf '`STEPS`（15）步编排器\n' > "$tmp/docs/README.md"
+  printf '//! [`crate::engine::STEPS`], 15) order\n' > "$tmp/crates/sv-core/src/curve.rs"
+  if ! check_live_facts "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a correct live-facts tree was rejected" >&2
+    exit 1
+  fi
+  mkdir -p "$tmp/keep"
+  cp "$tmp/README.md" "$tmp/keep/README.md"
+  # doctor count
+  printf 'sv doctor  # 12 项只读自检\n```sh\nsv status\nsv policy --kv\n```\n六个系统单元\n包络 10/17/20 W\n' \
+    > "$tmp/README.md"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a wrong doctor count passed" >&2; exit 1; }
+  cp "$tmp/keep/README.md" "$tmp/README.md"
+  # command table
+  printf 'sv doctor  # 13 项只读自检\n```sh\nsv nosuch\nsv policy --kv\n```\n六个系统单元\n包络 10/17/20 W\n' \
+    > "$tmp/README.md"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: an unknown README command passed" >&2; exit 1; }
+  cp "$tmp/keep/README.md" "$tmp/README.md"
+  # units
+  printf 'pub const START_UNITS: &[&str] = &[\n    "a",\n    "b",\n    "c",\n    "d",\n    "e",\n    "f",\n    "g",\n];\n' \
+    > "$tmp/crates/sv/src/service.rs"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: seven units passed as 六个" >&2; exit 1; }
+  printf 'pub const START_UNITS: &[&str] = &[\n    "a",\n    "b",\n    "c",\n    "d",\n    "e",\n    "f",\n];\n' \
+    > "$tmp/crates/sv/src/service.rs"
+  # envelopes
+  printf 'pub const fn pl_envelope_w(self) -> u8 {\n    match self {\n        A => 10,\n        B => 16,\n        C => 20,\n    }\n}\n' \
+    > "$tmp/crates/sv-core/src/model.rs"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a drifted envelope passed" >&2; exit 1; }
+  printf 'pub const fn pl_envelope_w(self) -> u8 {\n    match self {\n        A => 10,\n        B => 17,\n        C => 20,\n    }\n}\n' \
+    > "$tmp/crates/sv-core/src/model.rs"
+  # steps
+  printf '`STEPS`（14）步编排\n' > "$tmp/AGENTS.md"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a stale step count passed" >&2; exit 1; }
+  printf '`STEPS`（15）步编排\n' > "$tmp/AGENTS.md"
+
+  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts -> checked"
   exit 0
 fi
 
@@ -151,6 +274,9 @@ if ! scan_root "$ROOT"; then
   failed=1
 fi
 if ! check_counts "$ROOT"; then
+  failed=1
+fi
+if ! check_live_facts "$ROOT"; then
   failed=1
 fi
 [ "$failed" -eq 0 ] || exit 1

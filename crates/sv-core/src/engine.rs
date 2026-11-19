@@ -22,6 +22,11 @@ use crate::{Curve, Governor, Observed, PowerLimits, WriteCause};
 pub use crate::error::DaemonError;
 pub use crate::RETRY_BACKOFF_S;
 
+/// TASKS r142 S1: the number of ordered steps one tick runs. It is a CONSTANT because the
+/// docs (`AGENTS.md`, `docs/README.md`, `curve.rs`) and `scripts/check-doc-truth.sh` quote it;
+/// a new step must update one number, not four prose lines.
+pub const STEPS: usize = 15;
+
 /// Everything one tick's later steps need, filled in step by step (round 30 S7).
 ///
 /// It carries the aligned telemetry and the derived skin values, so the curve, PL and fan
@@ -290,7 +295,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         Ok(())
     }
 
-    /// One decision tick: a thin orchestrator over the 14 ordered steps (round 30 S7). Each
+    /// One decision tick: a thin orchestrator over [`STEPS`] ordered steps (round 30 S7). Each
     /// step lives in its controller; the order below is load-bearing (task book "顺序约束").
     fn step_and_act(&mut self, t: i32, now: crate::BootTime) -> Result<(), DaemonError> {
         // TASKS r109 T151: the guard runs in EVERY mode, before the early return of system
