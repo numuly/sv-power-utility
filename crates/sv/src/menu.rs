@@ -176,9 +176,9 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     // TASKS r134 T231: the CPU temperature is a REAL sysfs read in `present_view_with`, so
     // the menu takes it from the caller too. Otherwise a test's "unchanged frame" depends on
     // whether the package temperature moved between two reads.
-    // TASKS r138 S5: an interactive read must not block the menu for the CLI's 5 s (plus a
-    // 2 s `busctl`). The tray's menu uses the same 140 ms budget; 250 ms is the same order
-    // and still covers a healthy executor (one status + one state).
+    // TASKS r138 S5: an interactive read must not block the menu for the CLI's 5 s. The tray's
+    // menu uses the same 140 ms budget; 250 ms is the same order and still covers a healthy
+    // executor (one status + one state). `busctl` keeps its own 2 s cap.
     let read_view = || {
         let mut view = cli::present_view_quick(config, socket, acpi_present());
         view.cpu_c = cpu_c();

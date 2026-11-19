@@ -1378,7 +1378,6 @@ pub fn present_view_with(
         socket,
         acpi_present,
         std::time::Duration::from_secs(5),
-        true,
     )
 }
 
@@ -1386,15 +1385,16 @@ pub fn present_view_with(
 /// order (140 ms); a wedged executor must not freeze a keypress for the CLI's 5 s + `busctl`.
 pub const MENU_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The menu's read: a SHORT socket deadline and NO `busctl` (the terminal menu never shows
-/// the PPD row, and a wedged D-Bus would otherwise add its own delay).
+/// The menu's read: a SHORT socket deadline. The `busctl` PPD read stays -- the details page
+/// shows that row, and dropping it would print "invalid" for a value that is simply unread
+/// here (its own `--timeout=2` bounds that call; a healthy bus answers in milliseconds).
 #[must_use]
 pub fn present_view_quick(
     config: &GovernorConfig,
     socket: &std::path::Path,
     acpi_present: bool,
 ) -> sv_client::present::View {
-    present_view_deadline(config, socket, acpi_present, MENU_READ_TIMEOUT, false)
+    present_view_deadline(config, socket, acpi_present, MENU_READ_TIMEOUT)
 }
 
 fn present_view_deadline(
@@ -1402,19 +1402,14 @@ fn present_view_deadline(
     socket: &std::path::Path,
     acpi_present: bool,
     timeout: std::time::Duration,
-    read_ppd: bool,
 ) -> sv_client::present::View {
     let policy = sv_client::read_policy_snapshot(config);
     let mut view = match sv_client::snapshot::read_lean(socket, timeout) {
         Ok(snapshot) => {
             // PPD is read locally (busctl), exactly as `sv status` does; it is not an
             // executor request.
-            let ppd = if read_ppd {
-                sv_client::read_active_profile().profile
-            } else {
-                None
-            };
-            sv_client::present::view(&snapshot, &policy, ppd)
+            let ppd = sv_client::read_active_profile();
+            sv_client::present::view(&snapshot, &policy, ppd.profile)
         }
         Err(err) => sv_client::present::View {
             tier: policy.tier_read(),
