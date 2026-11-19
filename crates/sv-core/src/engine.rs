@@ -4511,6 +4511,72 @@ mod tests {
         );
     }
 
+    /// TASKS r139 S1: the pin writes `SEFM(0)` only, so `EPLE` is untouched and KNOWN from
+    /// the observed pair. Recording it exactly matters: a wildcard `EPLE` swallowed a third
+    /// party entering the 0xFF policy (`(0,1) -> (0,0)`) on the tick right after a pin --
+    /// the most dangerous switch -- with no moved line, no pin and no reconcile.
+    #[test]
+    fn a_third_party_eple_change_after_the_pin_is_still_a_drift() {
+        let hw = TestHw::default();
+        hw.inner.pin_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig::default(),
+        );
+
+        // First known pair `(0,1)`: the pin writes CEFM=0 (already 0) and leaves EPLE.
+        let mut telemetry = aml_telemetry(&hw, 100);
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 1);
+
+        // On the VERY NEXT observation a third party enters the firmware 0xFF policy:
+        // EPLE `0x1 -> 0x0`, CEFM unchanged. The pin cannot have done this.
+        *hw.inner.aml.lock().expect("aml lock") = ("0x0".to_owned(), "0x0".to_owned());
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(105));
+
+        assert_eq!(
+            journal.count("firmware policy moved"),
+            1,
+            "the pin cannot have set EPLE; this change is NOT ours"
+        );
+        assert_eq!(
+            hw.inner.pin_calls.load(Ordering::SeqCst),
+            2,
+            "a drift pins again"
+        );
+    }
+
+    /// TASKS r139 S1: the pin itself changes no pair (`SEFM(0)` + unchanged `EPLE`), so the
+    /// observation right after it is not a drift either.
+    #[test]
+    fn the_pin_itself_changes_no_pair() {
+        let hw = TestHw::default();
+        hw.inner.pin_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig::default(),
+        );
+        let mut telemetry = aml_telemetry(&hw, 100);
+        daemon.firmware_step(&telemetry, crate::BootTime(100));
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 1);
+
+        telemetry.aml = Some(aml_of(&hw));
+        daemon.firmware_step(&telemetry, crate::BootTime(105));
+        assert_eq!(journal.count("firmware policy moved"), 0);
+        assert_eq!(hw.inner.pin_calls.load(Ordering::SeqCst), 1);
+    }
+
     /// TASKS r138 S3 (the other half): a pair changed by someone else is still a drift -- one
     /// line and one pin, not silence.
     #[test]

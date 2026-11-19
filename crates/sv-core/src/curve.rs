@@ -125,8 +125,15 @@ impl FirmwareState {
         }
         if outcome.ok {
             self.pin_failed = false;
-            // TASKS r138 S3: `SEFM(0)` is OUR write; the next `CEFM` read is not a drift.
-            self.note_own_pair(Some("0x0"), None);
+            // TASKS r138 S3 / r139 S1: `SEFM(0)` is OUR write; the next `CEFM` read is not a
+            // drift. The pin does NOT touch `EPLE`, so its expected value is the one we just
+            // observed -- record it EXACTLY. A wildcard here swallowed a third party's
+            // `(0,1) -> (0,0)` (PPD/platform_profile entering 0xFF) on the very next tick:
+            // no moved line, no pin, no reconcile. With no known pair we record nothing:
+            // a false "moved" is the safe direction, silence is not.
+            if let Some((_, eple)) = self.last.clone() {
+                self.note_own_pair(Some("0x0"), Some(&eple));
+            }
             journal.event("durable curve pinned: CEFM=0 (ok=true)");
         } else {
             self.pin_failed = true;
