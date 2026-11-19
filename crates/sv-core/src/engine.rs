@@ -5026,6 +5026,163 @@ mod tests {
         assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
     }
 
+    /// TASKS r146 S3.2: the WIRING test -- the matrix drives `lever_step` itself (a real
+    /// Daemon + LeverHost) and compares the bytes it WROTE with the policy the snapshot
+    /// computes. The old matrix compared `lever()` with the pure function it calls, which
+    /// could not catch a swapped `intent`/`mode_source` in `lever_step`.
+    #[test]
+    fn the_lever_step_writes_the_policy_matrix_values() {
+        use crate::ControlMode;
+        use crate::{Intent, PolicySource, Spp};
+        // (control, mode_source, intent, battery, turbo file, guard_deny)
+        let cases = [
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Auto,
+                Some(false),
+                "on",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                Some(false),
+                "on",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                Some(false),
+                "auto",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                Some(true),
+                "auto",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                None,
+                "auto",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                Some(false),
+                "on",
+                true,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::Invalid,
+                Intent::Auto,
+                Some(false),
+                "on",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                Some(false),
+                "of",
+                false,
+            ),
+            (
+                ControlMode::System,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                Some(false),
+                "auto",
+                false,
+            ),
+            (
+                ControlMode::System,
+                PolicySource::File,
+                Intent::Manual(Spp::Balanced),
+                Some(true),
+                "auto",
+                false,
+            ),
+        ];
+        for (mode, mode_source, intent, battery, turbo, guard_deny) in cases {
+            let host = LeverHost {
+                turbo: crate::PolicyRead::Value(turbo.to_owned()),
+                no_turbo: Some(0),
+                epp: Some("power".to_owned()),
+                ..LeverHost::default()
+            };
+            let mut daemon = Daemon::new(
+                TestClock,
+                TestTemps,
+                TestHw::default(),
+                RecordingJournal::default(),
+                host.clone(),
+                GovernorConfig::default(),
+            );
+            daemon.policy.mode = mode;
+            daemon.policy.mode_source = mode_source;
+            daemon.policy.intent = intent;
+            daemon.loop_state.battery_now = battery;
+            if guard_deny {
+                // A hot skin makes the real guard state machine deny (never a test-only setter).
+                let outcome = daemon.guard.step(crate::TurboGuardInput {
+                    now: 0,
+                    on_battery: battery,
+                    mode_source,
+                    skin1: Some(50),
+                    skin2: Some(50),
+                    vr: Some(50),
+                    die: Some(70),
+                    executor_ok: true,
+                    no_ec_writer: false,
+                });
+                assert!(!outcome.allow, "the hot input must deny");
+            }
+
+            // What the step SHOULD write, from the same inputs the step sees.
+            let on_ac = battery != Some(true);
+            let tier = daemon.policy.effective_tier(battery);
+            let read = crate::classify_turbo(crate::PolicyRead::Value(turbo.to_owned()));
+            let (mut expected_no_turbo, expected_epp) = crate::policy::desired_lever(
+                mode,
+                mode_source,
+                intent,
+                tier,
+                on_ac,
+                read.value,
+                read.source,
+            );
+            if expected_no_turbo == 0 && guard_deny {
+                expected_no_turbo = 1;
+            }
+
+            daemon.lever_step(crate::BootTime(100));
+            let wrote = host.levers.lock().expect("levers").clone();
+            assert_eq!(
+                wrote.last(),
+                Some(&(
+                    mode.name().to_owned(),
+                    expected_no_turbo,
+                    expected_epp.to_owned()
+                )),
+                "{mode:?} {intent:?} battery={battery:?} turbo={turbo} guard_deny={guard_deny}"
+            );
+        }
+    }
+
     /// TASKS r143 S1: a consistent machine writes no dirty file, and the lever file is
     /// republished only when the desired triple changes.
     #[test]

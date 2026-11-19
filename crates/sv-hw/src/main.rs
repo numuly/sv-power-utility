@@ -46,7 +46,8 @@ OPTIONS:
                     a shadow reader interleaved with a live writer reads its answers)
     --live          perform the planned writes
     --force-platform  skip the DMI platform check (drills/development; the EC contract is
-                    still the CF-SV1 one)
+                    still the CF-SV1 one). With no platform id the `[platform.*]` profile
+                    sections are IGNORED (with a warning), never merged
     --other-socket PATH  refuse to start in live mode while this socket still answers
                          (default: /run/panafanpwr.sock; empty disables the guard)
     (PPD is not observed here: TASKS S6 moved it to the unprivileged side, because this
@@ -274,7 +275,20 @@ fn main() -> ExitCode {
         },
         None => FileJournal::to_stderr(),
     };
-    let profile_config = config::load_profile_config(&profile_config_path, platform_id.as_deref());
+    // TASKS r146 S3.1: the id selects the profile sections; a KNOWN id with no matching
+    // section is a start failure (never a silent merge), and a forced start without an id
+    // ignores the sections with a warning.
+    let (profile_config, profile_warning) =
+        match config::load_profile_config(&profile_config_path, platform_id.as_deref()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("sv-hw: {err}");
+                return ExitCode::from(1);
+            }
+        };
+    if let Some(warning) = profile_warning {
+        eprintln!("sv-hw: warning: {warning}");
+    }
     // TASKS r66 T75: read these while still privileged (same reason as the profile map): the
     // status field must follow the SAME mode/tier files `sv --config` uses, not the defaults.
     let (governor_tier_file, governor_mode_file) =

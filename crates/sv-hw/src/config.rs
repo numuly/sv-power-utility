@@ -249,11 +249,18 @@ fn load_ini(path: &Path) -> Ini {
 /// This map is a **safety input**, not decoration: a profile with no `fan_profile` lets
 /// firmware REFM overwrite `0x79` on a profile switch, and the governor warns loudly
 /// about it.
-#[must_use]
+/// # Errors
+/// No `[platform.<id>.profile.*]` section matches the detected/overridden id.
 pub fn load_profile_config(
     path: &Path,
     platform_id: Option<&str>,
-) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+) -> Result<
+    (
+        std::collections::BTreeMap<String, ProfileFanConfig>,
+        Option<String>,
+    ),
+    String,
+> {
     profile_config_from(&load_ini(path), platform_id)
 }
 
@@ -276,12 +283,49 @@ pub fn governor_policy_paths(path: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// The pure part, so the mapping is testable without a file.
-#[must_use]
+///
+/// TASKS r146 S3.1: the platform id SELECTS, it never merges. Two models' sections used to
+/// be combined by Spp with "last one wins", which could apply the wrong fan profile.
+///
+/// # Errors
+/// `platform_id` is known and the file has `[platform.*]` sections but none for that id
+/// (the message lists the ids present).
 pub fn profile_config_from(
     ini: &Ini,
     platform_id: Option<&str>,
-) -> std::collections::BTreeMap<String, ProfileFanConfig> {
+) -> Result<
+    (
+        std::collections::BTreeMap<String, ProfileFanConfig>,
+        Option<String>,
+    ),
+    String,
+> {
+    let mut ids: Vec<&str> = Vec::new();
+    for section in ini.sections() {
+        if let Some(rest) = section.strip_prefix("platform.") {
+            if let Some((id, _)) = rest.split_once(".profile.") {
+                if !id.is_empty() && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
     let mut map = std::collections::BTreeMap::new();
+    let Some(wanted) = platform_id else {
+        // A forced start with an unreadable DMI has no id: IGNORE the platform sections
+        // instead of merging them (the warning names them).
+        if ids.is_empty() {
+            return Ok((map, None));
+        }
+        return Ok((
+            map,
+            Some(format!(
+                "no platform id (forced start / unreadable DMI); ignoring [platform.*] \
+                 sections: {}",
+                ids.join(", ")
+            )),
+        ));
+    };
     for section in ini.sections() {
         let Some(rest) = section.strip_prefix("platform.") else {
             continue;
@@ -289,14 +333,8 @@ pub fn profile_config_from(
         let Some((id, spp)) = rest.split_once(".profile.") else {
             continue;
         };
-        // TASKS r145 S2: the id used to be DROPPED, so every `[platform.*]` section merged
-        // by Spp and the last one won. Select the detected/overridden model only; `None`
-        // (a forced/dev start with no id) keeps the historical all-sections behaviour so a
-        // drill is not left with an empty map.
-        if let Some(wanted) = platform_id {
-            if !id.eq_ignore_ascii_case(wanted) {
-                continue;
-            }
+        if !id.eq_ignore_ascii_case(wanted) {
+            continue;
         }
         // An absent or empty value is reported as `None` -- the dangerous case must be
         // visible, never smoothed over into a default.
@@ -306,22 +344,43 @@ pub fn profile_config_from(
             .filter(|s| !s.is_empty());
         map.insert(spp.to_owned(), ProfileFanConfig { fan_profile });
     }
-    map
+    if map.is_empty() && !ids.is_empty() {
+        return Err(format!(
+            "no [platform.{wanted}.profile.*] sections for the detected platform; the config \
+             has: {}. Set `platform_id_override` in [daemon] (or edit the profile file).",
+            ids.join(", ")
+        ));
+    }
+    Ok((map, None))
 }
 
 #[cfg(test)]
 mod profile_tests {
     use super::*;
 
+    fn map_of(
+        ini: &Ini,
+        id: Option<&str>,
+    ) -> Result<
+        (
+            std::collections::BTreeMap<String, ProfileFanConfig>,
+            Option<String>,
+        ),
+        String,
+    > {
+        profile_config_from(ini, id)
+    }
+
     #[test]
-    fn reads_every_profile_the_operator_configured() {
+    fn reads_every_profile_the_detected_platform_configured() {
         let ini = Ini::parse(
             "[daemon]\nsocket = /run/x\n\n\
              [platform.CFSV1-2.profile.performance]\nfan_profile = cool\n\n\
              [platform.CFSV1-2.profile.balanced]\nfan_profile = cool\n\n\
              [platform.CFSV1-2.profile.power-saver]\nfan_profile = cool\n",
         );
-        let map = profile_config_from(&ini, None);
+        let (map, warning) = map_of(&ini, Some("CFSV1-2")).expect("a configured platform");
+        assert!(warning.is_none());
         assert_eq!(map.len(), 3, "{map:?}");
         assert_eq!(map["performance"].fan_profile.as_deref(), Some("cool"));
         assert_eq!(map["power-saver"].fan_profile.as_deref(), Some("cool"));
@@ -335,13 +394,14 @@ mod profile_tests {
             "[platform.CFSV1-2.profile.performance]\npower_mode = perf\n\n\
              [platform.CFSV1-2.profile.balanced]\nfan_profile = \n",
         );
-        let map = profile_config_from(&ini, None);
+        let (map, _) = map_of(&ini, Some("CFSV1-2")).expect("matching");
         assert_eq!(map["performance"].fan_profile, None, "absent");
         assert_eq!(map["balanced"].fan_profile, None, "empty string");
     }
 
-    /// TASKS r145 S2: the platform id used to be dropped, so two models' sections merged
-    /// and the last one won. A detected id must select exactly its own sections.
+    /// TASKS r145 S2 / r146 S3.1: the platform id used to be DROPPED (all sections merged,
+    /// last wins). It now selects exactly one model, and a known id with no section is a
+    /// START FAILURE that lists the ids the file does contain.
     #[test]
     fn selects_only_the_detected_platform() {
         let ini = Ini::parse(
@@ -350,19 +410,46 @@ mod profile_tests {
              [platform.OTHER-1.profile.performance]\nfan_profile = quiet\n\n\
              [platform.OTHER-1.profile.balanced]\nfan_profile = quiet\n",
         );
-        let mine = profile_config_from(&ini, Some("CFSV1-2"));
+        let (mine, warning) = map_of(&ini, Some("CFSV1-2")).expect("matching");
+        assert!(warning.is_none());
         assert_eq!(mine.len(), 2, "{mine:?}");
         assert_eq!(mine["performance"].fan_profile.as_deref(), Some("cool"));
-        let other = profile_config_from(&ini, Some("OTHER-1"));
+        let (other, _) = map_of(&ini, Some("OTHER-1")).expect("matching");
         assert_eq!(other["performance"].fan_profile.as_deref(), Some("quiet"));
-        // A forced/dev start with no id keeps the historical all-sections behaviour.
-        assert_eq!(profile_config_from(&ini, None).len(), 2);
+
+        let err = map_of(&ini, Some("CFSV9-9")).expect_err("unknown id");
+        assert!(err.contains("CFSV9-9"), "{err}");
+        assert!(err.contains("CFSV1-2") && err.contains("OTHER-1"), "{err}");
+        assert!(err.contains("platform_id_override"), "{err}");
+    }
+
+    /// TASKS r146 S3.1: a forced start with no id ignores the sections (never merges) and
+    /// says so; a file with no platform section is simply empty.
+    #[test]
+    fn no_platform_id_ignores_the_sections_with_a_warning() {
+        let ini = Ini::parse(
+            "[platform.CFSV1-2.profile.performance]\nfan_profile = cool\n\n\
+             [platform.OTHER-1.profile.performance]\nfan_profile = quiet\n",
+        );
+        let (map, warning) = map_of(&ini, None).expect("forced start");
+        assert!(map.is_empty(), "no silent merge: {map:?}");
+        let warning = warning.expect("a warning names the ignored ids");
+        assert!(
+            warning.contains("CFSV1-2") && warning.contains("OTHER-1"),
+            "{warning}"
+        );
+
+        let empty = Ini::parse("[daemon]\nsocket = /run/x\n");
+        let (map, warning) = map_of(&empty, None).expect("no sections");
+        assert!(map.is_empty());
+        assert!(warning.is_none());
     }
 
     #[test]
     fn ignores_sections_that_are_not_a_platform_profile() {
         let ini = Ini::parse("[daemon]\nfan_profile = cool\n[platform.x]\nfan_profile = cool\n");
-        assert!(profile_config_from(&ini, None).is_empty());
+        let (map, _) = map_of(&ini, None).expect("nothing to select");
+        assert!(map.is_empty());
     }
 }
 

@@ -10,11 +10,12 @@
 # upstream `panafanpwrd.conf` dialect is also accepted here (unknown keys are
 # warned about, never silently dropped).
 #
-# TASKS r145 S2: the model id is SELECTED by the detected DMI `product_name`
-# (CFSV1*), not merged: only `[platform.<detected-id>.profile.*]` is used, so
-# several models can share this file. `[daemon] platform_id_override = <id>` in
-# sv-hw.conf picks another id for a drill (it does not bypass the platform check;
-# `sv-hw --force-platform` does).
+# TASKS r145 S2 / r146 S3.1: the model id is SELECTED by the detected DMI
+# `product_name` (CFSV1*), never merged: only `[platform.<detected-id>.profile.*]`
+# is used. A known id with NO matching section is a START FAILURE (lists the ids
+# present); `--force-platform` with no id ignores all `[platform.*]` sections with
+# a warning. `[daemon] platform_id_override = <id>` in sv-hw.conf picks another id
+# for a drill (it does not bypass the platform check).
 
 [platform.CFSV1-2.profile.performance]
 fan_profile = cool
