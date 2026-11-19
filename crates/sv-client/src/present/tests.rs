@@ -30,6 +30,14 @@ fn view_at(reachable: bool) -> View {
     }
 }
 
+/// TASKS r138 S4: a temperature map for the `hot()` cases (skin is what the governor reads).
+fn temps(pairs: &[(&str, f64)]) -> std::collections::BTreeMap<String, Option<f64>> {
+    pairs
+        .iter()
+        .map(|(key, celsius)| ((*key).to_owned(), Some(*celsius)))
+        .collect()
+}
+
 fn rows(view: &View) -> Vec<String> {
     details_rows(view, &text())
 }
@@ -118,7 +126,8 @@ fn the_tooltip_is_the_status_sentence() {
             ..view_at(true)
         },
         View {
-            t_max: Some(44.0),
+            t_max: Some(46.0),
+            temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
             ..view_at(true)
         },
     ] {
@@ -136,7 +145,8 @@ fn the_tooltip_is_the_status_sentence() {
         t.executor_silent()
     );
     assert!(tip(&View {
-        t_max: Some(44.0),
+        t_max: Some(46.0),
+        temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
         ..view_at(true)
     })
     .ends_with(t.overheated()));
@@ -277,8 +287,11 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
         !stale_rows.join("\n").contains("90s old"),
         "the raw error stays in `sv policy`"
     );
-    // A stale record has no fresh load, so the sentence says it is waiting.
-    assert_eq!(stale.status_sentence(&t), t.waiting_sentence());
+    // TASKS r138 S4: an unknown reason is NOT "reading" -- say the tier is being held.
+    let held = stale.effective_label(&t);
+    assert_eq!(stale.status_sentence(&t), t.auto_hold(&held));
+    assert!(!stale.status_sentence(&t).contains("读取"));
+    assert!(!stale.status_sentence(&t).contains("请稍等"));
 
     let missing = View {
         auto_source: Some(PolicySource::Missing),
@@ -415,11 +428,24 @@ fn the_status_sentence_table() {
         }),
         "手动标记在，但执行器报的不是手动占空比，无法确认"
     );
-    // TASKS r199: a positive override with NO marker is still a manual duty (third party).
+    // TASKS r199/r138 S4: a positive override with NO marker and a RELEASED source is the
+    // shape our own acquisition leaves at a load edge -- the source record lags one tick, so
+    // this state must not claim a manual takeover.
     assert_eq!(
         sentence(&View {
             manual: false,
             claim: "override:5".to_owned(),
+            ..view_at(true)
+        }),
+        "风扇刚拉到 5 %，来源记录下一拍更新"
+    );
+    // A source that is NOT `released` (stale/unknown) keeps the old manual wording: there is
+    // no acquisition story to tell.
+    assert_eq!(
+        sentence(&View {
+            manual: false,
+            claim: "override:5".to_owned(),
+            fan_source: None,
             ..view_at(true)
         }),
         "风扇手动钉在 5 %，风扇曲线让位，档位和功耗上限照常"
@@ -473,9 +499,26 @@ fn the_status_sentence_table() {
         sentence(&auto("hold (sensor lost)", None)),
         "温度传感器失联，先保持平衡档"
     );
+    // TASKS r138 S4: an unknown reason holds the tier; it never says "reading".
+    assert_eq!(sentence(&auto("something else", None)), "自动保持平衡档");
     assert_eq!(
-        sentence(&auto("something else", None)),
-        "正在读取状态，请稍等"
+        sentence(&auto("between", Some(10.0))),
+        "负载 10.0 W 在死区，保持平衡档"
+    );
+    assert_eq!(
+        sentence(&View {
+            on_ac: None,
+            ..auto("battery", Some(9.0))
+        }),
+        "电源状态未知，先按电池保持平衡档"
+    );
+    // A real battery reading is the fail-safe branch, not the auto `battery` reason.
+    assert_eq!(
+        sentence(&View {
+            on_ac: Some(false),
+            ..auto("battery", Some(9.0))
+        }),
+        "电池供电，自动保持省电档"
     );
     // A missing load is written `-`, never a guess.
     assert_eq!(
@@ -485,11 +528,93 @@ fn the_status_sentence_table() {
 
     // Overheating appends the red tail; it is part of the plain sentence too.
     let hot = View {
-        t_max: Some(44.0),
+        t_max: Some(46.0),
+        temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
         ..auto("idle", Some(1.2))
     };
     assert_eq!(sentence(&hot), "自动保持平衡档，现在空闲，注意过热");
     assert_eq!(sentence(&hot).matches(t.hot_word).count(), 1);
+}
+
+/// TASKS r138 S4: the state sentence must not keep saying "reading" for the normal steady
+/// state. 7-13 W is where an idle-to-medium laptop lives all day.
+#[test]
+fn the_between_band_is_a_real_sentence_not_a_pending_read() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = View {
+        auto_reason: Some("between".to_owned()),
+        auto_load: Some(10.0),
+        ..view_at(true)
+    };
+    let sentence = view.status_sentence(&t);
+    assert!(sentence.contains("死区"), "{sentence}");
+    assert!(!sentence.contains("读取"), "{sentence}");
+    assert!(!sentence.contains("等待"), "{sentence}");
+}
+
+/// TASKS r138 S4: `hot()` reads the SKIN (and VR), not the max of every EC sensor. VR sits
+/// 10-15 C above the skin on a normal load; the old max-based reading warned "watch the
+/// heat" at 14 W with skin 31.
+#[test]
+fn a_normal_vr_reading_is_not_overheating() {
+    let view = View {
+        t_max: Some(46.0),
+        temps: temps(&[("skin1", 31.0), ("skin2", 30.5), ("vr", 46.0)]),
+        ..view_at(true)
+    };
+    assert!(!view.hot(), "VR 46 / skin 31 is a normal load");
+    // The governor's own lines still trip it.
+    assert!(View {
+        temps: temps(&[("skin1", 43.0), ("vr", 47.0)]),
+        ..view_at(true)
+    }
+    .hot());
+    assert!(View {
+        temps: temps(&[("skin1", 31.0), ("vr", 52.0)]),
+        ..view_at(true)
+    }
+    .hot());
+}
+
+/// TASKS r138 S4: at a load edge the governor's own acquisition (`override:<n>` + the last
+/// published `released` source) is not a manual takeover.
+#[test]
+fn our_own_acquisition_is_not_called_manual() {
+    let t = text_for("zh_CN.UTF-8");
+    let view = View {
+        claim: "override:30".to_owned(),
+        fan_source: Some(sv_core::FanSource::Released),
+        fan_source_source: Some(PolicySource::File),
+        manual: false,
+        ..view_at(true)
+    };
+    let sentence = view.status_sentence(&t);
+    assert!(!sentence.contains("手动"), "{sentence}");
+    assert!(sentence.contains("30 %"), "{sentence}");
+}
+
+/// TASKS r138 S4: `override:0` is the executor's "released" (model.rs erratum B3), and a bare
+/// `auto` claim is `Unknown`. Neither may be printed as a duty or as "the EC curve".
+#[test]
+fn a_released_claim_is_not_a_reading() {
+    let t = text_for("zh_CN.UTF-8");
+    let released = View {
+        claim: "override:0".to_owned(),
+        fan_source: Some(sv_core::FanSource::Released),
+        fan_source_source: Some(PolicySource::File),
+        ..view_at(true)
+    };
+    let summary = released.fan_summary(&t);
+    assert!(!summary.contains("0 %"), "{summary}");
+    assert_eq!(summary, t.fan_released);
+
+    let bare = View {
+        claim: "auto".to_owned(),
+        ..view_at(true)
+    };
+    let summary = bare.fan_summary(&t);
+    assert_eq!(summary, t.unknown, "{summary}");
+    assert!(!summary.contains(t.fan_ec), "{summary}");
 }
 
 /// §8.3: styling adds no words. `strip_ansi(styled)` is the plain row, byte for byte.
@@ -499,7 +624,8 @@ fn styling_only_adds_escape_codes() {
     for view in [
         view_at(true),
         View {
-            t_max: Some(44.0),
+            t_max: Some(46.0),
+            temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
             ..view_at(true)
         },
         View {
@@ -719,7 +845,8 @@ fn only_the_accent_danger_and_dim_sgr_codes_are_used() {
         (
             "hot",
             View {
-                t_max: Some(44.0),
+                t_max: Some(46.0),
+                temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
                 ..view_at(true)
             },
         ),
@@ -1507,7 +1634,7 @@ mod r66_claims {
         // Hot keeps the danger tail; the base is still bold and strips to the same sentence.
         let hot = View {
             t_max: Some(50.0),
-            temps: [("vr".to_owned(), Some(50.0))].into_iter().collect(),
+            temps: temps(&[("skin1", 44.0), ("vr", 50.0)]),
             ..view_at(true)
         };
         let coloured = status_row(&hot, &t, Style::color());
@@ -1635,17 +1762,23 @@ fn the_governors_curve_is_not_called_manual() {
         marked.status_text(&zh)
     );
 
-    // A third party's override on a released fan is unchanged (r118 T193).
-    let third_party = View {
+    // TASKS r138 S4: a released source + positive claim is the load-edge acquisition shape.
+    // It must NOT be called manual; one tick later `continuous` names the governor.
+    let acquiring = View {
         claim: "override:5".to_owned(),
         fan_source: Some(sv_core::FanSource::Released),
         fan_source_source: Some(PolicySource::File),
         ..view_at(true)
     };
     assert!(
-        third_party.status_text(&zh).contains("风扇手动钉在 5 %"),
+        !acquiring.status_text(&zh).contains("手动"),
         "{}",
-        third_party.status_text(&zh)
+        acquiring.status_text(&zh)
+    );
+    assert!(
+        acquiring.status_text(&zh).contains("风扇刚拉到 5 %"),
+        "{}",
+        acquiring.status_text(&zh)
     );
 
     // Continuous with no confirming number must not fall back to "manual" either.

@@ -648,11 +648,38 @@ impl Text {
         }
     }
 
-    fn waiting_sentence(&self) -> &'static str {
+    /// TASKS r138 S4: the 7-13 W band is the normal steady state (hold `balanced`), not a
+    /// pending read. The old copy said "reading the state" for most of the machine's life.
+    fn auto_between(&self, label: &str, load: &str) -> String {
         if self.zh {
-            "正在读取状态，请稍等"
+            format!("负载 {load} W 在死区，保持{}", self.tier_word(label))
         } else {
-            "reading the state, one moment"
+            format!(
+                "load {load} W is in the dead band, holding the {}",
+                self.tier_word(label)
+            )
+        }
+    }
+
+    /// TASKS r138 S4: no AC reading. The control path fails safe as if on battery; the
+    /// sentence has to match that instead of claiming it is still reading.
+    fn power_unknown(&self, label: &str) -> String {
+        if self.zh {
+            format!("电源状态未知，先按电池保持{}", self.tier_word(label))
+        } else {
+            format!(
+                "power state unknown, holding the {} as on battery",
+                self.tier_word(label)
+            )
+        }
+    }
+
+    /// TASKS r138 S4: our own acquisition at a load edge (the source record lags one tick).
+    fn acquiring_fan(&self, duty: u8) -> String {
+        if self.zh {
+            format!("风扇刚拉到 {duty} %，来源记录下一拍更新")
+        } else {
+            format!("fan just moved to {duty}%, its source record is one tick behind")
         }
     }
 
@@ -810,8 +837,18 @@ impl View {
     }
 
     /// Whether the machine is hot (skin >= 43 C or VR >= 52 C: the governor's own lines).
+    ///
+    /// TASKS r138 S4: deliberately NOT the max of every EC sensor. VR idles 10-15 C above
+    /// the skin and memory/charger follow the workload, so a 14 W load (skin 31, VR 46)
+    /// was shown as "watch the heat" -- a warning the governor itself would never act on.
     pub fn hot(&self) -> bool {
-        self.t_max.is_some_and(|temp| temp >= 43.0)
+        let skin = ["skin1", "skin2"]
+            .iter()
+            .filter_map(|key| self.temps.get(*key).copied().flatten())
+            .fold(None, |hottest: Option<f64>, celsius| {
+                Some(hottest.map_or(celsius, |h| h.max(celsius)))
+            });
+        skin.is_some_and(|temp| temp >= 43.0)
             || self
                 .temps
                 .get("vr")
@@ -844,6 +881,12 @@ impl View {
     /// The fan in user words: `21 % · sv 自动`, or `EC 曲线(静音)` when the EC owns it.
     pub fn fan_summary(&self, t: &Text) -> String {
         if let Some(duty) = self.claim.strip_prefix("override:") {
+            // TASKS r138 S4: `override:0` is the executor's way of saying "released"
+            // (model.rs: not manual), so printing `0 %` invented a reading. Name the source
+            // instead -- it is the only true thing left.
+            if duty.parse::<u8>().is_ok_and(|duty| duty == 0) {
+                return self.source_word(t).to_owned();
+            }
             return format!("{duty} % · {}", self.source_word(t));
         }
         if let Some(curve) = self.claim.strip_prefix("auto:") {
@@ -864,7 +907,10 @@ impl View {
                 _ => t.unknown.to_owned(),
             };
         }
-        t.fan_ec.to_owned()
+        // TASKS r138 S4: a bare `auto` claim (no curve named) is `Observed::Unknown`, not "the
+        // EC curve". Claiming EC ownership from a protocol shape we do not trust is the same
+        // "default pretending to be a fact" the source words fixed.
+        t.unknown.to_owned()
     }
 
     pub fn source_word(&self, t: &Text) -> &'static str {
@@ -923,6 +969,14 @@ impl View {
             return State::SvCurve(claim_duty.unwrap_or(0));
         }
         if let Some(duty) = claim_duty {
+            // TASKS r138 S4: the load edge. The governor wrote `override:<n>` this tick, but
+            // `fan-source` is still last tick's `released`; calling our own acquisition
+            // "manual" made the UI contradict the journal. Next tick says `continuous`.
+            if self.fan_source == Some(sv_core::FanSource::Released)
+                && self.fan_source_source == Some(PolicySource::File)
+            {
+                return State::Acquiring(duty);
+            }
             return State::ManualFan(duty);
         }
         if self.fan_source == Some(sv_core::FanSource::Manual) {
@@ -960,6 +1014,7 @@ impl View {
             State::Firmware => t.firmware_sleep_sentence().to_owned(),
             State::ManualFan(duty) => t.manual_fan(duty),
             State::SvCurve(duty) => t.sv_curve_fan(duty),
+            State::Acquiring(duty) => t.acquiring_fan(duty),
             State::ManualUnconfirmed => t.manual_unconfirmed(),
             State::TierInvalid => t.tier_invalid_sentence().to_owned(),
             State::Battery => t.battery_hold(t.tier_labels[1]),
@@ -975,7 +1030,14 @@ impl View {
                     "idle" => t.auto_idle(&label),
                     "hold (no power)" => t.hold_no_power(&label),
                     "hold (sensor lost)" => t.hold_sensor(&label),
-                    _ => t.waiting_sentence().to_owned(),
+                    // TASKS r138 S4: 7-13 W is the normal steady state, not "reading".
+                    "between" => t.auto_between(&label, &load),
+                    // `battery` with an unknown AC state is the fail-safe branch (the control
+                    // path already treats it as battery); say so instead of "reading".
+                    "battery" if self.on_ac.is_none() => t.power_unknown(&label),
+                    // `battery` while the AC reading says on-AC, and any reason this build
+                    // does not know: hold the tier and say that, never "reading".
+                    _ => t.auto_hold(&label),
                 }
             }
         }
@@ -1284,6 +1346,9 @@ enum State {
     ManualFan(u8),
     /// TASKS r131 T227: the governor's own continuous curve holds the fan at `n` percent.
     SvCurve(u8),
+    /// TASKS r138 S4: the governor just wrote `override:<n>` at a load edge; the published
+    /// fan source is still last tick's `released`, so this is NOT a manual takeover.
+    Acquiring(u8),
     /// TASKS r118 T193: the manual marker is set but the executor's claim confirms no duty.
     ManualUnconfirmed,
     TierInvalid,
