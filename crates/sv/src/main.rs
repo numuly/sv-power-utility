@@ -20,7 +20,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK, EXIT_UNREACHABLE};
+use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK};
 use sv::client::unix_client;
 use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
 use sv::daemon::DaemonError;
@@ -41,12 +41,16 @@ fn main() -> ExitCode {
     match dispatch(&args) {
         Ok(code) => code,
         Err(err) => {
-            if json {
-                say!("{}", json_error(&err));
-            } else {
-                say_err!("sv: {err}");
-                if err.code() == cli::EXIT_USAGE {
-                    say_err!("sv: try `sv help` or `sv help <command>`");
+            // TASKS r141 S10: a command that printed its own answer (currently `sensors`) owns
+            // stdout; main only propagates the exit code instead of adding a second envelope.
+            if !err.is_reported() {
+                if json {
+                    say!("{}", json_error(&err));
+                } else {
+                    say_err!("sv: {err}");
+                    if err.code() == cli::EXIT_USAGE {
+                        say_err!("sv: try `sv help` or `sv help <command>`");
+                    }
                 }
             }
             ExitCode::from(err.code())
@@ -1073,7 +1077,7 @@ fn sensors(socket: PathBuf, json: bool) -> Result<ExitCode, CliError> {
             if !json {
                 say_err!("sv: EC telemetry unavailable -- {why}");
             }
-            Ok(ExitCode::from(EXIT_UNREACHABLE))
+            Err(CliError::unreachable(why).reported())
         }
     }
 }

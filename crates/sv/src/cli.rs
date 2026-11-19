@@ -45,6 +45,9 @@ pub const EXIT_REFUSED: u8 = 4;
 pub struct CliError {
     code: u8,
     message: String,
+    /// TASKS r141 S10: the command already wrote its own answer to stdout/stderr, so `main`
+    /// must not add a second (JSON) envelope. `sensors` owns its degraded object now.
+    reported: bool,
 }
 
 impl CliError {
@@ -54,6 +57,7 @@ impl CliError {
         Self {
             code: EXIT_USAGE,
             message: message.into(),
+            reported: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl CliError {
         Self {
             code: EXIT_ERROR,
             message: message.into(),
+            reported: false,
         }
     }
 
@@ -84,6 +89,7 @@ impl CliError {
         Self {
             code: EXIT_UNREACHABLE,
             message,
+            reported: false,
         }
     }
 
@@ -93,7 +99,22 @@ impl CliError {
         Self {
             code: EXIT_REFUSED,
             message: message.into(),
+            reported: false,
         }
+    }
+
+    /// TASKS r141 S10: mark a failure whose output the command already printed. `main` still
+    /// exits with `code()`, but adds no envelope of its own.
+    #[must_use]
+    pub fn reported(mut self) -> Self {
+        self.reported = true;
+        self
+    }
+
+    /// Whether the command already printed its failure answer.
+    #[must_use]
+    pub const fn is_reported(&self) -> bool {
+        self.reported
     }
 
     /// The process exit code this failure maps to.
@@ -4050,6 +4071,22 @@ mod tests {
     /// TASKS r130 T225: the nine EC commands share `CliError::unreachable`, so the hint is
     /// appended there once -- and only when the mailbox is really missing (`Broken` keeps
     /// the old message).
+    /// TASKS r141 S10: a command that printed its own failure answer marks the error, so
+    /// `main` only exits with the code; every other failure keeps the single envelope.
+    #[test]
+    fn a_reported_error_owns_its_stdout() {
+        let plain = CliError::unreachable("no answer");
+        assert!(!plain.is_reported());
+        assert_eq!(plain.code(), EXIT_UNREACHABLE);
+        let reported = CliError::unreachable("no answer").reported();
+        assert!(reported.is_reported());
+        assert_eq!(reported.code(), EXIT_UNREACHABLE);
+        // The other constructors never start reported.
+        assert!(!CliError::usage("x").is_reported());
+        assert!(!CliError::error("x").is_reported());
+        assert!(!CliError::refused("x").is_reported());
+    }
+
     #[test]
     fn the_unreachable_hint_names_acpi_call_only_when_it_is_missing() {
         let _env = crate::test_env::lock();
