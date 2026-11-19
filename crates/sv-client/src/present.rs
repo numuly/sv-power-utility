@@ -36,7 +36,6 @@ pub struct Text {
     pub not_applicable: &'static str,
     pub recommended: &'static str,
     pub hot_word: &'static str,
-    pub record_stale: &'static str,
     /// Labels; the separator printed after a label lives in `colon` (`: `).
     pub power_label: &'static str,
     /// `CPU` (a technical name, the same in both languages).
@@ -104,6 +103,12 @@ pub struct Text {
     pub exec_unknown: &'static str,
     /// `已过期` / `expired` (only shown when the auto record is stale).
     pub stale_word: &'static str,
+    /// `已过期` / `expired` (only shown when the auto record is stale).
+    pub record_stale: &'static str,
+    /// TASKS r146 S1: the record comes from another boot (its age is not comparable).
+    pub previous_boot: &'static str,
+    /// TASKS r146 S1: no auto record at all.
+    pub no_record: &'static str,
     /// `读数暂时不可用` / `readings unavailable` (the only row when unreachable).
     pub unreachable_readings: &'static str,
     /// `控制` / `Control` (the details page's control-mode row, TASKS r89 T111).
@@ -173,7 +178,6 @@ const EN: Text = Text {
     not_applicable: "n/a",
     recommended: "recommended",
     hot_word: "hot",
-    record_stale: "record stale",
     power_label: "Power",
     cpu_label: "CPU",
     hottest_label: "Hottest",
@@ -213,6 +217,9 @@ const EN: Text = Text {
     band_hint: "settable",
     exec_unknown: "unknown",
     stale_word: "expired",
+    record_stale: "record stale",
+    previous_boot: "previous boot",
+    no_record: "no record",
     needs_root: "needs root: ",
     tray_autostart_dry_on: "[dry-run] would enable the tray autostart",
     tray_autostart_dry_off: "[dry-run] would disable the tray autostart",
@@ -259,7 +266,6 @@ const ZH: Text = Text {
     not_applicable: "不适用",
     recommended: "推荐",
     hot_word: "热",
-    record_stale: "记录过期",
     needs_root: "需要 root: ",
     tray_autostart_dry_on: "[dry-run] 将打开托盘自启",
     tray_autostart_dry_off: "[dry-run] 将关闭托盘自启",
@@ -325,6 +331,9 @@ const ZH: Text = Text {
     band_hint: "本档可设",
     exec_unknown: "状态未知",
     stale_word: "已过期",
+    record_stale: "记录过期",
+    previous_boot: "上一开机",
+    no_record: "无记录",
     unreachable_readings: "读数暂时不可用",
     tier_inert: "由固件管理时不生效",
     tier_inert_invalid: "mode 文件无效时不生效",
@@ -348,7 +357,6 @@ impl Text {
             self.not_applicable,
             self.recommended,
             self.hot_word,
-            self.record_stale,
             self.power_label,
             self.cpu_label,
             self.hottest_label,
@@ -759,6 +767,9 @@ pub struct View {
     pub auto_source: Option<PolicySource>,
     /// How old the published record is (its own `boottime`), for `文件(3 s 前)`.
     pub auto_age: Option<u64>,
+    /// TASKS r146 S1: why the auto record cannot be used (`auto-tier file invalid: ...`).
+    /// `auto_source` alone lumps invalid/missing/other-boot/stale together.
+    pub auto_error: Option<String>,
     // ---- r58: the details page's second half (same two reads, no new request) ----
     /// The PL pair in force (`None` = no confirmed cap).
     pub limits: Option<(u8, u8)>,
@@ -1023,6 +1034,31 @@ impl View {
         }
     }
 
+    /// TASKS r146 S1: the details record row, or `None` for a FRESH record.
+    fn record_row(&self, t: &Text) -> Option<String> {
+        let source = self.auto_source?;
+        let value = match source {
+            PolicySource::File => return None,
+            // Another boot (the classifier's reason) has no comparable age.
+            PolicySource::Missing => t.no_record.to_owned(),
+            PolicySource::Invalid => {
+                let error = self.auto_error.as_deref().unwrap_or("");
+                if error.contains("different boot") {
+                    t.previous_boot.to_owned()
+                } else if error.contains("stale") {
+                    self.auto_age.map_or_else(
+                        || t.stale_word.to_owned(),
+                        |age| format!("{} ({age}s)", t.stale_word),
+                    )
+                } else {
+                    // The raw reason is the honest answer ("missing tier", "no boot_id", ...).
+                    error.to_owned()
+                }
+            }
+        };
+        Some(View::detail_row(t, t.record_label, &value))
+    }
+
     /// TASKS r95 T129: the CPU package temperature in whole °C, `-` when unreadable.
     fn cpu_text(&self) -> String {
         self.cpu_c
@@ -1063,6 +1099,8 @@ impl View {
         self.power_w.map_or_else(
             || "-".to_owned(),
             |watts| match self.power_band() {
+                // The DETAILS row keeps the plain range: the two-column table is aligned on
+                // labels, and the hint lives on the overview/tooltip reading (TASKS r146).
                 Some((low, high)) => format!("{watts:.1} W ({low}-{high} W)"),
                 None => format!("{watts:.1} W"),
             },
@@ -1349,7 +1387,9 @@ fn readings(view: &View, t: &Text) -> [String; 4] {
         view.power_w.map_or_else(
             || "-".to_owned(),
             |watts| match view.power_band() {
-                Some((low, high)) => format!("{watts:.1} W ({low}-{high} W)"),
+                Some((low, high)) => {
+                    format!("{watts:.1} W ({low}-{high} W {})", t.band_hint)
+                }
                 None => format!("{watts:.1} W"),
             },
         )
@@ -1494,6 +1534,7 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         auto_reason: policy.auto_reason.clone(),
         auto_source: Some(policy.auto_source),
         auto_age: policy.auto_age,
+        auto_error: policy.auto_error.clone(),
     }
 }
 
@@ -1656,6 +1697,12 @@ impl View {
         if !self.reachable || self.manual || self.control.name() != Some("sv") {
             return None;
         }
+        // TASKS r146 S1: in the firmware 0xFF regime or after a hand-back the shown range
+        // is NOT what the tier can set (`sv pl` would leave 0xFF first), so name the regime
+        // on the Limit row and do not print a settable band here.
+        if matches!(self.pl_mode.as_deref(), Some("vendor" | "none")) {
+            return None;
+        }
         if self.tier.source == PolicySource::Invalid {
             return None;
         }
@@ -1703,7 +1750,13 @@ pub fn overview_lines(view: &View, t: &Text, style: Style) -> Vec<String> {
 #[must_use]
 pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
     if !view.reachable {
-        return vec![t.unreachable_readings.to_owned()];
+        // TASKS r146 S1: the CPU package temperature is a LOCAL sysfs read and survives an
+        // unreachable executor (the readings row already keeps it). Replacing the whole
+        // table with one sentence threw that away.
+        return vec![
+            View::detail_row(t, t.cpu_label, &view.cpu_text()),
+            t.unreachable_readings.to_owned(),
+        ];
     }
     // TASKS r95 T124: four rows with a right column (the EC sensors), then one fact per
     // row. No `，` joins, and no separate "hottest" summary row: CPU is its own reading and
@@ -1744,8 +1797,10 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
         View::detail_row(t, t.turbo_label, &view.turbo_lever_value(t)),
         View::detail_row(t, t.executor_label, &view.executor_value(t)),
     ];
-    if view.auto_source == Some(PolicySource::Invalid) {
-        rows.push(View::detail_row(t, t.record_label, t.stale_word));
+    // TASKS r146 S1: `auto_source` alone lumps invalid / missing / other-boot / stale into
+    // one sentence. Say which one, from `auto_error`/`auto_age`.
+    if let Some(row) = view.record_row(t) {
+        rows.push(row);
     }
     rows
 }
@@ -1998,8 +2053,15 @@ pub fn menu_lines_in(view: &View, t: &Text, style: Style, width: usize) -> Vec<S
 
 /// The hint printed for a key the menu does not know; it is a line of its own, not an exit.
 #[must_use]
-pub fn bad_choice(key: &str, t: &Text) -> String {
-    format!("{} {key:?} · 1-4 / t / r / f / d / q", t.bad_choice)
+pub fn bad_choice(key: &str, t: &Text, details_page: bool) -> String {
+    // TASKS r146 S1: the details page has only `d`/`q`; offering the menu keys there was a
+    // dead end (the key would just bounce back).
+    let keys = if details_page {
+        "d / q"
+    } else {
+        "1-4 / t / r / f / d / q"
+    };
+    format!("{} {key:?} · {keys}", t.bad_choice)
 }
 
 #[cfg(test)]

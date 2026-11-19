@@ -313,7 +313,7 @@ fn act(
                 *page = Page::Details;
                 return Step::Stay(None);
             }
-            Step::Stay(apply(config, view, key, text))
+            Step::Stay(apply(config, view, key, text, false))
         }
         Page::Details => {
             if key.eq_ignore_ascii_case("d") {
@@ -322,7 +322,7 @@ fn act(
             }
             // Any other key leaves the snapshot (it is stale the moment something changes):
             // apply the action first, so `2` still does what it says, then go back.
-            let note = apply(config, view, key, text);
+            let note = apply(config, view, key, text, true);
             *page = Page::Menu;
             Step::Stay(note)
         }
@@ -346,7 +346,13 @@ fn needs_root(verb: &str, args: &[&str]) -> bool {
 }
 
 /// The one action layer: the same functions the subcommands use.
-fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option<String> {
+fn apply(
+    config: &GovernorConfig,
+    view: &View,
+    key: &str,
+    text: &Text,
+    details_page: bool,
+) -> Option<String> {
     let mut parts = key.split_whitespace();
     let verb = parts.next().unwrap_or("");
     let args: Vec<&str> = parts.collect();
@@ -403,7 +409,7 @@ fn apply(config: &GovernorConfig, view: &View, key: &str, text: &Text) -> Option
                 .err()
                 .map(|err| err.to_string())
         }
-        other => Some(present::bad_choice(other, text)),
+        other => Some(present::bad_choice(other, text, details_page)),
     }
 }
 
@@ -1146,7 +1152,7 @@ mod tests {
         // `f` explains and does not write the mode file (read it before and after).
         let before = std::fs::read_to_string(&config.mode_file).ok();
         assert_eq!(
-            apply(&config, &dark, "f", &text).as_deref(),
+            apply(&config, &dark, "f", &text, false).as_deref(),
             Some(text.firmware_inert_note)
         );
         assert_eq!(std::fs::read_to_string(&config.mode_file).ok(), before);
@@ -1159,7 +1165,7 @@ mod tests {
         };
         assert_eq!(run_turbo(&config, &broken, &text), text.turbo_note_unknown);
         // ... and the firmware key still writes (the r118 behaviour is unchanged).
-        assert!(apply(&config, &broken, "f", &text).is_none());
+        assert!(apply(&config, &broken, "f", &text, false).is_none());
         assert_eq!(
             std::fs::read_to_string(&config.mode_file).expect("mode file"),
             "system\n"
@@ -1434,17 +1440,17 @@ q
             pl_mode: Some("envelope".to_owned()),
             ..View::default()
         };
-        let pl = apply(&config, &view, "pl", &text).expect("a note");
+        let pl = apply(&config, &view, "pl", &text, false).expect("a note");
         assert!(pl.contains("17/17 W"), "{pl}");
-        let fan = apply(&config, &view, "fan-profile", &text).expect("a note");
+        let fan = apply(&config, &view, "fan-profile", &text, false).expect("a note");
         assert!(fan.contains("auto:cool"), "{fan}");
-        let list = apply(&config, &view, "fan-profile list", &text).expect("a note");
+        let list = apply(&config, &view, "fan-profile list", &text, false).expect("a note");
         assert!(
             list.contains(text.quiet) && list.contains(text.cool),
             "{list}"
         );
         // The write form still gets the sudo line.
-        let write = apply(&config, &view, "fan-profile cool", &text).expect("a note");
+        let write = apply(&config, &view, "fan-profile cool", &text, false).expect("a note");
         assert!(write.contains("sudo sv fan-profile cool"), "{write}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1571,9 +1577,11 @@ q
             ..view.clone()
         };
         let page = details_page(&dead, &text, style, DEFAULT_COLS);
-        assert_eq!(page.len(), 4 + 1 + 3);
+        // TASKS r146 S1: the dead page keeps the LOCAL CPU row next to the note.
+        assert_eq!(page.len(), 4 + 2 + 3);
         let flat = page.join("\n");
         assert!(flat.contains(text.unreachable_readings), "{flat}");
+        assert!(flat.contains(text.cpu_label), "{flat}");
         assert!(!flat.contains(" s 前"), "{flat}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1780,7 +1788,7 @@ q
             vec![Event::Line("x".to_owned()), Event::Timeout, Event::Eof],
             true,
         );
-        let needle = present::bad_choice("x", &text);
+        let needle = present::bad_choice("x", &text, false);
         assert_eq!(out.matches(&needle).count(), 1, "{out:?}");
         let refresh = out
             .rfind(present::SAVE_CURSOR)

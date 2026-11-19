@@ -85,3 +85,37 @@ fn sv_status_sends_exactly_one_snapshot() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+/// TASKS r146 S1: `sv status --json` is a pass-through -- a cleared `power_mode` (r142) must
+/// reach scripts as `null`, not as the last applied profile.
+#[test]
+fn sv_status_json_keeps_a_cleared_power_mode_null() {
+    let dir = std::env::temp_dir().join(format!("sv-status-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("control.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).expect("bind");
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut writer = stream;
+        writer.write_all(SNAPSHOT.as_bytes()).expect("write");
+        writer.write_all(b"\n").expect("newline");
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    });
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sv"))
+        .args(["--json", "--socket"])
+        .arg(&path)
+        .arg("status")
+        .output()
+        .expect("run sv");
+    server.join().expect("server");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert!(value["power_mode"].is_null(), "{value}");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}

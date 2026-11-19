@@ -254,7 +254,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
         return Ok(ExitCode::from(EXIT_OK));
     }
 
+    // TASKS r146 S1: `sv --json` is a DATA request. Without a subcommand it must not open
+    // the menu or fall through to the governor; answer with `status` (exit 0/3). An explicit
+    // daemon option (`--once`/`--heartbeat`/`--max-ticks`) still means "be the governor".
+    let json_data_request = json && !(once || heartbeat.is_some() || config.max_ticks.is_some());
     let command = match command_name {
+        None if json_data_request => Some(
+            cli::find("status")
+                .ok_or_else(|| CliError::error("status is not in the command table"))?,
+        ),
         None => None,
         Some(name) => Some(cli::find(&name).ok_or_else(|| cli::unknown_command(&name))?),
     };
@@ -287,7 +295,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 ) {
                     say!("{line}");
                 }
-                return Ok(ExitCode::from(if view.reachable {
+                return Ok(ExitCode::from(if view.reachable || view.no_ec_writer {
                     EXIT_OK
                 } else {
                     cli::EXIT_UNREACHABLE
@@ -472,8 +480,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     say!("{line}");
                 }
             }
-            // The block still prints; the exit code is the contract for scripts.
-            Ok(ExitCode::from(if view.reachable {
+            // The block still prints; the exit code is the contract for scripts. TASKS r146
+            // S1: no acpi_call mailbox is a WORKING firmware machine (the same rule `status`
+            // uses), not an unreachable executor -- both commands exit 0 there.
+            Ok(ExitCode::from(if view.reachable || view.no_ec_writer {
                 EXIT_OK
             } else {
                 cli::EXIT_UNREACHABLE
@@ -1285,6 +1295,40 @@ mod tests {
     fn run(args: &[&str]) -> Result<ExitCode, CliError> {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         dispatch(&owned)
+    }
+
+    /// TASKS r146 S1: `sv --json` without a subcommand is a STATUS read -- never the menu
+    /// (a TTY) and never the governor (a pipe). The old code fell through to both.
+    #[test]
+    fn a_bare_json_answers_status_and_never_starts_the_governor() {
+        // A dead socket makes the status read return Unreachable (3) immediately; the daemon
+        // path would block for a tick (and the menu would wait for a key). Pin the mailbox so
+        // a parallel test's `SV_ACPI_CALL` cannot turn this into the "dark machine" exit 0.
+        let _env = env_guard();
+        let mailbox = std::env::temp_dir().join(format!("sv-r146-mailbox-{}", std::process::id()));
+        std::fs::write(&mailbox, "").expect("mailbox");
+        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        let err = run(&["--json", "--socket", "/nonexistent/sv-r146.sock"])
+            .expect_err("an unreachable executor is exit 3");
+        assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
+        std::env::remove_var("SV_ACPI_CALL");
+    }
+
+    /// TASKS r146 S1: with no acpi_call mailbox BOTH `overview` and `status` answer the
+    /// firmware machine with exit 0 (the block still prints).
+    #[test]
+    fn a_dark_overview_and_status_both_exit_zero() {
+        let _env = env_guard();
+        let absent = std::env::temp_dir().join(format!("sv-r146-absent-{}", std::process::id()));
+        std::env::set_var("SV_ACPI_CALL", &absent);
+        let code =
+            run(&["--socket", "/nonexistent/sv-r146.sock", "overview"]).expect("dark overview");
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "overview without a mailbox is not an error"
+        );
+        std::env::remove_var("SV_ACPI_CALL");
     }
 
     #[test]

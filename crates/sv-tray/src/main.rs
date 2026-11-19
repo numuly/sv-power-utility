@@ -307,6 +307,7 @@ mod tests {
             config: config.clone(),
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
         };
 
         let (label, checked, enabled, activate) = tray
@@ -444,13 +445,9 @@ mod tests {
 /// desktop user does not have -- the buttons silently did nothing. The DIRECTORY is
 /// group-writable (sv-ctl), so creating our own temp file there and renaming over the
 /// target needs only directory write, and the rename is atomic for the governor reading it.
-fn set_intent(config: &GovernorConfig, tier: &str) {
-    if let Err(err) = write_policy_file(&config.intent_file, tier) {
-        eprintln!(
-            "sv-tray: cannot set intent {}: {err}",
-            config.intent_file.display()
-        );
-    }
+fn set_intent(config: &GovernorConfig, tier: &str) -> Result<(), String> {
+    write_policy_file(&config.intent_file, tier)
+        .map_err(|err| format!("cannot set intent {}: {err}", config.intent_file.display()))
 }
 
 fn read_view(config: &GovernorConfig) -> View {
@@ -618,6 +615,9 @@ struct Tray {
     /// Shared with the main loop (TASKS r43.4 T13): the menu-open/click paths must carry the
     /// same display values as the 5 s tick instead of replacing the view outright.
     stamps: Arc<Mutex<CarryStamps>>,
+    /// TASKS r146 S1: the last policy-write failure, shown as a disabled menu row (an
+    /// eprintln alone is invisible to someone clicking a radio button).
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Tray {
@@ -671,9 +671,33 @@ impl Tray {
         }
     }
 
+    /// TASKS r146 S1: remember a failed policy write so the menu can SHOW it.
+    fn note_write(&self, result: Result<(), String>) {
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match result {
+            Ok(()) => *slot = None,
+            Err(err) => {
+                eprintln!("sv-tray: {err}");
+                *slot = Some(err);
+            }
+        }
+    }
+
+    /// The current write failure, for the menu row.
+    fn write_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Express a tier (TASKS T3): a policy preset for the governor, not a hardware write.
     fn set_tier(&mut self, tier: &str) {
-        set_intent(&self.config, tier);
+        let result = set_intent(&self.config, tier);
+        self.note_write(result);
         self.refresh();
     }
 
@@ -704,24 +728,22 @@ impl Tray {
         let view = self.snapshot();
         if let TurboAction::Cycle = turbo_action(&view) {
             let next = view.turbo.next();
-            if let Err(err) = write_policy_file(&self.config.turbo_file, next.name()) {
-                eprintln!(
-                    "sv-tray: cannot set turbo {}: {err}",
+            let result = write_policy_file(&self.config.turbo_file, next.name()).map_err(|err| {
+                format!(
+                    "cannot set turbo {}: {err}",
                     self.config.turbo_file.display()
-                );
-            }
+                )
+            });
+            self.note_write(result);
         }
         self.refresh();
     }
 
     /// Express the control mode (TASKS A): hand everything back (`system`) or run the loop.
     fn set_mode(&mut self, mode: &str) {
-        if let Err(err) = write_policy_file(&self.config.mode_file, mode) {
-            eprintln!(
-                "sv-tray: cannot set mode {}: {err}",
-                self.config.mode_file.display()
-            );
-        }
+        let result = write_policy_file(&self.config.mode_file, mode)
+            .map_err(|err| format!("cannot set mode {}: {err}", self.config.mode_file.display()));
+        self.note_write(result);
         self.refresh();
     }
 
@@ -1015,7 +1037,12 @@ impl ksni::Tray for Tray {
         };
         // TASKS r58 T45: the top gray status row is gone; the menu starts with the radio
         // group. The tooltip (one tier line) and the details submenu are unchanged.
-        vec![
+        let mut items: Vec<MenuItem<Self>> = Vec::new();
+        // TASKS r146 S1: a failed tier/mode/turbo write is visible here, not only on stderr.
+        if let Some(err) = self.write_error() {
+            items.push(item(format!("⚠ {err}"), false, |_| {}));
+        }
+        items.extend(vec![
             RadioGroup {
                 selected,
                 select: Box::new(|tray: &mut Tray, i: usize| {
@@ -1051,7 +1078,8 @@ impl ksni::Tray for Tray {
             item(t.quit, true, |tray| {
                 tray.signal(Signal::Quit(QuitSource::Menu))
             }),
-        ]
+        ]);
+        items
     }
 }
 
@@ -1228,13 +1256,14 @@ fn status_line(running: bool, hidden: bool, quit: Option<(&str, &str)>) -> Strin
     if running {
         return "running".to_owned();
     }
-    if let Some((source, at)) = quit {
-        return format!("not running (quit: {source} at {at})");
-    }
-    if hidden {
-        "not running (hidden at next login)".to_owned()
-    } else {
-        "not running (visible at next login)".to_owned()
+    // TASKS r146 S1: `--hide` and the last quit are independent facts; the old code returned
+    // the quit as soon as one existed and dropped "hidden at next login".
+    let quit = quit.map(|(source, at)| format!("quit: {source} at {at}"));
+    match (hidden, quit) {
+        (true, Some(quit)) => format!("not running (hidden at next login; {quit})"),
+        (true, None) => "not running (hidden at next login)".to_owned(),
+        (false, Some(quit)) => format!("not running ({quit})"),
+        (false, None) => "not running (visible at next login)".to_owned(),
     }
 }
 
@@ -1707,6 +1736,7 @@ fn spawn_tray(
         config,
         signals,
         stamps,
+        last_error: Arc::new(Mutex::new(None)),
     }
     .spawn()
     .map_err(|err| err.to_string())
@@ -2025,6 +2055,11 @@ mod invocation_tests {
         assert_eq!(
             status_line(false, true, None),
             "not running (hidden at next login)"
+        );
+        // TASKS r146 S1: hidden AND a quit record are both shown.
+        assert_eq!(
+            status_line(false, true, Some(("ipc", "21:13"))),
+            "not running (hidden at next login; quit: ipc at 21:13)"
         );
         assert_eq!(
             status_line(false, false, None),
@@ -2462,11 +2497,38 @@ mod menu_refresh_tests {
             config: test_config(socket),
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Every visible TOP-LEVEL label, with the radio options flattened (r43: the menu is now a
     /// tree; the old helper only saw `Standard` rows and would miss the whole action block).
+    /// TASKS r146 S1: a failed policy write is a menu row, not just an eprintln; a later
+    /// successful write clears it.
+    #[test]
+    fn a_failed_policy_write_is_visible_in_the_menu() {
+        let dir = std::env::temp_dir().join(format!("sv-tray-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let mut tray = tray_with(View::default(), &dir.join("none.sock"));
+        tray.config.intent_file = PathBuf::from("/proc/sv-tray-no-write/tier");
+        tray.set_tier("performance");
+        let labels = top_labels(&tray);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("cannot set intent")),
+            "{labels:?}"
+        );
+        // The mode file lives in the temp dir: this write succeeds and clears the row.
+        tray.set_mode("sv");
+        let labels = top_labels(&tray);
+        assert!(
+            !labels.iter().any(|label| label.contains("cannot set")),
+            "{labels:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn top_labels(tray: &Tray) -> Vec<String> {
         let mut out = Vec::new();
         for item in tray.menu() {
@@ -2694,6 +2756,7 @@ mod menu_refresh_tests {
             config,
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
         };
 
         let groups: Vec<RadioGroup<Tray>> = tray
@@ -2723,6 +2786,7 @@ mod menu_refresh_tests {
             config: tray.config.clone(),
             signals: tray.signals.clone(),
             stamps: Arc::clone(&tray.stamps),
+            last_error: Arc::new(Mutex::new(None)),
         };
         let checked = |tray: &Tray| {
             tray.menu()
@@ -2854,6 +2918,7 @@ mod menu_refresh_tests {
             config: test_config(&path),
             signals,
             stamps,
+            last_error: Arc::new(Mutex::new(None)),
         };
         tray.menu_about_to_show();
         {
@@ -2874,6 +2939,7 @@ mod menu_refresh_tests {
             view: Arc::new(Mutex::new(cached.clone())),
             config: test_config(&path),
             signals: mpsc::channel().0,
+            last_error: Arc::new(Mutex::new(None)),
             stamps: Arc::new(Mutex::new(CarryStamps {
                 temp: Some(Instant::now()),
                 power: Some(Instant::now() - POWER_STALE_AFTER - Duration::from_secs(1)),
@@ -2919,6 +2985,7 @@ mod menu_refresh_tests {
             view: Arc::clone(&view),
             config,
             signals,
+            last_error: Arc::new(Mutex::new(None)),
             stamps: Arc::new(Mutex::new(CarryStamps {
                 temp: Some(now),
                 power: Some(now),
@@ -3015,6 +3082,7 @@ mod menu_refresh_tests {
             config: test_config(Path::new("/tmp/does-not-matter")),
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
         };
         let snap = tray.snapshot();
         assert!(!snap.reachable);
@@ -3094,6 +3162,7 @@ mod menu_refresh_tests {
             config: test_config(&path),
             signals,
             stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
         };
 
         let start = Instant::now();

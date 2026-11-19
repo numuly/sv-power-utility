@@ -72,6 +72,9 @@
 
 - `/etc/sv.conf`（治理器）、`/etc/sv-hw.conf`（执行器）、`/etc/sv-profiles.conf`（三档安全映射）。
 - `RETIRED_KEYS` 7 个：兼容旧配置，只警告、不静默删。
+- 功率行的括号（如 `3–17 W 本档可设`）是**可设上限范围**，不是当前功耗：空闲机器可以
+  读 1.6 W，超出这个范围的值 `sv pl` 会拒绝；vendor 0xFF / 已释放（`pl_mode=none`）时
+  不显示括号，由 `上限` 行说明当前 regime。
 - `sv-epp.path` + `sv-epp.timer` 是“事件 + 后备”，不是重复；TASKS r143 起 timer 是
   **5 min** 后备，主路径是治理器每 5 s 自己比对 `no_turbo`/EPP 后发布的 `lever`/
   `lever-dirty` 事件（外部写者的 5 s 纠正承诺不变）。

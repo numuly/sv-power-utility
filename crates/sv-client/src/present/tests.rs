@@ -187,7 +187,7 @@ fn the_details_rows_are_five_and_in_user_words() {
     };
     assert_eq!(
         details[1],
-        format!("{}{}", cell(t.power_label), "3.0 W (3-17 W)")
+        format!("{}{}", cell(t.power_label), "3.0 W (3-17 W 本档可设)")
     );
     assert_eq!(details[2], format!("{}{}", cell(t.cpu_label), "33 °C"));
     assert_eq!(
@@ -274,13 +274,17 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
     let t = text();
     let stale = View {
         auto_source: Some(PolicySource::Invalid),
+        auto_error: Some("auto-tier file invalid: stale (240s old)".to_owned()),
+        auto_age: Some(240),
         ..view_at(true)
     };
-    // TASKS r62: a stale record adds exactly the `记录: 已过期` row to the details page.
+    // TASKS r62/r146: a stale record adds exactly one `记录:` row, saying "已过期 (240s)".
     let stale_rows = details_page_rows(&stale, &t);
     let last = stale_rows.last().expect("a stale row");
     assert!(
-        last.starts_with(&format!("{}:", t.record_label)) && last.ends_with(t.stale_word),
+        last.starts_with(&format!("{}:", t.record_label))
+            && last.contains(t.stale_word)
+            && last.contains("240s"),
         "{last:?}"
     );
     assert!(
@@ -299,8 +303,8 @@ fn a_stale_auto_record_is_named_not_shown_as_current() {
     };
     assert_eq!(
         details_page_rows(&missing, &t).len(),
-        10,
-        "no stale row (TASKS r98 T132: ten facts)"
+        11,
+        "a missing record says so (one row); TASKS r146"
     );
     assert_eq!(rows(&missing).len(), 5);
 }
@@ -611,6 +615,86 @@ fn our_own_acquisition_is_not_called_manual() {
     assert!(sentence.contains("30 %"), "{sentence}");
 }
 
+/// TASKS r146 S1: the details record row names the actual problem instead of calling every
+/// bad record "expired".
+#[test]
+fn the_record_row_names_the_actual_record_problem() {
+    let t = text();
+    let last = |source, error: Option<&str>, age: Option<u64>| {
+        let view = View {
+            auto_source: Some(source),
+            auto_error: error.map(str::to_owned),
+            auto_age: age,
+            ..view_at(true)
+        };
+        details_page_rows(&view, &t)
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    };
+    // A fresh record has no row at all.
+    let fresh = View {
+        auto_source: Some(PolicySource::File),
+        ..view_at(true)
+    };
+    assert!(
+        !details_page_rows(&fresh, &t)
+            .iter()
+            .any(|row| row.contains(t.record_label)),
+        "a fresh record must not add a row"
+    );
+    assert!(last(PolicySource::Missing, None, None).contains(t.no_record));
+    assert!(last(
+        PolicySource::Invalid,
+        Some("auto-tier file invalid: different boot"),
+        None
+    )
+    .contains(t.previous_boot));
+    let stale = last(
+        PolicySource::Invalid,
+        Some("auto-tier file invalid: stale (240s old)"),
+        Some(240),
+    );
+    assert!(
+        stale.contains(t.stale_word) && stale.contains("240s"),
+        "{stale}"
+    );
+    let other = last(
+        PolicySource::Invalid,
+        Some("auto-tier file invalid: missing tier"),
+        None,
+    );
+    assert!(other.contains("missing tier"), "{other}");
+}
+
+/// TASKS r146 S1: an unreachable executor keeps the LOCAL CPU row (sysfs survives it).
+#[test]
+fn an_unreachable_details_page_keeps_the_local_cpu() {
+    let t = text();
+    let mut view = view_at(false);
+    view.cpu_c = Some(41);
+    let rows = details_page_rows(&view, &t);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(t.cpu_label) && row.contains("41 °C")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains(t.unreachable_readings)),
+        "{rows:?}"
+    );
+}
+
+/// TASKS r146 S1: the unknown-key hint lists only the keys the page actually takes.
+#[test]
+fn the_bad_choice_hint_follows_the_page() {
+    let t = text_for("zh_CN.UTF-8");
+    let menu = bad_choice("x", &t, false);
+    let details = bad_choice("x", &t, true);
+    assert!(menu.contains("1-4 / t / r / f / d / q"), "{menu}");
+    assert_eq!(details, format!("{} \"x\" · d / q", t.bad_choice));
+}
+
 /// TASKS r141 S3: with the source published AFTER the fan write, a load edge is
 /// `claim override:30` + `continuous duty=30` -> sv's curve, never "manual". A source record
 /// that still names a different duty is one tick behind -> acquiring, never "manual".
@@ -797,8 +881,8 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
         "{:?}",
         lines
     );
-    assert!(bad_choice("x", &en).contains("unknown key"));
-    assert!(bad_choice("x", &zh).contains("未知键"));
+    assert!(bad_choice("x", &en, false).contains("unknown key"));
+    assert!(bad_choice("x", &zh, false).contains("未知键"));
 }
 
 /// TASKS r45 T24 / r46 T26: the menu lines are indented like the rest of the page, and
@@ -975,7 +1059,7 @@ fn the_power_row_carries_the_tiers_range() {
             ..view_at(true)
         };
         assert!(
-            power(&view).contains(&format!("3.0 W ({range} W)")),
+            power(&view).contains(&format!("3.0 W ({range} W 本档可设)")),
             "{tier}: {:?}",
             power(&view)
         );
@@ -987,7 +1071,7 @@ fn the_power_row_carries_the_tiers_range() {
         ..view_at(true)
     };
     assert!(
-        power(&auto_perf).contains("(3-20 W)"),
+        power(&auto_perf).contains("3-20 W 本档可设"),
         "{:?}",
         power(&auto_perf)
     );
@@ -999,7 +1083,7 @@ fn the_power_row_carries_the_tiers_range() {
         ..view_at(true)
     };
     assert!(
-        power(&battery).contains("(3-10 W)"),
+        power(&battery).contains("3-10 W 本档可设"),
         "{:?}",
         power(&battery)
     );
@@ -1042,7 +1126,7 @@ fn the_power_row_carries_the_tiers_range() {
     assert_eq!(power(&dead), format!("{}{}    -", t.power_label, t.colon));
 
     // `sv overview` carries the same row (the JSON `details`).
-    assert!(overview(&view_at(true), &t).1[0].contains("(3-17 W)"));
+    assert!(overview(&view_at(true), &t).1[0].contains("3-17 W 本档可设"));
 }
 
 /// TASKS r51/r54/r57: firmware keeps the readings, has no tier marker, and its status
@@ -1227,7 +1311,7 @@ fn the_reading_rows_use_colons_and_align_the_values() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = readings_rows(&view_at(true), &zh);
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0], "功率:     3.0 W (3-17 W)");
+    assert_eq!(rows[0], "功率:     3.0 W (3-17 W 本档可设)");
     assert_eq!(rows[1], "CPU:      -");
     assert_eq!(rows[2], "机身最热: -");
     assert_eq!(rows[3], "风扇:     EC 曲线(静音)");
