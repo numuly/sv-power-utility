@@ -65,16 +65,18 @@ pid=...
    `experimental` 之类的显式标记，不能默认放开写。
 6. **门禁**：新机型要有自己的契约测试和真机 trace；现有 `sv-sim` trace 不能替代。
 
-## 老 nagi 的资料（未来起点，不是现状）
+## 历史资料（不是路线图）
 
+- **owner 已决定（2026-11-19）：不做多机型**。本仓库保持 SV1-only；不恢复平台表，也不预留
+  通用平台抽象。下面的老资料只作历史参考，**不是计划**。
 - 老 Python nagi 的 `data/platforms.toml`（`git show 84d7156:data/platforms.toml`）和
   `/root/sv-legacy` 的 `panafanpwrd.orig` 有 5 个机型（SV1/QV9/SV8/SR4/SC6）的
-  路径/字节/风扇档。
-- 但缺其他机型的 PL 包络、传感器映射和 **Rust 下的真机验证**。
-- **本轮不恢复表、不实现多机型**；将来做时先“表驱动 + shadow 只读 + 每机型 envelope”。
-
-`DESIGN.md` §11.3(b) 的“共享平台表”和 `EcPlatform` trait 是草图，Rust 未实现；
-现在的 `platform.rs` 是扁平常量 + 动作序列。
+  路径/字节/风扇档；它们不是本仓库的实现，也没有 Rust 下的验证。
+- 为什么难（技术事实，不是“以后要做”的理由）：缺其他机型的 PL 包络、传感器映射和
+  **Rust 下的真机验证**；仅靠路径/字节无法保证热安全。真要做时也必须先做 shadow 只读、
+  每机型 envelope 和真机 trace，不能直接放开写。
+- `DESIGN.md` §11.3(b) 的“共享平台表”和 `EcPlatform` trait 是草图，Rust 未实现；
+  现在的 `platform.rs` 是扁平常量 + 动作序列。草图不是路线图。
 
 ## 相关命令
 

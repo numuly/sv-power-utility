@@ -207,7 +207,7 @@ check_platform_truth() { # <root>; returns 1 on any mismatch
   done
   # Live blacklist: a promise that a config/table addition supports new models. A line that
   # says "not / 不是 / 不能" is the truthful warning, not a promise.
-  local bad='支持 ?SV[1-9]|支持所有 ?SV|加.{0,20}(配置段|表项).{0,30}(就能|即可|可以).{0,20}(机型|支持)|add (a )?(config|table).{0,30}(to )?(add|support)'
+  local bad='支持 ?SV[1-9]|支持所有 ?SV|加.{0,20}(配置段|表项).{0,30}(就能|即可|可以).{0,20}(机型|支持)|add (a )?(config|table).{0,30}(to )?(add|support)|未来起点|将来做时|以后支持|future start|will support'
   local line no
   for f in README.md AGENTS.md docs/GLOSSARY.md docs/PLATFORMS.md \
     systemd/sv-profiles.conf.example crates/sv-hw/src/main.rs; do
@@ -351,6 +351,10 @@ if [ "${1:-}" = "--self-test" ]; then
   printf '支持所有 SV 机型。\n' >> "$tmp/README.md"
   check_platform_truth "$tmp" >/dev/null 2>&1 && {
     echo "SELF-TEST FAILED: a multi-model promise passed" >&2; exit 1; }
+  cp "$tmp/keep/README.platform" "$tmp/README.md"
+  printf '将来做时再加平台表。\n' >> "$tmp/README.md"
+  check_platform_truth "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a roadmap-style sentence passed" >&2; exit 1; }
   cp "$tmp/keep/README.platform" "$tmp/README.md"
 
   echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts -> checked, platform -> checked"
