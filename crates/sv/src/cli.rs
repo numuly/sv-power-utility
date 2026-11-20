@@ -588,10 +588,12 @@ pub const COMMANDS: &[Command] = &[
         summary: "print the effective configuration (read-only)",
         notes: "Shows what the governor would use after `--config`: the socket, the policy \
                 files, dry_run, the PL settings, the vendor 0xFF knobs and the fan targets, \
-                plus the path of the file itself. The SOAK/publish paths (lever, auto-tier, \
-                fan-source, manual-fan) are fixed constants with env overrides, not INI keys. \
-                `heartbeat_file` is the config value; the RUNNING unit passes its own \
-                `--heartbeat` (see `sv doctor` for the live age). Read-only: writes nothing.",
+                plus the path of the file itself. `heartbeat` is the INI key; the output row \
+                is `heartbeat_file` (path or `none`) plus `heartbeat_note`. The runtime \
+                `--heartbeat` overrides it. `lever`/`lever_dirty` honour SV_LEVER_PATH/\
+                SV_LEVER_DIRTY_PATH; `auto_tier_file`/`fan_source_file`/`manual_fan_file` are \
+                fixed defaults with no INI key and no env override. The live heartbeat age \
+                is in `sv doctor`/`sv status`. Read-only: writes nothing.",
         action: Action::Config,
         group: Group::Telemetry,
         hidden: false,
@@ -1938,11 +1940,20 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         ("turbo_file", config.turbo_file.display().to_string()),
         // TASKS r160 S1: the OTHER files the governor publishes/writes. Without these a
         // reader could not tell which heartbeat/publish paths the loaded config actually uses.
+        // TASKS r163 S1: the path field stays a path (or "none"); the explanation lives in
+        // its own key. The INI key is `heartbeat`, not `heartbeat_file`.
         (
             "heartbeat_file",
             config.heartbeat.as_deref().map_or_else(
-                || "none (the running unit passes --heartbeat)".to_owned(),
+                || "none".to_owned(),
                 |path| path.display().to_string(),
+            ),
+        ),
+        (
+            "heartbeat_note",
+            config.heartbeat.as_deref().map_or_else(
+                || "not set in the loaded config; the running unit may pass --heartbeat (see sv doctor)".to_owned(),
+                |path| format!("from the loaded config {}", path.display()),
             ),
         ),
         ("lever", crate::host::lever_path().display().to_string()),
@@ -3354,6 +3365,14 @@ mod tests {
             value("config").as_deref(),
             Some(path.display().to_string().as_str())
         );
+        assert_eq!(value("heartbeat_file").as_deref(), Some("none"));
+        assert!(
+            value("heartbeat_note")
+                .unwrap_or_default()
+                .contains("not set"),
+            "{text}"
+        );
+        assert!(!text.contains("running unit passes"), "{text}");
         assert_eq!(value("pl_per_tier").as_deref(), Some("true"));
         assert_eq!(value("vendor_perf").as_deref(), Some("true"));
         assert_eq!(value("vendor_min_busy_pct").as_deref(), Some("70"));
@@ -3361,6 +3380,7 @@ mod tests {
         assert!(value("socket").is_some(), "{text}");
         for key in [
             "heartbeat_file",
+            "heartbeat_note",
             "lever",
             "lever_dirty",
             "auto_tier_file",
@@ -3394,9 +3414,41 @@ mod tests {
         let json = format_config(&config, &path, true);
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(parsed["vendor_min_busy_pct"], "70");
-        assert!(parsed.get("heartbeat_file").is_some(), "{json}");
+        assert_eq!(parsed["heartbeat_file"], "none");
+        assert!(parsed["heartbeat_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not set"));
         assert_eq!(parsed["config"], path.display().to_string());
+        // TASKS r163 S1: the INI key is `heartbeat`, not the output row name.
+        std::fs::write(&path, "[governor]\nheartbeat = /tmp/x\n").expect("config");
+        let loaded = crate::config::load(&path);
+        let text = format_config(&loaded, &path, false);
+        assert_eq!(value_of(&text, "heartbeat_file").as_deref(), Some("/tmp/x"));
+        assert!(
+            value_of(&text, "heartbeat_note")
+                .unwrap_or_default()
+                .contains("from the loaded config /tmp/x"),
+            "{text}"
+        );
+        std::fs::write(&path, "[governor]\nheartbeat_file = /tmp/x\n").expect("config");
+        let wrong = crate::config::load(&path);
+        assert!(
+            wrong
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("heartbeat_file")),
+            "{:?}",
+            wrong.warnings
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same `key value` lookup as the test above, free-standing for the heartbeat case.
+    fn value_of(text: &str, key: &str) -> Option<String> {
+        text.lines()
+            .find(|line| line.starts_with(key) && line[key.len()..].starts_with(' '))
+            .map(|line| line[key.len()..].trim().to_owned())
     }
 
     /// TASKS r89 T112: the completion script lists every visible command and is valid bash.
