@@ -1031,9 +1031,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// that has not counted two ticks yet would make that line a lie).
     fn staging_entry_allowed(&mut self, now: crate::BootTime) -> bool {
         let min_busy = self.config.vendor_min_busy_pct;
-        // TASKS r160 S2: the gate uses THIS tick's sample. A second `cpu_busy_pct()` here was
-        // a millisecond-window read that also advanced the two baselines, corrupting the next
-        // tick's average/cores (the r155/r156 "one sample per tick" rule).
+        // TASKS r160 S2 / r162 S2: the gate uses THIS tick's sample. A second
+        // `cpu_busy_pct()` here was a millisecond-window read that also advanced the two
+        // baselines; the next tick's window is then ~67 ms shorter and the gate itself used a
+        // different sample. It did not corrupt the counters, but it did break the
+        // "one sample per tick" rule.
         let busy = self.loop_state.busy_pct;
         let gate_ok = busy.is_some_and(|busy| busy >= min_busy);
         if self.pl.staging_blocked(now) {
