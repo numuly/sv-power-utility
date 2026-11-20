@@ -70,7 +70,7 @@ cargo build --release --offline --locked -p sv
 sv status                  # 人话摘要（10 行）：control/executor/fan claim/fan src/PL/power/
                            # cpu/ppd/tier/temps；ppd 是本地 busctl 读，失败=unknown（不沿用旧值）
 sv policy --kv             # 策略文件唯一读取入口（mode/tier/turbo/guard/AC/EPP/实际值）
-sv intent [auto|...]       # 默认 auto：AC 上 entry 忙闲 60%/10 s、exit 30%/60 s；电池强制省电
+sv intent [auto|...]       # 默认 auto：AC 上 entry 忙闲 90%/10 s、exit 80%/60 s；电池强制省电
 sv turbo [auto|on|off]     # 睿频策略；电池 / 非法文件 / `mode=sv` 的 auto 档下写入被拒绝
                            # （拒绝理由见 `sv help turbo`；mode=system 的 AC 上 sv 仍管睿频）
 sv mode [sv|system]        # 控制方式；system 把风扇/PL/EPP 交还固件/PPD

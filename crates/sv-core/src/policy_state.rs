@@ -19,11 +19,14 @@ use crate::{BootTime, ControlMode, Intent, ManualFan, PolicySource, Spp};
 //
 // r152 measured a REAL 4-thread load (ffmpeg 1080p transcode, 2 runs per tier):
 // sustained 29.55 s (balanced) vs 28.80 s (performance) = +2.6 % (below 5 %), and a 5 s
-// burst 358 vs 369 frames = +3.1 % (below 5 %). So the tier is for 8-thread/sustained
-// load only: entry 60 %, exit 30 % (2T at 26 % can leave; 3T at 37.5 % holds), and the
-// entry window is 10 s so a 5 s burst stays on balanced turbo.
-pub const AUTO_ENTRY_BUSY: u8 = 60;
-pub const AUTO_EXIT_BUSY: u8 = 30;
+// burst 358 vs 369 frames = +3.1 % (below 5 %). r153 repeated the real wall clock for
+// 3T/4T/5T/6T/7T: +2.1/+2.6/+1.8/+1.8/+2.0 %, all below 5 %. Only a saturating 8T
+// (stress busy 100 %) is worth performance: 4 real ffmpeg 8T runs were 27.56 s vs
+// 25.18 s median (+8.6 %). So entry 90 / exit 80: 8T enters; 7T (87.5) holds only when
+// already in performance; 6T and below leave after 60 s. Entry window 10 s keeps a 5 s
+// burst on balanced turbo.
+pub const AUTO_ENTRY_BUSY: u8 = 90;
+pub const AUTO_EXIT_BUSY: u8 = 80;
 /// How long the busy must stay above entry before the upgrade (TASKS r152: 5 s -> 10 s, so a
 /// 5 s burst is covered by balanced turbo; a sustained load still upgrades in one to two ticks).
 pub const AUTO_ENTRY_S: u64 = 10;
@@ -596,17 +599,17 @@ mod tests {
         }
     }
 
-    /// TASKS r152: entry is 60 %, so 2T (26 %) and 4T (50 %) stay balanced; 8T (100 %)
+    /// TASKS r153: entry is 90 %, so 1T..7T (13..87 %) stay balanced; only 8T (100 %)
     /// enters after the 10 s window.
     #[test]
-    fn two_and_four_threads_stay_balanced_and_eight_enters() {
+    fn one_to_seven_threads_stay_balanced_and_eight_enters() {
         let mut auto = AutoTier::default();
-        for busy in [26, 50] {
+        for busy in [13, 25, 37, 50, 62, 75, 87] {
             for t in (0..=60).step_by(5) {
                 assert_eq!(
                     step(&mut auto, t, Some(busy), Some(16.9)).tier,
                     Spp::Balanced,
-                    "{busy}% at {t}s must stay balanced (entry 60)"
+                    "{busy}% at {t}s must stay balanced (entry 90)"
                 );
             }
         }
@@ -815,31 +818,60 @@ mod tests {
     #[test]
     fn threshold_jitter_does_not_flap() {
         let mut auto = AutoTier::default();
-        // Entry 60: alternate 59/61 every 5 s. The 59 clears the pending timer before the
+        // Entry 90: alternate 89/91 every 5 s. The 89 clears the pending timer before the
         // 10 s window is ever met, so the tier stays balanced.
         let mut t = 0;
         while t < 300 {
-            let busy = if (t / 5) % 2 == 0 { 61 } else { 59 };
+            let busy = if (t / 5) % 2 == 0 { 91 } else { 89 };
             assert_eq!(
                 step(&mut auto, t, Some(busy), Some(16.9)).tier,
                 Spp::Balanced
             );
             t += 5;
         }
-        // Exit 20: a performance tier with 21/19 jitter must not downgrade early.
+        // Exit 80: a performance tier with 81/79 jitter must not downgrade early.
         let mut auto = AutoTier::default();
         step(&mut auto, 0, Some(100), Some(16.9));
         step(&mut auto, 20, Some(100), Some(16.9));
         assert_eq!(auto.tier(), Spp::Performance);
         let mut t = 31;
         while t < 300 {
-            let busy = if (t / 5) % 2 == 0 { 31 } else { 29 };
+            let busy = if (t / 5) % 2 == 0 { 81 } else { 79 };
             assert_eq!(
                 step(&mut auto, t, Some(busy), Some(16.9)).tier,
                 Spp::Performance
             );
             t += 5;
         }
+    }
+
+    /// TASKS r153: once in performance, 7T (87.5 %) holds; 6T (75 %) leaves after 60 s.
+    #[test]
+    fn seven_threads_hold_and_six_threads_exit() {
+        let mut auto = AutoTier::default();
+        step(&mut auto, 0, Some(100), Some(16.9));
+        step(&mut auto, 10, Some(100), Some(16.9));
+        assert_eq!(auto.tier(), Spp::Performance);
+        for t in (15..=135).step_by(5) {
+            assert_eq!(
+                step(&mut auto, t, Some(87), Some(16.9)).tier,
+                Spp::Performance,
+                "7T at {t}s must hold (87 > exit 80)"
+            );
+        }
+        // 6T is below exit: the 60 s window starts now, and it holds for 59 s.
+        assert_eq!(
+            step(&mut auto, 140, Some(75), Some(16.9)).tier,
+            Spp::Performance
+        );
+        assert_eq!(
+            step(&mut auto, 199, Some(75), Some(16.9)).tier,
+            Spp::Performance
+        );
+        assert_eq!(
+            step(&mut auto, 200, Some(75), Some(16.9)).tier,
+            Spp::Balanced
+        );
     }
 
     #[test]
