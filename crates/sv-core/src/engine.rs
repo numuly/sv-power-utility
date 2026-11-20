@@ -1031,7 +1031,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// that has not counted two ticks yet would make that line a lie).
     fn staging_entry_allowed(&mut self, now: crate::BootTime) -> bool {
         let min_busy = self.config.vendor_min_busy_pct;
-        let busy = self.host.cpu_busy_pct();
+        // TASKS r160 S2: the gate uses THIS tick's sample. A second `cpu_busy_pct()` here was
+        // a millisecond-window read that also advanced the two baselines, corrupting the next
+        // tick's average/cores (the r155/r156 "one sample per tick" rule).
+        let busy = self.loop_state.busy_pct;
         let gate_ok = busy.is_some_and(|busy| busy >= min_busy);
         if self.pl.staging_blocked(now) {
             return false;
@@ -2923,6 +2926,7 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::Sv;
         // On AC: the vendor gate reads the shared per-tick reading (TASKS r66 T73).
         daemon.loop_state.battery_now = Some(false);
+        daemon.loop_state.busy_pct = Some(100);
         daemon.pl.set_mode(crate::pl::PlMode::VendorPerf);
 
         let mut ctx = vendor_ctx(100);
@@ -2992,8 +2996,112 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
         daemon.loop_state.battery_now = Some(false);
+        // TASKS r160 S2: the staging gate reads the tick's sample, not a fresh one.
+        daemon.loop_state.busy_pct = busy;
         daemon.fan.set_duty_for_test(duty);
         (daemon, hw, journal)
+    }
+
+    /// TASKS r160 S2: a Host that counts `cpu_busy_pct` calls and delegates everything else
+    /// to `TestHost`.
+    struct CountingBusyHost(Option<u8>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Host for CountingBusyHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                busy,
+                busy_cores,
+                ncpu,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0
+        }
+    }
+
+    /// TASKS r160 S2: `staging_entry_allowed` must consume the tick's sample; a second
+    /// `/proc/stat` read would be a millisecond window and would advance the baselines.
+    #[test]
+    fn the_staging_gate_does_not_read_cpu_busy_again() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hw = TestHw::default();
+        hw.inner.clear_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            journal,
+            CountingBusyHost(Some(100), std::sync::Arc::clone(&calls)),
+            GovernorConfig {
+                vendor_perf: true,
+                vendor_min_busy_pct: 50,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.mode = crate::ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+        daemon.loop_state.battery_now = Some(false);
+        daemon.loop_state.busy_pct = Some(100);
+        assert!(
+            !daemon.staging_entry_allowed(crate::BootTime(100)),
+            "first tick arms"
+        );
+        assert!(
+            daemon.staging_entry_allowed(crate::BootTime(105)),
+            "second tick opens"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the gate must not call cpu_busy_pct itself"
+        );
+        // The tick sample is what decides: unknown holds.
+        daemon.loop_state.busy_pct = None;
+        assert!(!daemon.staging_entry_allowed(crate::BootTime(110)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     /// TASKS r84 T107: two busy cores (25 %) must never start staging -- the fan never
@@ -4850,6 +4958,7 @@ mod tests {
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.loop_state.battery_now = Some(false);
+        daemon.loop_state.busy_pct = Some(100);
 
         let mut ctx = vendor_ctx(100);
         ctx.telemetry.power_watts = Some(20.0);
@@ -4926,6 +5035,7 @@ mod tests {
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.loop_state.battery_now = Some(false);
+        daemon.loop_state.busy_pct = Some(100);
 
         // First known pair: the pin, not a drift.
         let mut telemetry = aml_telemetry(&hw, 100);
