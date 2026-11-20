@@ -152,7 +152,8 @@ impl FileHost {
         self.boot_id.get_with(read_boot_id)
     }
 
-    /// TASKS r156: commit the total and per-core baseline together.
+    /// TASKS r156/r157: commit the **aggregate `cpu `** total/idle and the per-core baseline
+    /// together. `total`/`idle` here are never a single core's counters.
     fn store_cpu_sample(&self, total: u64, idle: u64, cores: &CoreSample) {
         if let Ok(mut slot) = self.cpu_sample.lock() {
             *slot = Some((total, idle));
@@ -376,25 +377,30 @@ impl Host for FileHost {
         let delta_total = total.saturating_sub(prev_total);
         let delta_idle = idle.saturating_sub(prev_idle);
         if delta_total == 0 {
+            // TASKS r157: a zero total delta also gets a new baseline. Removing cores lowers
+            // the aggregate total, so the old (larger) baseline would otherwise make every
+            // later tick saturate to 0 and hold forever.
+            self.store_cpu_sample(total, idle, &core_sample);
             return None;
         }
         let by_name: std::collections::BTreeMap<&str, (u64, u64)> = previous_cores
             .iter()
-            .map(|(name, total, idle)| (name.as_str(), (*total, *idle)))
+            .map(|(name, core_total, core_idle)| (name.as_str(), (*core_total, *core_idle)))
             .collect();
         let mut busy_cores = 0u64;
-        for (name, total, idle) in &core_sample {
-            // TASKS r156: a NEW core (no previous entry) or a non-advancing core cannot be
-            // judged THIS tick -- but it must become part of the baseline, or every later
-            // tick would miss it again and the controller would hold forever.
+        for (name, core_total, core_idle) in &core_sample {
+            // TASKS r156/r157: a NEW core (no previous entry) or a non-advancing core cannot
+            // be judged THIS tick -- but it must become part of the baseline, or every later
+            // tick would miss it again and the controller would hold forever. Commit the
+            // AGGREGATE total/idle, never this loop's core counters.
             let Some((prev_total, prev_idle)) = by_name.get(name.as_str()) else {
-                self.store_cpu_sample(*total, *idle, &core_sample);
+                self.store_cpu_sample(total, idle, &core_sample);
                 return None;
             };
-            let delta = total.saturating_sub(*prev_total);
-            let idle_delta = idle.saturating_sub(*prev_idle);
+            let delta = core_total.saturating_sub(*prev_total);
+            let idle_delta = core_idle.saturating_sub(*prev_idle);
             if delta == 0 {
-                self.store_cpu_sample(*total, *idle, &core_sample);
+                self.store_cpu_sample(total, idle, &core_sample);
                 return None;
             }
             if delta.saturating_sub(idle_delta) as f64 * 100.0 / delta as f64 > 50.0 {
@@ -558,10 +564,10 @@ mod tests {
         std::env::set_var("SV_PROC_STAT", &path);
         let host = crate::host::FileHost::new(&GovernorConfig::default());
         let proc_stat = |user: u64| {
-            let row = |name: &str| format!("{name} {user} 0 0 0 0 0 0 0 0 0\n");
-            let mut text = row("cpu");
+            // Real shape: aggregate = sum of the per-core rows.
+            let mut text = format!("cpu {} 0 0 0 0 0 0 0 0 0\n", user * 8);
             for i in 0..8 {
-                text.push_str(&row(&format!("cpu{i}")));
+                text.push_str(&format!("cpu{i} {user} 0 0 0 0 0 0 0 0 0\n"));
             }
             text
         };
@@ -624,49 +630,72 @@ mod tests {
         let old = std::env::var_os("SV_PROC_STAT");
         std::env::set_var("SV_PROC_STAT", &path);
         let host = crate::host::FileHost::new(&GovernorConfig::default());
-        let proc_stat = |user: u64, cores: u8| {
-            let row = |name: &str| format!("{name} {user} 0 0 0 0 0 0 0 0 0\n");
-            let mut text = row("cpu");
+        // Real /proc/stat shape: the aggregate `cpu` row is the SUM of the per-core rows.
+        // `stuck` pins one core's counters so its delta is zero on that tick.
+        let proc_stat = |user: u64, idle: u64, cores: usize, stuck: Option<(usize, u64)>| {
+            let core_value = |i: usize| {
+                if stuck.is_some_and(|(s, _)| s == i) {
+                    stuck.unwrap().1
+                } else {
+                    user
+                }
+            };
+            let sum_user: u64 = (0..cores).map(&core_value).sum();
+            // /proc/stat fields: user nice system idle iowait ...; keep idle at index 3.
+            let sum_idle = idle * u64::try_from(cores).unwrap();
+            let mut text = format!("cpu {sum_user} 0 0 {sum_idle} 0 0 0 0 0 0\n");
             for i in 0..cores {
-                text.push_str(&row(&format!("cpu{i}")));
+                text.push_str(&format!(
+                    "cpu{i} {} 0 0 {idle} 0 0 0 0 0 0\n",
+                    core_value(i)
+                ));
             }
             text
         };
 
-        std::fs::write(&path, proc_stat(100, 8)).unwrap();
+        std::fs::write(&path, proc_stat(100, 700, 8, None)).unwrap();
         assert_eq!(host.cpu_busy_pct(), None); // baseline
-        std::fs::write(&path, proc_stat(200, 8)).unwrap();
+        std::fs::write(&path, proc_stat(200, 700, 8, None)).unwrap();
         assert_eq!(host.cpu_busy_pct(), Some(100));
         assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
 
-        // cpu8 appears: this tick cannot compute, but it must become the new baseline.
-        std::fs::write(&path, proc_stat(300, 9)).unwrap();
+        // cpu8 appears: this tick cannot compute, but the AGGREGATE total/idle becomes the
+        // new baseline (not cpu8's own counters).
+        std::fs::write(&path, proc_stat(300, 700, 9, None)).unwrap();
         assert_eq!(host.cpu_busy_pct(), None);
         assert_eq!(host.cpu_busy_cores(), None);
-        // Next tick is a normal 9-core sample; old code stayed None forever.
-        std::fs::write(&path, proc_stat(400, 9)).unwrap();
-        assert_eq!(host.cpu_busy_pct(), Some(100));
+        // Next tick: the average uses the aggregate delta (100 %), not a single core's.
+        std::fs::write(&path, proc_stat(400, 700, 9, None)).unwrap();
+        assert_eq!(
+            host.cpu_busy_pct(),
+            Some(100),
+            "aggregate baseline after hot-add"
+        );
         assert_eq!(host.cpu_busy_cores(), Some((9, 9)));
 
-        // cpu8 (and cpu7) removed: still recovers on the next sample.
-        std::fs::write(&path, proc_stat(500, 7)).unwrap();
+        // Removing cores lowers the aggregate total: one None baseline, then recovery.
+        std::fs::write(&path, proc_stat(500, 700, 7, None)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None);
+        std::fs::write(&path, proc_stat(600, 700, 7, None)).unwrap();
         assert_eq!(host.cpu_busy_pct(), Some(100));
         assert_eq!(host.cpu_busy_cores(), Some((7, 7)));
 
-        // One core with no delta: hold this tick, commit the set, recover next tick.
-        let stale = |user: u64, stuck: u64| {
-            let mut text = format!("cpu {user} 0 0 0 0 0 0 0 0 0\n");
-            for i in 0..8 {
-                let value = if i == 3 { stuck } else { user };
-                text.push_str(&format!("cpu{i} {value} 0 0 0 0 0 0 0 0 0\n"));
-            }
-            text
-        };
-        std::fs::write(&path, stale(600, 500)).unwrap();
+        // Add the 8th core back (one None), then a zero-delta core (one None), then recover.
+        std::fs::write(&path, proc_stat(700, 700, 8, None)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        std::fs::write(&path, proc_stat(800, 700, 8, None)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
+        std::fs::write(&path, proc_stat(900, 700, 8, Some((3, 800)))).unwrap();
         assert_eq!(host.cpu_busy_pct(), None);
         assert_eq!(host.cpu_busy_cores(), None);
-        std::fs::write(&path, stale(700, 600)).unwrap();
-        assert_eq!(host.cpu_busy_pct(), Some(100));
+        std::fs::write(&path, proc_stat(1000, 700, 8, None)).unwrap();
+        assert_eq!(
+            host.cpu_busy_pct(),
+            Some(100),
+            "aggregate baseline after zero core"
+        );
         assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
 
         std::env::remove_var("SV_PROC_STAT");
