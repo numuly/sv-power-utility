@@ -588,7 +588,10 @@ pub const COMMANDS: &[Command] = &[
         summary: "print the effective configuration (read-only)",
         notes: "Shows what the governor would use after `--config`: the socket, the policy \
                 files, dry_run, the PL settings, the vendor 0xFF knobs and the fan targets, \
-                plus the path of the file itself. Read-only: it writes nothing.",
+                plus the path of the file itself. The SOAK/publish paths (lever, auto-tier, \
+                fan-source, manual-fan) are fixed constants with env overrides, not INI keys. \
+                `heartbeat_file` is the config value; the RUNNING unit passes its own \
+                `--heartbeat` (see `sv doctor` for the live age). Read-only: writes nothing.",
         action: Action::Config,
         group: Group::Telemetry,
         hidden: false,
@@ -1936,11 +1939,11 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         // TASKS r160 S1: the OTHER files the governor publishes/writes. Without these a
         // reader could not tell which heartbeat/publish paths the loaded config actually uses.
         (
-            "heartbeat",
-            config
-                .heartbeat
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+            "heartbeat_file",
+            config.heartbeat.as_deref().map_or_else(
+                || "none (the running unit passes --heartbeat)".to_owned(),
+                |path| path.display().to_string(),
+            ),
         ),
         ("lever", crate::host::lever_path().display().to_string()),
         (
@@ -3357,7 +3360,7 @@ mod tests {
         assert_eq!(value("interval").as_deref(), Some("7"));
         assert!(value("socket").is_some(), "{text}");
         for key in [
-            "heartbeat",
+            "heartbeat_file",
             "lever",
             "lever_dirty",
             "auto_tier_file",
@@ -3391,6 +3394,7 @@ mod tests {
         let json = format_config(&config, &path, true);
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(parsed["vendor_min_busy_pct"], "70");
+        assert!(parsed.get("heartbeat_file").is_some(), "{json}");
         assert_eq!(parsed["config"], path.display().to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
