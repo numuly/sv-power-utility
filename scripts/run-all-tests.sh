@@ -181,6 +181,11 @@ done
 echo "== soak-sample old-executor fallback (refused snapshot -> two requests)"
 python3 "$ROOT/scripts/soak-sample-fallback-test.py"
 
+# TASKS r162 S3: the sampler must not pair a policy snapshot with a later claim across a
+# transition (`sv fan-speed 0`); changed -> row dropped, real manual/released still kept.
+echo "== soak-sample pairing (transition -> dropped)"
+python3 "$ROOT/scripts/soak-sample-pairing-test.py"
+
 echo "== soak-verdict self-test (malformed-line tolerance)"
 python3 "$ROOT/scripts/soak-verdict.py" --self-test
 

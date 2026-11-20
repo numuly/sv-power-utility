@@ -337,6 +337,28 @@ def main() -> int:
     except Exception as err:  # noqa: BLE001 -- a soak row must record the failure, not die
         row["reachable"] = False
         row["error"] = f"{type(err).__name__}: {err}"
+    # TASKS r162 S3: the policy snapshot above and the executor snapshot below are two reads.
+    # If `fan_source`/`manual`/`control` changed in between (e.g. `sv fan-speed 0`), pairing
+    # them would invent `manual + override:0`. Re-read; a changed pair means discard the row,
+    # not judge a transition.
+    first_pair = (
+        snapshot.get("control"),
+        snapshot.get("fan_source"),
+        snapshot.get("manual_fan"),
+    )
+    after_pair = policy()
+    last_pair = (
+        after_pair.get("control"),
+        after_pair.get("fan_source"),
+        after_pair.get("manual_fan"),
+    )
+    if last_pair != first_pair:
+        print(
+            "soak-sample: policy changed between reads; row dropped "
+            f"({first_pair!r} -> {last_pair!r})",
+            file=sys.stderr,
+        )
+        return 0
     row["mhz"] = sh("awk '/cpu MHz/{s+=$4; n++} END{if(n) printf \"%.0f\", s/n}' /proc/cpuinfo")
     # TASKS S15 (round 26): count by syslog PRIORITY (warning and worse), not by English
     # substrings. The old `grep -ciE 'error|panic|failed'` missed lowercase/translated
