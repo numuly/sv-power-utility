@@ -246,7 +246,7 @@ const EN: Text = Text {
     control_firmware: "managed by firmware",
     mode_missing_note: "(mode file missing)",
     mode_invalid_note: "(mode file invalid)",
-    power_source_label: "Power",
+    power_source_label: "Power source",
     ac_word: "AC",
     epp_label: "EPP",
     turbo_label: "Turbo",
@@ -585,11 +585,24 @@ impl Text {
 
     /// TASKS r118 T193: the marker exists but the executor's claim does not confirm a duty.
     /// Saying "pinned at 0 %" would be a lie about a fan we cannot confirm.
-    fn manual_unconfirmed(&self) -> String {
+    ///
+    /// TASKS r158 S1: the state is also reached when only the `fan-source` RECORD says
+    /// `manual` (no marker, no positive claim). Claiming "the marker is set" there invented
+    /// evidence -- measured 18:23:42 and 18:55:08 with `/run/sv-sentinel/manual-fan` absent.
+    /// The record-only shape says exactly what is known and treats it as unknown.
+    fn manual_unconfirmed(&self, marker: bool) -> String {
         if self.zh {
-            "手动标记在，但执行器报的不是手动占空比，无法确认".to_owned()
-        } else {
+            if marker {
+                "手动标记在，但执行器报的不是手动占空比，无法确认".to_owned()
+            } else {
+                "来源记录说手动，但没有手动标记、也没有手动占空比（按未知处理）".to_owned()
+            }
+        } else if marker {
             "manual marker set; the executor reports no manual duty, override unconfirmed"
+                .to_owned()
+        } else {
+            "the source record says manual, but neither the marker nor the executor confirms \
+             it (unknown)"
                 .to_owned()
         }
     }
@@ -625,9 +638,9 @@ impl Text {
     #[must_use]
     pub fn too_narrow(&self, cols: usize) -> String {
         if self.zh {
-            format!("终端太窄：至少 64 列（当前 {cols} 列）")
+            format!("终端太窄：需要 64 列（当前 {cols} 列）")
         } else {
-            format!("terminal too narrow: at least 64 columns (now {cols})")
+            format!("too narrow: 64 columns needed (now {cols})")
         }
     }
 
@@ -636,9 +649,9 @@ impl Text {
     #[must_use]
     pub fn narrow_fallback(&self) -> &'static str {
         if self.zh {
-            "下面是只读概览；把窗口拉宽到 64 列以上可用交互菜单"
+            "只读概览；加宽到 64 列可用菜单"
         } else {
-            "showing the read-only overview; widen to 64 columns for the interactive menu"
+            "read-only overview; need 64 cols"
         }
     }
 
@@ -1094,7 +1107,7 @@ impl View {
             State::ManualFan(duty) => t.manual_fan(duty),
             State::SvCurve(duty) => t.sv_curve_fan(duty),
             State::Acquiring(duty) => t.acquiring_fan(duty),
-            State::ManualUnconfirmed => t.manual_unconfirmed(),
+            State::ManualUnconfirmed => t.manual_unconfirmed(self.manual),
             State::TierInvalid => t.tier_invalid_sentence().to_owned(),
             State::Battery => t.battery_hold(t.tier_labels[1]),
             State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),

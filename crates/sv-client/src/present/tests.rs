@@ -65,22 +65,33 @@ fn the_tray_follows_the_system_language() {
 #[test]
 fn a_narrow_terminal_is_told_the_width_and_gets_the_overview() {
     let zh = text_for("zh_CN.UTF-8");
-    assert_eq!(zh.too_narrow(53), "终端太窄：至少 64 列（当前 53 列）");
+    assert_eq!(zh.too_narrow(53), "终端太窄：需要 64 列（当前 53 列）");
     assert!(
         zh.narrow_fallback().contains("只读概览"),
         "{}",
         zh.narrow_fallback()
     );
     let en = text_for("en_US.UTF-8");
-    assert_eq!(
-        en.too_narrow(53),
-        "terminal too narrow: at least 64 columns (now 53)"
-    );
+    assert_eq!(en.too_narrow(53), "too narrow: 64 columns needed (now 53)");
     assert!(
         en.narrow_fallback().contains("read-only overview"),
         "{}",
         en.narrow_fallback()
     );
+    // TASKS r158 S5: the notice is printed BECAUSE the terminal is narrow, so it must fit
+    // one: the widest realistic case is cols=63 (the menu starts at 64).
+    for t in [zh, en] {
+        assert!(
+            display_width(&t.too_narrow(63)) <= 40,
+            "too_narrow overflows: {:?}",
+            t.too_narrow(63)
+        );
+        assert!(
+            display_width(t.narrow_fallback()) <= 40,
+            "narrow_fallback overflows: {:?}",
+            t.narrow_fallback()
+        );
+    }
 }
 
 #[test]
@@ -1327,6 +1338,40 @@ fn the_details_page_is_localized() {
     }
 }
 
+/// TASKS r158 S3: two DIFFERENT facts must not share a label on the same page. The English
+/// table used to print `Power:` twice (package watts and the AC/battery source), so a reader
+/// could not tell the rows apart; the localization test above only asked whether a word was
+/// present, never whether it was unique.
+#[test]
+fn the_details_page_labels_are_unique_per_language() {
+    for lang in [text_for("zh_CN.UTF-8"), text_for("en_US.UTF-8")] {
+        let labels = [
+            lang.power_label,
+            lang.cpu_label,
+            lang.fan_label,
+            lang.limit_label,
+            lang.control_label,
+            lang.spp_label,
+            lang.power_source_label,
+            lang.epp_label,
+            lang.turbo_label,
+            lang.executor_label,
+            lang.skin,
+            lang.supply,
+            lang.memory_label,
+            lang.charger_label,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for label in labels {
+            assert!(
+                seen.insert(label),
+                "duplicate label {label:?} in the {} details page",
+                if lang.zh { "zh" } else { "en" }
+            );
+        }
+    }
+}
+
 /// TASKS r63/r95 T129: every reading row is `label: value`, and the four values start in
 /// one column per language (padding after the colon to the longest label).
 #[test]
@@ -1973,7 +2018,8 @@ fn the_governors_curve_is_not_called_manual() {
         no_number.status_text(&zh)
     );
 
-    // A `Manual` source without a duty is still the unconfirmed manual sentence.
+    // A `Manual` source without a duty and WITHOUT the marker: the RECORD alone must not
+    // claim a marker exists (r158 S1; the marker case above is the other sentence).
     let manual_source = View {
         claim: "auto:cool".to_owned(),
         fan_source: Some(sv_core::FanSource::Manual),
@@ -1982,7 +2028,7 @@ fn the_governors_curve_is_not_called_manual() {
     };
     assert_eq!(
         manual_source.status_text(&zh),
-        "手动标记在，但执行器报的不是手动占空比，无法确认"
+        "来源记录说手动，但没有手动标记、也没有手动占空比（按未知处理）"
     );
 }
 
