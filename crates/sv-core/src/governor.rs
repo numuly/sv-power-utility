@@ -520,8 +520,8 @@ pub const PL_ROOM_HYST_C: i32 = 2;
 pub const PL_DUTY_STABLE_PCT: u8 = 2;
 
 /// Whether the vendor 0xFF path applies (TASKS r40 S2): enabled, AC, and the EFFECTIVE tier is
-/// performance. "Effective" is what folds `auto` in: a ≥13 W load upgrades auto to performance
-/// and lands here, while `mode=system` folds to balanced and never does.
+/// performance. "Effective" is what folds `auto` in: every core busy for 10 s upgrades auto to
+/// performance (r154) and lands here, while `mode=system` folds to balanced and never does.
 #[must_use]
 pub fn wants_vendor_perf(enabled: bool, effective_tier: Spp, on_battery: bool) -> bool {
     enabled && !on_battery && effective_tier == Spp::Performance

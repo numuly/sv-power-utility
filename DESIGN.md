@@ -14,7 +14,7 @@
 > 全部改动见文末「修订记录（AI）」。
 >
 > **代码已重构（2026-11-09，round 30）**：`sv-core` 的运行时状态拆成 `fan`/`pl`/`curve`/
-> `policy_state`/`publish_state`/`sensor_runtime` 六个控制器，`engine::Daemon` 只做 14 步编排。
+> `policy_state`/`publish_state`/`sensor_runtime` 六个控制器，`engine::Daemon` 做 `STEPS`（16）步编排。
 > 本文仍是**设计史**（含已删除类型的描述），结构以 `AGENTS.md` 与代码为准。
 >
 > **§7.0 落地清理（2026-10-11）**：本文在设计阶段列出的若干**预留/示例类型**已在代码中删除——

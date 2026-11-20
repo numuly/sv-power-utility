@@ -72,7 +72,7 @@ cargo check --offline --locked --all-features -p sv
 hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步编排；顺序见任务书「顺序约束」。行为基线是
 `crates/sv-sim/traces/`（`UPDATE_TRACE=1` 才能改写，平时只比较）。
 
-## 硬约束（EC 契约，动手前读 DESIGN.md §1.2）
+## 硬约束（EC 契约；本节是现行清单，DESIGN.md §1.2 是设计史）
 
 1. **`0x79`（固件曲线）只写不可读。** 不存在「写完回读校验」的方案；`status.fan` 只是最后一条命令的回显。
 2. **`_FSL(0x77) != 0` 时 EC 忽略 `0x79` 写入**，所以写曲线前必须先 `fan-speed 0` 释放。

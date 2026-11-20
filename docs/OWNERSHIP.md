@@ -97,7 +97,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 **EPP/风扇/PL**，`no_turbo` 仍由 sv 的 `sv turbo` + turbo guard 决定：
 TASKS r143 S1: 治理器每 5 s **自己**读 `no_turbo`/EPP 比对期望，只在不一致时发布
 `lever-dirty` 让 root `sv-epp` 动手（5 s 承诺不变）；`sv-epp.path` 的 lever/dirty/
-auto-tier/turbo/flip 触发是主路径，`sv-epp.timer` 只做 **5 min 后备**（治理器停/卡）。
+turbo/flip 触发是主路径，`sv-epp.timer` 只做 **5 min 后备**（治理器停/卡）。
 `system + off`/电池在外部写 0 后会在 ≤5 s 内被写回 1。`sv` 停止时 guard 文件过期，
 同样按 deny 写回 1。
 

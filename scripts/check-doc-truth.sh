@@ -24,6 +24,7 @@ ALLOW_RE='历史|当时|收紧|tightened|/var/lib/sv|used to|History:|写作时|
 LIVE_FILES=(
   README.md AGENTS.md DEPLOYMENT.md REPRODUCIBLE.md
   docs/README.md docs/man/sv.1 docs/GLOSSARY.md docs/PLATFORMS.md
+  docs/GATES.md docs/OWNERSHIP.md
   systemd/README.md
   sentinel/sv-sentinel.sh
 )

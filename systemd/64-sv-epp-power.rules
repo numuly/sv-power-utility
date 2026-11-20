@@ -1,5 +1,5 @@
 # sv: re-run the EPP/turbo applier the moment the AC adapter changes state, so a
-# plug/unplug switches the OS lever (EPP + turbo) in well under the 30 s sv-epp.timer
+# plug/unplug switches the OS lever (EPP + turbo) in well under the 5 min sv-epp.timer
 # period (SV-TASKS section 7.2, "method B"). ATTR{online} exists only on the AC adapter,
 # so this fires on AC plug/unplug and not on battery capacity changes. The timer stays the
 # backstop; the rule only lowers the latency.

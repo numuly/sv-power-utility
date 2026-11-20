@@ -366,13 +366,14 @@ fi
 install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
 install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
 install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
-# Round 33.2 S2: the event trigger on the governor's auto-tier file. Additive: the timer
-# above stays the 30 s backstop, and the path is only a trigger for the same oneshot.
+# Round 33.2 S2 / r143 S1: the event trigger on the governor's lever (+ mode/tier/turbo).
+# Additive: the timer above stays the 5 min backstop, and the path is only a trigger for
+# the same oneshot.
 install -m 0644 "$ROOT/systemd/sv-epp.path" /etc/systemd/system/sv-epp.path
 
 # 4b-2) Power-state trigger (SV-TASKS section 7.2, "method B"): a udev rule re-runs the EPP
 #       applier the instant the AC adapter changes state, so a plug/unplug switches the OS
-#       lever in well under the 30 s timer period. Additive: the timer stays the backstop.
+#       lever in well under the 5 min timer period. Additive: the timer stays the backstop.
 install -m 0644 "$ROOT/systemd/64-sv-epp-power.rules" /etc/udev/rules.d/64-sv-epp-power.rules
 # `systemd-tmpfiles` + `udevadm` are the side effects a --dry-run must NOT trigger (audit #4).
 if [ "$DRY" -eq 0 ]; then

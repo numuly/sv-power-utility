@@ -8,16 +8,13 @@
 use crate::port::{Host, Journal};
 use crate::{BootTime, ControlMode, Intent, ManualFan, PolicySource, Spp};
 
-/// Auto-tier thresholds (round 33 S1 calibration, 2026-11-09).
+/// Auto-tier thresholds (r151-r154; the rule is busy CORES, not watts).
 ///
-/// The measured AC distribution: idle ~3 W, video ~8 W (peak 12.5), incremental compile
-/// ~6-9 W, 8-thread/3D 12-20 W. The entry sits above the video peak and the exit above idle,
-/// with a 6 W gap so a VR-limited power drop does not look like "load gone".
-// TASKS r154: the tier follows "how many cores are busy", not the average. Average busy
-// ranked a real 8T ffmpeg (8 cores at 66-76 %) BELOW a 7T stress (7 cores at 100 %), but
-// the real wall-clock gain is +8.6 % for 8T ffmpeg and only +2 % for 7T. The per-core rule
-// is: all cores busy for 10 s -> performance; any core free for 60 s -> balanced. The
-// average is kept for display/diagnostics (`auto_busy`), never for this decision.
+/// The AC decision is: every core above 50 % for `AUTO_ENTRY_S` -> performance; any core free
+/// for `AUTO_EXIT_S` -> balanced. Average busy and package watts are published for display
+/// (and the watts still cap the PL envelope), never for the tier itself: an average ranked a
+/// real 8T ffmpeg (8 cores at 66-76 %) below a 7T stress (7 cores at 100 %), while the wall
+/// clock said +8.6 % vs +2 % (r154 evidence).
 /// How long the busy must stay above entry before the upgrade (TASKS r152: 5 s -> 10 s, so a
 /// 5 s burst is covered by balanced turbo; a sustained load still upgrades in one to two ticks).
 pub const AUTO_ENTRY_S: u64 = 10;

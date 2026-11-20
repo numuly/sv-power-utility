@@ -213,6 +213,29 @@ check_root() { # <root>
       num_eq "$doc_step" "$skin_step"
   fi
 
+  # TASKS r158 S2: the auto-tier row in the "current" GATES.md must state the CODE's rule.
+  # It said "entry 13 W / 5 s" long after r151-r154 replaced watts with busy cores, and the
+  # doc-truth gate does not scan this file -- a stale rule in the very table that lists the
+  # lines could be read as current. Parse the entry/exit dwell and require the busy-core noun.
+  local auto_entry auto_exit doc_auto_entry doc_auto_exit
+  auto_entry=$(rust_const AUTO_ENTRY_S)
+  auto_exit=$(rust_const AUTO_EXIT_S)
+  local doc_auto_row
+  doc_auto_row=$(grep -m1 '^| auto 档位' "$TREE/docs/GATES.md" 2>/dev/null || true)
+  doc_auto_entry=$(printf '%s' "$doc_auto_row" | sed -nE 's/.*持续 ([0-9]+) s.*/\1/p')
+  doc_auto_exit=$(printf '%s' "$doc_auto_row" | sed -nE 's/.*任一核空 ([0-9]+) s.*/\1/p')
+  if [ -z "$doc_auto_entry" ] || [ -z "$doc_auto_exit" ]; then
+    echo "FAIL  docs/GATES.md auto row is missing '持续 N s' / '任一核空 N s'" >&2
+    FAILS=$((FAILS + 1))
+  else
+    check "docs/GATES.md auto entry (${doc_auto_entry} s) == AUTO_ENTRY_S (${auto_entry} s)" \
+      num_eq "$doc_auto_entry" "$auto_entry"
+    check "docs/GATES.md auto exit (${doc_auto_exit} s) == AUTO_EXIT_S (${auto_exit} s)" \
+      num_eq "$doc_auto_exit" "$auto_exit"
+    check "docs/GATES.md auto row names busy cores (not watts)" \
+      bash -c "printf '%s' \"\$1\" | grep -q 'busy_cores'" _ "$doc_auto_row"
+  fi
+
   return "$FAILS"
 }
 
@@ -252,7 +275,15 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: a changed skin step passed" >&2
     exit 1
   fi
-  echo "SELF-TEST PASSED: real tree accepted; inverted die ladder, doc -2 and step 2 rejected"
+
+  # TASKS r158 S2: the OLD auto row (watts, the drift this check exists to catch) must fail.
+  sed -i 's/^| auto 档位 .*/| auto 档位 | entry 13 W \/ 5 s；exit 7 W \/ 60 s | 与风扇门控同值区间但独立判定 | `policy_state.rs` |/' \
+    "$tmp/docs/GATES.md"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: the stale auto 13 W row passed" >&2
+    exit 1
+  fi
+  echo "SELF-TEST PASSED: real tree accepted; inverted die ladder, doc -2, step 2 and the stale auto row rejected"
   exit 0
 fi
 
