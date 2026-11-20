@@ -11,6 +11,11 @@
 > 不进入冻结；**24 h 窗口 / verdict 未经 owner 明确允许不得启动**；15:07:07 起的窗口
 > 不再作为认证窗口，1 h 驱动的数据只作诊断。执行面见 `/root/sv1/tasks/TASKS.md`。
 
+> **2026-11-20 第三十九轮（r152，忙闲门槛/窗口）**：真实 4T 负载（ffmpeg 1080p 转码）
+> 实测 sustained performance 只 +2.6%、5 s burst +3.1%，都低于 5% → entry 40→**60%**、
+> entry 窗口 5→**10 s**；exit 20→**30%**（2T 26% 能退出，3T 37.5% 保持）。burst 留给
+> balanced 的 turbo，performance 只给 8T/持续负载。
+
 > **2026-11-20 第三十八轮（r151，自动档改忙闲）**：`intent=auto` 的档位判据从
 > **包功耗**（entry 13 W / exit 7 W）改为 **CPU 忙闲**（entry 40% / exit 20%，驻留 5/60 s）；
 > 功率只保留显示/PL 封顶。原因：13 W 正好压在单线程功耗上（1T 长时间进 performance），7 W

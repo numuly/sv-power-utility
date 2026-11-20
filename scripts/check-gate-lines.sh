@@ -12,7 +12,7 @@
 #   power: fan idle 7 < fan load 10 (fan scheduling only)
 #          battery 10 == eco 10 <= balanced 17 <= perf 20
 #   time:  turbo recover 30 < retry 60 < staging timeout 90 < staging block 300
-#          sentinel grace 90 < stale 150; auto entry 5 < exit 60; dwell 5 < 30;
+#          sentinel grace 90 < stale 150; auto entry 10 < exit 60; dwell 5 < 30;
 #          PL up fast 20 < up 60; staging busy 2 < ready 5
 #
 # Values come from the Rust constants, the shipped config and the sentinel script. A renamed
@@ -161,7 +161,7 @@ check_root() { # <root>
   local a_entry a_exit
   a_entry=$(rust_const AUTO_ENTRY_S)
   a_exit=$(rust_const AUTO_EXIT_S)
-  check "auto tier entry 5 s < exit 60 s" num_lt "$a_entry" "$a_exit"
+  check "auto tier entry 10 s < exit 60 s" num_lt "$a_entry" "$a_exit"
 
   local d_load d_idle
   d_load=$(config_value fan_load_dwell_s)

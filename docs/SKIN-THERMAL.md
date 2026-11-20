@@ -499,11 +499,13 @@ balanced=balance_performance）；**turbo 从属但 balance_performance 也有�
 guard 未触发）。owner 决定：`turbo=auto` 在 AC 的均衡档开 turbo，**只有省电档关**；电池一律 10 W + turbo 关；
 硬护栏 die≤92 / VR≤52 / skin≤46 / RAPL / EC 热保护。
 
-**自动档的判据（2026-11-20，r151）**：档位跟 **CPU 忙闲**，不跟包功耗。`entry 40% / exit 20%`，
-驻留 5 s / 60 s；1T 13.6%、2T 26% 留 balanced，4T 50%、8T 100% 进 performance；VR 把功耗压到
-12 W 但 8 核仍 100% 忙 → 保持 performance。功率只用于显示和 PL 封顶（旧的 13 W entry 正好等于
-单线程功耗，7 W exit 又低于单线程，造成“进去出不来”）。实测 2T 的 performance avgmax 与
-balanced 差 −0.4%，所以取 40/20（4T 起）；4T 复测 +1.4%，收益小但按 owner 规则保留。
+**自动档的判据（2026-11-20，r151/r152）**：档位跟 **CPU 忙闲**，不跟包功耗。
+`entry 60% / 10 s、exit 30% / 60 s`：1T 13.6%、2T 26%、3T 37.5%、4T 50.6% 留 balanced，
+8T 100% 进 performance；4T→2T 的 2T 26% 低于 exit 30，60 s 后能退出（旧 exit 20 会卡住）；
+VR 把功耗压到 12 W 但 8 核仍 100% 忙 → 保持 performance。**burst 交给均衡档的 turbo**：
+真实 4T 5 s burst 的 performance 收益只有 +3.1%（358→369 帧），低于 5%，所以 entry 窗口
+用 10 s；真实 4T 60 s sustained（ffmpeg）收益 +2.6%（29.55→28.80 s），低于 5%，所以 entry
+用 60%（只有 8T/更重的 sustained 进）。功率只用于显示和 PL 封顶。
 
 ### 9.4 硅片保护线评估（2026-10-13，SV-TASKS §7.3）——**保留 85/88/92 不改**
 

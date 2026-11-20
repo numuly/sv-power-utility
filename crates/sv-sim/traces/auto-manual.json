@@ -45,15 +45,15 @@
       "text": "temp=51C pl=17/17W (with curve write)"
     },
     {
-      "at": 65,
+      "at": 70,
       "text": "auto: performance (load 17.0W; load)"
     },
     {
-      "at": 65,
-      "text": "temp=60C pl=17/20W (tier changed)"
+      "at": 70,
+      "text": "temp=63C pl=17/20W (tier changed)"
     },
     {
-      "at": 70,
+      "at": 75,
       "text": "effective tier: performance"
     },
     {
