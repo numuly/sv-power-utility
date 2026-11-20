@@ -198,6 +198,7 @@ impl AutoTier {
         // needs BOTH the per-core count and a non-zero core count.
         if control == ControlMode::System
             || sensor_down
+            || busy.is_none()
             || busy_cores.is_none()
             || ncpu.is_none_or(|cores| cores == 0)
         {
@@ -206,6 +207,8 @@ impl AutoTier {
                 "hold (mode=system)"
             } else if sensor_down {
                 "hold (sensor lost)"
+            } else if busy.is_none() {
+                "hold (no busy)"
             } else {
                 "hold (no cores)"
             }
@@ -939,9 +942,11 @@ mod tests {
         );
     }
 
-    /// The average busy is display-only: a missing average cannot block a valid 8/8 decision.
+    /// TASKS r155: the average busy is not a threshold, but it IS the trust gate: it comes
+    /// from the same /proc/stat read as the core count. A missing average means the tick's
+    /// sample is unusable -> hold, even if a core count happens to be present.
     #[test]
-    fn the_average_busy_does_not_decide_any_more() {
+    fn a_missing_average_busy_holds_even_with_cores() {
         let mut auto = AutoTier::default();
         let out = auto.step(
             at(0),
@@ -955,6 +960,7 @@ mod tests {
             false,
         );
         assert_eq!(out.tier, Spp::Balanced);
+        assert_eq!(out.reason, "hold (no busy)");
         let out = auto.step(
             at(10),
             None,
@@ -966,7 +972,11 @@ mod tests {
             ControlMode::Sv,
             false,
         );
-        assert_eq!(out.tier, Spp::Performance, "cores decide; busy is display");
+        assert_eq!(out.tier, Spp::Balanced);
+        // With a valid average, the same 8/8 upgrades after the 10 s window.
+        step_c(&mut auto, 20, Some(8), Some(8), Some(17.0));
+        let out = step_c(&mut auto, 30, Some(8), Some(8), Some(17.0));
+        assert_eq!(out.tier, Spp::Performance);
     }
 
     #[test]

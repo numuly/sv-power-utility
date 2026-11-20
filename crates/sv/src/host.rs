@@ -312,9 +312,16 @@ impl Host for FileHost {
     /// two points, and guessing one would be exactly the kind of invented fact this project
     /// keeps removing.
     fn cpu_busy_pct(&self) -> Option<u8> {
-        let text = std::fs::read_to_string("/proc/stat").ok()?;
-        // TASKS r154: parse the total AND every `cpuN` line from this ONE read. The per-core
-        // answer is cached for `cpu_busy_cores`; no extra /proc/stat read is made.
+        // TASKS r155: `cpu_cores` is valid ONLY for a tick whose /proc/stat read produced a
+        // usable total AND per-core delta. Clear it FIRST: a read failure or any early return
+        // must leave `cpu_busy_cores()` at None, never the previous tick's value.
+        if let Ok(mut slot) = self.cpu_cores.lock() {
+            *slot = None;
+        }
+        let path = std::env::var_os("SV_PROC_STAT")
+            .map_or_else(|| PathBuf::from("/proc/stat"), PathBuf::from);
+        let text = std::fs::read_to_string(path).ok()?;
+        // Parse the total AND every `cpuN` line from this ONE read.
         let mut total_sample = None;
         let mut core_sample = Vec::new();
         for line in text.lines() {
@@ -344,46 +351,55 @@ impl Host for FileHost {
             }
         }
         let (total, idle) = total_sample?;
-        // The per-core decision is computed on the SAME interval as the total busy %.
-        if let Some(previous) = self
-            .cpu_core_sample
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(core_sample.clone()))
-        {
-            let by_name: std::collections::BTreeMap<&str, (u64, u64)> = previous
-                .iter()
-                .map(|(name, total, idle)| (name.as_str(), (*total, *idle)))
-                .collect();
-            let ncpu = u8::try_from(core_sample.len()).unwrap_or(u8::MAX);
-            let busy_cores = core_sample
-                .iter()
-                .filter(|(name, total, idle)| {
-                    let Some((prev_total, prev_idle)) = by_name.get(name.as_str()) else {
-                        return false;
-                    };
-                    let delta_total = total.saturating_sub(*prev_total);
-                    let delta_idle = idle.saturating_sub(*prev_idle);
-                    delta_total > 0
-                        && delta_total.saturating_sub(delta_idle) as f64 * 100.0
-                            / delta_total as f64
-                            > 50.0
-                })
-                .count();
-            if let Ok(mut slot) = self.cpu_cores.lock() {
-                *slot = Some((u8::try_from(busy_cores).unwrap_or(u8::MAX), ncpu));
-            }
-        } else if let Ok(mut slot) = self.cpu_cores.lock() {
-            *slot = None;
+        if core_sample.is_empty() {
+            return None;
         }
-        let mut sample = self.cpu_sample.lock().ok()?;
-        let previous = *sample;
-        *sample = Some((total, idle));
-        let (prev_total, prev_idle) = previous?;
+        let previous_total = *self.cpu_sample.lock().ok()?;
+        let previous_cores = self.cpu_core_sample.lock().ok()?.clone();
+        let (Some((prev_total, prev_idle)), Some(previous_cores)) =
+            (previous_total, previous_cores)
+        else {
+            // First complete sample: it is the baseline, not a decision.
+            if let Ok(mut slot) = self.cpu_sample.lock() {
+                *slot = Some((total, idle));
+            }
+            if let Ok(mut slot) = self.cpu_core_sample.lock() {
+                *slot = Some(core_sample);
+            }
+            return None;
+        };
         let delta_total = total.saturating_sub(prev_total);
         let delta_idle = idle.saturating_sub(prev_idle);
         if delta_total == 0 {
             return None;
+        }
+        let by_name: std::collections::BTreeMap<&str, (u64, u64)> = previous_cores
+            .iter()
+            .map(|(name, total, idle)| (name.as_str(), (*total, *idle)))
+            .collect();
+        let mut busy_cores = 0u64;
+        for (name, total, idle) in &core_sample {
+            let (prev_total, prev_idle) = by_name.get(name.as_str())?;
+            let delta = total.saturating_sub(*prev_total);
+            let idle_delta = idle.saturating_sub(*prev_idle);
+            if delta == 0 {
+                return None;
+            }
+            if delta.saturating_sub(idle_delta) as f64 * 100.0 / delta as f64 > 50.0 {
+                busy_cores += 1;
+            }
+        }
+        let ncpu = u8::try_from(core_sample.len()).unwrap_or(u8::MAX);
+        if let Ok(mut slot) = self.cpu_cores.lock() {
+            *slot = Some((u8::try_from(busy_cores).unwrap_or(u8::MAX), ncpu));
+        }
+        // Commit BOTH samples only after every check passed: a failed tick must not move
+        // the per-core baseline either.
+        if let Ok(mut slot) = self.cpu_sample.lock() {
+            *slot = Some((total, idle));
+        }
+        if let Ok(mut slot) = self.cpu_core_sample.lock() {
+            *slot = Some(core_sample);
         }
         let busy = delta_total.saturating_sub(delta_idle) as f64 * 100.0 / delta_total as f64;
         Some(busy.round().clamp(0.0, 100.0) as u8)
@@ -514,6 +530,73 @@ mod tests {
                 .trim(),
             "12350"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r155: the per-core cache is valid only for the tick that read /proc/stat
+    /// successfully. A failed read, a missing total line, or a zero delta must clear it;
+    /// otherwise the auto tier would act on the previous tick's `(busy, ncpu)`.
+    #[test]
+    fn cpu_busy_cores_is_cleared_on_every_incomplete_sample() {
+        use crate::config::GovernorConfig;
+        use sv_core::Host;
+        let _env = crate::test_env::lock();
+        let dir = std::env::temp_dir().join(format!(
+            "sv-proc-stat-{}-{}",
+            std::process::id(),
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("stat");
+        let old = std::env::var_os("SV_PROC_STAT");
+        std::env::set_var("SV_PROC_STAT", &path);
+        let host = crate::host::FileHost::new(&GovernorConfig::default());
+        let proc_stat = |user: u64| {
+            let row = |name: &str| format!("{name} {user} 0 0 0 0 0 0 0 0 0\n");
+            let mut text = row("cpu");
+            for i in 0..8 {
+                text.push_str(&row(&format!("cpu{i}")));
+            }
+            text
+        };
+
+        // First complete sample is the baseline: no decision yet.
+        std::fs::write(&path, proc_stat(100)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None);
+
+        // Second sample: 100 % busy on every core -> 8/8.
+        std::fs::write(&path, proc_stat(200)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
+
+        // Missing the total `cpu ` line: the per-core result must be cleared, not reused.
+        let mut only_cores = String::new();
+        for i in 0..8 {
+            only_cores.push_str(&format!("cpu{i} 300 0 0 0 0 0 0 0 0 0\n"));
+        }
+        std::fs::write(&path, only_cores).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(
+            host.cpu_busy_cores(),
+            None,
+            "a missing total is not a sample"
+        );
+
+        // Unreadable file: also cleared.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None, "a failed read is not a sample");
+
+        // Identical content -> delta_total == 0 -> no decision, no stale cores.
+        std::fs::write(&path, proc_stat(200)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None, "zero delta is not a sample");
+
+        std::env::remove_var("SV_PROC_STAT");
+        if let Some(old) = old {
+            std::env::set_var("SV_PROC_STAT", old);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
