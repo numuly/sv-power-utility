@@ -293,6 +293,25 @@ expect_actions 2 "force cool + stop the governor"
 run_case "healthy" SV_SENTINEL_CEIL_C=999 DRILL_UNIT_STATE=active
 expect_actions 0 "no action"
 
+# 3b. TASKS r156 S2: a failed state write must be a FAILED tick (STATE_FAIL/non-zero), not
+# a healthy one. `/proc/1/...` cannot be created even by root.
+case_header "state-write-failure (must exit non-zero)"
+: > "$DRILL_SENTINEL_LOG"
+if env SV_SENTINEL_STATE="/proc/1/sv-sentinel-drill-nope" \
+    SV_SENTINEL_GOVERNOR_UNIT="drill-governor.service" \
+    SV_SENTINEL_CEIL_C=999 SV_BIN="$BIN/sv" PATH="$BIN:$PATH" \
+    DRILL_UNIT_STATE=active \
+    bash "$SENTINEL"; then
+  fail "a failed state write exited zero"
+else
+  ok "a failed state write exits non-zero"
+fi
+if grep -q "cannot create temp" "$DRILL_SENTINEL_LOG"; then
+  ok "the state write failure is logged"
+else
+  fail "the state write failure is not logged"
+fi
+
 # 4. Hung-but-alive: unit active, heartbeat CONTENT (boottime) is old, and the
 #    sentinel itself has been running normally (fresh last_run).
 #    Keep the stale value non-negative: a negative number is stripped to its

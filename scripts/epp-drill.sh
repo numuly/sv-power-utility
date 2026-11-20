@@ -317,6 +317,23 @@ run_case "sv + AC + balanced + turbo off"
 expect_lever 1 balance_performance "balanced + manual off pins no_turbo=1"
 
 # --- TASKS r98 T135: the turbo policy only overrides AC + sv -------------------------
+# TASKS r156 S2: a CPU hot-added after the previous run must be written on the next run,
+# not silently skipped forever.
+printf 'auto\n' > "$SB/turbo"
+printf 'balanced\n' > "$SB/tier"
+reset_case
+CASES=$((CASES + 1))
+echo "== case: hot-added cpu2"
+mkdir -p "$SB/sys/cpu2/cpufreq"
+printf 'power\n' > "$SB/sys/cpu2/cpufreq/energy_performance_preference"
+if ! env bash "$SCRIPT"; then
+  fail "sv-epp exited non-zero after a CPU was added"
+elif [ "$(cat "$SB/sys/cpu2/cpufreq/energy_performance_preference")" = balance_performance ]; then
+  ok "hot-added cpu2 got the desired EPP"
+else
+  fail "hot-added cpu2 was left at $(cat "$SB/sys/cpu2/cpufreq/energy_performance_preference")"
+fi
+
 printf 'on\n' > "$SB/turbo"
 printf 'balanced\n' > "$SB/tier"
 run_case "sv + AC + balanced + turbo on"
