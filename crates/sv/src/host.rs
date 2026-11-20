@@ -116,11 +116,11 @@ pub(crate) fn read_lever_file() -> Option<(Option<u8>, Option<String>)> {
     Some((no_turbo, epp))
 }
 
-fn lever_path() -> PathBuf {
+pub(crate) fn lever_path() -> PathBuf {
     std::env::var_os("SV_LEVER_PATH").map_or_else(|| PathBuf::from(LEVER_PATH), PathBuf::from)
 }
 
-fn lever_dirty_path() -> PathBuf {
+pub(crate) fn lever_dirty_path() -> PathBuf {
     std::env::var_os("SV_LEVER_DIRTY_PATH")
         .map_or_else(|| PathBuf::from(LEVER_DIRTY_PATH), PathBuf::from)
 }

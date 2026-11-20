@@ -1933,6 +1933,32 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         ("intent_file", config.intent_file.display().to_string()),
         ("mode_file", config.mode_file.display().to_string()),
         ("turbo_file", config.turbo_file.display().to_string()),
+        // TASKS r160 S1: the OTHER files the governor publishes/writes. Without these a
+        // reader could not tell which heartbeat/publish paths the loaded config actually uses.
+        (
+            "heartbeat",
+            config
+                .heartbeat
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+        ),
+        ("lever", crate::host::lever_path().display().to_string()),
+        (
+            "lever_dirty",
+            crate::host::lever_dirty_path().display().to_string(),
+        ),
+        (
+            "auto_tier_file",
+            config.auto_tier_file.display().to_string(),
+        ),
+        (
+            "fan_source_file",
+            config.fan_source_file.display().to_string(),
+        ),
+        (
+            "manual_fan_file",
+            config.manual_fan_file.display().to_string(),
+        ),
         ("dry_run", config.dry_run.to_string()),
         (
             "pl_watts",
@@ -3330,6 +3356,16 @@ mod tests {
         assert_eq!(value("vendor_min_busy_pct").as_deref(), Some("70"));
         assert_eq!(value("interval").as_deref(), Some("7"));
         assert!(value("socket").is_some(), "{text}");
+        for key in [
+            "heartbeat",
+            "lever",
+            "lever_dirty",
+            "auto_tier_file",
+            "fan_source_file",
+            "manual_fan_file",
+        ] {
+            assert!(value(key).is_some(), "missing {key} in {text}");
+        }
 
         // TASKS r90 T116: EVERY line is `key` + at least one space + value. The longest key
         // (`fan_target_c_performance`) used to swallow its separator.
