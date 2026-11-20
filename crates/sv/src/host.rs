@@ -151,6 +151,16 @@ impl FileHost {
     fn boot_id(&self) -> Option<&str> {
         self.boot_id.get_with(read_boot_id)
     }
+
+    /// TASKS r156: commit the total and per-core baseline together.
+    fn store_cpu_sample(&self, total: u64, idle: u64, cores: &CoreSample) {
+        if let Ok(mut slot) = self.cpu_sample.lock() {
+            *slot = Some((total, idle));
+        }
+        if let Ok(mut slot) = self.cpu_core_sample.lock() {
+            *slot = Some(cores.clone());
+        }
+    }
 }
 
 /// A once-per-boot cache for the kernel boot id.
@@ -360,12 +370,7 @@ impl Host for FileHost {
             (previous_total, previous_cores)
         else {
             // First complete sample: it is the baseline, not a decision.
-            if let Ok(mut slot) = self.cpu_sample.lock() {
-                *slot = Some((total, idle));
-            }
-            if let Ok(mut slot) = self.cpu_core_sample.lock() {
-                *slot = Some(core_sample);
-            }
+            self.store_cpu_sample(total, idle, &core_sample);
             return None;
         };
         let delta_total = total.saturating_sub(prev_total);
@@ -379,10 +384,17 @@ impl Host for FileHost {
             .collect();
         let mut busy_cores = 0u64;
         for (name, total, idle) in &core_sample {
-            let (prev_total, prev_idle) = by_name.get(name.as_str())?;
+            // TASKS r156: a NEW core (no previous entry) or a non-advancing core cannot be
+            // judged THIS tick -- but it must become part of the baseline, or every later
+            // tick would miss it again and the controller would hold forever.
+            let Some((prev_total, prev_idle)) = by_name.get(name.as_str()) else {
+                self.store_cpu_sample(*total, *idle, &core_sample);
+                return None;
+            };
             let delta = total.saturating_sub(*prev_total);
             let idle_delta = idle.saturating_sub(*prev_idle);
             if delta == 0 {
+                self.store_cpu_sample(*total, *idle, &core_sample);
                 return None;
             }
             if delta.saturating_sub(idle_delta) as f64 * 100.0 / delta as f64 > 50.0 {
@@ -393,14 +405,8 @@ impl Host for FileHost {
         if let Ok(mut slot) = self.cpu_cores.lock() {
             *slot = Some((u8::try_from(busy_cores).unwrap_or(u8::MAX), ncpu));
         }
-        // Commit BOTH samples only after every check passed: a failed tick must not move
-        // the per-core baseline either.
-        if let Ok(mut slot) = self.cpu_sample.lock() {
-            *slot = Some((total, idle));
-        }
-        if let Ok(mut slot) = self.cpu_core_sample.lock() {
-            *slot = Some(core_sample);
-        }
+        // Commit BOTH samples only after every check passed.
+        self.store_cpu_sample(total, idle, &core_sample);
         let busy = delta_total.saturating_sub(delta_idle) as f64 * 100.0 / delta_total as f64;
         Some(busy.round().clamp(0.0, 100.0) as u8)
     }
@@ -592,6 +598,76 @@ mod tests {
         std::fs::write(&path, proc_stat(200)).unwrap();
         assert_eq!(host.cpu_busy_pct(), None);
         assert_eq!(host.cpu_busy_cores(), None, "zero delta is not a sample");
+
+        std::env::remove_var("SV_PROC_STAT");
+        if let Some(old) = old {
+            std::env::set_var("SV_PROC_STAT", old);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r156 S1: a new `cpuN` line must not freeze the controller forever. The tick
+    /// that first sees it returns None, but commits the new core SET as the baseline, so the
+    /// next tick can compute (9/9). Removing a core likewise recovers.
+    #[test]
+    fn cpu_busy_cores_recovers_after_a_core_is_added_or_removed() {
+        use crate::config::GovernorConfig;
+        use sv_core::Host;
+        let _env = crate::test_env::lock();
+        let dir = std::env::temp_dir().join(format!(
+            "sv-proc-stat-hotplug-{}-{}",
+            std::process::id(),
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("stat");
+        let old = std::env::var_os("SV_PROC_STAT");
+        std::env::set_var("SV_PROC_STAT", &path);
+        let host = crate::host::FileHost::new(&GovernorConfig::default());
+        let proc_stat = |user: u64, cores: u8| {
+            let row = |name: &str| format!("{name} {user} 0 0 0 0 0 0 0 0 0\n");
+            let mut text = row("cpu");
+            for i in 0..cores {
+                text.push_str(&row(&format!("cpu{i}")));
+            }
+            text
+        };
+
+        std::fs::write(&path, proc_stat(100, 8)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None); // baseline
+        std::fs::write(&path, proc_stat(200, 8)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
+
+        // cpu8 appears: this tick cannot compute, but it must become the new baseline.
+        std::fs::write(&path, proc_stat(300, 9)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None);
+        // Next tick is a normal 9-core sample; old code stayed None forever.
+        std::fs::write(&path, proc_stat(400, 9)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((9, 9)));
+
+        // cpu8 (and cpu7) removed: still recovers on the next sample.
+        std::fs::write(&path, proc_stat(500, 7)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((7, 7)));
+
+        // One core with no delta: hold this tick, commit the set, recover next tick.
+        let stale = |user: u64, stuck: u64| {
+            let mut text = format!("cpu {user} 0 0 0 0 0 0 0 0 0\n");
+            for i in 0..8 {
+                let value = if i == 3 { stuck } else { user };
+                text.push_str(&format!("cpu{i} {value} 0 0 0 0 0 0 0 0 0\n"));
+            }
+            text
+        };
+        std::fs::write(&path, stale(600, 500)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), None);
+        assert_eq!(host.cpu_busy_cores(), None);
+        std::fs::write(&path, stale(700, 600)).unwrap();
+        assert_eq!(host.cpu_busy_pct(), Some(100));
+        assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
 
         std::env::remove_var("SV_PROC_STAT");
         if let Some(old) = old {
