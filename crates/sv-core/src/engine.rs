@@ -938,8 +938,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
         }
         // TASKS r40 S2: the EFFECTIVE tier, not the raw intent -- `auto` upgrades to
-        // performance at >= 13 W and must get the same 0xFF path; `system` folds to balanced
-        // and never does.
+        // performance when every core is busy for 10 s (r154) and must get the same 0xFF
+        // path; `system` folds to balanced and never does.
         let want = crate::wants_vendor_perf(
             self.config.vendor_perf,
             self.policy.effective_tier(self.loop_state.battery_now),
@@ -1612,9 +1612,23 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// The record carries the DUTY the fan controller holds after this tick's write. A landed
     /// write is proof of ownership even though `status` still reports the pre-write claim, so
     /// that case publishes `continuous` directly; otherwise the observed claim classifies it.
+    ///
+    /// TASKS r158 S1: a landed write at duty **0** is the release itself, and it must publish
+    /// `released` -- not fall through to the claim classifier. The claim observed at the START
+    /// of the tick is still `override:5`, while `release_pending` has already been cleared by
+    /// the successful write, so the classifier read that mix as an external manual takeover
+    /// (measured 18:23:59 and 18:55:08, `manual` for one tick after our own `_FSL released`).
+    /// The write that landed IS the answer; only a tick with no write of ours may ask the
+    /// (pre-write) claim.
     fn publish_step(&mut self, ctx: &TickContext) {
         let source = match self.fan.last_write() {
-            Some((at, duty)) if at == ctx.now && duty > 0 => crate::FanSource::Continuous,
+            Some((at, duty)) if at == ctx.now => {
+                if duty > 0 {
+                    crate::FanSource::Continuous
+                } else {
+                    crate::FanSource::Released
+                }
+            }
             _ => self.fan.source(
                 self.config.fan_continuous,
                 &self.observed_claim,
@@ -5028,6 +5042,51 @@ mod tests {
             writes.last(),
             Some(&("continuous".to_owned(), duty)),
             "the record must name the duty the fan step just landed: {writes:?}"
+        );
+    }
+
+    /// TASKS r158 S1: the RELEASE tick is the mirror image of the acquisition above. The PI
+    /// walks the duty to 0, the write lands, and the claim observed at the tick start still
+    /// says `override:5`. The record must say `released` (our own `_FSL` release), never
+    /// `manual` -- which is what the "no write this tick" fallback produced because it mixed a
+    /// pre-write claim with a post-write `release_pending=false`.
+    ///
+    /// Counter-test: restore the `duty > 0` guard in `publish_step` and this fails with
+    /// `manual`, the shape measured on the machine at 18:23:59 and 18:55:08.
+    #[test]
+    fn the_release_tick_publishes_released_not_manual() {
+        let hw = TestHw::default();
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        let host = SourceHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            RecordingJournal::default(),
+            host.clone(),
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        // The state we enter the tick with: 5 % held, no manual marker, executor says
+        // `override:5` (the pre-write observation the old fallback classified).
+        daemon.fan.set_duty_for_test(5);
+        daemon.observed_claim = "override:5".to_owned();
+        let mut ctx = vendor_ctx(100);
+        // A cold, idle machine: the PI wants 0 and the pending release is written.
+        ctx.skin_for_fan = Some(20.0);
+        ctx.telemetry.power_watts = Some(3.0);
+
+        daemon.fan_step(&mut ctx);
+        assert_eq!(daemon.fan.duty(), 0, "the release must land this tick");
+        daemon.publish_step(&ctx);
+
+        let writes = host.0.lock().expect("source lock").clone();
+        assert_eq!(
+            writes.last(),
+            Some(&("released".to_owned(), 0)),
+            "our own _FSL release is not a manual takeover: {writes:?}"
         );
     }
 
