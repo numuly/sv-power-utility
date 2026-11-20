@@ -334,6 +334,27 @@ else
   fail "hot-added cpu2 was left at $(cat "$SB/sys/cpu2/cpufreq/energy_performance_preference")"
 fi
 
+# TASKS r160 S3: `cpuidle`/`cpufreq` match the glob but are not CPUs. Readable decoys must
+# not enter the consensus and must not be written.
+reset_case
+CASES=$((CASES + 1))
+echo "== case: cpuidle/cpufreq decoys"
+mkdir -p "$SB/sys/cpuidle/cpufreq" "$SB/sys/cpufreq/cpufreq"
+printf 'power\n' > "$SB/sys/cpuidle/cpufreq/energy_performance_preference"
+printf 'power\n' > "$SB/sys/cpufreq/cpufreq/energy_performance_preference"
+printf 'performance\n' > "$SB/tier"
+printf 'auto\n' > "$SB/turbo"
+if ! env bash "$SCRIPT"; then
+  fail "sv-epp exited non-zero with cpuidle/cpufreq decoys"
+fi
+expect_applied ok performance "decoys do not turn consensus mixed"
+if [ "$(cat "$SB/sys/cpuidle/cpufreq/energy_performance_preference")" = power ] \
+   && [ "$(cat "$SB/sys/cpufreq/cpufreq/energy_performance_preference")" = power ]; then
+  ok "decoys were not written"
+else
+  fail "a cpuidle/cpufreq decoy was written"
+fi
+
 printf 'on\n' > "$SB/turbo"
 printf 'balanced\n' > "$SB/tier"
 run_case "sv + AC + balanced + turbo on"

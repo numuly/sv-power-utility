@@ -53,11 +53,20 @@ setv() {
   return 1
 }
 
+# TASKS r160 S3: the glob's `*` is the numeric CPU index. `cpuidle`/`cpufreq` also start
+# with `cpu`; they are not CPUs and must never be read or written as one.
+is_cpu_epp() {
+  local name="${1%/cpufreq/*}"
+  name="${name##*/}"
+  [[ "$name" =~ ^cpu[0-9]+$ ]]
+}
+
 # The EPP consensus across CPUs (`mixed` when they disagree, `missing` when absent).
 consensus_epp() {
   local p v first="" mixed=0 n=0
   for p in $EPP_GLOB; do
     [ -e "$p" ] || continue
+    is_cpu_epp "$p" || continue
     v="$(cat "$p" 2>/dev/null || printf 'unknown')"
     n=$((n + 1))
     if [ -z "$first" ]; then
@@ -189,6 +198,7 @@ set_epp() {
   local rc=0 p
   setv "$NO_TURBO" "$1" || rc=1
   for p in $EPP_GLOB; do
+    is_cpu_epp "$p" || continue
     setv "$p" "$2" || rc=1
   done
   return $rc
