@@ -66,6 +66,16 @@ pub(crate) fn sysfs_epp() -> Option<String> {
         if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
             continue;
         }
+        // TASKS r158 S8: this glob's `*` is the numeric CPU index (`cpu0`..`cpuN`), so
+        // `cpuidle`/`cpufreq` are NOT CPUs even though they start with `cpu` (measured: the
+        // looser check opened two nonexistent EPP paths every tick, and a real file there
+        // would have been counted as another CPU in the consensus).
+        let Some(index) = name.get(prefix.len()..name.len().saturating_sub(suffix.len())) else {
+            continue;
+        };
+        if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
         let path = entry.path().join("cpufreq/energy_performance_preference");
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -116,6 +126,9 @@ fn lever_dirty_path() -> PathBuf {
 }
 
 /// Split a one-star pattern into `(dir, prefix, suffix)` for the CPU-entry name.
+///
+/// The star is followed by `/`, so the ENTRY-NAME suffix is empty here (`cpu*/cpufreq/...`);
+/// the caller must validate what the star matched (the numeric CPU index).
 fn split_glob(pattern: &str) -> Option<(PathBuf, String, String)> {
     let star = pattern.find('*')?;
     let (head, tail) = pattern.split_at(star);
@@ -748,5 +761,39 @@ mod tests {
             Some("boot-late")
         );
         assert_eq!(attempts, 2);
+    }
+
+    /// TASKS r158 S8: the EPP glob's `*` is the numeric CPU index. `cpuidle`/`cpufreq` also
+    /// start with `cpu`; the looser match opened their EPP path (ENOENT) every tick and would
+    /// have counted a real file there as another CPU -- a false `mixed` consensus. The decoys
+    /// below are READABLE on purpose: the scan must ignore them for their name, not because
+    /// the read failed.
+    #[test]
+    fn the_epp_scan_counts_only_cpu_index_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-epp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        for (name, value) in [
+            ("cpu0", "performance"),
+            ("cpu1", "performance"),
+            ("cpuidle", "power"),
+            ("cpufreq", "power"),
+        ] {
+            let path = dir.join(name).join("cpufreq");
+            std::fs::create_dir_all(&path).expect("create the fake cpufreq dir");
+            std::fs::write(path.join("energy_performance_preference"), value).expect("write epp");
+        }
+        std::env::set_var(
+            "SV_EPP_GLOB",
+            dir.join("cpu*/cpufreq/energy_performance_preference"),
+        );
+        assert_eq!(super::sysfs_epp().as_deref(), Some("performance"));
+        std::env::remove_var("SV_EPP_GLOB");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
