@@ -225,6 +225,22 @@ pub trait Host: Send + Sync {
     /// # Errors
     /// The file could not be written (the caller journals a warning).
     fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String>;
+
+    /// TASKS r164 S4: publish the idle/load gate, the target in force and the duty, next to the
+    /// fan source. A test/sim mock that models no files inherits the no-op: "the mock cannot
+    /// write" must not look like a failed publish.
+    ///
+    /// # Errors
+    /// The file could not be written (the caller journals a warning).
+    fn write_fan_gate(
+        &self,
+        _gate: &str,
+        _target_c: i32,
+        _duty: u8,
+        _boot_time: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Publish the auto controller's chosen tier for `sv-epp`/the CLI (round 33 S3), with the
     /// measured power, the reason and the boot time.
     ///

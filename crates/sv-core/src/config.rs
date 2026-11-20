@@ -42,6 +42,11 @@ pub const DEFAULT_TURBO_FILE: &str = "/var/lib/sv/turbo";
 /// `sv.service` can already write (the heartbeat lives there), so no sandbox change is needed.
 pub const DEFAULT_FAN_SOURCE_FILE: &str = "/run/sv-sentinel/fan-source";
 
+/// TASKS r164 S4: where the governor publishes the idle/load gate and the target it used, so
+/// `sv status` can show the decision instead of letting an operator infer it from the duty
+/// timeline. Same directory and write rules as the fan source.
+pub const DEFAULT_FAN_GATE_FILE: &str = "/run/sv-sentinel/fan-gate";
+
 /// Where `sv fan-speed` records a manual override (2026-11-07 H3).
 ///
 /// The executor's claim cannot tell a manual duty from the governor's own continuous duty when
@@ -176,6 +181,9 @@ pub struct GovernorConfig {
     /// for `sv status` and the soak sampler (2026-11-07 R2). Not an INI key; tests override it
     /// so a replay cannot write the production path.
     pub fan_source_file: PathBuf,
+    /// TASKS r164 S4: where the governor publishes the idle/load gate + the target in force
+    /// (`/run/sv-sentinel/fan-gate`). Not an INI key; tests override it.
+    pub fan_gate_file: PathBuf,
     /// Where the governor publishes the auto tier it selected (round 33 S3), read by
     /// `sv policy`/`sv-epp`. Not an INI key; tests override it.
     pub auto_tier_file: PathBuf,
@@ -290,6 +298,7 @@ impl Default for GovernorConfig {
             mode_file: PathBuf::from(DEFAULT_MODE_FILE),
             turbo_file: PathBuf::from(DEFAULT_TURBO_FILE),
             fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
+            fan_gate_file: PathBuf::from(DEFAULT_FAN_GATE_FILE),
             auto_tier_file: PathBuf::from(crate::policy::AUTO_TIER_FILE),
             manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
             dry_run: false,

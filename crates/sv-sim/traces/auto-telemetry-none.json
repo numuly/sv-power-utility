@@ -34,6 +34,10 @@
     },
     {
       "at": 0,
+      "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
+    },
+    {
+      "at": 0,
       "text": "temp=36C pl=17/17W (tier changed)"
     },
     {

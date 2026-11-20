@@ -93,6 +93,10 @@
     },
     {
       "at": 0,
+      "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
+    },
+    {
+      "at": 0,
       "text": "fan duty: 0% -> 0% (skin=Some(31.0) die=36 trusted=true)"
     },
     {
@@ -106,6 +110,10 @@
     {
       "at": 60,
       "text": "temp=46C pl=10/10W (with curve write)"
+    },
+    {
+      "at": 65,
+      "text": "fan gate: idle -> load (power=10.0W skin=30.1C die=52C)"
     },
     {
       "at": 65,

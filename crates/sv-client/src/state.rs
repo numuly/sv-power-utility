@@ -10,8 +10,9 @@
 use std::path::Path;
 
 use sv_core::{
-    classify_control, classify_fan_source_read, classify_tier, on_battery_from, GovernorConfig,
-    ManualFanState, PolicyRead, PolicySnapshot, FAN_SOURCE_MAX_AGE_S,
+    classify_control, classify_fan_gate_read, classify_fan_source_read, classify_tier,
+    on_battery_from, GovernorConfig, ManualFanState, PolicyRead, PolicySnapshot,
+    FAN_SOURCE_MAX_AGE_S,
 };
 
 /// `CLOCK_BOOTTIME` in whole seconds; `None` when `/proc/uptime` cannot be read.
@@ -123,6 +124,14 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         now,
         Some(FAN_SOURCE_MAX_AGE_S),
     );
+    // TASKS r164 S4: the gate record carries the same provenance, so the reader rejects a
+    // dead governor's last decision the same way it rejects a stale fan source.
+    let fan_gate = classify_fan_gate_read(
+        read(&config.fan_gate_file),
+        boot.as_deref(),
+        now,
+        Some(FAN_SOURCE_MAX_AGE_S),
+    );
     let power = on_battery();
     let intent_value = intent.effective();
     let control_mode = control.effective();
@@ -198,6 +207,11 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         fan_source_duty: fan_source.duty,
         fan_source_source: fan_source.source,
         fan_source_error: fan_source.error,
+        fan_gate: fan_gate.gate,
+        fan_gate_target_c: fan_gate.target_c,
+        fan_gate_duty: fan_gate.duty,
+        fan_gate_source: fan_gate.source,
+        fan_gate_error: fan_gate.error,
         on_ac: power.map(|on_battery| !on_battery),
         epp_applied,
         epp_actual_no_turbo,

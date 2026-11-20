@@ -14,6 +14,10 @@ pub struct PublishState {
     last_fan_source: Option<(FanSource, u8)>,
     /// When it was last published (the file carries a freshness stamp).
     last_fan_source_at: Option<BootTime>,
+    /// TASKS r164 S4: the last published `(gate, target_c, duty)` and its refresh clock, so
+    /// `sv status` can show the decision without a record rewritten every 5 s.
+    last_fan_gate: Option<(&'static str, i32, u8)>,
+    last_fan_gate_at: Option<BootTime>,
     /// The last heartbeat write error, so a broken beacon is named once.
     last_heartbeat_error: Option<String>,
     /// The last published auto tier `(tier, reason)`, so the file is rewritten on change or
@@ -180,6 +184,41 @@ impl PublishState {
         }
     }
 
+    /// TASKS r164 S4: publish the idle/load gate, the target it implies and the duty.
+    ///
+    /// Same rules as the fan source: no dry-run writes, dedup on change, and an unchanged
+    /// record is refreshed before it can look stale. A reader that cannot tell which target
+    /// the governor was aiming at had to infer the decision from the duty timeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_gate<H: Host, J: Journal>(
+        &mut self,
+        gate: &'static str,
+        target_c: i32,
+        duty: u8,
+        now: BootTime,
+        host: &H,
+        journal: &mut J,
+        dry_run: bool,
+    ) {
+        if dry_run {
+            return;
+        }
+        let changed = self.last_fan_gate != Some((gate, target_c, duty));
+        let due = self
+            .last_fan_gate_at
+            .is_none_or(|at| now.saturating_since(at) >= crate::FAN_SOURCE_REFRESH_S);
+        if !changed && !due {
+            return;
+        }
+        match host.write_fan_gate(gate, target_c, duty, now.0) {
+            Ok(()) => {
+                self.last_fan_gate = Some((gate, target_c, duty));
+                self.last_fan_gate_at = Some(now);
+            }
+            Err(err) => journal.warn(&format!("cannot publish the fan gate: {err}")),
+        }
+    }
+
     /// Touch the heartbeat file, if configured. Best-effort: an unwritable path must not stop
     /// the control loop. A dry run must not forge liveness. The FIRST failure of a run is
     /// named; a persisting broken path stays quiet, and a recovery clears the record.
@@ -213,6 +252,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     type GuardWrites = Arc<Mutex<Vec<(bool, String, u64, bool)>>>;
+    type GateWrites = Arc<Mutex<Vec<(String, i32, u8, u64)>>>;
 
     #[derive(Default)]
     struct RecordingHost {
@@ -220,6 +260,7 @@ mod tests {
         /// TASKS r114 T172: make the NEXT publish write fail, then accept.
         fail_next: Arc<AtomicBool>,
         fan_writes: Arc<Mutex<Vec<(String, u8, u64)>>>,
+        gate_writes: GateWrites,
         auto_writes: Arc<Mutex<Vec<String>>>,
     }
 
@@ -244,6 +285,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((source.to_owned(), duty, boot_time));
+            Ok(())
+        }
+        fn write_fan_gate(
+            &self,
+            gate: &str,
+            target_c: i32,
+            duty: u8,
+            boot_time: u64,
+        ) -> Result<(), String> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err("disk full (test)".to_owned());
+            }
+            self.gate_writes
+                .lock()
+                .unwrap()
+                .push((gate.to_owned(), target_c, duty, boot_time));
             Ok(())
         }
         fn write_auto_tier(
@@ -434,6 +491,43 @@ mod tests {
                 ("continuous".to_owned(), 30, 100),
                 ("continuous".to_owned(), 31, 102)
             ]
+        );
+    }
+
+    /// TASKS r164 S4: the gate record is deduped on (gate, target, duty), refreshed before it
+    /// can look stale, never written by a dry run, and retried on the next tick after a failure.
+    #[test]
+    fn the_gate_record_dedups_refreshes_and_retries() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+        publish.publish_gate("idle", 34, 0, BootTime(100), &host, &mut journal, false);
+        publish.publish_gate("idle", 34, 0, BootTime(101), &host, &mut journal, false);
+        assert_eq!(host.gate_writes.lock().unwrap().len(), 1, "deduped");
+        publish.publish_gate("load", 28, 30, BootTime(102), &host, &mut journal, false);
+        publish.publish_gate("idle", 34, 0, BootTime(200), &host, &mut journal, false);
+        assert_eq!(
+            host.gate_writes.lock().unwrap().clone(),
+            vec![
+                ("idle".to_owned(), 34, 0, 100),
+                ("load".to_owned(), 28, 30, 102),
+                ("idle".to_owned(), 34, 0, 200),
+            ],
+            "an edge is published at once; an unchanged record is refreshed before it ages out"
+        );
+
+        // Dry run writes nothing.
+        publish.publish_gate("idle", 34, 0, BootTime(210), &host, &mut journal, true);
+        assert_eq!(host.gate_writes.lock().unwrap().len(), 3);
+
+        // A failed write must be retried on the very next tick (the clock moves only on success).
+        host.fail_next.store(true, Ordering::SeqCst);
+        publish.publish_gate("load", 28, 30, BootTime(220), &host, &mut journal, false);
+        assert_eq!(host.gate_writes.lock().unwrap().len(), 3);
+        publish.publish_gate("load", 28, 30, BootTime(221), &host, &mut journal, false);
+        assert_eq!(
+            host.gate_writes.lock().unwrap().last().cloned(),
+            Some(("load".to_owned(), 28, 30, 221))
         );
     }
 

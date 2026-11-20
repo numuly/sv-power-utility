@@ -158,6 +158,111 @@ impl Default for FanSourceRead {
     }
 }
 
+/// The published fan gate with its provenance (TASKS r164 S4).
+///
+/// All three values are additive: an old `fan-gate` file (or one written by a reader that
+/// understands only a subset of the keys) simply reports `None` for the missing halves. A
+/// missing/stale/foreign-boot record reports `Missing` and no values, exactly like the fan
+/// source, so a stopped governor never claims a decision it is not making.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanGateRead {
+    pub gate: Option<String>,
+    pub target_c: Option<i32>,
+    pub duty: Option<u8>,
+    pub source: PolicySource,
+    pub error: Option<String>,
+}
+
+impl Default for FanGateRead {
+    fn default() -> Self {
+        Self {
+            gate: None,
+            target_c: None,
+            duty: None,
+            source: PolicySource::Missing,
+            error: None,
+        }
+    }
+}
+
+/// Interpret a fan-gate read. The freshness rules are deliberately the fan source's:
+/// `boottime` present and not in the future, `boot_id` from this boot, age <= `max_age`.
+#[must_use]
+pub fn classify_fan_gate_read(
+    read: PolicyRead,
+    current_boot_id: Option<&str>,
+    now: Option<u64>,
+    max_age: Option<u64>,
+) -> FanGateRead {
+    match read {
+        PolicyRead::Missing => FanGateRead::default(),
+        PolicyRead::Invalid(reason) => FanGateRead {
+            source: PolicySource::Invalid,
+            error: Some(format!("fan gate file invalid: {reason}")),
+            ..FanGateRead::default()
+        },
+        PolicyRead::Value(text) => {
+            let mut gate = None;
+            let mut target_c = None;
+            let mut duty = None;
+            let mut boottime: Option<Result<u64, ()>> = None;
+            let mut boot_id = None;
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("gate=") {
+                    gate = Some(value.trim().to_owned());
+                } else if let Some(value) = line.strip_prefix("target_c=") {
+                    target_c = value.trim().parse::<i32>().ok();
+                } else if let Some(value) = line.strip_prefix("boottime=") {
+                    boottime = Some(value.trim().parse::<u64>().map_err(|_| ()));
+                } else if let Some(value) = line.strip_prefix("boot_id=") {
+                    let value = value.trim();
+                    boot_id = (!value.is_empty()).then(|| value.to_owned());
+                } else if let Some(value) = line.strip_prefix("duty=") {
+                    duty = value.trim().parse::<u8>().ok().filter(|duty| *duty <= 100);
+                }
+            }
+            let invalid = |reason: &str| FanGateRead {
+                source: PolicySource::Invalid,
+                error: Some(format!("fan gate file invalid: {reason}")),
+                ..FanGateRead::default()
+            };
+            let Some(gate) = gate else {
+                return invalid("missing gate");
+            };
+            if gate != "idle" && gate != "load" {
+                return invalid(&format!("unknown gate {gate:?}"));
+            }
+            let Some(boottime) = boottime else {
+                return invalid("no boottime");
+            };
+            let Ok(boottime) = boottime else {
+                return invalid("bad boottime");
+            };
+            if boot_id.is_none() {
+                return invalid("no boot_id");
+            }
+            if now.is_some_and(|now| boottime > now.saturating_add(2))
+                || boot_id
+                    .as_deref()
+                    .zip(current_boot_id)
+                    .is_some_and(|(stamp, current)| stamp != current)
+                || now
+                    .zip(max_age)
+                    .is_some_and(|(now, max_age)| now.saturating_sub(boottime) > max_age)
+            {
+                return FanGateRead::default();
+            }
+            FanGateRead {
+                gate: Some(gate),
+                target_c,
+                duty,
+                source: PolicySource::File,
+                error: None,
+            }
+        }
+    }
+}
+
 /// Interpret a control-mode read.
 #[must_use]
 pub fn classify_control(read: PolicyRead) -> ControlRead {
@@ -794,6 +899,13 @@ pub struct PolicySnapshot {
     pub fan_source_duty: Option<u8>,
     pub fan_source_source: PolicySource,
     pub fan_source_error: Option<String>,
+    /// TASKS r164 S4: the idle/load gate, the target and the duty from `/run/sv-sentinel/fan-gate`.
+    /// All additive: `None` when the record is missing/stale/old (a reader must degrade).
+    pub fan_gate: Option<String>,
+    pub fan_gate_target_c: Option<i32>,
+    pub fan_gate_duty: Option<u8>,
+    pub fan_gate_source: PolicySource,
+    pub fan_gate_error: Option<String>,
     /// `None` = unknown. TASKS r66 T73: the CONTROL path treats unknown as battery (10 W,
     /// power-saver, no vendor 0xFF) and the lever falls to the battery one; the field itself
     /// stays `None` so the display never claims the machine is on battery.
@@ -904,6 +1016,18 @@ impl PolicySnapshot {
             duty: self.fan_source_duty,
             source: self.fan_source_source,
             error: self.fan_source_error.clone(),
+        }
+    }
+
+    /// The fan-gate half, TASKS r164 S4.
+    #[must_use]
+    pub fn fan_gate_read(&self) -> FanGateRead {
+        FanGateRead {
+            gate: self.fan_gate.clone(),
+            target_c: self.fan_gate_target_c,
+            duty: self.fan_gate_duty,
+            source: self.fan_gate_source,
+            error: self.fan_gate_error.clone(),
         }
     }
 
@@ -1054,6 +1178,25 @@ impl PolicySnapshot {
                 oneline(&self.fan_source_error),
             ),
             (
+                "fan_gate".to_owned(),
+                self.fan_gate.clone().unwrap_or_default(),
+            ),
+            (
+                "fan_gate_target_c".to_owned(),
+                self.fan_gate_target_c
+                    .map_or_else(String::new, |target| target.to_string()),
+            ),
+            (
+                "fan_gate_duty".to_owned(),
+                self.fan_gate_duty
+                    .map_or_else(String::new, |duty| duty.to_string()),
+            ),
+            (
+                "fan_gate_source".to_owned(),
+                self.fan_gate_source.as_str().to_owned(),
+            ),
+            ("fan_gate_error".to_owned(), oneline(&self.fan_gate_error)),
+            (
                 "on_ac".to_owned(),
                 match self.on_ac {
                     Some(true) => "true".to_owned(),
@@ -1102,7 +1245,7 @@ impl serde::Serialize for PolicySnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let (no_turbo, epp) = self.lever();
-        let mut st = serializer.serialize_struct("PolicySnapshot", 36)?;
+        let mut st = serializer.serialize_struct("PolicySnapshot", 41)?;
         st.serialize_field("control", self.control.name())?;
         st.serialize_field("control_source", self.control_source.as_str())?;
         st.serialize_field("control_error", &self.control_error)?;
@@ -1129,6 +1272,11 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("fan_source_duty", &self.fan_source_duty)?;
         st.serialize_field("fan_source_source", self.fan_source_source.as_str())?;
         st.serialize_field("fan_source_error", &self.fan_source_error)?;
+        st.serialize_field("fan_gate", &self.fan_gate)?;
+        st.serialize_field("fan_gate_target_c", &self.fan_gate_target_c)?;
+        st.serialize_field("fan_gate_duty", &self.fan_gate_duty)?;
+        st.serialize_field("fan_gate_source", self.fan_gate_source.as_str())?;
+        st.serialize_field("fan_gate_error", &self.fan_gate_error)?;
         st.serialize_field("on_ac", &self.on_ac)?;
         st.serialize_field("turbo", self.turbo.name())?;
         st.serialize_field("turbo_source", self.turbo_source.as_str())?;
@@ -1289,6 +1437,79 @@ pub fn classify_manual_fan(
 mod tests {
     use super::*;
     use crate::config::ControlMode;
+
+    /// TASKS r164 S4: the gate record classifies exactly like the fan source -- the SAME
+    /// boot id, a non-future stamp, and within the freshness window. A reader that shows a
+    /// dead governor's last decision is worse than one that shows nothing.
+    #[test]
+    fn fan_gate_reads_cover_valid_stale_foreign_boot_and_invalid() {
+        let valid = classify_fan_gate_read(
+            PolicyRead::from_text("gate=idle\ntarget_c=34\nduty=0\nboottime=100\nboot_id=boot-a\n"),
+            Some("boot-a"),
+            Some(105),
+            Some(180),
+        );
+        assert_eq!(valid.source, PolicySource::File);
+        assert_eq!(valid.gate.as_deref(), Some("idle"));
+        assert_eq!(valid.target_c, Some(34));
+        assert_eq!(valid.duty, Some(0));
+
+        // Old record (no target/duty keys) still classifies -- additive.
+        let old = classify_fan_gate_read(
+            PolicyRead::from_text("gate=load\nboottime=100\nboot_id=boot-a\n"),
+            Some("boot-a"),
+            Some(105),
+            Some(180),
+        );
+        assert_eq!(old.gate.as_deref(), Some("load"));
+        assert_eq!(old.target_c, None);
+
+        for read in [
+            PolicyRead::Missing,
+            PolicyRead::from_text("gate=idle\nboottime=200\nboot_id=boot-a\n"), // future
+            PolicyRead::from_text("gate=idle\nboottime=100\nboot_id=boot-b\n"), // other boot
+        ] {
+            let classified = classify_fan_gate_read(read, Some("boot-a"), Some(105), Some(180));
+            assert_eq!(classified.source, PolicySource::Missing);
+            assert_eq!(classified.gate, None, "no ghost decision");
+        }
+        let stale = classify_fan_gate_read(
+            PolicyRead::from_text("gate=idle\nboottime=10\nboot_id=boot-a\n"),
+            Some("boot-a"),
+            Some(105),
+            Some(20),
+        );
+        assert_eq!(stale.source, PolicySource::Missing);
+        assert_eq!(
+            stale.gate, None,
+            "a dead governor's decision is not current"
+        );
+        for (text, why) in [
+            (
+                "gate=nonsense\nboottime=100\nboot_id=boot-a\n",
+                "unknown gate",
+            ),
+            (
+                "target_c=34\nboottime=100\nboot_id=boot-a\n",
+                "missing gate",
+            ),
+            ("gate=idle\nboot_id=boot-a\n", "no boottime"),
+            ("gate=idle\nboottime=x\nboot_id=boot-a\n", "bad boottime"),
+            ("gate=idle\nboottime=100\n", "no boot_id"),
+        ] {
+            let classified = classify_fan_gate_read(
+                PolicyRead::from_text(text),
+                Some("boot-a"),
+                Some(105),
+                Some(180),
+            );
+            assert_eq!(classified.source, PolicySource::Invalid, "{why}");
+            assert!(
+                classified.error.as_deref().is_some_and(|e| e.contains(why)),
+                "{text}: {classified:?}"
+            );
+        }
+    }
 
     #[test]
     fn control_reads_cover_missing_empty_garbage_valid_and_unreadable() {
@@ -1661,6 +1882,11 @@ mod tests {
             fan_source_duty: Some(0),
             fan_source_source: PolicySource::File,
             fan_source_error: None,
+            fan_gate: None,
+            fan_gate_target_c: None,
+            fan_gate_duty: None,
+            fan_gate_source: PolicySource::Missing,
+            fan_gate_error: None,
             on_ac: Some(true),
             epp_applied: Some(EppApplied::Ok),
             epp_actual_no_turbo: Some("1".to_owned()),
@@ -1702,6 +1928,11 @@ mod tests {
                 "fan_source_duty",
                 "fan_source_source",
                 "fan_source_error",
+                "fan_gate",
+                "fan_gate_target_c",
+                "fan_gate_duty",
+                "fan_gate_source",
+                "fan_gate_error",
                 "on_ac",
                 "turbo",
                 "turbo_source",
@@ -1765,6 +1996,11 @@ mod tests {
             fan_source_duty: None,
             fan_source_source: PolicySource::Missing,
             fan_source_error: None,
+            fan_gate: None,
+            fan_gate_target_c: None,
+            fan_gate_duty: None,
+            fan_gate_source: PolicySource::Missing,
+            fan_gate_error: None,
             on_ac: None,
             epp_applied: None,
             epp_actual_no_turbo: None,
@@ -1828,6 +2064,11 @@ mod tests {
             fan_source_duty: Some(0),
             fan_source_source: PolicySource::File,
             fan_source_error: None,
+            fan_gate: None,
+            fan_gate_target_c: None,
+            fan_gate_duty: None,
+            fan_gate_source: PolicySource::Missing,
+            fan_gate_error: None,
             on_ac: None,
             epp_applied: None,
             epp_actual_no_turbo: None,

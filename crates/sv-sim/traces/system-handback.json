@@ -32,6 +32,10 @@
       "text": "skin-first: skin=Some(31)C die=36C trusted=true: cool -> quiet"
     },
     {
+      "at": 0,
+      "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
+    },
+    {
       "at": 60,
       "text": "mode: system"
     },

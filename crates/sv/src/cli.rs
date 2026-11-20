@@ -23,8 +23,8 @@
 use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
 use sv_core::{
-    classify_control, classify_tier, ControlRead, Curve, FanSourceRead, Intent, PolicySource,
-    PowerLimits, TierRead, TurboGuard,
+    classify_control, classify_tier, ControlRead, Curve, FanGateRead, FanSourceRead, Intent,
+    PolicySource, PowerLimits, TierRead, TurboGuard,
 };
 use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
@@ -1422,6 +1422,37 @@ pub fn writes_machine(name: &str, args: &[String]) -> bool {
 /// They are NOT on the wire (the protocol is unchanged); `main` layers them onto the
 /// executor's reply. Kept here so a test can assert the shape without a socket, and so the
 /// duty the governor published (`fan_source_duty`) is visible to scripts next to the source.
+/// TASKS r164 S4: the idle/load gate decision next to the fan source in `sv status --json`.
+/// All three values are nullable: a missing/stale/old record is `null`, never a guess.
+pub fn add_fan_gate_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    gate: &FanGateRead,
+) {
+    let text = |value: Option<&str>| {
+        value.map_or(serde_json::Value::Null, |text| {
+            serde_json::Value::String(text.to_owned())
+        })
+    };
+    object.insert("fan_gate".to_owned(), text(gate.gate.as_deref()));
+    object.insert(
+        "fan_target_c".to_owned(),
+        gate.target_c.map_or(serde_json::Value::Null, |target| {
+            serde_json::Value::from(target)
+        }),
+    );
+    object.insert(
+        "fan_duty".to_owned(),
+        gate.duty.map_or(serde_json::Value::Null, |duty| {
+            serde_json::Value::from(duty)
+        }),
+    );
+    object.insert(
+        "fan_gate_source".to_owned(),
+        serde_json::Value::String(gate.source.as_str().to_owned()),
+    );
+    object.insert("fan_gate_error".to_owned(), text(gate.error.as_deref()));
+}
+
 pub fn add_status_policy_fields(
     value: &mut serde_json::Value,
     control: &ControlRead,
@@ -4285,6 +4316,34 @@ mod tests {
             &old_file,
         );
         assert!(old["fan_source_duty"].is_null(), "{old}");
+    }
+
+    /// TASKS r164 S4: the status JSON carries the gate and the target under the same key
+    /// names as the journal; a stale/old record is `null`, never a guess.
+    #[test]
+    fn the_fan_gate_fields_are_additive_and_nullable() {
+        let gate = FanGateRead {
+            gate: Some("idle".to_owned()),
+            target_c: Some(34),
+            duty: Some(0),
+            source: PolicySource::File,
+            error: None,
+        };
+        let mut value = serde_json::json!({"reply": "status"});
+        let object = value.as_object_mut().expect("object");
+        add_fan_gate_fields(object, &gate);
+        assert_eq!(value["fan_gate"], "idle");
+        assert_eq!(value["fan_target_c"], 34);
+        assert_eq!(value["fan_duty"], 0);
+
+        let mut missing = serde_json::json!({"reply": "status"});
+        add_fan_gate_fields(
+            missing.as_object_mut().expect("object"),
+            &FanGateRead::default(),
+        );
+        assert!(missing["fan_gate"].is_null(), "{missing}");
+        assert!(missing["fan_target_c"].is_null());
+        assert!(missing["fan_duty"].is_null());
     }
 
     #[test]

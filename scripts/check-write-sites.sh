@@ -27,6 +27,10 @@
 #   * engine.rs:set_fan_speed x3 = the manual/auto re-take path, the mode=system fan-half
 #     fallback and the sensor-loss fallback; each of them is followed by `on_system_release`
 #     or the next fan step, which owns the published source.
+#   * curve.rs:set_fan_speed is TASKS r164 S2's BOOTSTRAP RELEASE: on a cool machine a due
+#     bootstrap releases our own continuous `_FSL` (0), then applies the desired curve. The
+#     engine makes the fan controller follow in the same tick (`force_idle`), so the next fan
+#     step cannot re-acquire; a hot/load-shaped machine keeps the old deferral.
 # Usage: scripts/check-write-sites.sh [--self-test] [tree]
 set -euo pipefail
 
@@ -44,6 +48,7 @@ done
 MANIFEST=$(cat <<'EOF'
 curve.rs:apply_profile 1
 curve.rs:pin_durable_curve 1
+curve.rs:set_fan_speed 1
 engine.rs:apply_profile 1
 engine.rs:clear_power_limits 1
 engine.rs:enter_vendor_perf 1

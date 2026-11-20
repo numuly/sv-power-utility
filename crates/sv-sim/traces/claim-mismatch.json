@@ -36,6 +36,14 @@
       "text": "skin-first: skin=Some(31)C die=36C trusted=true: cool -> quiet"
     },
     {
+      "at": 0,
+      "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
+    },
+    {
+      "at": 35,
+      "text": "fan gate: idle -> load (power=15.0W skin=31.0C die=58C)"
+    },
+    {
       "at": 60,
       "text": "temp=62C bootstrap@45s: forcing desired=quiet"
     },

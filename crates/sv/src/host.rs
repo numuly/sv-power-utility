@@ -24,6 +24,7 @@ pub struct FileHost {
     turbo_file: PathBuf,
     manual_fan_file: PathBuf,
     fan_source_file: PathBuf,
+    fan_gate_file: PathBuf,
     auto_tier_file: PathBuf,
     heartbeat: Option<PathBuf>,
     /// Round 29 E4: the boot id is constant for a boot, so read it once instead of on every
@@ -151,6 +152,7 @@ impl FileHost {
             turbo_file: config.turbo_file.clone(),
             manual_fan_file: config.manual_fan_file.clone(),
             fan_source_file: config.fan_source_file.clone(),
+            fan_gate_file: config.fan_gate_file.clone(),
             auto_tier_file: config.auto_tier_file.clone(),
             heartbeat: config.heartbeat.clone(),
             boot_id: BootIdCache::default(),
@@ -276,6 +278,23 @@ impl Host for FileHost {
         let text = format!("source={source}\nduty={duty}\nboottime={boot_time}\nboot_id={boot_id}");
         sv_client::policy::write_policy_file(&self.fan_source_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_source_file.display()))
+    }
+
+    fn write_fan_gate(
+        &self,
+        gate: &str,
+        target_c: i32,
+        duty: u8,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        // TASKS r164 S4: same provenance rules as the fan source (boot id + BOOTTIME), so a
+        // reader never shows a record from an earlier boot or a dead governor.
+        let boot_id = self.boot_id().unwrap_or_default();
+        let text = format!(
+            "gate={gate}\ntarget_c={target_c}\nduty={duty}\nboottime={boot_time}\nboot_id={boot_id}"
+        );
+        sv_client::policy::write_policy_file(&self.fan_gate_file, &text)
+            .map_err(|err| format!("{}: {err}", self.fan_gate_file.display()))
     }
 
     #[allow(clippy::too_many_arguments)]

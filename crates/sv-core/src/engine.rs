@@ -87,6 +87,10 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     /// TASKS r141 S3: the executor's fan claim as observed THIS tick (before our writes).
     /// The source record is published after the fan step, where it needs this value.
     observed_claim: String,
+    /// TASKS r164 S4: the fan gate and target in force THIS tick (`None` until the first
+    /// fan step). Published next to the fan source so `sv status --json` can show both.
+    fan_gate: Option<crate::fan::Gate>,
+    fan_target_c: Option<i32>,
     /// TASKS r143 S1: the last `(control, no_turbo, epp)` published to `lever`.
     last_lever: Option<(crate::ControlMode, u8, &'static str)>,
     /// When `lever-dirty` was last written (the 60 s retry bound while a mismatch holds).
@@ -189,6 +193,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             guard: crate::TurboGuardState::default(),
             guard_allow: false,
             observed_claim: String::new(),
+            fan_gate: None,
+            fan_target_c: None,
             last_lever: None,
             last_dirty_attempt: None,
             last_lever_attempt: None,
@@ -875,13 +881,22 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.manual_active,
         );
         let desired = self.curve.desired();
-        let applied = self.curve.plan_and_apply(
+        // TASKS r164 S1/S2: ONE boot predicate for the initial gate and the bootstrap release.
+        let boot_cool = !crate::fan::boot_load_shaped(
+            ctx.telemetry.power_watts,
+            ctx.skin_for_fan.map(|skin| skin.round() as i32),
+            ctx.t,
+            self.config.fan_target_idle_c,
+            self.config.fan_load_power_w,
+        );
+        let outcome = self.curve.plan_and_apply(
             crate::curve::CurveInput {
                 t: ctx.t,
                 value: &ctx.telemetry.status,
                 desired,
                 own_duty: ctx.own_duty,
                 fan_duty: self.fan.duty(),
+                boot_cool,
                 resume: self.loop_state.pending_resume,
                 external: ctx.firmware_drift,
                 now: ctx.now,
@@ -890,8 +905,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.hw,
             &mut self.journal,
         )?;
-        ctx.applied = applied;
-        if applied {
+        ctx.applied = outcome.applied;
+        // TASKS r164 S2: the bootstrap released our own duty on a cool machine. The fan
+        // controller must follow in the SAME tick: left in Load, the fan step below would aim
+        // at the 28 C load target and re-acquire `_FSL`, undoing the release.
+        if let Some(at) = outcome.bootstrap_released {
+            self.fan.force_idle();
+            self.journal.event(&format!(
+                "fan gate: -> idle (bootstrap@{at}s released the continuous fan; {}C)",
+                ctx.t
+            ));
+        }
+        if outcome.applied {
             self.loop_state.pending_resume = false;
         }
         Ok(())
@@ -1482,9 +1507,13 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         }
         // TASKS r36 S1: the idle/load gate picks the target. Idle uses a target at/above the
         // idle skin so the cold-side bleed can hand the fan back; Load uses the tier's value.
+        // TASKS r164 S3: inside the EC-lifecycle boot grace both dwells are 5 s, so a cool
+        // boot can reach Idle (and release the fan) without waiting the steady 30 s.
+        let boot_grace = self.curve.lifecycle_elapsed(ctx.now) < crate::fan::BOOT_GRACE_S;
         let gate = self.fan.gate_step(
             ctx.telemetry.power_watts,
             ctx.skin_for_fan.map(|skin| skin.round() as i32),
+            ctx.t,
             ctx.now,
             &crate::fan::IdleGateCfg {
                 idle_target_c: self.config.fan_target_idle_c,
@@ -1501,8 +1530,35 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     self.config.fan_load_kick_pct
                 },
                 deadband_c: self.config.fan_deadband_c,
+                boot_grace,
             },
         );
+        // TASKS r164 S4: the boot decision and every edge, with the readings that caused it.
+        // Edge-triggered: a steady gate prints nothing.
+        let reason = format!(
+            "power={} skin={} die={}C",
+            ctx.telemetry
+                .power_watts
+                .map_or_else(|| "n/a".to_owned(), |watts| format!("{watts:.1}W")),
+            ctx.skin_for_fan
+                .map_or_else(|| "n/a".to_owned(), |skin| format!("{skin:.1}C")),
+            ctx.t
+        );
+        if gate.initialized {
+            self.journal.event(&format!(
+                "fan gate: initial {} on the first valid tick ({reason}{})",
+                gate.gate.as_str(),
+                if boot_grace { "; boot grace" } else { "" }
+            ));
+        } else if let Some(previous) = gate.previous {
+            self.journal.event(&format!(
+                "fan gate: {} -> {} ({reason})",
+                previous.as_str(),
+                gate.gate.as_str()
+            ));
+        }
+        self.fan_gate = Some(gate.gate);
+        self.fan_target_c = Some(gate.target_c);
         let target_c = gate.target_c;
         let cfg = crate::FanDutyCfg {
             duty_min: self.config.fan_duty_min,
@@ -1641,6 +1697,19 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             ),
         };
         self.publish_fan_source(source, ctx.now, self.fan.duty());
+        // TASKS r164 S4: the gate decision next to the source, so a reader sees WHICH target
+        // the duty is following (and whether the boot decision was idle or load).
+        if let (Some(gate), Some(target_c)) = (self.fan_gate, self.fan_target_c) {
+            self.publish.publish_gate(
+                gate.as_str(),
+                target_c,
+                self.fan.duty(),
+                ctx.now,
+                &self.host,
+                &mut self.journal,
+                self.config.dry_run,
+            );
+        }
     }
 
     /// Step 16 (TASKS r143 S1): check the OS lever the governor wants against the machine.
@@ -2507,6 +2576,9 @@ mod tests {
         /// and the executor re-derives the curve -- claim + pair both move.
         set_leaves_vendor: AtomicBool,
         set_drops_claim: AtomicBool,
+        /// Whether `apply_profile` (the curve write) succeeds. Default false keeps every
+        /// existing test's behaviour; a test that needs the bootstrap to be marked done sets it.
+        apply_ok: AtomicBool,
         /// Whether `pin_durable_curve` succeeds.
         pin_ok: AtomicBool,
         /// TASKS r138 S3: how many pins were attempted (first known tick, drift, retry).
@@ -2560,7 +2632,10 @@ mod tests {
             !self.inner.ec_missing.load(Ordering::SeqCst)
         }
         fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
-            ApplyOutcome::default()
+            ApplyOutcome {
+                ok: self.inner.apply_ok.load(Ordering::SeqCst),
+                warnings: Vec::new(),
+            }
         }
         fn set_power_limits(&self, _limits: PowerLimits) -> ApplyOutcome {
             self.inner.pl_calls.fetch_add(1, Ordering::SeqCst);
@@ -2811,6 +2886,232 @@ mod tests {
             "0xFF must never be entered on unconfirmed staging caps"
         );
         assert_eq!(daemon.pl.mode(), crate::pl::PlMode::Staging);
+    }
+
+    /// TASKS r164 S2: a due bootstrap no longer waits for the governor's own continuous duty
+    /// to bleed out. On a cool machine it releases `_FSL`, applies the desired curve and
+    /// marks the point done IN THE SAME TICK; a hot machine keeps the old deferral, and a
+    /// human marker keeps its consume-without-write semantics.
+    #[test]
+    fn a_due_bootstrap_releases_the_governors_own_cool_duty() {
+        let hw = TestHw::default();
+        hw.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.manual_active = false;
+        daemon.fan.set_duty_for_test(10);
+        // TestClock says `start = 100`; the 45 s point is due at 145.
+        let ctx = |now: u64, power: Option<f64>| TickContext {
+            t: 34,
+            now: crate::BootTime(now),
+            telemetry: crate::Telemetry {
+                status: crate::StatusView::new("override:10", BTreeMap::new()),
+                power_watts: power,
+                skin1: Some(29),
+                skin2: Some(29),
+                skin_raw_c: Some(29.65),
+                vr_c: Some(40),
+                aml: None,
+            },
+            trusted: true,
+            envelope: false,
+            skin_control: Some(29),
+            skin_for_fan: Some(29.65),
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+            tier_changed: false,
+        };
+
+        // Cool + own duty: release once, apply, mark done.
+        let mut cool = ctx(145, Some(3.0));
+        daemon.curve_step(&mut cool).expect("curve step");
+        assert_eq!(
+            *hw.inner.fan_pct.lock().expect("fan pct lock"),
+            Some(0),
+            "the bootstrap must release the governor's own duty"
+        );
+        assert!(
+            journal.has("bootstrap@45s: released the continuous fan"),
+            "the release must be journalled"
+        );
+        assert!(
+            journal.has("bootstrap@45s: forcing desired=quiet"),
+            "the point must still apply its curve"
+        );
+        assert!(
+            !journal.has("deferred"),
+            "it must not defer on a cool machine"
+        );
+        assert_eq!(
+            daemon.fan.duty(),
+            0,
+            "the fan controller follows the release"
+        );
+        // The point is done: a later tick does not release again.
+        let calls = hw.inner.fan_calls.load(Ordering::SeqCst);
+        let mut later = ctx(150, Some(3.0));
+        daemon.curve_step(&mut later).expect("curve step");
+        assert_eq!(
+            hw.inner.fan_calls.load(Ordering::SeqCst),
+            calls,
+            "a completed point must not write every tick"
+        );
+
+        // Hot/load-shaped + own duty: the old deferral stays.
+        let hw_hot = TestHw::default();
+        hw_hot.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw_hot.inner.apply_ok.store(true, Ordering::SeqCst);
+        let hot_journal = RecordingJournal::default();
+        let mut hot = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw_hot.clone(),
+            hot_journal.clone(),
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        hot.policy.manual_active = false;
+        hot.fan.set_duty_for_test(10);
+        let mut hot_ctx = ctx(145, Some(15.0));
+        hot_ctx.telemetry.power_watts = Some(15.0);
+        hot.curve_step(&mut hot_ctx).expect("curve step");
+        assert!(
+            hot_journal.has("deferred: the continuous fan owns the fan"),
+            "a hot machine must not have its fan released"
+        );
+        assert_eq!(
+            hw_hot.inner.fan_calls.load(Ordering::SeqCst),
+            0,
+            "no release on a load-shaped tick"
+        );
+
+        // A human marker: the point is consumed without a write (existing A6 rule).
+        let hw_manual = TestHw::default();
+        hw_manual.inner.fan_ok.store(true, Ordering::SeqCst);
+        hw_manual.inner.apply_ok.store(true, Ordering::SeqCst);
+        let manual_journal = RecordingJournal::default();
+        let mut manual = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw_manual.clone(),
+            manual_journal.clone(),
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        manual.policy.manual_active = true;
+        manual.fan.set_duty_for_test(10);
+        let mut manual_ctx = ctx(145, Some(3.0));
+        // A human marker shows up as a positive `override:<n>` claim, which is what
+        // `parse_observed` calls Manual -- exactly the path the old code yields on.
+        manual_ctx.telemetry.status = crate::StatusView::new("override:10", BTreeMap::new());
+        manual.curve_step(&mut manual_ctx).expect("curve step");
+        assert!(
+            manual_journal.has("manual override active, skipping"),
+            "a human marker must keep its semantics"
+        );
+        assert_eq!(
+            hw_manual.inner.fan_calls.load(Ordering::SeqCst),
+            0,
+            "never write the fan over a human marker"
+        );
+    }
+
+    /// TASKS r164 S3: the fan step reads the boot grace off the EC-lifecycle clock (the same
+    /// origin the bootstrap uses), so the 5 s idle dwell applies at 5 s and the shipped 30 s
+    /// returns after 60 s.
+    #[test]
+    fn the_fan_step_uses_the_short_dwell_inside_the_boot_grace_only() {
+        let hw = TestHw::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        let ctx = |now: u64, power: f64| TickContext {
+            t: 60,
+            now: crate::BootTime(now),
+            telemetry: crate::Telemetry {
+                status: crate::StatusView::new("auto:quiet", BTreeMap::new()),
+                power_watts: Some(power),
+                skin1: Some(30),
+                skin2: Some(30),
+                skin_raw_c: Some(30.0),
+                vr_c: Some(40),
+                aml: None,
+            },
+            trusted: true,
+            envelope: false,
+            skin_control: Some(30),
+            skin_for_fan: Some(30.0),
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+            tier_changed: false,
+        };
+        // Prime Load with a busy first tick (origin is 100).
+        daemon.fan_step(&mut ctx(100, 15.0));
+        assert_eq!(daemon.fan.gate(), crate::fan::Gate::Load);
+        // 5 s of low power inside the grace: Idle.
+        daemon.fan_step(&mut ctx(105, 3.0));
+        daemon.fan_step(&mut ctx(110, 3.0));
+        assert_eq!(
+            daemon.fan.gate(),
+            crate::fan::Gate::Idle,
+            "t=110 is 10 s after start: 5 s of grace dwell is enough"
+        );
+
+        // A fresh daemon, same prime, but the low-power run starts after the grace: 30 s.
+        let mut steady = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            TestJournal,
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                ..GovernorConfig::default()
+            },
+        );
+        steady.fan_step(&mut ctx(100, 15.0));
+        steady.fan_step(&mut ctx(200, 3.0));
+        steady.fan_step(&mut ctx(225, 3.0));
+        assert_eq!(
+            steady.fan.gate(),
+            crate::fan::Gate::Load,
+            "25 s < the shipped 30 s dwell (grace expired at 160)"
+        );
+        steady.fan_step(&mut ctx(230, 3.0));
+        assert_eq!(
+            steady.fan.gate(),
+            crate::fan::Gate::Idle,
+            "30 s of steady dwell reaches Idle"
+        );
     }
 
     /// The telemetry a vendor-mode test needs: on AC, cool fan, no trip lines crossed.

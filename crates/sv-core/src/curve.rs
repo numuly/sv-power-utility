@@ -166,12 +166,26 @@ pub struct CurveInput<'a> {
     pub desired: Curve,
     pub own_duty: bool,
     pub fan_duty: u8,
+    /// TASKS r164 S2: the machine is NOT load-shaped by the boot predicate (cool skin, die
+    /// below `DIE_ROOM_C`, low/absent power). Only then may a due bootstrap release the
+    /// governor's own continuous duty instead of deferring to it.
+    pub boot_cool: bool,
     /// The caller's `pending_resume` flag (a resume forces a re-assert with its own wording).
     pub resume: bool,
     /// `periodic || firmware_drift`: another reason to force a re-assert this tick.
     pub external: bool,
     pub now: crate::BootTime,
     pub dry_run: bool,
+}
+
+/// What step 11 did (TASKS r164 S2 needed the release as a first-class outcome).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurveOutcome {
+    /// A curve write landed this tick.
+    pub applied: bool,
+    /// A due bootstrap released the governor's own `_FSL` this tick (the engine must make its
+    /// fan controller follow, or the next fan step would re-acquire the fan).
+    pub bootstrap_released: Option<u64>,
 }
 
 /// The desired-curve ledger plus the reconcile/bootstrap/fingerprint state.
@@ -229,6 +243,14 @@ impl CurveController {
         self.gov.ledger.bootstrap.reset(now);
     }
 
+    /// TASKS r164 S3: seconds since the EC lifecycle began (the bootstrap origin). A
+    /// reconnect/resume that calls [`Self::reset_bootstrap`] restarts this clock, exactly as
+    /// the task book requires for the boot grace.
+    #[must_use]
+    pub fn lifecycle_elapsed(&self, now: crate::BootTime) -> u64 {
+        self.gov.ledger.bootstrap.elapsed(now)
+    }
+
     /// Whether the tick should re-run the protocol self-check (a new fingerprint, or a caller
     /// asked for it after a reconnect/resume).
     pub fn require_self_check(&mut self) {
@@ -274,19 +296,92 @@ impl CurveController {
     }
 
     /// Step 11: fingerprint/preflight, N1 deferral, bootstrap/periodic/external, plan + apply.
-    /// Returns whether a curve write landed (the caller clears `pending_resume` on `true`).
+    /// Returns what the tick did (the caller clears `pending_resume` on an applied write and
+    /// makes its fan controller follow a bootstrap release).
     pub fn plan_and_apply<H: HwClient, J: Journal>(
         &mut self,
         input: CurveInput<'_>,
         hw: &mut H,
         journal: &mut J,
-    ) -> Result<bool, crate::error::DaemonError> {
+    ) -> Result<CurveOutcome, crate::error::DaemonError> {
         self.preflight(input.value, journal)?;
         let cur = parse_observed(input.value);
         // TASKS S3 (N1): a positive `override:<n>` can be OUR OWN continuous duty. It is not a
         // human takeover, so it must not consume a bootstrap point. The point stays pending;
         // once the fan is released the claim becomes `auto`/`override:0` and the catch-up
         // write happens then.
+        //
+        // TASKS r164 S2: waiting for that release turned the 45 s cold-boot compensation into
+        // 73 s (the continuous fan owns the fan through the whole cool-off). When the machine
+        // is NOT load-shaped (the same predicate as the r164 S1 initial gate), the point
+        // releases our own duty NOW and then applies the desired curve; on a hot machine the
+        // old deferral still applies (releasing there would starve a real load).
+        let backoff_ok =
+            input.now.saturating_since(self.last_reconcile_attempt) >= crate::RETRY_BACKOFF_S;
+        if let Some(at) = self.due_bootstrap(input.now) {
+            if input.own_duty && input.boot_cool && backoff_ok {
+                let released = if input.dry_run {
+                    journal.event(&format!(
+                        "[dry-run] would release the continuous fan for bootstrap@{at}s \
+                         (cool/idle)"
+                    ));
+                    true
+                } else {
+                    let outcome = hw.set_fan_speed(0);
+                    for warning in &outcome.warnings {
+                        journal.warn(warning);
+                    }
+                    outcome.ok
+                };
+                self.last_reconcile_attempt = input.now;
+                if !released {
+                    // Nothing was proven: bound the retry exactly like a failed reconcile.
+                    journal.warn(&format!(
+                        "bootstrap@{at}s: releasing the continuous fan failed; will retry"
+                    ));
+                    return Ok(CurveOutcome::default());
+                }
+                journal.event(&format!(
+                    "temp={}C bootstrap@{at}s: released the continuous fan (cool/idle)",
+                    input.t
+                ));
+                // The executor's claim still says `override:<our duty>` (that is OUR write),
+                // which `plan_action` would call a human takeover and consume the point
+                // without writing. Apply the bootstrap directly instead.
+                let applied = if input.dry_run {
+                    journal.event(&format!(
+                        "[dry-run] would apply {} (cause=bootstrap)",
+                        input.desired
+                    ));
+                    true
+                } else {
+                    let outcome = Self::apply(
+                        input.desired,
+                        WriteCause::Bootstrap,
+                        hw,
+                        journal,
+                        input.dry_run,
+                    );
+                    outcome.ok
+                };
+                if applied {
+                    journal.event(&format!(
+                        "temp={}C bootstrap@{at}s: forcing desired={}",
+                        input.t, input.desired
+                    ));
+                    self.gov.ledger.bootstrap.mark_done(at);
+                    self.last_reassert = input.now;
+                } else {
+                    journal.event(&format!(
+                        "bootstrap@{at}s apply failed; will retry next loop"
+                    ));
+                }
+                return Ok(CurveOutcome {
+                    applied,
+                    bootstrap_released: Some(at),
+                });
+            }
+        }
         let boot = match self.due_bootstrap(input.now) {
             Some(at) if input.own_duty => {
                 if self.last_deferred_boot != Some(at) {
@@ -324,7 +419,10 @@ impl CurveController {
         if applied {
             self.last_reassert = input.now;
         }
-        Ok(applied)
+        Ok(CurveOutcome {
+            applied,
+            bootstrap_released: None,
+        })
     }
 
     fn execute<H: HwClient, J: Journal>(

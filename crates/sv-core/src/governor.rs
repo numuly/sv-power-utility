@@ -267,6 +267,13 @@ impl Bootstrap {
         self.done.clear();
     }
 
+    /// TASKS r164 S3: seconds since this EC lifecycle began (the boot grace uses the SAME
+    /// clock as the bootstrap points, so a reset restarts both).
+    #[must_use]
+    pub fn elapsed(&self, now: BootTime) -> u64 {
+        now.saturating_since(self.origin)
+    }
+
     /// The earliest not-yet-completed bootstrap point that is due, if any.
     #[must_use]
     pub fn due(&self, now: BootTime, points: &[u64]) -> Option<u64> {
