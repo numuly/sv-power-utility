@@ -381,6 +381,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // for `sv-epp`/the CLI, and react to a tier-ceiling change.
         let auto = self.policy.step_auto(
             now,
+            self.loop_state.busy_pct,
             telemetry.power_watts,
             self.loop_state.battery_now,
             self.sensor.is_down(),
@@ -2182,6 +2183,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             _tier: &str,
+            _busy: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             _boot_time: u64,
@@ -2228,6 +2230,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             tier: &str,
+            busy: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2237,6 +2240,7 @@ mod tests {
         ) -> Result<(), String> {
             TestHost.write_auto_tier(
                 tier,
+                busy,
                 load,
                 reason,
                 boot_time,
@@ -2337,6 +2341,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             tier: &str,
+            busy: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2346,6 +2351,7 @@ mod tests {
         ) -> Result<(), String> {
             TestHost.write_auto_tier(
                 tier,
+                busy,
                 load,
                 reason,
                 boot_time,
@@ -2393,6 +2399,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             tier: &str,
+            busy: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2402,6 +2409,7 @@ mod tests {
         ) -> Result<(), String> {
             TestHost.write_auto_tier(
                 tier,
+                busy,
                 load,
                 reason,
                 boot_time,
@@ -5629,6 +5637,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             _tier: &str,
+            _busy: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             _boot_time: u64,
@@ -5828,6 +5837,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             tier: &str,
+            busy: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -5837,6 +5847,7 @@ mod tests {
         ) -> Result<(), String> {
             TestHost.write_auto_tier(
                 tier,
+                busy,
                 load,
                 reason,
                 boot_time,

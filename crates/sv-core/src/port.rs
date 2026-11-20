@@ -236,6 +236,7 @@ pub trait Host: Send + Sync {
     fn write_auto_tier(
         &self,
         tier: &str,
+        busy: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,

@@ -216,6 +216,11 @@ impl World {
         let seconds = event.seconds.unwrap_or(60);
         match event.kind.as_str() {
             "load" => self.plant.load_w = event.watts.unwrap_or(0.0),
+            // TASKS r151: the auto tier follows CPU busy; `watts` doubles as the percentage
+            // in a scenario (values are 0-100).
+            "busy" => {
+                self.busy_pct = Some(event.watts.unwrap_or(0.0).clamp(0.0, 100.0) as u8);
+            }
             "sensor_loss" => self.sensor_down_until = self.now.saturating_add(seconds),
             "ec_refuse" => self.refuse_until = self.now.saturating_add(seconds),
             // A suspend is a BOOTTIME jump with no ticks in between; the plant is carried over
@@ -315,6 +320,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "power_ok"
                 | "firmware_eple"
                 | "vendor_refuse"
+                | "busy"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -924,6 +930,7 @@ impl Host for SimHost {
     fn write_auto_tier(
         &self,
         tier: &str,
+        busy: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -932,9 +939,10 @@ impl Host for SimHost {
         exit_since: Option<u64>,
     ) -> Result<(), String> {
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        let busy_line = busy.map_or_else(String::new, |pct| format!("busy={pct}\n"));
         let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         let text = format!(
-            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
+            "tier={tier}\n{busy_line}load={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
             clock(since),
             clock(entry_since),
             clock(exit_since)

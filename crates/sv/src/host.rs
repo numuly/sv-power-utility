@@ -247,6 +247,7 @@ impl Host for FileHost {
     fn write_auto_tier(
         &self,
         tier: &str,
+        busy: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -256,11 +257,14 @@ impl Host for FileHost {
     ) -> Result<(), String> {
         let boot_id = self.boot_id().unwrap_or_default();
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
+        // TASKS r151 S1: additive `busy` key only when known; an old reader ignores it and
+        // a manual/old-writer record keeps its exact old shape.
+        let busy_line = busy.map_or_else(String::new, |pct| format!("busy={pct}\n"));
         // TASKS r43 T3: the three clocks are ADDITIVE keys -- a reader that predates them
         // ignores them, and an old file simply has no keys (the tray renders `--`).
         let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         let text = format!(
-            "tier={tier}\nload={load}\nreason={reason}\nboottime={boot_time}\nboot_id={boot_id}\nsince={}\nentry_since={}\nexit_since={}",
+            "tier={tier}\n{busy_line}load={load}\nreason={reason}\nboottime={boot_time}\nboot_id={boot_id}\nsince={}\nentry_since={}\nexit_since={}",
             clock(since),
             clock(entry_since),
             clock(exit_since)

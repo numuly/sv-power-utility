@@ -116,6 +116,8 @@ fn sv_status_json_keeps_a_cleared_power_mode_null() {
     );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert!(value["power_mode"].is_null(), "{value}");
+    // TASKS r151: the auto controller's threshold is additive; an old/absent record is null.
+    assert!(value.get("auto_busy").is_some(), "{value}");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }

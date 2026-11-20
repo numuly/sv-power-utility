@@ -8,7 +8,8 @@
 #   turbo deny 85 == PL room 85 <= PL pressure 88 < sentinel 90 < hard/reflex 92
 #   turbo VR allow 48 == vendor soft 48 < VR pressure 50 < VR hard 52 == turbo VR deny
 #   skin allow 40 < curve gate 42 < hard/backstop/deny 43   (release 42 - 3 = 39)
-#   power: fan idle 7 <= auto exit 7 < fan load 10 < auto entry 13
+#   busy: auto exit 20 < auto entry 40 (the tier threshold)
+#   power: fan idle 7 < fan load 10 (fan scheduling only)
 #          battery 10 == eco 10 <= balanced 17 <= perf 20
 #   time:  turbo recover 30 < retry 60 < staging timeout 90 < staging block 300
 #          sentinel grace 90 < stale 150; auto entry 5 < exit 60; dwell 5 < 30;
@@ -175,13 +176,13 @@ check_root() { # <root>
   check "PL up fast 20 s < up 60 s" num_lt "$pl_fast" "$pl_up"
   check "staging busy 2 < ready 5" num_lt "$t_busy" "$t_ready"
 
-  local p_idle p_load a_entry_w a_exit_w
+  local p_idle p_load a_entry_busy a_exit_busy
   p_idle=$(config_value fan_idle_power_w)
   p_load=$(config_value fan_load_power_w)
-  a_entry_w=$(rust_const AUTO_ENTRY_W)
-  a_exit_w=$(rust_const AUTO_EXIT_W)
-  check "power: fan idle 7 <= auto exit 7 < fan load 10 < auto entry 13" \
-    bash -c "$(declare -f num_le num_lt); num_le $p_idle $a_exit_w && num_lt $a_exit_w $p_load && num_lt $p_load $a_entry_w"
+  a_entry_busy=$(rust_const AUTO_ENTRY_BUSY)
+  a_exit_busy=$(rust_const AUTO_EXIT_BUSY)
+  check "busy: auto exit 20 < entry 40" num_lt "$a_exit_busy" "$a_entry_busy"
+  check "power: fan idle 7 < fan load 10" num_lt "$p_idle" "$p_load"
 
   local battery eco balanced perf
   battery=$(rust_const BATTERY_PL_CAP_W)

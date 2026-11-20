@@ -95,6 +95,7 @@ impl PublishState {
         // first suppressed the retry for 60 s while the reader kept an old record as fresh.
         match host.write_auto_tier(
             tier.name(),
+            outcome.busy,
             load,
             reason,
             now.0,
@@ -217,6 +218,7 @@ mod tests {
         fn write_auto_tier(
             &self,
             tier: &str,
+            _busy: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             boot_time: u64,
@@ -442,6 +444,7 @@ mod tests {
         assert_eq!(host.fan_writes.lock().unwrap().len(), 1);
 
         let auto = crate::policy_state::AutoOutcome {
+            busy: Some(30),
             tier: crate::Spp::Balanced,
             changed: true,
             reason: "idle".to_owned(),

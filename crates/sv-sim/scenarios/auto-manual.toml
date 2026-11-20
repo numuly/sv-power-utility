@@ -8,11 +8,16 @@ mode = "sv"
 tier = "auto"
 fan_continuous = false
 pl_per_tier = true
+busy_pct = 10
 
 [[events]]
 at = 60
 kind = "load"
 watts = 25
+[[events]]
+at = 60
+kind = "busy"
+watts = 100
 [[events]]
 at = 90
 kind = "tier_balanced"

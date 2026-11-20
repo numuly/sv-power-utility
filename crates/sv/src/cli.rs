@@ -1135,6 +1135,7 @@ pub fn format_status(
         fan_source,
         control,
         auto_load,
+        None,
         auto_reason,
         ppd_local,
         None,
@@ -1152,6 +1153,7 @@ pub fn format_status_with_cpu(
     fan_source: &FanSourceRead,
     control: &ControlRead,
     auto_load: Option<f64>,
+    auto_busy: Option<u8>,
     auto_reason: Option<&str>,
     ppd_local: &sv_client::ppd::PpdRead,
     cpu_c: Option<i32>,
@@ -1250,10 +1252,11 @@ pub fn format_status_with_cpu(
         _ if intent.name() == Some("auto") => {
             let load =
                 auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1} W"));
+            let busy = auto_busy.map_or_else(|| "busy --".to_owned(), |pct| format!("busy {pct}%"));
             let why = auto_reason.unwrap_or("auto");
             match effective {
-                Some(tier) => format!("auto: {tier} ({why}; {load})"),
-                None => format!("auto ({why}; {load})"),
+                Some(tier) => format!("auto: {tier} ({why}; {busy}; {load})"),
+                None => format!("auto ({why}; {busy}; {load})"),
             }
         }
         // A missing file is classified as the normal default, so `effective` is `Some`;
@@ -2735,6 +2738,7 @@ mod tests {
                 &FanSourceRead::default(),
                 &control("sv"),
                 Some(1.4),
+                Some(25),
                 Some("idle"),
                 &sv_client::ppd::PpdRead::default(),
                 cpu,
@@ -4563,6 +4567,7 @@ mod tests {
             &TierRead::default(),
             &fan_source(Some("continuous")),
             &control("sv"),
+            None,
             None,
             None,
             &sv_client::ppd::PpdRead::default(),

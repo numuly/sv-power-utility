@@ -139,6 +139,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         sv_core::AutoTierRead {
             tier: None,
             load: None,
+            busy: None,
             reason: None,
             source: sv_core::PolicySource::Missing,
             error: None,
@@ -176,6 +177,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
             control_mode,
         ),
         auto_load: auto.load,
+        auto_busy: auto.busy,
         auto_reason: auto.reason,
         auto_source: auto.source,
         auto_error: auto.error,

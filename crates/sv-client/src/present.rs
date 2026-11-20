@@ -474,11 +474,16 @@ impl Text {
         }
     }
 
-    fn auto_load(&self, label: &str, load: &str) -> String {
-        if self.zh {
-            format!("{}，负载 {load} W", self.auto_hold(label))
-        } else {
-            format!("{}, load {load} W", self.auto_hold(label))
+    fn auto_load(&self, label: &str, load: &str, busy: Option<u8>) -> String {
+        match (self.zh, busy) {
+            (true, Some(busy)) => {
+                format!("{}，负载 {load} W (忙闲 {busy}%)", self.auto_hold(label))
+            }
+            (false, Some(busy)) => {
+                format!("{}, load {load} W (busy {busy}%)", self.auto_hold(label))
+            }
+            (true, None) => format!("{}，负载 {load} W (忙闲 --)", self.auto_hold(label)),
+            (false, None) => format!("{}, load {load} W (busy --)", self.auto_hold(label)),
         }
     }
 
@@ -818,6 +823,9 @@ pub struct View {
     pub fan_source_duty: Option<u8>,
     /// The auto controller's last measured load and reason (policy snapshot).
     pub auto_load: Option<f64>,
+    /// TASKS r151: the CPU busy % the auto controller used (the threshold), so a 12 W
+    /// single-thread machine does not look like it should be in performance.
+    pub auto_busy: Option<u8>,
     pub auto_reason: Option<String>,
     /// The record's provenance (missing/file/invalid).
     pub auto_source: Option<PolicySource>,
@@ -1047,6 +1055,7 @@ impl View {
         State::Auto {
             reason: self.auto_reason.clone().unwrap_or_default(),
             load: self.auto_load,
+            busy: self.auto_busy,
         }
     }
 
@@ -1067,13 +1076,13 @@ impl View {
             State::Battery => t.battery_hold(t.tier_labels[1]),
             State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),
             State::Fixed(name) => t.fixed_manual(&self.tier_label(&name, t)),
-            State::Auto { reason, load } => {
+            State::Auto { reason, load, busy } => {
                 let label = self.effective_label(t);
                 let load = load.map_or_else(|| "-".to_owned(), |w| format!("{w:.1}"));
                 match reason.as_str() {
                     "load (entry pending)" => t.auto_up(&load, t.tier_labels[3]),
                     "idle (exit pending)" => t.auto_down(&load, t.tier_labels[2]),
-                    "load" => t.auto_load(&label, &load),
+                    "load" => t.auto_load(&label, &load, busy),
                     "idle" => t.auto_idle(&label),
                     "hold (no power)" => t.hold_no_power(&label),
                     "hold (sensor lost)" => t.hold_sensor(&label),
@@ -1433,6 +1442,7 @@ enum State {
     Auto {
         reason: String,
         load: Option<f64>,
+        busy: Option<u8>,
     },
 }
 
@@ -1587,6 +1597,7 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         fan_source_source: Some(policy.fan_source_source),
         fan_source_duty: policy.fan_source_duty,
         auto_load: policy.auto_load,
+        auto_busy: policy.auto_busy,
         auto_reason: policy.auto_reason.clone(),
         auto_source: Some(policy.auto_source),
         auto_age: policy.auto_age,

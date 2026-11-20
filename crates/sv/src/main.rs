@@ -528,6 +528,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         );
                         if let Some(object) = value.as_object_mut() {
                             object.insert("platform".to_owned(), cli::platform_json(&platform));
+                            object.insert(
+                                "auto_busy".to_owned(),
+                                policy
+                                    .auto_busy
+                                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+                            );
                         }
                         say!("{value}");
                         return Ok(ExitCode::from(EXIT_OK));
@@ -546,6 +552,13 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 if let Some(object) = value.as_object_mut() {
                     // TASKS r147 S1: the same decision the write commands use.
                     object.insert("platform".to_owned(), cli::platform_json(&platform));
+                    // TASKS r151 S1: the threshold the auto controller actually used.
+                    object.insert(
+                        "auto_busy".to_owned(),
+                        policy
+                            .auto_busy
+                            .map_or(serde_json::Value::Null, serde_json::Value::from),
+                    );
                     let text = |value: Option<&str>| {
                         value.map_or(serde_json::Value::Null, |text| {
                             serde_json::Value::String(text.to_owned())
@@ -637,6 +650,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 &fan_source,
                 &control,
                 policy.auto_load,
+                policy.auto_busy,
                 policy.auto_reason.as_deref(),
                 &ppd_local,
                 sv_client::cpu_temp_c(),

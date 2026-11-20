@@ -489,7 +489,19 @@ fn the_status_sentence_table() {
     );
     assert_eq!(
         sentence(&auto("load", Some(13.2))),
-        "自动保持平衡档，负载 13.2 W"
+        "自动保持平衡档，负载 13.2 W (忙闲 --)"
+    );
+    // TASKS r151: when the record carries busy, the sentence shows it (12 W alone must not
+    // look like "should be performance").
+    let with_busy = View {
+        auto_reason: Some("load".to_owned()),
+        auto_load: Some(12.7),
+        auto_busy: Some(25),
+        ..view_at(true)
+    };
+    assert_eq!(
+        sentence(&with_busy),
+        "自动保持平衡档，负载 12.7 W (忙闲 25%)"
     );
     assert_eq!(
         sentence(&auto("idle", Some(1.2))),
