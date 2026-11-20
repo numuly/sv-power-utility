@@ -2058,6 +2058,12 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
         "{:?}",
         st.auto_tier
     );
+    // TASKS r156 S3: the core shape is published with the same decision, not 60 s later.
+    assert!(
+        st.auto_tier.as_deref().unwrap_or("").contains("cores=8/8"),
+        "auto_cores must be current at the upgrade: {:?}",
+        st.auto_tier
+    );
     let first_perf = st
         .pl_writes
         .iter()

@@ -19,6 +19,9 @@ pub struct PublishState {
     /// The last published auto tier `(tier, reason)`, so the file is rewritten on change or
     /// every 60 s (round 33 S3).
     last_auto_tier: Option<(crate::Spp, String)>,
+    /// TASKS r156 S3: the last published core shape, so `auto_cores` updates immediately
+    /// (the average `busy` can still wait for the 60 s refresh).
+    last_auto_cores: Option<(u8, u8)>,
     last_auto_at: Option<BootTime>,
     /// TASKS r109 T151: the last published turbo guard `allow` (for the flip file) and when.
     last_guard: Option<bool>,
@@ -84,7 +87,12 @@ impl PublishState {
         if dry_run {
             return;
         }
-        let changed = self.last_auto_tier.as_ref() != Some(&(tier, reason.to_owned()));
+        let cores = match (outcome.busy_cores, outcome.ncpu) {
+            (Some(busy), Some(total)) => Some((busy, total)),
+            _ => None,
+        };
+        let changed = self.last_auto_tier.as_ref() != Some(&(tier, reason.to_owned()))
+            || (cores.is_some() && self.last_auto_cores != cores);
         let due = self
             .last_auto_at
             .is_none_or(|at| now.saturating_since(at) >= 60);
@@ -107,6 +115,7 @@ impl PublishState {
         ) {
             Ok(()) => {
                 self.last_auto_tier = Some((tier, reason.to_owned()));
+                self.last_auto_cores = cores;
                 self.last_auto_at = Some(now);
             }
             Err(err) => journal.warn(&format!("cannot publish the auto tier: {err}")),
