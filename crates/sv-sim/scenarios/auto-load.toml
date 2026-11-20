@@ -8,9 +8,9 @@ mode = "sv"
 tier = "auto"
 fan_continuous = false
 pl_per_tier = true
+# TASKS r151/r154: the auto tier follows per-core busy; idle until the load event below.
 busy_pct = 10
-# TASKS r151: the auto tier follows CPU busy; idle until the load event below.
-busy_pct = 10
+busy_cores = 2
 
 [[events]]
 at = 60
@@ -20,12 +20,18 @@ watts = 25
 at = 60
 kind = "busy"
 watts = 100
-
+[[events]]
+at = 60
+kind = "cores"
+watts = 8
 [[events]]
 at = 300
 kind = "busy"
 watts = 10
-
+[[events]]
+at = 300
+kind = "cores"
+watts = 2
 [[events]]
 at = 300
 kind = "load"

@@ -255,6 +255,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             // TASKS r127 T219: one sample per tick, so the 0xFF rebuild gate sees the load of
             // the LAST TICK (not an average across the executor's downtime).
             self.loop_state.busy_pct = self.host.cpu_busy_pct();
+            // TASKS r154: `cpu_busy_pct` parsed /proc/stat once and cached this tick's
+            // per-core count; this call is a read of that cache, not a new file read.
+            if let Some((busy, ncpu)) = self.host.cpu_busy_cores() {
+                self.loop_state.busy_cores = Some(busy);
+                self.loop_state.ncpu = Some(ncpu);
+            } else {
+                self.loop_state.busy_cores = None;
+                self.loop_state.ncpu = None;
+            }
 
             // The user's tier is an INPUT to the single decision maker, not a second writer
             // (TASKS T3): read it here, and let `step_and_act` turn it into the governor's
@@ -382,6 +391,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let auto = self.policy.step_auto(
             now,
             self.loop_state.busy_pct,
+            self.loop_state.busy_cores,
+            self.loop_state.ncpu,
             telemetry.power_watts,
             self.loop_state.battery_now,
             self.sensor.is_down(),
@@ -2184,6 +2195,8 @@ mod tests {
             &self,
             _tier: &str,
             _busy: Option<u8>,
+            _busy_cores: Option<u8>,
+            _ncpu: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             _boot_time: u64,
@@ -2231,6 +2244,8 @@ mod tests {
             &self,
             tier: &str,
             busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2241,6 +2256,8 @@ mod tests {
             TestHost.write_auto_tier(
                 tier,
                 busy,
+                busy_cores,
+                ncpu,
                 load,
                 reason,
                 boot_time,
@@ -2342,6 +2359,8 @@ mod tests {
             &self,
             tier: &str,
             busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2352,6 +2371,8 @@ mod tests {
             TestHost.write_auto_tier(
                 tier,
                 busy,
+                busy_cores,
+                ncpu,
                 load,
                 reason,
                 boot_time,
@@ -2400,6 +2421,8 @@ mod tests {
             &self,
             tier: &str,
             busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -2410,6 +2433,8 @@ mod tests {
             TestHost.write_auto_tier(
                 tier,
                 busy,
+                busy_cores,
+                ncpu,
                 load,
                 reason,
                 boot_time,
@@ -5638,6 +5663,8 @@ mod tests {
             &self,
             _tier: &str,
             _busy: Option<u8>,
+            _busy_cores: Option<u8>,
+            _ncpu: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             _boot_time: u64,
@@ -5838,6 +5865,8 @@ mod tests {
             &self,
             tier: &str,
             busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
             load: Option<f64>,
             reason: &str,
             boot_time: u64,
@@ -5848,6 +5877,8 @@ mod tests {
             TestHost.write_auto_tier(
                 tier,
                 busy,
+                busy_cores,
+                ncpu,
                 load,
                 reason,
                 boot_time,

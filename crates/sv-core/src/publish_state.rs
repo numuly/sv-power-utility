@@ -96,6 +96,8 @@ impl PublishState {
         match host.write_auto_tier(
             tier.name(),
             outcome.busy,
+            outcome.busy_cores,
+            outcome.ncpu,
             load,
             reason,
             now.0,
@@ -219,6 +221,8 @@ mod tests {
             &self,
             tier: &str,
             _busy: Option<u8>,
+            _busy_cores: Option<u8>,
+            _ncpu: Option<u8>,
             _load: Option<f64>,
             _reason: &str,
             boot_time: u64,
@@ -445,6 +449,8 @@ mod tests {
 
         let auto = crate::policy_state::AutoOutcome {
             busy: Some(30),
+            busy_cores: Some(8),
+            ncpu: Some(8),
             tier: crate::Spp::Balanced,
             changed: true,
             reason: "idle".to_owned(),

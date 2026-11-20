@@ -323,6 +323,8 @@ impl Host for ReplayHost {
         &self,
         _tier: &str,
         _busy: Option<u8>,
+        _busy_cores: Option<u8>,
+        _ncpu: Option<u8>,
         _load: Option<f64>,
         _reason: &str,
         _boot_time: u64,

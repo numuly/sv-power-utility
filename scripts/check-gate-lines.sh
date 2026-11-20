@@ -8,7 +8,7 @@
 #   turbo deny 85 == PL room 85 <= PL pressure 88 < sentinel 90 < hard/reflex 92
 #   turbo VR allow 48 == vendor soft 48 < VR pressure 50 < VR hard 52 == turbo VR deny
 #   skin allow 40 < curve gate 42 < hard/backstop/deny 43   (release 42 - 3 = 39)
-#   busy: auto exit 80 < auto entry 90 (the tier threshold)
+#   auto: all cores busy is the entry (busy_cores == ncpu); entry 10 s < exit 60 s
 #   power: fan idle 7 < fan load 10 (fan scheduling only)
 #          battery 10 == eco 10 <= balanced 17 <= perf 20
 #   time:  turbo recover 30 < retry 60 < staging timeout 90 < staging block 300
@@ -176,12 +176,11 @@ check_root() { # <root>
   check "PL up fast 20 s < up 60 s" num_lt "$pl_fast" "$pl_up"
   check "staging busy 2 < ready 5" num_lt "$t_busy" "$t_ready"
 
-  local p_idle p_load a_entry_busy a_exit_busy
+  local p_idle p_load
   p_idle=$(config_value fan_idle_power_w)
   p_load=$(config_value fan_load_power_w)
-  a_entry_busy=$(rust_const AUTO_ENTRY_BUSY)
-  a_exit_busy=$(rust_const AUTO_EXIT_BUSY)
-  check "busy: auto exit 80 < entry 90" num_lt "$a_exit_busy" "$a_entry_busy"
+  check "auto tier enters only when every core is busy" \
+    grep -q 'let all_busy = busy_cores == ncpu;' "$ROOT/crates/sv-core/src/policy_state.rs"
   check "power: fan idle 7 < fan load 10" num_lt "$p_idle" "$p_load"
 
   local battery eco balanced perf

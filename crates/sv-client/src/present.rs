@@ -466,24 +466,44 @@ impl Text {
         }
     }
 
-    fn auto_idle(&self, label: &str) -> String {
+    fn auto_idle(&self, label: &str, cores: Option<&str>) -> String {
+        let tail = cores.map_or_else(String::new, |c| {
+            if self.zh {
+                format!(" (核 {c})")
+            } else {
+                format!(" (cores {c})")
+            }
+        });
         if self.zh {
-            format!("{}，现在空闲", self.auto_hold(label))
+            format!("{}，现在空闲{tail}", self.auto_hold(label))
         } else {
-            format!("{}, now idle", self.auto_hold(label))
+            format!("{}, now idle{tail}", self.auto_hold(label))
         }
     }
 
-    fn auto_load(&self, label: &str, load: &str, busy: Option<u8>) -> String {
+    fn auto_load(&self, label: &str, load: &str, busy: Option<u8>, cores: Option<&str>) -> String {
+        let cores = cores.map_or_else(String::new, |c| {
+            if self.zh {
+                format!(" (核 {c})")
+            } else {
+                format!(" (cores {c})")
+            }
+        });
         match (self.zh, busy) {
             (true, Some(busy)) => {
-                format!("{}，负载 {load} W (忙闲 {busy}%)", self.auto_hold(label))
+                format!(
+                    "{}，负载 {load} W (忙闲 {busy}%){cores}",
+                    self.auto_hold(label)
+                )
             }
             (false, Some(busy)) => {
-                format!("{}, load {load} W (busy {busy}%)", self.auto_hold(label))
+                format!(
+                    "{}, load {load} W (busy {busy}%){cores}",
+                    self.auto_hold(label)
+                )
             }
-            (true, None) => format!("{}，负载 {load} W (忙闲 --)", self.auto_hold(label)),
-            (false, None) => format!("{}, load {load} W (busy --)", self.auto_hold(label)),
+            (true, None) => format!("{}，负载 {load} W (忙闲 --){cores}", self.auto_hold(label)),
+            (false, None) => format!("{}, load {load} W (busy --){cores}", self.auto_hold(label)),
         }
     }
 
@@ -826,6 +846,8 @@ pub struct View {
     /// TASKS r151: the CPU busy % the auto controller used (the threshold), so a 12 W
     /// single-thread machine does not look like it should be in performance.
     pub auto_busy: Option<u8>,
+    /// TASKS r154: `busy_cores/ncpu` (e.g. `8/8`); `None` = old record.
+    pub auto_cores: Option<String>,
     pub auto_reason: Option<String>,
     /// The record's provenance (missing/file/invalid).
     pub auto_source: Option<PolicySource>,
@@ -1056,6 +1078,7 @@ impl View {
             reason: self.auto_reason.clone().unwrap_or_default(),
             load: self.auto_load,
             busy: self.auto_busy,
+            cores: self.auto_cores.clone(),
         }
     }
 
@@ -1076,14 +1099,19 @@ impl View {
             State::Battery => t.battery_hold(t.tier_labels[1]),
             State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),
             State::Fixed(name) => t.fixed_manual(&self.tier_label(&name, t)),
-            State::Auto { reason, load, busy } => {
+            State::Auto {
+                reason,
+                load,
+                busy,
+                cores,
+            } => {
                 let label = self.effective_label(t);
                 let load = load.map_or_else(|| "-".to_owned(), |w| format!("{w:.1}"));
                 match reason.as_str() {
                     "load (entry pending)" => t.auto_up(&load, t.tier_labels[3]),
                     "idle (exit pending)" => t.auto_down(&load, t.tier_labels[2]),
-                    "load" => t.auto_load(&label, &load, busy),
-                    "idle" => t.auto_idle(&label),
+                    "load" => t.auto_load(&label, &load, busy, cores.as_deref()),
+                    "idle" => t.auto_idle(&label, cores.as_deref()),
                     "hold (no power)" => t.hold_no_power(&label),
                     "hold (sensor lost)" => t.hold_sensor(&label),
                     // TASKS r138 S4: 7-13 W is the normal steady state, not "reading".
@@ -1443,6 +1471,7 @@ enum State {
         reason: String,
         load: Option<f64>,
         busy: Option<u8>,
+        cores: Option<String>,
     },
 }
 
@@ -1598,6 +1627,7 @@ pub fn view(snapshot: &Snapshot, policy: &PolicySnapshot, spp: Option<String>) -
         fan_source_duty: policy.fan_source_duty,
         auto_load: policy.auto_load,
         auto_busy: policy.auto_busy,
+        auto_cores: policy.auto_cores.clone(),
         auto_reason: policy.auto_reason.clone(),
         auto_source: Some(policy.auto_source),
         auto_age: policy.auto_age,

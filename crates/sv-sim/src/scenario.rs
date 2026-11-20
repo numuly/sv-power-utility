@@ -50,6 +50,8 @@ pub struct Init {
     /// no sampler, which keeps the 0xFF staging gate closed exactly as before; a vendor
     /// scenario sets it so the busy gate can open.
     pub busy_pct: Option<u8>,
+    /// TASKS r154: how many cores are >50 % busy (the sim is an 8-CPU machine).
+    pub busy_cores: Option<u8>,
     /// TASKS r141 S4: enable the 0xFF vendor path (the shipped config deliberately has it
     /// off, so only scenarios that model it turn it on).
     pub vendor_perf: bool,
@@ -64,6 +66,7 @@ impl Default for Init {
             fan_continuous: true,
             pl_per_tier: false,
             busy_pct: None,
+            busy_cores: None,
             vendor_perf: false,
         }
     }
@@ -220,6 +223,15 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
                             return Err(err("busy_pct must be 0-100"));
                         }
                         init.busy_pct = Some(pct as u8);
+                    }
+                    "busy_cores" => {
+                        let cores = value
+                            .as_u64()
+                            .ok_or_else(|| err("busy_cores must be an integer"))?;
+                        if cores > 8 {
+                            return Err(err("busy_cores must be 0-8"));
+                        }
+                        init.busy_cores = Some(cores as u8);
                     }
                     _ => return Err(err(&format!("unknown [init] key `{key}`"))),
                 }

@@ -118,6 +118,8 @@ struct World {
     vendor_refusals: u32,
     /// The CPU-busy sample the governor sees (`None` = the sim has no sampler).
     busy_pct: Option<u8>,
+    /// TASKS r154: cores >50 % busy; the sim models 8 CPUs.
+    busy_cores: Option<u8>,
     /// The last published auto tier (`tier=...` text), for the trace/tests (round 33 S3).
     auto_tier: Option<String>,
     /// Sim-only: report `power_watts = None` (round 33 S3's unknown-evidence hold).
@@ -172,6 +174,7 @@ impl World {
             vendor_calls: 0,
             vendor_refusals: 0,
             busy_pct: scenario.init.busy_pct,
+            busy_cores: scenario.init.busy_cores,
             auto_tier: None,
             power_none: false,
             heartbeat_writes: 0,
@@ -220,6 +223,10 @@ impl World {
             // in a scenario (values are 0-100).
             "busy" => {
                 self.busy_pct = Some(event.watts.unwrap_or(0.0).clamp(0.0, 100.0) as u8);
+            }
+            // TASKS r154: `watts` doubles as the busy-core count (0-8) for a scenario event.
+            "cores" => {
+                self.busy_cores = Some(event.watts.unwrap_or(0.0).clamp(0.0, 8.0) as u8);
             }
             "sensor_loss" => self.sensor_down_until = self.now.saturating_add(seconds),
             "ec_refuse" => self.refuse_until = self.now.saturating_add(seconds),
@@ -321,6 +328,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
                 | "firmware_eple"
                 | "vendor_refuse"
                 | "busy"
+                | "cores"
         ) {
             return Err(format!("unknown event kind {:?}", event.kind));
         }
@@ -920,6 +928,11 @@ impl Host for SimHost {
         self.0.lock().ok().and_then(|world| world.busy_pct)
     }
 
+    fn cpu_busy_cores(&self) -> Option<(u8, u8)> {
+        let world = self.0.lock().ok()?;
+        world.busy_cores.map(|cores| (cores, 8))
+    }
+
     fn write_fan_source(&self, source: &str, _duty: u8, _boot_time: u64) -> Result<(), String> {
         let mut world = self.0.lock().map_err(|err| err.to_string())?;
         world.fan_source = Some(source.to_owned());
@@ -931,6 +944,8 @@ impl Host for SimHost {
         &self,
         tier: &str,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -940,9 +955,13 @@ impl Host for SimHost {
     ) -> Result<(), String> {
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
         let busy_line = busy.map_or_else(String::new, |pct| format!("busy={pct}\n"));
+        let cores_line = match (busy_cores, ncpu) {
+            (Some(busy), Some(total)) => format!("cores={busy}/{total}\n"),
+            _ => String::new(),
+        };
         let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         let text = format!(
-            "tier={tier}\n{busy_line}load={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
+            "tier={tier}\n{busy_line}{cores_line}load={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
             clock(since),
             clock(entry_since),
             clock(exit_since)

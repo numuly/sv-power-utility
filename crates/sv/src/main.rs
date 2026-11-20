@@ -534,6 +534,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                                     .auto_busy
                                     .map_or(serde_json::Value::Null, serde_json::Value::from),
                             );
+                            object.insert(
+                                "auto_cores".to_owned(),
+                                policy
+                                    .auto_cores
+                                    .as_deref()
+                                    .map_or(serde_json::Value::Null, |cores| {
+                                        serde_json::Value::String(cores.to_owned())
+                                    }),
+                            );
                         }
                         say!("{value}");
                         return Ok(ExitCode::from(EXIT_OK));
@@ -558,6 +567,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         policy
                             .auto_busy
                             .map_or(serde_json::Value::Null, serde_json::Value::from),
+                    );
+                    object.insert(
+                        "auto_cores".to_owned(),
+                        policy
+                            .auto_cores
+                            .as_deref()
+                            .map_or(serde_json::Value::Null, |cores| {
+                                serde_json::Value::String(cores.to_owned())
+                            }),
                     );
                     let text = |value: Option<&str>| {
                         value.map_or(serde_json::Value::Null, |text| {
@@ -651,6 +669,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 &control,
                 policy.auto_load,
                 policy.auto_busy,
+                policy.auto_cores.as_deref(),
                 policy.auto_reason.as_deref(),
                 &ppd_local,
                 sv_client::cpu_temp_c(),

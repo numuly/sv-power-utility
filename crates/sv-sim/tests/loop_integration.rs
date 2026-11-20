@@ -111,8 +111,10 @@ struct State {
     pl_ok: bool,
     /// When true, the temperature sensor is absent (read returns None).
     sensor_off: bool,
-    /// TASKS r151: the fake CPU busy % (the auto-tier threshold).
+    /// TASKS r151: the fake CPU busy % (display since r154).
     busy_pct: Option<u8>,
+    /// TASKS r154: how many of the 8 fake cores are >50 % busy.
+    busy_cores: Option<u8>,
     /// Optional fake plant: `(ambient_c, gain_c_per_w)`. When set, the reported
     /// temperature is `ambient + gain * pl_last` instead of the scripted `temps`,
     /// so a closed-loop test can react to its own actuator.
@@ -346,11 +348,17 @@ impl Host for FakeHost {
         self.0.lock().unwrap().busy_pct
     }
 
+    fn cpu_busy_cores(&self) -> Option<(u8, u8)> {
+        self.0.lock().unwrap().busy_cores.map(|cores| (cores, 8))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_auto_tier(
         &self,
         tier: &str,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -360,9 +368,13 @@ impl Host for FakeHost {
     ) -> Result<(), String> {
         let load = load.map_or_else(String::new, |watts| format!("{watts:.2}"));
         let busy_line = busy.map_or_else(String::new, |pct| format!("busy={pct}\n"));
+        let cores_line = match (busy_cores, ncpu) {
+            (Some(busy), Some(total)) => format!("cores={busy}/{total}\n"),
+            _ => String::new(),
+        };
         let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         self.0.lock().unwrap().auto_tier = Some(format!(
-            "tier={tier}\n{busy_line}load={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
+            "tier={tier}\n{busy_line}{cores_line}load={load}\nreason={reason}\nboottime={boot_time}\nsince={}\nentry_since={}\nexit_since={}",
             clock(since),
             clock(entry_since),
             clock(exit_since)
@@ -578,6 +590,7 @@ fn setup(
         pl_ok: true,
         sensor_off: false,
         busy_pct: None,
+        busy_cores: None,
         plant: None,
         pl_last: 0,
         skin_c: None,
@@ -2007,11 +2020,12 @@ fn auto_setup(max_iters: u64, power: Option<f64>, intent: &str, battery: bool) -
 fn auto_idle_stays_balanced_and_publishes_the_choice() {
     let s = auto_setup(6, Some(3.0), "auto", false);
     s.state.lock().unwrap().busy_pct = Some(13);
+    s.state.lock().unwrap().busy_cores = Some(1);
     let (state, log) = drive(s);
     assert_eq!(
         state.lock().unwrap().auto_tier.as_deref(),
         Some(
-            "tier=balanced\nbusy=13\nload=3.00\nreason=idle\nboottime=1000\nsince=\nentry_since=\nexit_since="
+            "tier=balanced\nbusy=13\ncores=1/8\nload=3.00\nreason=idle\nboottime=1000\nsince=\nentry_since=\nexit_since="
         ),
         "{log}"
     );
@@ -2029,6 +2043,7 @@ fn auto_load_upgrades_to_performance_after_the_entry_window() {
     // land within two 5 s ticks (tick 0 sets the timer, tick 1 is 5 s later).
     let s = auto_setup(12, Some(14.0), "auto", false);
     s.state.lock().unwrap().busy_pct = Some(100);
+    s.state.lock().unwrap().busy_cores = Some(8);
     let (state, log) = drive(s);
     assert!(
         log.contains("auto: performance (load 14.0W; load)"),
@@ -2075,6 +2090,7 @@ fn auto_downgrade_has_no_high_power_tail() {
         state.intent = "auto".to_owned();
         state.power_w = Some(15.0);
         state.busy_pct = Some(100);
+        state.busy_cores = Some(8);
         state.on_battery = Some(false);
     }
     let (state, log) = drive(s);
@@ -2117,6 +2133,7 @@ fn auto_tier_switch_never_releases_or_reacquires_the_fan() {
         state.intent = "auto".to_owned();
         state.power_w = Some(15.0);
         state.busy_pct = Some(100);
+        state.busy_cores = Some(8);
         state.on_battery = Some(false);
     }
     let (state, log) = drive(s);
@@ -2186,6 +2203,7 @@ fn auto_unknown_power_holds_the_safe_tier() {
 fn auto_on_battery_forces_power_saver_and_never_upgrades() {
     let s = auto_setup(12, Some(20.0), "auto", true);
     s.state.lock().unwrap().busy_pct = Some(100);
+    s.state.lock().unwrap().busy_cores = Some(8);
     let (state, log) = drive(s);
     assert!(!log.contains("auto: performance"), "{log}");
     assert!(

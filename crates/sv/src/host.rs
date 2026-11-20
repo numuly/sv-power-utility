@@ -12,6 +12,10 @@ use sv_core::{GovernorConfig, Host, ManualFan, PolicyRead};
 use crate::cli::clear_manual_fan;
 
 /// The real machine: policy files, the manual marker, the heartbeat, the published fan source
+/// TASKS r154: one `/proc/stat` per-core sample: `(name, total, idle)`.
+type CoreSample = Vec<(String, u64, u64)>;
+type CoreSampleCache = std::sync::Arc<std::sync::Mutex<Option<CoreSample>>>;
+
 /// and the AC/battery state.
 #[derive(Clone, Debug)]
 pub struct FileHost {
@@ -28,6 +32,11 @@ pub struct FileHost {
     /// TASKS r84 T107: the previous `/proc/stat` total/idle pair, for the busy % of the
     /// interval. `None` until the first call has stored a sample.
     cpu_sample: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// TASKS r154: the previous per-core `(total, idle)` pairs, from the SAME `/proc/stat`
+    /// read. `cpu_busy_pct` fills `cpu_cores` so `cpu_busy_cores` is a cache read, not a
+    /// second file read.
+    cpu_core_sample: CoreSampleCache,
+    cpu_cores: std::sync::Arc<std::sync::Mutex<Option<(u8, u8)>>>,
 }
 
 /// TASKS r143 S1: the sysfs nodes the governor checks every tick (read-only).
@@ -133,6 +142,8 @@ impl FileHost {
             heartbeat: config.heartbeat.clone(),
             boot_id: BootIdCache::default(),
             cpu_sample: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cpu_core_sample: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cpu_cores: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -248,6 +259,8 @@ impl Host for FileHost {
         &self,
         tier: &str,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -260,11 +273,15 @@ impl Host for FileHost {
         // TASKS r151 S1: additive `busy` key only when known; an old reader ignores it and
         // a manual/old-writer record keeps its exact old shape.
         let busy_line = busy.map_or_else(String::new, |pct| format!("busy={pct}\n"));
+        let cores_line = match (busy_cores, ncpu) {
+            (Some(busy), Some(total)) => format!("cores={busy}/{total}\n"),
+            _ => String::new(),
+        };
         // TASKS r43 T3: the three clocks are ADDITIVE keys -- a reader that predates them
         // ignores them, and an old file simply has no keys (the tray renders `--`).
         let clock = |value: Option<u64>| value.map_or_else(String::new, |v| v.to_string());
         let text = format!(
-            "tier={tier}\n{busy_line}load={load}\nreason={reason}\nboottime={boot_time}\nboot_id={boot_id}\nsince={}\nentry_since={}\nexit_since={}",
+            "tier={tier}\n{busy_line}{cores_line}load={load}\nreason={reason}\nboottime={boot_time}\nboot_id={boot_id}\nsince={}\nentry_since={}\nexit_since={}",
             clock(since),
             clock(entry_since),
             clock(exit_since)
@@ -296,18 +313,69 @@ impl Host for FileHost {
     /// keeps removing.
     fn cpu_busy_pct(&self) -> Option<u8> {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
-        let line = text.lines().find(|line| line.starts_with("cpu "))?;
-        let fields: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|value| value.parse().ok())
-            .collect();
-        // user nice system idle iowait irq softirq steal (the rest are guest extensions).
-        if fields.len() < 4 {
-            return None;
+        // TASKS r154: parse the total AND every `cpuN` line from this ONE read. The per-core
+        // answer is cached for `cpu_busy_cores`; no extra /proc/stat read is made.
+        let mut total_sample = None;
+        let mut core_sample = Vec::new();
+        for line in text.lines() {
+            if line.starts_with("cpu ") {
+                let fields: Vec<u64> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|value| value.parse().ok())
+                    .collect();
+                if fields.len() >= 4 {
+                    let total: u64 = fields.iter().take(8).sum();
+                    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+                    total_sample = Some((total, idle));
+                }
+            } else if let Some(rest) = line.strip_prefix("cpu") {
+                let mut parts = rest.split_whitespace();
+                let Some(name) = parts.next() else { continue };
+                if !name.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let fields: Vec<u64> = parts.filter_map(|value| value.parse().ok()).collect();
+                if fields.len() >= 4 {
+                    let total: u64 = fields.iter().take(8).sum();
+                    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+                    core_sample.push((format!("cpu{name}"), total, idle));
+                }
+            }
         }
-        let total: u64 = fields.iter().take(8).sum();
-        let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+        let (total, idle) = total_sample?;
+        // The per-core decision is computed on the SAME interval as the total busy %.
+        if let Some(previous) = self
+            .cpu_core_sample
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(core_sample.clone()))
+        {
+            let by_name: std::collections::BTreeMap<&str, (u64, u64)> = previous
+                .iter()
+                .map(|(name, total, idle)| (name.as_str(), (*total, *idle)))
+                .collect();
+            let ncpu = u8::try_from(core_sample.len()).unwrap_or(u8::MAX);
+            let busy_cores = core_sample
+                .iter()
+                .filter(|(name, total, idle)| {
+                    let Some((prev_total, prev_idle)) = by_name.get(name.as_str()) else {
+                        return false;
+                    };
+                    let delta_total = total.saturating_sub(*prev_total);
+                    let delta_idle = idle.saturating_sub(*prev_idle);
+                    delta_total > 0
+                        && delta_total.saturating_sub(delta_idle) as f64 * 100.0
+                            / delta_total as f64
+                            > 50.0
+                })
+                .count();
+            if let Ok(mut slot) = self.cpu_cores.lock() {
+                *slot = Some((u8::try_from(busy_cores).unwrap_or(u8::MAX), ncpu));
+            }
+        } else if let Ok(mut slot) = self.cpu_cores.lock() {
+            *slot = None;
+        }
         let mut sample = self.cpu_sample.lock().ok()?;
         let previous = *sample;
         *sample = Some((total, idle));
@@ -319,6 +387,11 @@ impl Host for FileHost {
         }
         let busy = delta_total.saturating_sub(delta_idle) as f64 * 100.0 / delta_total as f64;
         Some(busy.round().clamp(0.0, 100.0) as u8)
+    }
+
+    fn cpu_busy_cores(&self) -> Option<(u8, u8)> {
+        // Filled by the `cpu_busy_pct` call earlier in the same tick (same /proc/stat read).
+        *self.cpu_cores.lock().ok()?
     }
 
     fn on_battery(&self) -> Option<bool> {

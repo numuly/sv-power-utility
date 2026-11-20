@@ -237,6 +237,8 @@ pub trait Host: Send + Sync {
         &self,
         tier: &str,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         load: Option<f64>,
         reason: &str,
         boot_time: u64,
@@ -265,6 +267,13 @@ pub trait Host: Send + Sync {
     /// the picture entirely: with the staging gate, `None` means "do not stage", never "assume
     /// busy" (a silent `Some(100)` would let every test and every old platform stage again).
     fn cpu_busy_pct(&self) -> Option<u8> {
+        None
+    }
+
+    /// TASKS r154: `(cores with >50 % busy, total cores)` over the interval since the previous
+    /// `cpu_busy_pct` call. The default is `None`: every test/sim Host keeps the old
+    /// behaviour, and the auto tier holds instead of guessing.
+    fn cpu_busy_cores(&self) -> Option<(u8, u8)> {
         None
     }
 

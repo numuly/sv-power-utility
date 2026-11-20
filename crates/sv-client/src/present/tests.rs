@@ -503,6 +503,17 @@ fn the_status_sentence_table() {
         sentence(&with_busy),
         "自动保持平衡档，负载 12.7 W (忙闲 25%)"
     );
+    let with_cores = View {
+        auto_reason: Some("load".to_owned()),
+        auto_load: Some(17.0),
+        auto_busy: Some(70),
+        auto_cores: Some("8/8".to_owned()),
+        ..view_at(true)
+    };
+    assert_eq!(
+        sentence(&with_cores),
+        "自动保持平衡档，负载 17.0 W (忙闲 70%) (核 8/8)"
+    );
     assert_eq!(
         sentence(&auto("idle", Some(1.2))),
         "自动保持平衡档，现在空闲"

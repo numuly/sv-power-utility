@@ -499,15 +499,12 @@ balanced=balance_performance）；**turbo 从属但 balance_performance 也有�
 guard 未触发）。owner 决定：`turbo=auto` 在 AC 的均衡档开 turbo，**只有省电档关**；电池一律 10 W + turbo 关；
 硬护栏 die≤92 / VR≤52 / skin≤46 / RAPL / EC 热保护。
 
-**自动档的判据（2026-11-20，r151/r152）**：档位跟 **CPU 忙闲**，不跟包功耗。
-`entry 90% / 10 s、exit 80% / 60 s`：1T…7T（13–87.5%）从 balanced 都不升级；8T 100%
-进 performance；8T→7T 的 87.5% 高于 exit 80，保持；8T→6T（75%）60 s 后退出。**burst 交给
-均衡档的 turbo**：真实 4T 5 s burst 的 performance 收益只有 +3.1%（358→369 帧），低于 5%，
-所以 entry 窗口用 10 s。真实墙钟：3T +2.1%、4T +2.6%、5T +1.8%、6T +1.8%、7T +2.0%
-（全 <5%）；8T 4 次中位 27.56→25.18 s（+8.6%），是唯一值得进性能的 sustained。功率只用于
-显示和 PL 封顶。VR 把功耗压到 12 W 但 8 核仍 100% 忙 → 保持 performance。
-
-### 9.4 硅片保护线评估（2026-10-13，SV-TASKS §7.3）——**保留 85/88/92 不改**
+**自动档的判据（2026-11-20，r151–r154）**：档位跟 **几个核在忙**，不跟平均 busy 或功率。
+`entry = 全核忙（busy_cores == ncpu）持续 10 s`、`exit = 任一核空持续 60 s`。每核 >50 % 算忙。
+实测：真实 ffmpeg 8T 是 **8/8**（每核 60–76%，平均只有 66–68%），7T stress 是 **7/8**，
+4T/2T/1T 是 4/2/1。所以平均 busy 会把“8 核各 66%”排在“7 核 100%”之后；每核计数不会。
+`auto_cores` 发布 `8/8` 形式；平均 `auto_busy` 和功率只作显示/诊断。4T/5T/6T/7T 的真实
+performance 墙钟收益只有 +1.8–2.6%，8T 是 +8.6%。### 9.4 硅片保护线评估（2026-10-13，SV-TASKS §7.3）——**保留 85/88/92 不改**
 
 **问题**：`DIE_ROOM/PRESSURE/HARD = 85/88/92 °C`（风扇 `die_target=88`、`DIE_REFLEX=92`）相对
 **Tjmax 100 / ACPI critical 105** 是否偏高？（用户直觉“有点高”。）

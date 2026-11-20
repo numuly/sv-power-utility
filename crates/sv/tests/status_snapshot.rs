@@ -118,6 +118,7 @@ fn sv_status_json_keeps_a_cleared_power_mode_null() {
     assert!(value["power_mode"].is_null(), "{value}");
     // TASKS r151: the auto controller's threshold is additive; an old/absent record is null.
     assert!(value.get("auto_busy").is_some(), "{value}");
+    assert!(value.get("auto_cores").is_some(), "{value}");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }

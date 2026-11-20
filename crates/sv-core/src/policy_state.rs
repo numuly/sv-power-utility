@@ -13,20 +13,11 @@ use crate::{BootTime, ControlMode, Intent, ManualFan, PolicySource, Spp};
 /// The measured AC distribution: idle ~3 W, video ~8 W (peak 12.5), incremental compile
 /// ~6-9 W, 8-thread/3D 12-20 W. The entry sits above the video peak and the exit above idle,
 /// with a 6 W gap so a VR-limited power drop does not look like "load gone".
-// TASKS r151/r152: the tier follows CPU BUSY, not package watts. Power is a coupled, lagging
-// signal kept for display and the PL ceiling. Measured 2026-11-20 (AC, turbo auto=0):
-// 1T 13.6 %, 2T 26.0 %, 3T 37.5 %, 4T 50.6 %, 8T 100 %.
-//
-// r152 measured a REAL 4-thread load (ffmpeg 1080p transcode, 2 runs per tier):
-// sustained 29.55 s (balanced) vs 28.80 s (performance) = +2.6 % (below 5 %), and a 5 s
-// burst 358 vs 369 frames = +3.1 % (below 5 %). r153 repeated the real wall clock for
-// 3T/4T/5T/6T/7T: +2.1/+2.6/+1.8/+1.8/+2.0 %, all below 5 %. Only a saturating 8T
-// (stress busy 100 %) is worth performance: 4 real ffmpeg 8T runs were 27.56 s vs
-// 25.18 s median (+8.6 %). So entry 90 / exit 80: 8T enters; 7T (87.5) holds only when
-// already in performance; 6T and below leave after 60 s. Entry window 10 s keeps a 5 s
-// burst on balanced turbo.
-pub const AUTO_ENTRY_BUSY: u8 = 90;
-pub const AUTO_EXIT_BUSY: u8 = 80;
+// TASKS r154: the tier follows "how many cores are busy", not the average. Average busy
+// ranked a real 8T ffmpeg (8 cores at 66-76 %) BELOW a 7T stress (7 cores at 100 %), but
+// the real wall-clock gain is +8.6 % for 8T ffmpeg and only +2 % for 7T. The per-core rule
+// is: all cores busy for 10 s -> performance; any core free for 60 s -> balanced. The
+// average is kept for display/diagnostics (`auto_busy`), never for this decision.
 /// How long the busy must stay above entry before the upgrade (TASKS r152: 5 s -> 10 s, so a
 /// 5 s burst is covered by balanced turbo; a sustained load still upgrades in one to two ticks).
 pub const AUTO_ENTRY_S: u64 = 10;
@@ -48,8 +39,11 @@ pub struct AutoOutcome {
     pub reason: String,
     /// The package power the decision used, when readable (display/PL, not the threshold).
     pub load: Option<f64>,
-    /// The CPU busy % the decision used, when readable (TASKS r151: THE threshold).
+    /// The CPU busy % (display/diagnostics; r154 does NOT use it for the threshold).
     pub busy: Option<u8>,
+    /// How many cores were >50 % busy, and the core count (r154's threshold).
+    pub busy_cores: Option<u8>,
+    pub ncpu: Option<u8>,
     /// TASKS r43 T3: when the current tier began (BOOTTIME). `None` = never decided yet.
     /// Additive: the auto-tier file grew these three keys; readers that predate them see
     /// `None` and the tray renders `--`.
@@ -76,6 +70,8 @@ pub struct AutoTier {
     reason: String,
     load: Option<f64>,
     busy: Option<u8>,
+    busy_cores: Option<u8>,
+    ncpu: Option<u8>,
 }
 
 impl Default for AutoTier {
@@ -88,6 +84,8 @@ impl Default for AutoTier {
             reason: "idle".to_owned(),
             load: None,
             busy: None,
+            busy_cores: None,
+            ncpu: None,
         }
     }
 }
@@ -134,6 +132,8 @@ impl AutoTier {
             reason,
             load,
             busy: self.busy,
+            busy_cores: self.busy_cores,
+            ncpu: self.ncpu,
             since: self.since,
             entry_since: self.entry_since,
             exit_since: self.exit_since,
@@ -153,6 +153,8 @@ impl AutoTier {
         self.reason = "manual".to_owned();
         self.load = None;
         self.busy = None;
+        self.busy_cores = None;
+        self.ncpu = None;
     }
 
     /// `auto` was just selected: start from the safe `balanced`.
@@ -163,6 +165,8 @@ impl AutoTier {
         self.reason = "auto".to_owned();
         self.load = None;
         self.busy = None;
+        self.busy_cores = None;
+        self.ncpu = None;
     }
 
     /// One tick of the AC-load controller. `manual` is the fixed tier when the intent is not
@@ -173,6 +177,8 @@ impl AutoTier {
         &mut self,
         now: BootTime,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         power: Option<f64>,
         manual: Option<Spp>,
         battery: bool,
@@ -185,17 +191,23 @@ impl AutoTier {
         }
         self.load = power;
         self.busy = busy;
+        self.busy_cores = busy_cores;
+        self.ncpu = ncpu;
         // Hold on unknown/unsafe evidence: never upgrade from a missing reading, a sensor
-        // loss or while the governor is dormant in `system` mode. TASKS r151: a missing BUSY
-        // reading holds exactly like a missing power reading (never "assume idle").
-        if control == ControlMode::System || sensor_down || busy.is_none() {
+        // loss or while the governor is dormant in `system` mode. TASKS r154: the threshold
+        // needs BOTH the per-core count and a non-zero core count.
+        if control == ControlMode::System
+            || sensor_down
+            || busy_cores.is_none()
+            || ncpu.is_none_or(|cores| cores == 0)
+        {
             self.clear_timers();
             self.reason = if control == ControlMode::System {
                 "hold (mode=system)"
             } else if sensor_down {
                 "hold (sensor lost)"
             } else {
-                "hold (no busy)"
+                "hold (no cores)"
             }
             .to_owned();
             return self.outcome(self.tier, false, self.reason.clone(), power);
@@ -206,7 +218,9 @@ impl AutoTier {
             self.reason = "battery".to_owned();
             return self.outcome(self.tier, false, self.reason.clone(), power);
         }
-        let busy = busy.unwrap_or(0);
+        let busy_cores = busy_cores.unwrap_or(0);
+        let ncpu = ncpu.unwrap_or(0);
+        let all_busy = busy_cores == ncpu;
         // Split dwells: an upgrade may follow a recent downgrade quickly (a game resumed after
         // a pause must not wait a minute), a downgrade keeps the anti-flap 60 s.
         let up_dwell_ok = self
@@ -218,7 +232,7 @@ impl AutoTier {
         let mut changed = false;
         match self.tier {
             Spp::Balanced => {
-                if busy >= AUTO_ENTRY_BUSY {
+                if all_busy {
                     let since = *self.entry_since.get_or_insert(now);
                     self.exit_since = None;
                     if up_dwell_ok && now.saturating_since(since) >= AUTO_ENTRY_S {
@@ -232,7 +246,7 @@ impl AutoTier {
                     }
                 } else {
                     self.entry_since = None;
-                    self.reason = if busy < AUTO_EXIT_BUSY {
+                    self.reason = if !all_busy {
                         "idle".to_owned()
                     } else {
                         "between".to_owned()
@@ -240,7 +254,7 @@ impl AutoTier {
                 }
             }
             Spp::Performance => {
-                if busy < AUTO_EXIT_BUSY {
+                if !all_busy {
                     let since = *self.exit_since.get_or_insert(now);
                     self.entry_since = None;
                     if down_dwell_ok && now.saturating_since(since) >= AUTO_EXIT_S {
@@ -387,10 +401,13 @@ impl PolicyState {
     /// Run the auto controller for this tick and journal the tier decision once per change.
     ///
     /// Returns the outcome; the caller publishes it for `sv-epp`/the CLI.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_auto<J: Journal>(
         &mut self,
         now: BootTime,
         busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         power: Option<f64>,
         battery: Option<bool>,
         sensor_down: bool,
@@ -400,6 +417,8 @@ impl PolicyState {
         let outcome = self.auto.step(
             now,
             busy,
+            busy_cores,
+            ncpu,
             power,
             manual,
             // TASKS r66 T73: unknown AC state -> the battery branch (no upgrade to
@@ -571,119 +590,153 @@ mod tests {
         BootTime(1000 + seconds)
     }
 
-    fn step(auto: &mut AutoTier, t: u64, busy: Option<u8>, power: Option<f64>) -> AutoOutcome {
-        auto.step(at(t), busy, power, None, false, ControlMode::Sv, false)
+    /// Drive one tick with a per-core shape (the r154 threshold). `power`/`busy` are display.
+    fn step_c(
+        auto: &mut AutoTier,
+        t: u64,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
+        power: Option<f64>,
+    ) -> AutoOutcome {
+        auto.step(
+            at(t),
+            Some(50),
+            busy_cores,
+            ncpu,
+            power,
+            None,
+            false,
+            ControlMode::Sv,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_ctx(
         auto: &mut AutoTier,
         t: u64,
-        busy: Option<u8>,
+        busy_cores: Option<u8>,
+        ncpu: Option<u8>,
         power: Option<f64>,
         battery: bool,
         control: ControlMode,
         sensor_down: bool,
     ) -> AutoOutcome {
-        auto.step(at(t), busy, power, None, battery, control, sensor_down)
+        auto.step(
+            at(t),
+            Some(50),
+            busy_cores,
+            ncpu,
+            power,
+            None,
+            battery,
+            control,
+            sensor_down,
+        )
     }
 
-    /// TASKS r151 S1: the old power threshold (13 W) fired on a single thread because
-    /// 12.65 W sits on it; busy 13 % must stay balanced for 45 s.
+    /// TASKS r154: 1..7 busy cores stay balanced for 60 s; only 8/8 upgrades.
     #[test]
-    fn one_thread_stays_balanced_for_45_seconds() {
-        let mut auto = AutoTier::default();
-        for t in (0..=45).step_by(5) {
-            let out = step(&mut auto, t, Some(13), Some(12.65));
-            assert_eq!(out.tier, Spp::Balanced, "1T at {t}s must stay balanced");
-            assert_eq!(out.busy, Some(13), "the decision records the busy it used");
-        }
-    }
-
-    /// TASKS r153: entry is 90 %, so 1T..7T (13..87 %) stay balanced; only 8T (100 %)
-    /// enters after the 10 s window.
-    #[test]
-    fn one_to_seven_threads_stay_balanced_and_eight_enters() {
-        let mut auto = AutoTier::default();
-        for busy in [13, 25, 37, 50, 62, 75, 87] {
+    fn one_to_seven_busy_cores_stay_balanced_and_eight_enters() {
+        for cores in 1..=7 {
+            let mut auto = AutoTier::default();
             for t in (0..=60).step_by(5) {
                 assert_eq!(
-                    step(&mut auto, t, Some(busy), Some(16.9)).tier,
+                    step_c(&mut auto, t, Some(cores), Some(8), Some(12.0)).tier,
                     Spp::Balanced,
-                    "{busy}% at {t}s must stay balanced (entry 90)"
+                    "{cores}/8 at {t}s must stay balanced"
                 );
             }
         }
+        let mut auto = AutoTier::default();
         assert_eq!(
-            step(&mut auto, 65, Some(100), Some(16.9)).tier,
+            step_c(&mut auto, 0, Some(8), Some(8), Some(17.0)).tier,
             Spp::Balanced
         );
         assert_eq!(
-            step(&mut auto, 75, Some(100), Some(16.9)).tier,
-            Spp::Performance
+            step_c(&mut auto, 5, Some(8), Some(8), Some(17.0)).tier,
+            Spp::Balanced
         );
+        let out = step_c(&mut auto, 10, Some(8), Some(8), Some(17.0));
+        assert_eq!(out.tier, Spp::Performance);
+        assert!(out.changed);
+        assert_eq!(out.reason, "load");
+        assert_eq!(out.busy_cores, Some(8));
+        assert_eq!(out.ncpu, Some(8));
     }
 
-    /// 4T -> 1T: 60 s below exit (20) returns to balanced; the old 7 W exit could not.
+    /// TASKS r154: once in performance, 7/8 (one core free) exits after 60 s.
     #[test]
-    fn four_to_one_thread_exits_after_sixty_seconds() {
+    fn eight_to_seven_cores_exits_after_sixty_seconds() {
         let mut auto = AutoTier::default();
-        step(&mut auto, 0, Some(100), Some(16.9));
-        step(&mut auto, 10, Some(100), Some(16.9));
+        step_c(&mut auto, 0, Some(8), Some(8), Some(17.0));
+        step_c(&mut auto, 10, Some(8), Some(8), Some(17.0));
         assert_eq!(auto.tier(), Spp::Performance);
         assert_eq!(
-            step(&mut auto, 15, Some(13), Some(12.65)).tier,
+            step_c(&mut auto, 15, Some(7), Some(8), Some(12.0)).tier,
             Spp::Performance
         );
         assert_eq!(
-            step(&mut auto, 74, Some(13), Some(12.65)).tier,
+            step_c(&mut auto, 74, Some(7), Some(8), Some(12.0)).tier,
             Spp::Performance
         );
-        let out = step(&mut auto, 75, Some(13), Some(12.65));
-        assert_eq!(out.tier, Spp::Balanced, "60 s below exit downgrades");
+        let out = step_c(&mut auto, 75, Some(7), Some(8), Some(12.0));
+        assert_eq!(out.tier, Spp::Balanced, "60 s with a free core downgrades");
         assert!(out.changed);
         assert_eq!(out.reason, "idle");
     }
 
-    /// VR can suppress package power to 12 W while all cores are 100 % busy: power is not
-    /// the threshold any more, the tier must stay performance.
+    /// 8T -> 6/5/4/3/2/1 all exit after the same 60 s window.
     #[test]
-    fn vr_suppressed_power_keeps_performance_while_busy_is_high() {
-        let mut auto = AutoTier::default();
-        step(&mut auto, 0, Some(100), Some(20.0));
-        step(&mut auto, 10, Some(100), Some(20.0));
-        assert_eq!(auto.tier(), Spp::Performance);
-        for t in [30, 60, 120] {
+    fn eight_to_six_or_lower_exits_after_sixty_seconds() {
+        for cores in 1..=6 {
+            let mut auto = AutoTier::default();
+            step_c(&mut auto, 0, Some(8), Some(8), Some(17.0));
+            step_c(&mut auto, 10, Some(8), Some(8), Some(17.0));
+            assert_eq!(auto.tier(), Spp::Performance);
             assert_eq!(
-                step(&mut auto, t, Some(100), Some(12.0)).tier,
-                Spp::Performance,
-                "a 12 W VR-suppressed machine is still 100 % busy"
+                step_c(&mut auto, 15, Some(cores), Some(8), Some(12.0)).tier,
+                Spp::Performance
+            );
+            assert_eq!(
+                step_c(&mut auto, 74, Some(cores), Some(8), Some(12.0)).tier,
+                Spp::Performance
+            );
+            assert_eq!(
+                step_c(&mut auto, 75, Some(cores), Some(8), Some(12.0)).tier,
+                Spp::Balanced,
+                "{cores}/8 must exit after 60 s"
             );
         }
     }
 
+    /// A missing core reading (or a zero core count) holds, never upgrades.
     #[test]
-    fn a_missing_busy_holds_instead_of_upgrading() {
+    fn missing_cores_hold_instead_of_upgrading() {
         let mut auto = AutoTier::default();
-        let out = step(&mut auto, 0, None, Some(20.0));
+        let out = step_c(&mut auto, 0, None, None, Some(20.0));
         assert_eq!(out.tier, Spp::Balanced);
-        assert_eq!(out.reason, "hold (no busy)");
-        assert!(!out.changed);
+        assert_eq!(out.reason, "hold (no cores)");
+        let out = step_c(&mut auto, 10, Some(1), Some(0), Some(20.0));
+        assert_eq!(out.tier, Spp::Balanced);
+        assert_eq!(out.reason, "hold (no cores)");
         // A performance tier also holds when the next reading is missing.
-        step(&mut auto, 10, Some(100), Some(16.9));
-        step(&mut auto, 20, Some(100), Some(16.9));
+        step_c(&mut auto, 20, Some(8), Some(8), Some(17.0));
+        step_c(&mut auto, 30, Some(8), Some(8), Some(17.0));
         assert_eq!(auto.tier(), Spp::Performance);
-        let out = step(&mut auto, 25, None, Some(16.9));
+        let out = step_c(&mut auto, 35, None, None, Some(17.0));
         assert_eq!(out.tier, Spp::Performance);
-        assert_eq!(out.reason, "hold (no busy)");
+        assert_eq!(out.reason, "hold (no cores)");
     }
 
     #[test]
-    fn battery_system_sensor_loss_and_manual_still_win_over_busy() {
+    fn battery_system_sensor_loss_and_manual_still_win_over_cores() {
         let mut auto = AutoTier::default();
         let out = step_ctx(
             &mut auto,
             0,
-            Some(100),
+            Some(8),
+            Some(8),
             Some(20.0),
             true,
             ControlMode::Sv,
@@ -694,7 +747,8 @@ mod tests {
         let out = step_ctx(
             &mut auto,
             10,
-            Some(100),
+            Some(8),
+            Some(8),
             Some(20.0),
             false,
             ControlMode::System,
@@ -704,7 +758,8 @@ mod tests {
         let out = step_ctx(
             &mut auto,
             20,
-            Some(100),
+            Some(8),
+            Some(8),
             Some(20.0),
             false,
             ControlMode::Sv,
@@ -713,7 +768,9 @@ mod tests {
         assert_eq!(out.reason, "hold (sensor lost)");
         let out = auto.step(
             at(30),
-            Some(100),
+            Some(50),
+            Some(8),
+            Some(8),
             Some(20.0),
             Some(Spp::PowerSaver),
             false,
@@ -728,36 +785,36 @@ mod tests {
     #[test]
     fn the_auto_outcome_carries_the_dwell_clocks() {
         let mut auto = AutoTier::default();
-        let out = step(&mut auto, 0, Some(10), Some(3.0));
+        let out = step_c(&mut auto, 0, Some(1), Some(8), Some(3.0));
         assert_eq!(out.tier, Spp::Balanced);
         assert_eq!(
             (out.since, out.entry_since, out.exit_since),
             (None, None, None)
         );
 
-        let out = step(&mut auto, 10, Some(100), Some(16.9));
+        let out = step_c(&mut auto, 10, Some(8), Some(8), Some(17.0));
         assert_eq!(out.reason, "load (entry pending)");
         assert_eq!(out.entry_since, Some(at(10)));
         assert_eq!(out.since, None);
 
-        let out = step(&mut auto, 20, Some(100), Some(16.9));
+        let out = step_c(&mut auto, 20, Some(8), Some(8), Some(17.0));
         assert_eq!(out.tier, Spp::Performance);
         assert!(out.changed);
         assert_eq!(out.entry_since, None);
         assert_eq!(out.since, Some(at(20)));
 
-        let out = step(&mut auto, 30, Some(10), Some(12.0));
+        let out = step_c(&mut auto, 30, Some(7), Some(8), Some(12.0));
         assert_eq!(out.reason, "idle (exit pending)");
         assert_eq!(out.exit_since, Some(at(30)));
         assert_eq!(out.since, Some(at(20)));
 
-        let out = step(&mut auto, 90, Some(10), Some(12.0));
+        let out = step_c(&mut auto, 90, Some(7), Some(8), Some(12.0));
         assert_eq!(out.tier, Spp::Balanced);
         assert_eq!(out.exit_since, None);
         assert_eq!(out.since, Some(at(90)));
 
-        let out = step(&mut auto, 120, None, Some(12.0));
-        assert_eq!(out.reason, "hold (no busy)");
+        let out = step_c(&mut auto, 130, None, None, Some(12.0));
+        assert_eq!(out.reason, "hold (no cores)");
         assert_eq!(out.entry_since, None);
         assert_eq!(out.exit_since, None);
         assert_eq!(out.since, Some(at(90)));
@@ -765,7 +822,8 @@ mod tests {
         let out = step_ctx(
             &mut auto,
             150,
-            Some(100),
+            Some(8),
+            Some(8),
             Some(20.0),
             true,
             ControlMode::Sv,
@@ -776,7 +834,9 @@ mod tests {
 
         let out = auto.step(
             at(160),
-            Some(100),
+            Some(50),
+            Some(8),
+            Some(8),
             Some(20.0),
             Some(Spp::PowerSaver),
             false,
@@ -794,127 +854,140 @@ mod tests {
     fn a_resumed_load_reenters_within_ten_seconds_after_a_pause() {
         let mut auto = AutoTier::default();
         assert_eq!(
-            step(&mut auto, 0, Some(100), Some(20.0)).tier,
+            step_c(&mut auto, 0, Some(8), Some(8), Some(20.0)).tier,
             Spp::Balanced
         );
         assert_eq!(
-            step(&mut auto, 10, Some(100), Some(20.0)).tier,
+            step_c(&mut auto, 10, Some(8), Some(8), Some(20.0)).tier,
             Spp::Performance
         );
         assert_eq!(
-            step(&mut auto, 15, Some(10), Some(3.0)).tier,
+            step_c(&mut auto, 15, Some(1), Some(8), Some(3.0)).tier,
             Spp::Performance
         );
-        assert_eq!(step(&mut auto, 75, Some(10), Some(3.0)).tier, Spp::Balanced);
         assert_eq!(
-            step(&mut auto, 80, Some(100), Some(20.0)).tier,
+            step_c(&mut auto, 75, Some(1), Some(8), Some(3.0)).tier,
             Spp::Balanced
         );
-        let out = step(&mut auto, 90, Some(100), Some(20.0));
+        assert_eq!(
+            step_c(&mut auto, 80, Some(8), Some(8), Some(20.0)).tier,
+            Spp::Balanced
+        );
+        let out = step_c(&mut auto, 90, Some(8), Some(8), Some(20.0));
         assert_eq!(out.tier, Spp::Performance, "a resumed load re-enters fast");
         assert!(out.changed);
     }
 
     #[test]
-    fn threshold_jitter_does_not_flap() {
+    fn core_jitter_does_not_flap() {
+        // Balanced: alternate 7/8 and 8/8 every 5 s. The 7 clears the entry timer before
+        // the 10 s window is met, so the tier stays balanced.
         let mut auto = AutoTier::default();
-        // Entry 90: alternate 89/91 every 5 s. The 89 clears the pending timer before the
-        // 10 s window is ever met, so the tier stays balanced.
         let mut t = 0;
         while t < 300 {
-            let busy = if (t / 5) % 2 == 0 { 91 } else { 89 };
+            let cores = if (t / 5) % 2 == 0 { 8 } else { 7 };
             assert_eq!(
-                step(&mut auto, t, Some(busy), Some(16.9)).tier,
+                step_c(&mut auto, t, Some(cores), Some(8), Some(17.0)).tier,
                 Spp::Balanced
             );
             t += 5;
         }
-        // Exit 80: a performance tier with 81/79 jitter must not downgrade early.
+        // Performance: 7/8 and 8/8 alternate; the 8 clears the exit timer before 60 s.
         let mut auto = AutoTier::default();
-        step(&mut auto, 0, Some(100), Some(16.9));
-        step(&mut auto, 20, Some(100), Some(16.9));
+        step_c(&mut auto, 0, Some(8), Some(8), Some(17.0));
+        step_c(&mut auto, 20, Some(8), Some(8), Some(17.0));
         assert_eq!(auto.tier(), Spp::Performance);
-        let mut t = 31;
+        let mut t = 21;
         while t < 300 {
-            let busy = if (t / 5) % 2 == 0 { 81 } else { 79 };
+            let cores = if (t / 5) % 2 == 0 { 8 } else { 7 };
             assert_eq!(
-                step(&mut auto, t, Some(busy), Some(16.9)).tier,
+                step_c(&mut auto, t, Some(cores), Some(8), Some(17.0)).tier,
                 Spp::Performance
             );
             t += 5;
         }
     }
 
-    /// TASKS r153: once in performance, 7T (87.5 %) holds; 6T (75 %) leaves after 60 s.
     #[test]
-    fn seven_threads_hold_and_six_threads_exit() {
+    fn vr_suppressed_power_keeps_performance_while_all_cores_are_busy() {
         let mut auto = AutoTier::default();
-        step(&mut auto, 0, Some(100), Some(16.9));
-        step(&mut auto, 10, Some(100), Some(16.9));
+        step_c(&mut auto, 0, Some(8), Some(8), Some(20.0));
+        step_c(&mut auto, 10, Some(8), Some(8), Some(20.0));
         assert_eq!(auto.tier(), Spp::Performance);
-        for t in (15..=135).step_by(5) {
+        for t in [30, 60, 120] {
             assert_eq!(
-                step(&mut auto, t, Some(87), Some(16.9)).tier,
+                step_c(&mut auto, t, Some(8), Some(8), Some(12.0)).tier,
                 Spp::Performance,
-                "7T at {t}s must hold (87 > exit 80)"
+                "8 cores busy with only 12 W is still all busy"
             );
         }
-        // 6T is below exit: the 60 s window starts now, and it holds for 59 s.
-        assert_eq!(
-            step(&mut auto, 140, Some(75), Some(16.9)).tier,
-            Spp::Performance
-        );
-        assert_eq!(
-            step(&mut auto, 199, Some(75), Some(16.9)).tier,
-            Spp::Performance
-        );
-        assert_eq!(
-            step(&mut auto, 200, Some(75), Some(16.9)).tier,
-            Spp::Balanced
-        );
-    }
-
-    #[test]
-    fn busy_zero_and_full_are_plain_readings() {
-        let mut auto = AutoTier::default();
-        assert_eq!(step(&mut auto, 0, Some(0), Some(3.0)).tier, Spp::Balanced);
-        assert_eq!(
-            step(&mut auto, 10, Some(100), Some(20.0)).tier,
-            Spp::Balanced
-        );
-        assert_eq!(step(&mut auto, 20, Some(0), Some(3.0)).tier, Spp::Balanced);
-        assert_eq!(
-            step(&mut auto, 40, Some(100), Some(20.0)).tier,
-            Spp::Balanced
-        );
-        let out = step(&mut auto, 70, Some(100), Some(20.0));
-        assert_eq!(out.tier, Spp::Performance);
-        assert!(out.changed);
-        assert_eq!(
-            step(&mut auto, 80, Some(0), Some(3.0)).tier,
-            Spp::Performance
-        );
-        assert_eq!(step(&mut auto, 140, Some(0), Some(3.0)).tier, Spp::Balanced);
     }
 
     #[test]
     fn auto_min_dwell_blocks_a_fast_bounce() {
         let mut auto = AutoTier::default();
-        step(&mut auto, 0, Some(100), Some(16.9));
-        step(&mut auto, 30, Some(100), Some(16.9));
+        step_c(&mut auto, 0, Some(8), Some(8), Some(17.0));
+        step_c(&mut auto, 30, Some(8), Some(8), Some(17.0));
         assert_eq!(auto.tier(), Spp::Performance);
         assert_eq!(
-            step(&mut auto, 61, Some(10), Some(12.0)).tier,
+            step_c(&mut auto, 61, Some(1), Some(8), Some(12.0)).tier,
             Spp::Performance
         );
         assert_eq!(
-            step(&mut auto, 121, Some(10), Some(12.0)).tier,
+            step_c(&mut auto, 121, Some(1), Some(8), Some(12.0)).tier,
             Spp::Balanced
         );
     }
 
-    /// TASKS r66 T73: the three-state AC signal is folded the SAFE way at its two entry
-    /// points -- an unknown reading must not become AC.
+    /// The average busy is display-only: a missing average cannot block a valid 8/8 decision.
+    #[test]
+    fn the_average_busy_does_not_decide_any_more() {
+        let mut auto = AutoTier::default();
+        let out = auto.step(
+            at(0),
+            None,
+            Some(8),
+            Some(8),
+            Some(17.0),
+            None,
+            false,
+            ControlMode::Sv,
+            false,
+        );
+        assert_eq!(out.tier, Spp::Balanced);
+        let out = auto.step(
+            at(10),
+            None,
+            Some(8),
+            Some(8),
+            Some(17.0),
+            None,
+            false,
+            ControlMode::Sv,
+            false,
+        );
+        assert_eq!(out.tier, Spp::Performance, "cores decide; busy is display");
+    }
+
+    #[test]
+    fn auto_holds_under_mode_system_even_with_all_cores_busy() {
+        let mut auto = AutoTier::default();
+        let out = step_ctx(
+            &mut auto,
+            0,
+            Some(8),
+            Some(8),
+            Some(20.0),
+            false,
+            ControlMode::System,
+            false,
+        );
+        assert_eq!(out.tier, Spp::Balanced);
+        assert!(!out.changed);
+        assert_eq!(out.reason, "hold (mode=system)");
+    }
+
+    /// TASKS r66 T73: the unknown AC state is still folded to battery.
     #[test]
     fn an_unknown_power_source_reads_as_battery_not_as_ac() {
         let mut state = PolicyState {
@@ -928,50 +1001,18 @@ mod tests {
 
         state.intent = Intent::Auto;
         let mut journal = SilentJournal;
-        let out = state.step_auto(at(0), Some(100), Some(20.0), None, false, &mut journal);
+        let out = state.step_auto(
+            at(0),
+            Some(50),
+            Some(8),
+            Some(8),
+            None,
+            None,
+            false,
+            &mut journal,
+        );
         assert!(!out.changed);
         assert_eq!(out.reason, "battery");
         assert_eq!(out.tier, Spp::Balanced);
-    }
-
-    #[test]
-    fn auto_does_not_flap_on_ac_battery_bounces() {
-        let mut auto = AutoTier::default();
-        for (i, battery) in [false, true, false, true, false, true, false]
-            .into_iter()
-            .enumerate()
-        {
-            let out = step_ctx(
-                &mut auto,
-                u64::try_from(i).unwrap() * 2,
-                Some(100),
-                Some(20.0),
-                battery,
-                ControlMode::Sv,
-                false,
-            );
-            assert_eq!(out.tier, Spp::Balanced, "bounce {i} must not upgrade");
-            assert!(!out.changed);
-        }
-        let out = step(&mut auto, 25, Some(100), Some(20.0));
-        assert_eq!(out.tier, Spp::Performance);
-        assert!(out.changed);
-    }
-
-    #[test]
-    fn auto_holds_under_mode_system_even_with_busy() {
-        let mut auto = AutoTier::default();
-        let out = step_ctx(
-            &mut auto,
-            0,
-            Some(100),
-            Some(20.0),
-            false,
-            ControlMode::System,
-            false,
-        );
-        assert_eq!(out.tier, Spp::Balanced);
-        assert!(!out.changed);
-        assert_eq!(out.reason, "hold (mode=system)");
     }
 }

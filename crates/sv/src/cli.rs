@@ -1136,6 +1136,7 @@ pub fn format_status(
         control,
         auto_load,
         None,
+        None,
         auto_reason,
         ppd_local,
         None,
@@ -1154,6 +1155,7 @@ pub fn format_status_with_cpu(
     control: &ControlRead,
     auto_load: Option<f64>,
     auto_busy: Option<u8>,
+    auto_cores: Option<&str>,
     auto_reason: Option<&str>,
     ppd_local: &sv_client::ppd::PpdRead,
     cpu_c: Option<i32>,
@@ -1253,10 +1255,11 @@ pub fn format_status_with_cpu(
             let load =
                 auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1} W"));
             let busy = auto_busy.map_or_else(|| "busy --".to_owned(), |pct| format!("busy {pct}%"));
+            let cores = auto_cores.map_or_else(|| "cores --".to_owned(), |c| format!("cores {c}"));
             let why = auto_reason.unwrap_or("auto");
             match effective {
-                Some(tier) => format!("auto: {tier} ({why}; {busy}; {load})"),
-                None => format!("auto ({why}; {busy}; {load})"),
+                Some(tier) => format!("auto: {tier} ({why}; {cores}; {busy}; {load})"),
+                None => format!("auto ({why}; {cores}; {busy}; {load})"),
             }
         }
         // A missing file is classified as the normal default, so `effective` is `Some`;
@@ -2739,6 +2742,7 @@ mod tests {
                 &control("sv"),
                 Some(1.4),
                 Some(25),
+                Some("8/8"),
                 Some("idle"),
                 &sv_client::ppd::PpdRead::default(),
                 cpu,
@@ -4567,6 +4571,7 @@ mod tests {
             &TierRead::default(),
             &fan_source(Some("continuous")),
             &control("sv"),
+            None,
             None,
             None,
             None,

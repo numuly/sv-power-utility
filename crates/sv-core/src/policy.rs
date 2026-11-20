@@ -238,8 +238,10 @@ pub struct AutoTierRead {
     pub tier: Option<Spp>,
     /// The package power the decision used, when recorded (display/PL).
     pub load: Option<f64>,
-    /// The CPU busy % the decision used (TASKS r151). `None` = an old writer.
+    /// The CPU busy % the decision used (TASKS r151; display only since r154). `None` = old writer.
     pub busy: Option<u8>,
+    /// TASKS r154: `<busy_cores>/<ncpu>` (e.g. `8/8`). `None` = an old writer.
+    pub cores: Option<String>,
     /// Why (`idle`/`load`/`hold`/`battery`/`manual`), when recorded.
     pub reason: Option<String>,
     pub source: PolicySource,
@@ -270,6 +272,7 @@ pub fn classify_auto_tier(
         tier: None,
         load: None,
         busy: None,
+        cores: None,
         reason: None,
         source: PolicySource::Invalid,
         error: Some(format!("auto-tier file invalid: {reason}")),
@@ -283,6 +286,7 @@ pub fn classify_auto_tier(
             tier: None,
             load: None,
             busy: None,
+            cores: None,
             reason: None,
             source: PolicySource::Missing,
             error: None,
@@ -293,8 +297,8 @@ pub fn classify_auto_tier(
         },
         PolicyRead::Invalid(reason) => invalid(reason),
         PolicyRead::Value(text) => {
-            let (mut tier, mut load, mut busy, mut reason, mut boot_id, mut boottime) =
-                (None, None, None, None, None, None);
+            let (mut tier, mut load, mut busy, mut cores, mut reason, mut boot_id, mut boottime) =
+                (None, None, None, None, None, None, None);
             let (mut since, mut entry_since, mut exit_since) = (None, None, None);
             for line in text.lines() {
                 let Some((key, value)) = line.split_once('=') else {
@@ -305,6 +309,8 @@ pub fn classify_auto_tier(
                     "load" => load = value.trim().parse::<f64>().ok(),
                     // TASKS r151 S1: additive; an old file has no busy and reads as `None`.
                     "busy" => busy = value.trim().parse::<u8>().ok(),
+                    // TASKS r154: additive `cores=8/8`; an old file has no key.
+                    "cores" => cores = Some(value.trim().to_owned()).filter(|v| !v.is_empty()),
                     "reason" => reason = Some(value.trim().to_owned()),
                     "boot_id" => boot_id = Some(value.trim().to_owned()),
                     "boottime" => boottime = value.trim().parse::<u64>().ok(),
@@ -350,6 +356,7 @@ pub fn classify_auto_tier(
                 tier: Some(tier),
                 load,
                 busy,
+                cores,
                 reason,
                 source: PolicySource::File,
                 error: None,
@@ -760,8 +767,10 @@ pub struct PolicySnapshot {
     pub effective_tier: Spp,
     /// The package power the auto controller last used, when the intent is `auto`.
     pub auto_load: Option<f64>,
-    /// The CPU busy % the auto controller used (TASKS r151: the threshold).
+    /// The CPU busy % the auto controller used (TASKS r151; display since r154).
     pub auto_busy: Option<u8>,
+    /// TASKS r154: `busy_cores/ncpu` (e.g. `8/8`); `None` = old record.
+    pub auto_cores: Option<String>,
     /// Why the auto controller is on `effective_tier` (`idle`/`load`/`hold`/...).
     pub auto_reason: Option<String>,
     /// TASKS r43 T3: the auto record's provenance (`file`/`missing`/`invalid`) and reason, so
@@ -980,6 +989,10 @@ impl PolicySnapshot {
                     .map_or_else(String::new, |pct| pct.to_string()),
             ),
             (
+                "auto_cores".to_owned(),
+                self.auto_cores.clone().unwrap_or_default(),
+            ),
+            (
                 "auto_reason".to_owned(),
                 self.auto_reason.clone().unwrap_or_default(),
             ),
@@ -1099,6 +1112,7 @@ impl serde::Serialize for PolicySnapshot {
         st.serialize_field("effective_tier", self.effective_tier.name())?;
         st.serialize_field("auto_load", &self.auto_load)?;
         st.serialize_field("auto_busy", &self.auto_busy)?;
+        st.serialize_field("auto_cores", &self.auto_cores)?;
         st.serialize_field("auto_reason", &self.auto_reason)?;
         // TASKS r43 T3: additive fields; an older `sv policy --json` consumer ignores them.
         st.serialize_field("auto_source", self.auto_source.as_str())?;
@@ -1320,14 +1334,21 @@ mod tests {
         };
 
         // The normal record, plus the "legacy but explainable" shape: no scheduler clocks.
-        let good = read("tier=performance\nboot_id=boot-a\nboottime=950\nload=20.0\nbusy=50\n");
+        let good =
+            read("tier=performance\nboot_id=boot-a\nboottime=950\nload=20.0\nbusy=50\ncores=8/8\n");
         assert_eq!(good.tier, Some(Spp::Performance));
         assert_eq!(good.source, PolicySource::File);
-        assert_eq!(good.busy, Some(50), "r151 threshold is recorded");
+        assert_eq!(good.busy, Some(50), "display busy is recorded");
+        assert_eq!(
+            good.cores.as_deref(),
+            Some("8/8"),
+            "r154 threshold is recorded"
+        );
         assert_eq!(good.age, Some(50));
         // Old writer (no busy): None, not 0.
         let old = read("tier=performance\nboot_id=boot-a\nboottime=950\nload=20.0\n");
         assert_eq!(old.busy, None, "an old record has no busy");
+        assert_eq!(old.cores, None, "an old record has no cores");
         assert_eq!(old.tier, Some(Spp::Performance));
         assert_eq!(good.since, None, "an old writer has no scheduler clock");
         assert!(good.error.is_none());
@@ -1624,6 +1645,7 @@ mod tests {
             effective_tier: Spp::PowerSaver,
             auto_load: None,
             auto_busy: None,
+            auto_cores: None,
             auto_reason: None,
             auto_source: PolicySource::Missing,
             auto_error: None,
@@ -1664,6 +1686,7 @@ mod tests {
                 "effective_tier",
                 "auto_load",
                 "auto_busy",
+                "auto_cores",
                 "auto_reason",
                 "auto_source",
                 "auto_error",
@@ -1726,6 +1749,7 @@ mod tests {
             effective_tier: Spp::Balanced,
             auto_load: Some(3.5),
             auto_busy: Some(41),
+            auto_cores: Some("8/8".to_owned()),
             auto_reason: Some("idle".to_owned()),
             auto_source: PolicySource::File,
             auto_error: None,
@@ -1760,6 +1784,7 @@ mod tests {
         assert_eq!(value["effective_tier"], "balanced");
         assert_eq!(value["auto_load"], 3.5);
         assert_eq!(value["auto_busy"], 41);
+        assert_eq!(value["auto_cores"], "8/8");
         assert_eq!(value["auto_reason"], "idle");
         assert_eq!(value["auto_source"], "file");
         assert_eq!(value["auto_since"], 100);
@@ -1787,6 +1812,7 @@ mod tests {
             effective_tier: Spp::Performance,
             auto_load: None,
             auto_busy: None,
+            auto_cores: None,
             auto_reason: None,
             auto_source: PolicySource::Missing,
             auto_error: None,

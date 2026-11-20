@@ -21,6 +21,9 @@ pub struct LoopState {
     /// ONE-TICK delta: sampling it only when a build decision happens made the delta span the
     /// downtime and read 20 % on a fully loaded machine.
     pub busy_pct: Option<u8>,
+    /// TASKS r154: how many cores were >50 % busy, and the core count. `None` = no sample.
+    pub busy_cores: Option<u8>,
+    pub ncpu: Option<u8>,
     /// A resume/reconnect forces one re-assert; cleared when a curve write lands.
     pub pending_resume: bool,
     /// TASKS r127 T219: the startup rebuild found the EC in 0xFF; the FIRST telemetry tick
