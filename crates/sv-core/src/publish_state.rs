@@ -22,6 +22,10 @@ pub struct PublishState {
     /// TASKS r156 S3: the last published core shape, so `auto_cores` updates immediately
     /// (the average `busy` can still wait for the 60 s refresh).
     last_auto_cores: Option<(u8, u8)>,
+    /// TASKS r160 S4: the last published display values and their own (10 s) refresh clock.
+    last_auto_busy: Option<u8>,
+    last_auto_load: Option<f64>,
+    last_auto_display_at: Option<BootTime>,
     last_auto_at: Option<BootTime>,
     /// TASKS r109 T151: the last published turbo guard `allow` (for the flip file) and when.
     last_guard: Option<bool>,
@@ -91,8 +95,21 @@ impl PublishState {
             (Some(busy), Some(total)) => Some((busy, total)),
             _ => None,
         };
+        // TASKS r160 S4: load/busy are display values; refresh them when they move, but at
+        // most once per 10 s (a 5 s write every tick would be noise). Tier/reason and the
+        // core shape still bypass the debounce.
+        let display_changed = self.last_auto_busy != outcome.busy
+            || match (self.last_auto_load, outcome.load) {
+                (Some(a), Some(b)) => (a - b).abs() >= 0.5,
+                (None, None) => false,
+                _ => true,
+            };
+        let display_due = self
+            .last_auto_display_at
+            .is_none_or(|at| now.saturating_since(at) >= 10);
         let changed = self.last_auto_tier.as_ref() != Some(&(tier, reason.to_owned()))
-            || (cores.is_some() && self.last_auto_cores != cores);
+            || (cores.is_some() && self.last_auto_cores != cores)
+            || (display_changed && display_due);
         let due = self
             .last_auto_at
             .is_none_or(|at| now.saturating_since(at) >= 60);
@@ -116,6 +133,9 @@ impl PublishState {
             Ok(()) => {
                 self.last_auto_tier = Some((tier, reason.to_owned()));
                 self.last_auto_cores = cores;
+                self.last_auto_busy = outcome.busy;
+                self.last_auto_load = outcome.load;
+                self.last_auto_display_at = Some(now);
                 self.last_auto_at = Some(now);
             }
             Err(err) => journal.warn(&format!("cannot publish the auto tier: {err}")),
@@ -415,6 +435,41 @@ mod tests {
                 ("continuous".to_owned(), 31, 102)
             ]
         );
+    }
+
+    /// TASKS r160 S4: load/busy follow within one 10 s display window, without turning the
+    /// auto-tier file into a 5 s writer.
+    #[test]
+    fn load_changes_refresh_at_most_every_ten_seconds() {
+        let host = RecordingHost::default();
+        let mut publish = PublishState::default();
+        let mut journal = QuietJournal;
+        let auto = |busy, load| crate::policy_state::AutoOutcome {
+            busy: Some(busy),
+            busy_cores: Some(8),
+            ncpu: Some(8),
+            tier: crate::Spp::Balanced,
+            changed: false,
+            reason: "idle".to_owned(),
+            load: Some(load),
+            since: None,
+            entry_since: None,
+            exit_since: None,
+        };
+        publish.publish_auto(&auto(10, 2.0), BootTime(100), &host, &mut journal, false);
+        assert_eq!(host.auto_writes.lock().unwrap().len(), 1);
+        publish.publish_auto(&auto(50, 15.0), BootTime(105), &host, &mut journal, false);
+        assert_eq!(
+            host.auto_writes.lock().unwrap().len(),
+            1,
+            "within the 10 s window the display waits"
+        );
+        publish.publish_auto(&auto(50, 15.0), BootTime(110), &host, &mut journal, false);
+        assert_eq!(host.auto_writes.lock().unwrap().len(), 2);
+        publish.publish_auto(&auto(5, 1.0), BootTime(115), &host, &mut journal, false);
+        assert_eq!(host.auto_writes.lock().unwrap().len(), 2);
+        publish.publish_auto(&auto(5, 1.0), BootTime(120), &host, &mut journal, false);
+        assert_eq!(host.auto_writes.lock().unwrap().len(), 3);
     }
 
     #[test]
