@@ -627,8 +627,11 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
             let no_turbo = match turbo {
                 Turbo::On => 0,
                 Turbo::Off => 1,
-                // The tier's own default: only performance unlocks turbo.
-                Turbo::Auto => u8::from(intent != Spp::Performance),
+                // TASKS r150 S1 (owner, 2026-11-20): the tier's own default unlocks turbo on
+                // AC for balanced AND performance; only power-saver keeps it off. Measured
+                // on this CF-SV1: balance_performance + no_turbo=0 boosts single-thread
+                // ~4.4 GHz vs 2.6 GHz with `off` (evidence r150-balanced-turbo).
+                Turbo::Auto => u8::from(intent == Spp::PowerSaver),
             };
             (no_turbo, epp)
         }
@@ -638,9 +641,10 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
 /// TASKS r143 S1 / r144 S1: the ONE expected-lever algorithm.
 ///
 /// `PolicySnapshot::lever()` and the governor's per-tick check both call this; r143 had a
-/// second copy in `engine::lever_step` that used the RAW turbo file, so on this machine
+/// second copy in `engine::lever_step` that used the RAW turbo file, so at the time
 /// (`turbo=on` residue + `intent=auto` + `balanced`) the governor published `no_turbo=0`
-/// while `sv policy` said 1 -- turbo was opened by accident.
+/// while `sv policy` said 1 -- turbo was opened by accident. (r150 changed the expected
+/// value for that shape to 0; the ONE-algorithm rule is what this test protects.)
 ///
 /// `tier` is the effective tier, `on_ac` already has the battery fail-safe applied.
 #[must_use]
@@ -1519,7 +1523,8 @@ mod tests {
         );
         assert_eq!(
             epp_for(ControlMode::Sv, Spp::Balanced, true, Turbo::Auto),
-            (1, "balance_performance")
+            (0, "balance_performance"),
+            "TASKS r150: balanced on AC opens turbo (power-saver stays off)"
         );
         assert_eq!(
             epp_for(ControlMode::System, Spp::Performance, true, Turbo::Auto),
@@ -1578,7 +1583,7 @@ mod tests {
                 (1, epp),
                 "turbo off pins no_turbo"
             );
-            let auto = if intent == Spp::Performance { 0 } else { 1 };
+            let auto = if intent == Spp::PowerSaver { 1 } else { 0 };
             assert_eq!(
                 epp_for(ControlMode::Sv, intent, true, Turbo::Auto),
                 (auto, epp),
@@ -1960,7 +1965,7 @@ mod tests {
                 PolicySource::File,
             )
         };
-        assert_eq!(desired(Sv, Turbo::Auto), (1, "balance_performance"));
+        assert_eq!(desired(Sv, Turbo::Auto), (0, "balance_performance"));
         assert_eq!(desired(Sv, Turbo::On), (0, "balance_performance"));
         // The live machine's r143 combination: auto tier + a residual `turbo=on` file.
         assert_eq!(
@@ -1973,7 +1978,7 @@ mod tests {
                 Turbo::On,
                 PolicySource::File,
             ),
-            (1, "balance_performance"),
+            (0, "balance_performance"),
             "auto tier ignores the manual on/off"
         );
         // An invalid mode file is the neutral direction.
@@ -2084,7 +2089,10 @@ mod tests {
         snapshot.turbo_guard = crate::TurboGuard::Allow;
         snapshot.intent = Intent::Manual(Spp::Balanced);
         snapshot.effective_tier = Spp::Balanced;
-        assert_eq!(snapshot.lever(), (1, "balance_performance"));
+        assert_eq!(snapshot.lever(), (0, "balance_performance"));
+        assert_eq!(snapshot.no_turbo_guarded(), 0);
+        // The guard still forces a balanced request back to 1.
+        snapshot.turbo_guard = crate::TurboGuard::Deny("skin 44C >= 43C".to_owned());
         assert_eq!(snapshot.no_turbo_guarded(), 1);
     }
 
@@ -2147,12 +2155,14 @@ mod tests {
         assert_eq!(snapshot.lever(), (1, "balance_performance"));
 
         snapshot.intent = Intent::Auto;
-        snapshot.turbo = Turbo::On;
-        assert_eq!(
-            snapshot.lever(),
-            (1, "balance_performance"),
-            "tier auto ignores the saved manual on; balanced keeps turbo off"
-        );
+        for turbo in [Turbo::On, Turbo::Off] {
+            snapshot.turbo = turbo;
+            assert_eq!(
+                snapshot.lever(),
+                (0, "balance_performance"),
+                "tier auto ignores the saved manual {turbo:?}; balanced on AC opens turbo"
+            );
+        }
         snapshot.effective_tier = Spp::Performance;
         assert_eq!(
             snapshot.lever(),

@@ -308,8 +308,13 @@ run_case "sv + AC + power-saver"
 expect_lever 1 power "power-saver tier"
 
 printf 'balanced\n' > "$SB/tier"
-run_case "sv + AC + balanced"
-expect_lever 1 balance_performance "balanced tier"
+run_case "sv + AC + balanced (turbo auto)"
+expect_lever 0 balance_performance "balanced tier (r150: auto opens turbo on AC)"
+
+printf 'off\n' > "$SB/turbo"
+printf 'balanced\n' > "$SB/tier"
+run_case "sv + AC + balanced + turbo off"
+expect_lever 1 balance_performance "balanced + manual off pins no_turbo=1"
 
 # --- TASKS r98 T135: the turbo policy only overrides AC + sv -------------------------
 printf 'on\n' > "$SB/turbo"

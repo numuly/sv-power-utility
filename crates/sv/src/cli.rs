@@ -463,8 +463,9 @@ pub const COMMANDS: &[Command] = &[
                 second, through the turbo guard (the timer backstop is 5 s). In mode=system \
                 sv owns ONLY turbo: the firmware/PPD keep EPP/fan/PL, while `auto`/`on` allow \
                 boost on AC and `off` pins no_turbo=1. In mode=sv the auto tier is managed by \
-                sv (睿频(sv), turbo off unless the effective tier is performance); in tiers \
-                2-4 `auto` follows the tier and `on`/`off` pin it. `on`/`off` are REFUSED \
+                sv (睿频(sv), the effective tier decides: off only for power-saver); in tiers \
+                2-4 `auto` follows the tier (power-saver off; balanced/performance on AC) and \
+                `on`/`off` pin it. `on`/`off` are REFUSED \
                 (exit 4) on battery, when the AC state is unknown, for an invalid/empty mode \
                 file and on the sv auto tier; `auto` is always allowed. An invalid mode is \
                 NOT firmware hand-back: turbo is FORCED OFF. The guard forces turbo off when \

@@ -447,7 +447,7 @@ mod tests {
         let snap = read_policy_snapshot(&cfg);
         assert_eq!(snap.intent.name(), "auto");
         assert_eq!(snap.effective_tier.name(), "balanced");
-        assert_eq!(snap.lever(), (1, "balance_performance"));
+        assert_eq!(snap.lever(), (0, "balance_performance"));
 
         // A record from another boot is unknown, not trusted.
         std::fs::write(

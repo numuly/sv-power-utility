@@ -79,6 +79,11 @@ pub struct Daemon<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> {
     publish: crate::publish_state::PublishState,
     /// TASKS r109 T151: the turbo guard's hysteresis state.
     guard: crate::TurboGuardState,
+    /// TASKS r150 S1: the LAST guard outcome's allow bit. `TurboGuardState::is_allow()` only
+    /// says "no hard line has ever blocked us"; it stays true when the guard denied because
+    /// the executor/sensor was missing. Before this field, that defect was masked because a
+    /// balanced tier requested 1 anyway.
+    guard_allow: bool,
     /// TASKS r141 S3: the executor's fan claim as observed THIS tick (before our writes).
     /// The source record is published after the fan step, where it needs this value.
     observed_claim: String,
@@ -182,6 +187,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             handback: crate::sensor_runtime::HandbackState::default(),
             publish: crate::publish_state::PublishState::default(),
             guard: crate::TurboGuardState::default(),
+            guard_allow: false,
             observed_claim: String::new(),
             last_lever: None,
             last_dirty_attempt: None,
@@ -438,6 +444,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             no_ec_writer: telemetry.is_none() && !self.hw.ec_writer_present(),
         };
         let outcome = self.guard.step(input);
+        self.guard_allow = outcome.allow;
         self.publish.publish_guard(
             &outcome,
             now,
@@ -1638,7 +1645,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             turbo.value,
             turbo.source,
         );
-        if no_turbo == 0 && !self.guard.is_allow() {
+        if no_turbo == 0 && !self.guard_allow {
             no_turbo = 1;
         }
         let check = crate::policy::lever_check(
@@ -4996,7 +5003,7 @@ mod tests {
     #[test]
     fn the_lever_check_asks_epp_once_per_mismatch() {
         let host = LeverHost {
-            no_turbo: Some(0),
+            no_turbo: Some(1),
             epp: Some("balance_performance".to_owned()),
             ..LeverHost::default()
         };
@@ -5012,6 +5019,7 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
         daemon.loop_state.battery_now = Some(false);
+        daemon.guard_allow = true;
 
         daemon.lever_step(crate::BootTime(100));
         assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
@@ -5030,13 +5038,15 @@ mod tests {
         assert_eq!(host.dirty.lock().expect("dirty").len(), 2, "60 s retry");
     }
 
-    /// TASKS r144 S1: the LIVE r143 combination -- `turbo=on` residue + `intent=auto` +
-    /// balanced on AC -- must publish `no_turbo=1` (the auto tier ignores the manual file).
+    /// TASKS r144 S1 / r150 S1: the auto tier IGNORES the manual turbo file. The old test
+    /// used `turbo=on`, which now gives 0 anyway; a manual `off` is the discriminating input
+    /// (raw `off` would be 1, the Auto policy on balanced/AC is 0). It would catch a
+    /// `lever_step` that bypasses the effective tier and reads the raw file.
     #[test]
-    fn the_live_turbo_on_auto_tier_combination_publishes_turbo_off() {
+    fn the_auto_tier_ignores_a_manual_turbo_off_on_balanced() {
         let host = LeverHost {
-            turbo: crate::PolicyRead::Value("on".to_owned()),
-            no_turbo: Some(0),
+            turbo: crate::PolicyRead::Value("off".to_owned()),
+            no_turbo: Some(1),
             epp: Some("balance_performance".to_owned()),
             ..LeverHost::default()
         };
@@ -5052,12 +5062,13 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.policy.intent = crate::Intent::Auto;
         daemon.loop_state.battery_now = Some(false);
+        daemon.guard_allow = true;
 
         daemon.lever_step(crate::BootTime(100));
         assert_eq!(
             host.levers.lock().expect("levers").clone(),
-            vec![("sv".to_owned(), 1, "balance_performance".to_owned())],
-            "an auto-tier machine ignores the residual `turbo=on` file"
+            vec![("sv".to_owned(), 0, "balance_performance".to_owned())],
+            "an auto-tier balanced machine on AC opens turbo, ignoring the manual `off`"
         );
         assert_eq!(host.dirty.lock().expect("dirty").len(), 1);
     }
@@ -5078,6 +5089,30 @@ mod tests {
                 Intent::Auto,
                 Some(false),
                 "on",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Auto,
+                Some(false),
+                "off",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Auto,
+                Some(true),
+                "auto",
+                false,
+            ),
+            (
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::PowerSaver),
+                Some(false),
+                "auto",
                 false,
             ),
             (
@@ -5115,9 +5150,9 @@ mod tests {
             (
                 ControlMode::Sv,
                 PolicySource::File,
-                Intent::Manual(Spp::Balanced),
+                Intent::Auto,
                 Some(false),
-                "on",
+                "auto",
                 true,
             ),
             (
@@ -5205,6 +5240,9 @@ mod tests {
                 expected_no_turbo = 1;
             }
 
+            // The real loop sets this from the guard outcome immediately before the lever
+            // step; the matrix drives the step directly, so mirror that wiring.
+            daemon.guard_allow = !guard_deny;
             daemon.lever_step(crate::BootTime(100));
             let wrote = host.levers.lock().expect("levers").clone();
             assert_eq!(
@@ -5223,7 +5261,11 @@ mod tests {
     /// republished only when the desired triple changes.
     #[test]
     fn a_consistent_lever_writes_no_dirty_request() {
-        let host = LeverHost::default();
+        let host = LeverHost {
+            no_turbo: Some(0),
+            epp: Some("balance_performance".to_owned()),
+            ..LeverHost::default()
+        };
         let mut daemon = Daemon::new(
             TestClock,
             TestTemps,
@@ -5235,13 +5277,16 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::Sv;
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
         daemon.loop_state.battery_now = Some(false);
+        // The ticket is "a consistent machine writes nothing"; the machine here is 0 and the
+        // guard allows, so desired == actual.
+        daemon.guard_allow = true;
 
         daemon.lever_step(crate::BootTime(100));
         daemon.lever_step(crate::BootTime(105));
         assert!(host.dirty.lock().expect("dirty").is_empty());
         assert_eq!(
             host.levers.lock().expect("levers").clone(),
-            vec![("sv".to_owned(), 1, "balance_performance".to_owned())]
+            vec![("sv".to_owned(), 0, "balance_performance".to_owned())]
         );
     }
 
@@ -5265,6 +5310,7 @@ mod tests {
         daemon.policy.mode = crate::ControlMode::System;
         daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
         daemon.loop_state.battery_now = Some(false);
+        daemon.guard_allow = true;
 
         daemon.lever_step(crate::BootTime(100));
         assert!(

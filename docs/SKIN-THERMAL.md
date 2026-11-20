@@ -493,9 +493,11 @@ EC 策略 ≈10 W（`EC34()>75`→7）；**本项目覆盖（`0xCA/0xCB`）线�
 且 **`EPP=power` 下 PL 不成约束**：同一 8 线程负载，`PL=15`→8.57 W、`PL=18`→8.10 W（CPU 只要 ~8.5 W）。
 
 **预算**：档位天花板 eco 10 / balanced 15 / perf 20 W；**持续 PL 保守顶 ≤15 W**（护**不可测的 VRM 长期应力**），
-**20 仅作短时 PL2**；皮肤闸门（§9.2）有裕度→上顶、到线→下压；**EPP 主导**（eco=power、perf=performance；
-**balanced 先 `no_turbo=1` 保守**，待 `balance_*` 补测再放开）；**turbo 从属**（只在 `EPP=performance` 下有效）；
-电池一律 10 W + turbo 关；硬护栏 die≤92 / VR≤52 / skin≤46 / RAPL / EC 热保护。
+**20 仅作短时 PL2**；皮肤闸门（§9.2）有裕度→上顶、到线→下压；**EPP 主导**（eco=power、perf=performance、
+balanced=balance_performance）；**turbo 从属但 balance_performance 也有效**（2026-11-20 实测：单线程
+2.60→4.40 GHz，+69%；全核 2.60→2.79 GHz，+7%；package 14.6→17.0 W，skin/VR 仍远低于 43/52 护栏，
+guard 未触发）。owner 决定：`turbo=auto` 在 AC 的均衡档开 turbo，**只有省电档关**；电池一律 10 W + turbo 关；
+硬护栏 die≤92 / VR≤52 / skin≤46 / RAPL / EC 热保护。
 
 ### 9.4 硅片保护线评估（2026-10-13，SV-TASKS §7.3）——**保留 85/88/92 不改**
 
@@ -607,7 +609,7 @@ skin1(45.1 > 43 硬线)**，不是 die——与 §10.5/§12.1-4 一致：**VR �
 | 5 | **风扇曲线** | **皮肤的主执行器**；释放态恒 `quiet`（2026-10-12 收尾④），热侧由**连续风扇**负责（`fan_target_c=34`，2026-10-14 v2.0.4 由 38 下调；**performance 档用 `fan_target_c_performance=28`**（当前 `systemd/sv.conf.example`；
   2026-11-10 r33 先用 32 测出下表数据，之后落到 28）；`skin≥43 → 100%`） | 实测 **12.9 °C** 摆动；但 1-bit 无法同时“≤46 + idle quiet”（§11 结构性事实）→ **0x77 是天花板**。32 ℃ 目标在 20 W 下稳态 ~16 W、VR 峰值 51.8 ℃、0 次 trust 误报（34 ℃ 的 15/18/20 W 各 1 次）；
   28 ℃ 是更凉的一档，未在本表重测 |
-| 6 | **OS 杠杆（EPP/turbo）** | **纳入**：能效 = power-saver + **关 turbo**；平衡 = balanced；性能 = performance + **开 turbo** | 官方「電源モード」本质就是 EPP（**2026-10-10 实测确证 EPP 是主旋钮**：`EPP=power` 下 8 线程满载只抽 ~8.5 W、PL 15/18 都不成约束；`EPP=performance` 下 PL 线性生效 10→9.98 / 15→14.98 / 18→17.98 / 20→19.98 W）。**turbo 从属于 EPP**：`EPP=power` 时无效（1.40→1.50 GHz），`EPP=performance` 时才 +63%（2.60→4.24 GHz）→ **平衡档先保持 `no_turbo=1`，待 `balance_*` 补测再放开**。 |
+| 6 | **OS 杠杆（EPP/turbo）** | **纳入**：能效 = power-saver + **关 turbo**；平衡 = balanced + **AC auto 开 turbo**（手动 off 可钉）；性能 = performance + **开 turbo** | 官方「電源モード」本质就是 EPP（**2026-10-10 实测确证 EPP 是主旋钮**：`EPP=power` 下 8 线程满载只抽 ~8.5 W、PL 15/18 都不成约束；`EPP=performance` 下 PL 线性生效 10→9.98 / 15→14.98 / 18→17.98 / 20→19.98 W）。**turbo 从属于 EPP**：`EPP=power` 时无效（1.40→1.50 GHz），`EPP=performance` 时 +63%（2.60→4.24 GHz）；**`EPP=balance_performance` 下也有效**（2026-11-20 实测单线程 2.60→4.40 GHz）→ owner 决定：auto 档在 AC 的均衡档开 turbo，只有省电档关。 |
 | 7 | 电池态 | 保留皮肤目标，**包络降到 ≤10 W**；S0i3 **交给固件**；resume 重发 | 不覆盖固件的状态感知 |
 | 8 | 控制参数 | 风扇窗口 band **14 °C**（≥摆动）、dwell **180 s**、die 反射 **92 °C**；PL 回路盯 **VR(≤49 / ≥50 / ≥52) + die(≤85 / ≥88 / ≥92)**，周期同 `pl_step_interval`（VR 快，5–20 s） | 带必须 ≥ 摆动否则极限环；PL 跟 VR（快对象），**不跟皮肤**（慢、且归风扇） |
 | 9 | v1（封装闭环） | 保留为 **fallback** | 皮肤传感器缺失时仍有可用路径 |
