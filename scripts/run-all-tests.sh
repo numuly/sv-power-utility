@@ -32,13 +32,24 @@ PY_ORACLE_GOV="${PY_ORACLE_GOV:-$PY_ORACLE_DIR/deployed/usr/local/bin/nagi.py}"
 # clippy/rustfmt; those are run below only if present.)
 export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
 
-echo "== Rust tests (--all-features)"
-(cd "$ROOT" && cargo test --offline --locked --all-features)
+# TASKS r169 S1: edition 2024 made env writes in tests unsafe. Serialising the tests is a
+# MITIGATION (libtest still spawns one thread per test -- rust-lang/rust#104053), not a proof.
+# Hard-fail if either invocation below loses the flag or this guard is removed.
+serial_cmd_count=$(grep -c 'cargo test --offline --locked --all-features -- --test-threads=1' "$0" || true)
+if [ "${serial_cmd_count:-0}" -lt 2 ]; then
+  echo "FAIL: both gate cargo test suites must use --test-threads=1 (saw $serial_cmd_count commands)" >&2
+  exit 1
+fi
+
+echo "== Rust tests (--all-features, --test-threads=1)"
+(cd "$ROOT" && cargo test --offline --locked --all-features -- --test-threads=1)
 
 # TASKS r141 S2: the same suite with a HOSTILE environment -- no acpi_call, a fake battery,
 # and throwaway HOME/XDG dirs. This is what catches the "test inherits the host" family
-# (T235, r138 S1, r139 S2) instead of relying on the reviewer's machine. Parallel on
-# purpose: the env race is part of what must not bite.
+# (T235, r138 S1, r139 S2) instead of relying on the reviewer's machine. TASKS r169 S1:
+# the suite now runs SERIALISED (--test-threads=1): combined with the per-crate env locks
+# and the static unsafe audit, that covers the env-race family. It is a mitigation, not a
+# formal proof of zero concurrent env access by libtest's management threads or C libs.
 echo "== hostile env (r141 S2)"
 HOSTILE=$(mktemp -d "${TMPDIR:-/tmp}/sv-hostile.XXXXXX")
 mkdir -p "$HOSTILE/fakebat/AC" "$HOSTILE/fakebat/BAT0" \
@@ -55,7 +66,7 @@ REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
   HOME="$HOSTILE/home" XDG_RUNTIME_DIR="$HOSTILE/run" \
   XDG_CONFIG_HOME="$HOSTILE/config" XDG_STATE_HOME="$HOSTILE/state" \
   CARGO_HOME="$REAL_CARGO_HOME" \
-  cargo test --offline --locked --all-features)
+  cargo test --offline --locked --all-features -- --test-threads=1)
 rm -rf "$HOSTILE"
 echo "HOSTILE ENV PASSED"
 
