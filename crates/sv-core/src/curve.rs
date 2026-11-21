@@ -312,10 +312,12 @@ impl CurveController {
         // write happens then.
         //
         // TASKS r164 S2: waiting for that release turned the 45 s cold-boot compensation into
-        // 73 s (the continuous fan owns the fan through the whole cool-off). When the machine
-        // is NOT load-shaped (the same predicate as the r164 S1 initial gate), the point
-        // releases our own duty NOW and then applies the desired curve; on a hot machine the
-        // old deferral still applies (releasing there would starve a real load).
+        // 73 s (the continuous fan owns the fan through the whole cool-off). TASKS r165 S1:
+        // when the machine is NOT load-shaped by `boot_load_shaped` (the LOOSER predicate:
+        // power<10, skin<=36, die<85 -- deliberately NOT the stricter `first_gate` Idle
+        // condition), the point releases our own duty NOW and then applies the desired curve;
+        // on a hot machine the old deferral still applies (releasing there would starve a
+        // real load).
         let backoff_ok =
             input.now.saturating_since(self.last_reconcile_attempt) >= crate::RETRY_BACKOFF_S;
         if let Some(at) = self.due_bootstrap(input.now) {

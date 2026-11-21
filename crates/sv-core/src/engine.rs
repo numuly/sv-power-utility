@@ -881,7 +881,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.policy.manual_active,
         );
         let desired = self.curve.desired();
-        // TASKS r164 S1/S2: ONE boot predicate for the initial gate and the bootstrap release.
+        // TASKS r164 S1/S2, r165 S1: this is the LOOSER of the two boot predicates -- it decides
+        // the bootstrap RELEASE, not the initial gate. `first_gate` needs power<7 and skin<=33;
+        // here the machine is only "load-shaped" at power>=10 or skin>36 or die>=85. So in the
+        // 7-10 W / 33-36 C band the first tick is Load but a due bootstrap still releases the
+        // governor's own duty to Idle. Do not replace this with the gate's Idle condition.
         let boot_cool = !crate::fan::boot_load_shaped(
             ctx.telemetry.power_watts,
             ctx.skin_for_fan.map(|skin| skin.round() as i32),
@@ -3032,6 +3036,178 @@ mod tests {
             hw_manual.inner.fan_calls.load(Ordering::SeqCst),
             0,
             "never write the fan over a human marker"
+        );
+    }
+
+    /// TASKS r165 S1: the 7-10 W / 33-36 C mid band. The first gate is Load there, but a due
+    /// bootstrap still releases our own duty to Idle because the bootstrap uses the LOOSER
+    /// `boot_load_shaped` predicate. Power 10 W or skin 37 C is load-shaped for both: defer.
+    #[test]
+    fn the_mid_band_starts_load_but_a_due_bootstrap_still_releases() {
+        let make = |skin: f32, power: Option<f64>| {
+            let hw = TestHw::default();
+            hw.inner.fan_ok.store(true, Ordering::SeqCst);
+            hw.inner.apply_ok.store(true, Ordering::SeqCst);
+            let journal = RecordingJournal::default();
+            let mut daemon = Daemon::new(
+                TestClock,
+                TestTemps,
+                hw.clone(),
+                journal.clone(),
+                TestHost,
+                GovernorConfig {
+                    fan_continuous: true,
+                    // The shipped values: the 34 C idle target makes the mid band 33-36 C.
+                    fan_target_idle_c: 34,
+                    fan_load_power_w: 10.0,
+                    ..GovernorConfig::default()
+                },
+            );
+            daemon.policy.manual_active = false;
+            daemon.fan.set_duty_for_test(10);
+            let ctx = TickContext {
+                t: 42,
+                now: crate::BootTime(145), // the 45 s point is due
+                telemetry: crate::Telemetry {
+                    status: crate::StatusView::new("override:10", BTreeMap::new()),
+                    power_watts: power,
+                    skin1: Some(skin.round() as i32),
+                    skin2: Some(skin.round() as i32),
+                    skin_raw_c: Some(skin),
+                    vr_c: Some(40),
+                    aml: None,
+                },
+                trusted: true,
+                envelope: false,
+                skin_control: Some(skin.round() as i32),
+                skin_for_fan: Some(skin),
+                firmware_drift: false,
+                own_duty: false,
+                applied: false,
+                pl_moved: false,
+                tier_changed: false,
+            };
+            (daemon, hw, journal, ctx)
+        };
+
+        // Mid band: first gate Load (34 > 33), but the bootstrap releases.
+        let (mut mid, mid_hw, mid_journal, mut mid_ctx) = make(34.0, Some(8.0));
+        assert_eq!(
+            crate::fan::first_gate(Some(8.0), Some(34), 42, 34, 1, 7.0),
+            crate::fan::Gate::Load
+        );
+        assert!(!crate::fan::boot_load_shaped(
+            Some(8.0),
+            Some(34),
+            42,
+            34,
+            10.0
+        ));
+        mid.curve_step(&mut mid_ctx).expect("curve step");
+        assert_eq!(mid_hw.inner.fan_pct.lock().expect("pct").clone(), Some(0));
+        assert!(mid_journal.has("bootstrap@45s: released the continuous fan"));
+        assert!(mid_journal.has("bootstrap@45s: forcing desired=quiet"));
+        assert!(
+            !mid_journal.has("deferred"),
+            "the mid band is not load-shaped"
+        );
+        assert_eq!(mid.fan.duty(), 0, "the fan controller followed the release");
+
+        // Control: power exactly 10 W is load-shaped -- still deferred, no release.
+        let (mut p10, p10_hw, p10_journal, mut p10_ctx) = make(34.0, Some(10.0));
+        assert!(crate::fan::boot_load_shaped(
+            Some(10.0),
+            Some(34),
+            42,
+            34,
+            10.0
+        ));
+        p10.curve_step(&mut p10_ctx).expect("curve step");
+        assert!(p10_journal.has("deferred: the continuous fan owns the fan"));
+        assert_eq!(p10_hw.inner.fan_calls.load(Ordering::SeqCst), 0);
+
+        // Control: skin 37 C is load-shaped -- still deferred, no release.
+        let (mut hot, hot_hw, hot_journal, mut hot_ctx) = make(37.0, Some(8.0));
+        assert!(crate::fan::boot_load_shaped(
+            Some(8.0),
+            Some(37),
+            42,
+            34,
+            10.0
+        ));
+        hot.curve_step(&mut hot_ctx).expect("curve step");
+        assert!(hot_journal.has("deferred: the continuous fan owns the fan"));
+        assert_eq!(hot_hw.inner.fan_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// TASKS r165 S2: a dry run must not claim it released the fan. The curve controller's own
+    /// `[dry-run] would release` line stays; the engine's gate edge must say "would go idle"
+    /// and must not move the in-memory gate (nothing was written).
+    #[test]
+    fn a_dry_run_bootstrap_never_claims_the_release_happened() {
+        let hw = TestHw::default();
+        let journal = RecordingJournal::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            TestHost,
+            GovernorConfig {
+                fan_continuous: true,
+                dry_run: true,
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.policy.manual_active = false;
+        daemon.fan.set_duty_for_test(10);
+        let mut ctx = TickContext {
+            t: 34,
+            now: crate::BootTime(145),
+            telemetry: crate::Telemetry {
+                status: crate::StatusView::new("override:10", BTreeMap::new()),
+                power_watts: Some(3.0),
+                skin1: Some(29),
+                skin2: Some(29),
+                skin_raw_c: Some(29.65),
+                vr_c: Some(40),
+                aml: None,
+            },
+            trusted: true,
+            envelope: false,
+            skin_control: Some(29),
+            skin_for_fan: Some(29.65),
+            firmware_drift: false,
+            own_duty: false,
+            applied: false,
+            pl_moved: false,
+            tier_changed: false,
+        };
+        daemon.curve_step(&mut ctx).expect("curve step");
+        let lines = journal.0.lock().expect("journal lock").clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[dry-run] fan gate would go idle")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[dry-run] would release the continuous fan")),
+            "the curve controller's own hypothetical stays: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("released the continuous fan")),
+            "no dry-run line may claim a landed release: {lines:?}"
+        );
+        assert_eq!(hw.inner.fan_calls.load(Ordering::SeqCst), 0, "no EC write");
+        assert_eq!(
+            daemon.fan.duty(),
+            10,
+            "the in-memory gate did not move either"
         );
     }
 

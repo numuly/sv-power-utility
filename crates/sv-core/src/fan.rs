@@ -76,12 +76,17 @@ pub struct IdleGateCfg {
     pub boot_grace: bool,
 }
 
-/// TASKS r164 S1/S2: is the machine LOAD-shaped for the boot decision?
+/// TASKS r164 S1/S2, r165 S1: is the machine LOAD-shaped for the BOOTSTRAP RELEASE?
 ///
-/// Used twice on purpose, so the initial gate and the bootstrap release cannot drift: the
-/// first valid tick enters `Load` when this is true, and a due `bootstrap` only releases the
-/// governor's own duty when it is FALSE. A missing skin reading is Load (fail-safe: never
-/// release the fan on a reading we could not take).
+/// This predicate is deliberately DIFFERENT from [`first_gate`]'s Idle condition. `first_gate`
+/// needs `power < 7 && skin <= idle_target - deadband(1) && die < 85`; this one calls the
+/// machine load-shaped at `power >= 10` or `skin > idle_target + 2(36)` or `die >= 85`.
+/// The gap between them (7–10 W / 33–36 C, die < 85) is INTENTIONAL: on the first tick such a
+/// machine starts in `Load` (28 C target, so a real load is served immediately), yet a due
+/// bootstrap still counts it "not load-shaped" and releases the governor's own duty to Idle.
+/// Do NOT merge the two into one test -- that would either seize the fan in the mid band at
+/// boot, or starve the cold-boot compensation there. A missing skin reading is load-shaped
+/// (fail-safe: never release the fan on a reading we could not take).
 #[must_use]
 pub fn boot_load_shaped(
     power_w: Option<f64>,
@@ -102,6 +107,10 @@ pub fn boot_load_shaped(
 /// aimed at the 28 C load target and acquired `_FSL` for ~1 min before the idle gate caught
 /// up. Idle needs BOTH the cool-skin condition and the low/absent power reading; everything
 /// else is Load (the fail-safe direction).
+///
+/// TASKS r165 S1: this is stricter than [`boot_load_shaped`] by design. At `power=8 W,
+/// skin=34 C, die=42 C` the first gate is `Load` (34 > 33), while `boot_load_shaped` is false
+/// (8 < 10 and 34 <= 36) -- see the two predicates' docs. The mid band is not a bug.
 #[must_use]
 pub fn first_gate(
     power_w: Option<f64>,
@@ -746,6 +755,53 @@ mod tests {
         let step = blind.gate_step(Some(3.0), Some(30), 42, BootTime(10), &cfg);
         assert!(step.initialized, "the reading arrived");
         assert_eq!(step.gate, Gate::Idle);
+    }
+
+    /// TASKS r165 S1: the two boot predicates differ ON PURPOSE. The 7-10 W / 33-36 C mid band
+    /// starts in Load (so a real load is served), while the bootstrap still sees "not
+    /// load-shaped" and may release. Collapsing them either seizes the fan at boot or starves
+    /// the cold-boot compensation here.
+    #[test]
+    fn the_mid_band_is_load_for_the_first_gate_but_not_load_shaped_for_bootstrap() {
+        let cfg = gate_cfg();
+        let mut fan = FanController::default();
+        let step = fan.gate_step(Some(8.0), Some(34), 42, BootTime(5), &cfg);
+        assert!(step.initialized);
+        assert_eq!(
+            step.gate,
+            Gate::Load,
+            "first_gate: 34 C > 33 C idle ceiling"
+        );
+        assert_eq!(step.target_c, 28);
+        assert!(
+            !boot_load_shaped(Some(8.0), Some(34), 42, cfg.idle_target_c, cfg.load_power_w),
+            "boot_load_shaped: 8 W < 10 W and 34 C <= 36 C"
+        );
+
+        // The strict side of the band with the SHIPPED 7 W idle power: 6.9 W / 33 C is Idle.
+        let mut shipped = cfg;
+        shipped.idle_power_w = 7.0;
+        let mut cool = FanController::default();
+        assert_eq!(
+            cool.gate_step(Some(6.9), Some(33), 42, BootTime(5), &shipped)
+                .gate,
+            Gate::Idle
+        );
+        // The load-shaped side: power 10 or skin 37 is Load for the bootstrap too.
+        assert!(boot_load_shaped(
+            Some(10.0),
+            Some(34),
+            42,
+            cfg.idle_target_c,
+            cfg.load_power_w
+        ));
+        assert!(boot_load_shaped(
+            Some(8.0),
+            Some(37),
+            42,
+            cfg.idle_target_c,
+            cfg.load_power_w
+        ));
     }
 
     /// TASKS r164 S3: inside the boot grace the idle dwell is 5 s; outside it the shipped
