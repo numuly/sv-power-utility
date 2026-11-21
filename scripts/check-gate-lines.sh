@@ -13,6 +13,7 @@
 #          battery 10 == eco 10 <= balanced 17 <= perf 20
 #   time:  turbo recover 30 < retry 60 < staging timeout 90 < staging block 300
 #          sentinel grace 90 < stale 150; auto entry 10 < exit 60; dwell 5 < 30;
+#          boot grace dwell 5 < steady idle 30, boot grace window 60 > dwell 5;
 #          PL up fast 20 < up 60; staging busy 2 < ready 5
 #
 # Values come from the Rust constants, the shipped config and the sentinel script. A renamed
@@ -168,6 +169,17 @@ check_root() { # <root>
   d_idle=$(config_value fan_idle_dwell_s)
   check "fan dwell load 5 s < idle 30 s" num_lt "$d_load" "$d_idle"
 
+  # TASKS r165 S5: the boot grace is a CODE-level constant, not a config drift. It must stay
+  # shorter than the steady idle dwell, and the window must contain at least one grace dwell.
+  local grace grace_dwell
+  grace=$(rust_const BOOT_GRACE_S)
+  grace_dwell=$(rust_const BOOT_GRACE_IDLE_DWELL_S)
+  check "boot grace dwell ${grace_dwell} s < steady idle ${d_idle} s" num_lt "$grace_dwell" "$d_idle"
+  check "boot grace window ${grace} s > grace dwell ${grace_dwell} s" num_lt "$grace_dwell" "$grace"
+  check "docs/GATES.md fan row states BOOT_GRACE_S and the 5 s grace dwell" \
+    bash -c 'grep -m1 "^| 风扇 idle/load 门控" "$1" | grep -q "BOOT_GRACE_S=60" && \
+             grep -m1 "^| 风扇 idle/load 门控" "$1" | grep -q "均为 5 s"' _ "$TREE/docs/GATES.md"
+
   local pl_fast pl_up t_busy t_ready
   pl_fast=$(rust_const PL_UP_FAST_S)
   pl_up=$(rust_const PL_UP_INTERVAL_S)
@@ -243,7 +255,7 @@ if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-gate-lines.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
   mkdir -p "$tmp/crates/sv-core/src" "$tmp/systemd" "$tmp/sentinel" "$tmp/docs"
-  cp "$ROOT"/crates/sv-core/src/{governor,turbo_guard,pl,model,config,lib,policy_state}.rs "$tmp/crates/sv-core/src/"
+  cp "$ROOT"/crates/sv-core/src/{governor,turbo_guard,pl,model,config,lib,policy_state,fan}.rs "$tmp/crates/sv-core/src/"
   cp "$TREE/systemd/sv.conf.example" "$tmp/systemd/"
   cp "$TREE/sentinel/sv-sentinel.sh" "$tmp/sentinel/"
   cp "$ROOT/docs/GATES.md" "$tmp/docs/"
@@ -275,6 +287,22 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: a changed skin step passed" >&2
     exit 1
   fi
+
+  # TASKS r165 S5: a grace dwell at/above the steady idle dwell must fail (the boot grace
+  # would stop shortening anything), and so must a doc row that forgot the new contract.
+  sed -i 's/pub const BOOT_GRACE_IDLE_DWELL_S: u64 = 5;/pub const BOOT_GRACE_IDLE_DWELL_S: u64 = 35;/' \
+    "$tmp/crates/sv-core/src/fan.rs"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: an inverted boot-grace dwell passed" >&2
+    exit 1
+  fi
+  cp "$ROOT/crates/sv-core/src/fan.rs" "$tmp/crates/sv-core/src/fan.rs"
+  sed -i 's/BOOT_GRACE_S=60/BOOT_GRACE_S=6/' "$tmp/docs/GATES.md"
+  if check_root "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a GATES.md row without the boot grace passed" >&2
+    exit 1
+  fi
+  cp "$ROOT/docs/GATES.md" "$tmp/docs/GATES.md"
 
   # TASKS r158 S2: the OLD auto row (watts, the drift this check exists to catch) must fail.
   sed -i 's/^| auto 档位 .*/| auto 档位 | entry 13 W \/ 5 s；exit 7 W \/ 60 s | 与风扇门控同值区间但独立判定 | `policy_state.rs` |/' \

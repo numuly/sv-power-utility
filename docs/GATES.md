@@ -45,7 +45,7 @@
 
 | 层 | 值 | 说明 | 代码 |
 |---|---|---|---|
-| 风扇 idle/load 门控 | idle 7 W / dwell 30 s；load 10 W / dwell 5 s；skin > idle target + 2 也算 load | 功率读数缺失时**保持**，绝不因此释放 | `fan.rs::gate_step` |
+| 风扇 idle/load 门控 | idle 7 W / dwell 30 s；load 10 W / dwell 5 s；skin > idle target + 2 也算 load；开机宽限 `BOOT_GRACE_S=60` 内 idle/load dwell 均为 5 s（`BOOT_GRACE_IDLE_DWELL_S`），60 s 后恢复 idle 30 s / load 5 s | 功率读数缺失时**保持**，绝不因此释放 | `fan.rs::gate_step` |
 | auto 档位 | 入口：`busy_cores == ncpu` 持续 10 s；出口：任一核空 60 s（升档驻留 5 s / 降档 60 s） | 平均忙闲与功率只作显示/PL 封顶；与风扇门控独立 | `policy_state.rs` |
 | staging（进 0xFF） | 入口 busy ≥ 50 % × 2 拍（判定时**新采一次**，不是 tick 平均）；duty ≥ 90 % × 5 拍 + VR ≤ 48；超时 90 s；冷却 300 s | 早进 0xFF 会让 VR 冲到 58 ℃（r38/r39） | `pl.rs`、`engine.rs` |
 | PL 包络 | 天花板 10/17/20 W；floor 3 W；升 1 W（20 s 快速档 / 60 s 常规） | 电池 10 W 同时是 eco 上限 | `pl.rs`、`governor.rs` |
