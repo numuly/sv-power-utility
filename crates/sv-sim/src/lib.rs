@@ -26,10 +26,10 @@ pub mod scenario;
 pub mod trace;
 pub mod world;
 
-pub use open::{replay_decisions, DecisionReport};
+pub use open::{DecisionReport, replay_decisions};
 pub use plant::Plant;
 pub use replay::{
-    parse_hotfix, parse_soak, summarise_soak, HotfixRow, SoakRow, SoakSummary, TrackingReport,
+    HotfixRow, SoakRow, SoakSummary, TrackingReport, parse_hotfix, parse_soak, summarise_soak,
 };
-pub use scenario::{parse, Assert, Event, Init, ParseError, Scenario};
-pub use world::{run_scenario, Outcome, Sample};
+pub use scenario::{Assert, Event, Init, ParseError, Scenario, parse};
+pub use world::{Outcome, Sample, run_scenario};

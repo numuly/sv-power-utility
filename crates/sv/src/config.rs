@@ -7,11 +7,11 @@
 
 use std::path::Path;
 
-pub use sv_core::config::{
-    ControlMode, GovernorConfig, DEFAULT_FAN_SOURCE_FILE, DEFAULT_GOVERNOR_CONFIG,
-    DEFAULT_INTENT_FILE, DEFAULT_MANUAL_FAN_FILE, DEFAULT_MODE_FILE, DEFAULT_SOCKET,
-};
 pub use sv_core::Ini;
+pub use sv_core::config::{
+    ControlMode, DEFAULT_FAN_SOURCE_FILE, DEFAULT_GOVERNOR_CONFIG, DEFAULT_INTENT_FILE,
+    DEFAULT_MANUAL_FAN_FILE, DEFAULT_MODE_FILE, DEFAULT_SOCKET, GovernorConfig,
+};
 
 /// Read an INI file into the shared parser, plus a warning when the file EXISTS but cannot be
 /// read (TASKS S5). The implementation moved to `sv-client` in TASKS r42 S3 so the tray uses

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use sv::client::{Client, Transport};
 use sv_core::{Curve, PowerLimits};
-use sv_ipc::typed::{ProfileFanConfig, Reply, Request};
 use sv_ipc::EcState;
+use sv_ipc::typed::{ProfileFanConfig, Reply, Request};
 
 #[derive(Debug)]
 struct Scripted {

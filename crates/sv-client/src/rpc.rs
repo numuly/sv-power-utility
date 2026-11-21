@@ -17,9 +17,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sv_core::{Curve, PowerLimits};
+use sv_ipc::EcState;
 use sv_ipc::observe::StatusView;
 use sv_ipc::typed::{FanSpeed, Reply, Request};
-use sv_ipc::EcState;
 
 // The engine-side ports moved to `sv-core::port` (round-20 P1); re-exported here so the
 // binary crate keeps its historical `crate::client::*` paths.

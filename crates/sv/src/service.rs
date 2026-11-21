@@ -212,10 +212,8 @@ pub fn start(dry_run: bool) -> Result<Report, CliError> {
             failures.push(err.to_string());
         }
     }
-    if !dry_run {
-        if let Err(err) = verify("active", START_UNITS.iter().copied()) {
-            failures.push(err.to_string());
-        }
+    if !dry_run && let Err(err) = verify("active", START_UNITS.iter().copied()) {
+        failures.push(err.to_string());
     }
     if failures.is_empty() {
         Ok(report)
@@ -284,7 +282,7 @@ pub fn autostart(verb: Option<&str>, dry_run: bool) -> Result<Report, CliError> 
         other => {
             return Err(CliError::usage(format!(
                 "autostart takes on|off|status, got {other:?}"
-            )))
+            )));
         }
     }
     Ok(report)
@@ -856,10 +854,12 @@ mod tests {
         let mut report = Report::default();
         plan_restore(&config, &mut report);
         assert_eq!(report.lines.len(), 5);
-        assert!(report
-            .lines
-            .iter()
-            .all(|line| line.starts_with("would") || line.starts_with("already")));
+        assert!(
+            report
+                .lines
+                .iter()
+                .all(|line| line.starts_with("would") || line.starts_with("already"))
+        );
         assert_eq!(
             report.lines[0],
             "would hand the fan and the custom PL back (clear-power-limits, cool)"
@@ -1149,10 +1149,12 @@ mod tests {
         let mut report = Report::default();
         remove_fan_source(&path, &mut report);
         assert!(!path.exists(), "the configured file is gone");
-        assert!(report
-            .lines
-            .iter()
-            .any(|line| line.contains("custom-fan-source")));
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("custom-fan-source"))
+        );
 
         // A missing file is the normal case and must stay silent.
         let mut quiet = Report::default();

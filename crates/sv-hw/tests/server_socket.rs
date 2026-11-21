@@ -11,8 +11,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sv_hw::acpi::MockAcpi;
 use sv_hw::executor::RunMode;
 use sv_hw::planner::Context;

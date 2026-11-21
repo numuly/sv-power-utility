@@ -50,7 +50,7 @@ pub fn read_active_profile() -> PpdRead {
             return PpdRead {
                 profile: None,
                 error: Some(format!("busctl: {err}")),
-            }
+            };
         }
     };
     if !output.status.success() {

@@ -4,7 +4,7 @@
 //! through [`sv_core::port`]. This module keeps the production temperature source and the
 //! names the binary crate used before the move.
 
-pub use sv_core::engine::{run, Daemon, DaemonError};
+pub use sv_core::engine::{Daemon, DaemonError, run};
 pub use sv_core::port::TempSource;
 
 /// Production temperature source: the sysfs sensors.

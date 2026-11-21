@@ -104,8 +104,10 @@ mod tests {
         let record = dir.join("platform");
         let dmi = dir.join("dmi");
         write(&dmi.join("product_name"), "CFSV1-2\n");
-        std::env::set_var("SV_PLATFORM_RECORD", &record);
-        std::env::set_var("SV_DMI_DIR", &dmi);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_PLATFORM_RECORD", &record) };
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_DMI_DIR", &dmi) };
 
         // No record -> the DMI.
         let read = super::read();
@@ -144,8 +146,10 @@ mod tests {
         assert_eq!(read.supported, None);
         assert!(!read.may_drive());
 
-        std::env::remove_var("SV_PLATFORM_RECORD");
-        std::env::remove_var("SV_DMI_DIR");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_PLATFORM_RECORD") };
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_DMI_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

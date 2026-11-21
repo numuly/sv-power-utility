@@ -20,6 +20,6 @@ pub mod observe;
 pub mod typed;
 
 pub use observe::{
-    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint, EcState,
+    EcState, check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
 };
 pub use typed::{FanSpeed, Reply, Request};

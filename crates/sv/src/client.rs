@@ -4,6 +4,6 @@
 //! live in `sv-client::rpc`, shared with the tray.
 
 pub use sv_client::rpc::{
-    telemetry_from, unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport,
-    UnixTransport,
+    ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport, telemetry_from,
+    unix_client,
 };

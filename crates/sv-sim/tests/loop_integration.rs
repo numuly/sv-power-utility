@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    classify_manual_fan, run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient,
-    Journal, ManualFan, Params, PolicyRead, PowerLimits, Telemetry, TempSource,
+    ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, ManualFan,
+    Params, PolicyRead, PowerLimits, Telemetry, TempSource, classify_manual_fan, run,
 };
 
 // ---------------------------------------------------------------------------
@@ -450,10 +450,11 @@ impl HwClient for FakeHw {
     fn telemetry(&self) -> Option<Telemetry> {
         // One aligned snapshot, matching a real client's single status + state read (§10③).
         let state = self.0.lock().unwrap();
-        if let Some((from, to)) = state.telemetry_down {
-            if state.tick >= from && state.tick <= to {
-                return None;
-            }
+        if let Some((from, to)) = state.telemetry_down
+            && state.tick >= from
+            && state.tick <= to
+        {
+            return None;
         }
         Some(Telemetry {
             status: StatusView::new(state.fan.clone(), state.profile_config.clone()),

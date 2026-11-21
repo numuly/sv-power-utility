@@ -11,8 +11,8 @@
 
 use std::path::Path;
 
-use sv_core::config::GovernorConfig;
 use sv_core::Ini;
+use sv_core::config::GovernorConfig;
 
 /// Read an INI file into the shared parser, plus a warning when the file EXISTS but cannot be
 /// read. Not-found is the normal "use defaults" case; any other error must not look like a

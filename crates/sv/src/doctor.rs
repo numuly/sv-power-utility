@@ -20,7 +20,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sv_core::{classify_control, classify_tier, ControlRead, TierRead};
+use sv_core::{ControlRead, TierRead, classify_control, classify_tier};
 use sv_ipc::typed::{Reply, Request};
 
 use crate::client::unix_client;
@@ -928,15 +928,15 @@ fn check_policy(snap: &Snapshot) -> Check {
     let mut problems = Vec::new();
     // Round 22: missing is the normal default; only an invalid file is a warning. The reason
     // carries the file name and the parse/I/O error.
-    if snap.control.source == sv_core::PolicySource::Invalid {
-        if let Some(error) = &snap.control.error {
-            problems.push(error.clone());
-        }
+    if snap.control.source == sv_core::PolicySource::Invalid
+        && let Some(error) = &snap.control.error
+    {
+        problems.push(error.clone());
     }
-    if snap.tier.source == sv_core::PolicySource::Invalid {
-        if let Some(error) = &snap.tier.error {
-            problems.push(error.clone());
-        }
+    if snap.tier.source == sv_core::PolicySource::Invalid
+        && let Some(error) = &snap.tier.error
+    {
+        problems.push(error.clone());
     }
     if snap.tier.source == sv_core::PolicySource::File {
         match (intent, effective) {
@@ -952,10 +952,10 @@ fn check_policy(snap: &Snapshot) -> Check {
             _ => {}
         }
     }
-    if let Some(error) = &snap.ppd_error {
-        if !error.is_empty() {
-            problems.push(format!("ppd: {error}"));
-        }
+    if let Some(error) = &snap.ppd_error
+        && !error.is_empty()
+    {
+        problems.push(format!("ppd: {error}"));
     }
     if !problems.is_empty() {
         return warn("policy", problems.join("; "));
@@ -2033,12 +2033,14 @@ mod tests {
         snap.tier = classify_tier(sv_core::PolicyRead::Value("performance".to_owned()));
         snap.status = Some(status("live", true, Some("power-saver")));
         assert_eq!(level(&snap, "policy"), Level::Warn);
-        assert!(diagnose(&snap)
-            .iter()
-            .find(|check| check.name == "policy")
-            .expect("policy")
-            .detail
-            .contains("battery"));
+        assert!(
+            diagnose(&snap)
+                .iter()
+                .find(|check| check.name == "policy")
+                .expect("policy")
+                .detail
+                .contains("battery")
+        );
     }
 
     #[test]
@@ -2163,11 +2165,13 @@ mod tests {
             .find(|item| item["check"] == serde_json::json!("config"))
             .expect("config in json");
         assert_eq!(config["notes"].as_array().expect("notes").len(), 2);
-        assert!(config["notes"]
-            .as_array()
-            .expect("notes")
-            .iter()
-            .any(|note| note == "three is retired"));
+        assert!(
+            config["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .any(|note| note == "three is retired")
+        );
 
         // A one-line check keeps the old shape: no `notes` key at all.
         assert!(value["checks"][0].get("notes").is_none());
@@ -2179,22 +2183,26 @@ mod tests {
         let mut snap = healthy();
         snap.units.get_mut("sv-epp.timer").expect("epp").load = "not-found".to_owned();
         assert_eq!(level(&snap, "units"), Level::Fail);
-        assert!(diagnose(&snap)
-            .iter()
-            .find(|check| check.name == "units")
-            .expect("units")
-            .detail
-            .contains("unit file missing: epp"));
+        assert!(
+            diagnose(&snap)
+                .iter()
+                .find(|check| check.name == "units")
+                .expect("units")
+                .detail
+                .contains("unit file missing: epp")
+        );
 
         let mut snap = healthy();
         snap.units.get_mut("sv-soak.timer").expect("soak").file = "disabled".to_owned();
         assert_eq!(level(&snap, "units"), Level::Ok);
-        assert!(diagnose(&snap)
-            .iter()
-            .find(|check| check.name == "units")
-            .expect("units")
-            .detail
-            .contains("disabled: soak"));
+        assert!(
+            diagnose(&snap)
+                .iter()
+                .find(|check| check.name == "units")
+                .expect("units")
+                .detail
+                .contains("disabled: soak")
+        );
     }
 
     /// TASKS r109 T153: deny is the guard working (ok); only missing/stale is a warning.
@@ -2254,9 +2262,11 @@ mod tests {
         let body = &lines[..lines.len() - 1];
         assert!(body.len() > 1, "the detail should have wrapped");
         assert!(body[0].starts_with("warn  config     "));
-        assert!(body[1..]
-            .iter()
-            .all(|line| line.starts_with(&" ".repeat(DETAIL_COLUMN))));
+        assert!(
+            body[1..]
+                .iter()
+                .all(|line| line.starts_with(&" ".repeat(DETAIL_COLUMN)))
+        );
         let rejoined = body
             .iter()
             .map(|line| line[DETAIL_COLUMN..].to_owned())
@@ -2501,12 +2511,14 @@ mod tests {
 
         snap.status = with("live", true, false);
         assert_eq!(level(&snap, "limits"), Level::Warn);
-        assert!(diagnose(&snap)
-            .iter()
-            .find(|check| check.name == "limits")
-            .expect("limits")
-            .detail
-            .contains("has not confirmed a power limit"));
+        assert!(
+            diagnose(&snap)
+                .iter()
+                .find(|check| check.name == "limits")
+                .expect("limits")
+                .detail
+                .contains("has not confirmed a power limit")
+        );
 
         // Shadow cannot write, so it never confirms: honest, not a warning.
         snap.status = with("shadow", false, false);

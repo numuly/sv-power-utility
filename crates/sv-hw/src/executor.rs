@@ -162,7 +162,7 @@ pub fn state_from_readings(readings: &[(AcpiAction, Result<String, AcpiError>)])
 mod tests {
     use super::*;
     use crate::acpi::MockAcpi;
-    use crate::planner::{plan, Context};
+    use crate::planner::{Context, plan};
     use sv_core::{Curve, Spp};
     use sv_ipc::Request;
 

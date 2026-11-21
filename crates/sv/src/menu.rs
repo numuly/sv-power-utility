@@ -662,12 +662,12 @@ pub(crate) fn tray_bin() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("SV_TRAY_BIN") {
         return std::path::PathBuf::from(path);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("sv-tray");
-            if sibling.exists() {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("sv-tray");
+        if sibling.exists() {
+            return sibling;
         }
     }
     std::path::PathBuf::from("sv-tray")
@@ -857,11 +857,13 @@ mod tests {
         let _env = crate::test_env::lock();
         let restore = std::env::var_os("SV_TRAY_BIN");
         if restore.is_none() {
-            std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray");
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            unsafe { std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray") };
         }
         let out = drive_unlocked_with(config, script, in_place, acpi_present, cpu_c);
         if restore.is_none() {
-            std::env::remove_var("SV_TRAY_BIN");
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            unsafe { std::env::remove_var("SV_TRAY_BIN") };
         }
         out
     }
@@ -1025,10 +1027,12 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("t\nt\nq\n"), true);
-        std::env::remove_var("SV_TRAY_BIN");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
 
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert!(
@@ -1086,10 +1090,12 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("h\n?\ntray status\nq\n"), true);
-        std::env::remove_var("SV_TRAY_BIN");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
         assert!(
             out.matches(text.bad_choice).count() >= 3,
             "h, ? and `tray status` are all unknown keys: {out}"
@@ -1109,7 +1115,8 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let out = drive_unlocked(
             &config,
             vec![
@@ -1120,7 +1127,8 @@ mod tests {
             ],
             true,
         );
-        std::env::remove_var("SV_TRAY_BIN");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert_eq!(
             calls
@@ -1141,10 +1149,12 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("d\nt\nq\n"), true);
-        std::env::remove_var("SV_TRAY_BIN");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert!(
             !calls
@@ -1346,7 +1356,8 @@ boot_id={boot}
             ),
         )
         .expect("record");
-        std::env::set_var("SV_PLATFORM_RECORD", &record);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_PLATFORM_RECORD", &record) };
 
         let text = present::text_for("zh_CN.UTF-8");
         let view = View {
@@ -1397,7 +1408,8 @@ boot_id={boot}
         assert!(normal.contains('●'), "{normal}");
         assert!(!blocked.contains('●'), "{blocked}");
 
-        std::env::remove_var("SV_PLATFORM_RECORD");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_PLATFORM_RECORD") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1407,12 +1419,16 @@ boot_id={boot}
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, _tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
-        std::env::set_var("FAKE_TRAY_FAIL", "1");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("FAKE_TRAY_FAIL", "1") };
         let text = present::text();
         let out = drive_unlocked(&config, events("t\nq\n"), true);
-        std::env::remove_var("SV_TRAY_BIN");
-        std::env::remove_var("FAKE_TRAY_FAIL");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("FAKE_TRAY_FAIL") };
         assert!(out.contains("boom"), "the reason is shown: {out}");
         assert!(
             out.matches(&format!(
@@ -1529,7 +1545,8 @@ boot_id={boot}
         let _guard = crate::test_env::lock();
         let (mut config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        std::env::set_var("SV_TRAY_BIN", &tray);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         config.dry_run = true;
         let out = drive_unlocked(
             &config,
@@ -1540,7 +1557,8 @@ q
             ),
             true,
         );
-        std::env::remove_var("SV_TRAY_BIN");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_TRAY_BIN") };
 
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert!(
@@ -1856,11 +1874,7 @@ q
         let provider = move || {
             let index = temps.get();
             temps.set(index + 1);
-            if index == 0 {
-                Some(33)
-            } else {
-                Some(34)
-            }
+            if index == 0 { Some(33) } else { Some(34) }
         };
         let text = drive_with_cpu(
             &config,

@@ -211,10 +211,12 @@ fn a_confirmed_release_clears_the_marker() {
         !sent.iter().any(|line| line.contains("SetFanSpeed")),
         "the success path must NOT send a second fan release (round 30 S8): {sent:?}"
     );
-    assert!(reply
-        .lines
-        .iter()
-        .any(|line| line.contains("cleared the manual fan marker")));
+    assert!(
+        reply
+            .lines
+            .iter()
+            .any(|line| line.contains("cleared the manual fan marker"))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

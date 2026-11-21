@@ -50,6 +50,11 @@ fn sv_status_sends_exactly_one_snapshot() {
         // a fallback has a chance to show up; nonblocking would race the CLI's exit.
         let _ = listener.set_nonblocking(true);
         std::thread::sleep(Duration::from_millis(300));
+        // TASKS r168 S1 SIGN-OFF (Rust 2024 temporary drop order): the `accept()` result
+        // temporary drops before `writer` now, not after. Both are plain socket fds whose
+        // Drop only closes them (no lock, no message); an unused accepted fd closing a few
+        // statements earlier cannot change whether a SECOND connection arrived, which is
+        // all this assertion checks.
         if let Ok((_second, _)) = listener.accept() {
             tx.send("<second connection>".to_owned()).expect("send");
         }

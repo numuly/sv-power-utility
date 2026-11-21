@@ -593,7 +593,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let path = dir.join("stat");
         let old = std::env::var_os("SV_PROC_STAT");
-        std::env::set_var("SV_PROC_STAT", &path);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_PROC_STAT", &path) };
         let host = crate::host::FileHost::new(&GovernorConfig::default());
         let proc_stat = |user: u64| {
             // Real shape: aggregate = sum of the per-core rows.
@@ -637,9 +638,11 @@ mod tests {
         assert_eq!(host.cpu_busy_pct(), None);
         assert_eq!(host.cpu_busy_cores(), None, "zero delta is not a sample");
 
-        std::env::remove_var("SV_PROC_STAT");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_PROC_STAT") };
         if let Some(old) = old {
-            std::env::set_var("SV_PROC_STAT", old);
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            unsafe { std::env::set_var("SV_PROC_STAT", old) };
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -660,7 +663,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let path = dir.join("stat");
         let old = std::env::var_os("SV_PROC_STAT");
-        std::env::set_var("SV_PROC_STAT", &path);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_PROC_STAT", &path) };
         let host = crate::host::FileHost::new(&GovernorConfig::default());
         // Real /proc/stat shape: the aggregate `cpu` row is the SUM of the per-core rows.
         // `stuck` pins one core's counters so its delta is zero on that tick.
@@ -730,9 +734,11 @@ mod tests {
         );
         assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
 
-        std::env::remove_var("SV_PROC_STAT");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_PROC_STAT") };
         if let Some(old) = old {
-            std::env::set_var("SV_PROC_STAT", old);
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            unsafe { std::env::set_var("SV_PROC_STAT", old) };
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -761,12 +767,14 @@ mod tests {
 
         let failing = BootIdCache::default();
         let mut attempts = 0;
-        assert!(failing
-            .get_with(|| {
-                attempts += 1;
-                None
-            })
-            .is_none());
+        assert!(
+            failing
+                .get_with(|| {
+                    attempts += 1;
+                    None
+                })
+                .is_none()
+        );
         assert_eq!(attempts, 1);
         // A failure must not be remembered as "no boot id forever".
         assert_eq!(
@@ -789,6 +797,9 @@ mod tests {
     /// the read failed.
     #[test]
     fn the_epp_scan_counts_only_cpu_index_entries() {
+        // TASKS r168 S1: this test sets SV_EPP_GLOB too, so it must serialise with every
+        // other env-mutating test in the crate (the 2024 unsafe env writes rely on it).
+        let _env = crate::test_env::lock();
         let dir = std::env::temp_dir().join(format!(
             "sv-epp-{}-{}",
             std::process::id(),
@@ -807,12 +818,16 @@ mod tests {
             std::fs::create_dir_all(&path).expect("create the fake cpufreq dir");
             std::fs::write(path.join("energy_performance_preference"), value).expect("write epp");
         }
-        std::env::set_var(
-            "SV_EPP_GLOB",
-            dir.join("cpu*/cpufreq/energy_performance_preference"),
-        );
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe {
+            std::env::set_var(
+                "SV_EPP_GLOB",
+                dir.join("cpu*/cpufreq/energy_performance_preference"),
+            )
+        };
         assert_eq!(super::sysfs_epp().as_deref(), Some("performance"));
-        std::env::remove_var("SV_EPP_GLOB");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_EPP_GLOB") };
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -20,8 +20,8 @@
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use sv_hw::acpi::ProcAcpi;
 use sv_hw::config::{self, Config, Overrides};
 use sv_hw::executor::RunMode;
@@ -213,11 +213,12 @@ fn main() -> ExitCode {
     // The single-accessor invariant, ENFORCED at startup (DESIGN §1.2-7): live mode writes,
     // so it must be the only writer. The other-executor guard is opt-in now that the Python
     // executor is retired -- with no `--other-socket` there is nothing else to check against.
-    if mode == RunMode::Live && !other_socket.as_os_str().is_empty() {
-        if let Err(err) = sv_hw::server::ensure_single_writer(&other_socket) {
-            eprintln!("sv-hw: {err}");
-            return ExitCode::from(3);
-        }
+    if mode == RunMode::Live
+        && !other_socket.as_os_str().is_empty()
+        && let Err(err) = sv_hw::server::ensure_single_writer(&other_socket)
+    {
+        eprintln!("sv-hw: {err}");
+        return ExitCode::from(3);
     }
 
     if !acpi_path.exists() {

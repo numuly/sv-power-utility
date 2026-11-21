@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use sv_ipc::typed::{Reply, Request};
 use sv_ipc::EcState;
+use sv_ipc::typed::{Reply, Request};
 
 use crate::rpc::{Client, UnixTransport};
 

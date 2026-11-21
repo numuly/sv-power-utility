@@ -68,7 +68,7 @@ pub fn parse_args(args: &[String]) -> Result<Mode, CliError> {
             other => {
                 return Err(CliError::usage(format!(
                     "overview takes no arguments, or --follow [--interval N], not {other:?}"
-                )))
+                )));
             }
         }
     }

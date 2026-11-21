@@ -48,23 +48,27 @@ mod tests {
         let mailbox = dir.join("call");
         std::fs::write(&mailbox, "").expect("mailbox");
 
-        std::env::set_var("SV_ACPI_CALL", dir.join("absent"));
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_ACPI_CALL", dir.join("absent")) };
         assert_eq!(call_path(), dir.join("absent"));
         assert!(!writer_present(), "a missing path has no writer");
 
-        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         assert!(writer_present(), "an existing mailbox has a writer");
 
         // Presence, not readability: a directory can be stat'ed and cannot be opened for
         // reading as a mailbox. The probe must still say "the module is there" (the
         // uid-970-vs-0660-root:root case above is the same shape).
-        std::env::set_var("SV_ACPI_CALL", &dir);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &dir) };
         assert!(
             writer_present(),
             "existence must not depend on read permission"
         );
 
-        std::env::remove_var("SV_ACPI_CALL");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_ACPI_CALL") };
         std::fs::remove_dir_all(&dir).ok();
     }
 }

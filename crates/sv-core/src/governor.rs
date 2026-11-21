@@ -938,11 +938,12 @@ mod validate_tests {
             bootstrap_at: vec![180, 45],
             ..Params::default()
         };
-        assert!(p
-            .validate()
-            .unwrap_err()
-            .iter()
-            .any(|e| e.contains("ascending")));
+        assert!(
+            p.validate()
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains("ascending"))
+        );
 
         let p = Params {
             bootstrap_at: vec![45, 45],
@@ -1126,8 +1127,8 @@ mod tier_tests {
             pl_envelope_step(3, 10, Some(52), Some(70), 10, true, false),
             3
         ); // clamped
-           // The two new gates: a rate/fan block holds even in the room, and after a down step the
-           // room line is 45 (room-2), so VR 46 no longer counts as room.
+        // The two new gates: a rate/fan block holds even in the room, and after a down step the
+        // room line is 45 (room-2), so VR 46 no longer counts as room.
         assert_eq!(
             pl_envelope_step(20, 10, Some(45), Some(70), 3, false, false),
             10

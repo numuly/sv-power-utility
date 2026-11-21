@@ -27,12 +27,12 @@ impl Ini {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix('[') {
-                if let Some(name) = rest.strip_suffix(']') {
-                    current = name.trim().to_owned();
-                    sections.entry(current.clone()).or_default();
-                    continue;
-                }
+            if let Some(rest) = line.strip_prefix('[')
+                && let Some(name) = rest.strip_suffix(']')
+            {
+                current = name.trim().to_owned();
+                sections.entry(current.clone()).or_default();
+                continue;
             }
             if let Some((key, value)) = line.split_once('=') {
                 // Lower-case option names, matching configparser's optionxform

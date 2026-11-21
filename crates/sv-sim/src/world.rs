@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    classify_manual_fan, run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient,
-    Journal, ManualFan, Params, PolicyRead, Telemetry, TempSource,
+    ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, ManualFan,
+    Params, PolicyRead, Telemetry, TempSource, classify_manual_fan, run,
 };
 
 use crate::plant::Plant;
@@ -648,15 +648,15 @@ fn check(assert: &Assert, outcome: &Outcome) -> Result<(), String> {
 }
 
 fn between(what: &str, value: f64, min: Option<f64>, max: Option<f64>) -> Result<(), String> {
-    if let Some(min) = min {
-        if value < min {
-            return Err(format!("{what} {value:.1} is below {min:.1}"));
-        }
+    if let Some(min) = min
+        && value < min
+    {
+        return Err(format!("{what} {value:.1} is below {min:.1}"));
     }
-    if let Some(max) = max {
-        if value > max {
-            return Err(format!("{what} {value:.1} is above {max:.1}"));
-        }
+    if let Some(max) = max
+        && value > max
+    {
+        return Err(format!("{what} {value:.1} is above {max:.1}"));
     }
     Ok(())
 }

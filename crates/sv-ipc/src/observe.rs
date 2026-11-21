@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 
 pub use sv_core::observe::{
-    check_fan_profile_covers_profiles, check_protocol, parse_observed, status_fingerprint,
-    ProfileFanConfig, StatusView,
+    ProfileFanConfig, StatusView, check_fan_profile_covers_profiles, check_protocol,
+    parse_observed, status_fingerprint,
 };
 
 /// Decoded `state` response: read-only EC telemetry.

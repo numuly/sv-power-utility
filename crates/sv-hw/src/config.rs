@@ -125,15 +125,15 @@ impl Config {
     #[must_use]
     pub fn from_ini(ini: &Ini) -> Self {
         let mut cfg = Self::default();
-        if let Some(v) = ini.get(SECTION, "socket") {
-            if !v.is_empty() {
-                cfg.socket = PathBuf::from(v);
-            }
+        if let Some(v) = ini.get(SECTION, "socket")
+            && !v.is_empty()
+        {
+            cfg.socket = PathBuf::from(v);
         }
-        if let Some(v) = ini.get(SECTION, "acpi") {
-            if !v.is_empty() {
-                cfg.acpi = PathBuf::from(v);
-            }
+        if let Some(v) = ini.get(SECTION, "acpi")
+            && !v.is_empty()
+        {
+            cfg.acpi = PathBuf::from(v);
         }
         if let Some(v) = ini.get(SECTION, "log") {
             // An explicitly empty value means "stderr", same as absent.
@@ -158,25 +158,25 @@ impl Config {
                 ));
             }
         }
-        if let Some(v) = ini.get(SECTION, "other_executor_socket") {
-            if !v.is_empty() {
-                cfg.other_executor_socket = PathBuf::from(v);
-            }
+        if let Some(v) = ini.get(SECTION, "other_executor_socket")
+            && !v.is_empty()
+        {
+            cfg.other_executor_socket = PathBuf::from(v);
         }
-        if let Some(v) = ini.get(SECTION, "socket_group") {
-            if !v.is_empty() {
-                cfg.socket_group = v.to_owned();
-            }
+        if let Some(v) = ini.get(SECTION, "socket_group")
+            && !v.is_empty()
+        {
+            cfg.socket_group = v.to_owned();
         }
-        if let Some(v) = ini.get(SECTION, "run_as") {
-            if !v.is_empty() {
-                cfg.run_as = Some(v.to_owned());
-            }
+        if let Some(v) = ini.get(SECTION, "run_as")
+            && !v.is_empty()
+        {
+            cfg.run_as = Some(v.to_owned());
         }
-        if let Some(v) = ini.get(SECTION, "platform_id_override") {
-            if !v.is_empty() {
-                cfg.platform_id_override = Some(v.to_owned());
-            }
+        if let Some(v) = ini.get(SECTION, "platform_id_override")
+            && !v.is_empty()
+        {
+            cfg.platform_id_override = Some(v.to_owned());
         }
         for key in ini.keys(SECTION) {
             if !KNOWN.contains(&key) && !RETIRED.contains(&key) {
@@ -302,12 +302,12 @@ pub fn profile_config_from(
 > {
     let mut ids: Vec<&str> = Vec::new();
     for section in ini.sections() {
-        if let Some(rest) = section.strip_prefix("platform.") {
-            if let Some((id, _)) = rest.split_once(".profile.") {
-                if !id.is_empty() && !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
+        if let Some(rest) = section.strip_prefix("platform.")
+            && let Some((id, _)) = rest.split_once(".profile.")
+            && !id.is_empty()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
     let mut map = std::collections::BTreeMap::new();
@@ -543,7 +543,9 @@ mod tests {
     fn an_unimplemented_key_is_named_not_silently_dropped() {
         // The deployed upstream config carries these; a drop-in must still start, but
         // the operator must be able to see they are not in effect.
-        let c = cfg("[daemon]\nsocket = /run/x.sock\nplatform_id_override = CFSV1-2\nexperimental = false\n");
+        let c = cfg(
+            "[daemon]\nsocket = /run/x.sock\nplatform_id_override = CFSV1-2\nexperimental = false\n",
+        );
         assert_eq!(c.socket, PathBuf::from("/run/x.sock"));
         // TASKS r145 S2: `platform_id_override` is IMPLEMENTED now; only `experimental`
         // still warns.

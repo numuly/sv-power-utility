@@ -165,10 +165,12 @@ mod tests {
         let err = write_policy_file(&link, "power-saver").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

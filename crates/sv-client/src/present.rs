@@ -7,8 +7,8 @@
 //! The tray keeps its timing (5 s tick, carry stamps), menu structure, icon and D-Bus; the CLI
 //! keeps its dispatch and writers. Only "what to say" lives here.
 
-use crate::paths::tier_index;
 use crate::Snapshot;
+use crate::paths::tier_index;
 use sv_core::policy::EppApplied;
 use sv_core::{ControlRead, PolicySnapshot, PolicySource, TierRead};
 
@@ -233,10 +233,8 @@ const EN: Text = Text {
     tray_autostart_dry_off: "[dry-run] would disable the tray autostart",
     trip_title: "sv: thermal sentinel tripped",
     trip_body: "the fan was handed back to cool at {}",
-    platform_unsupported:
-        "unsupported-platform: this build drives {prefix}* only; detected {id}; nothing was written",
-    platform_unknown:
-        "platform-unknown: the model could not be read; nothing was written (fail-closed)",
+    platform_unsupported: "unsupported-platform: this build drives {prefix}* only; detected {id}; nothing was written",
+    platform_unknown: "platform-unknown: the model could not be read; nothing was written (fail-closed)",
     platform_forced: "forced platform {id}: drill only; the register meanings are still CF-SV1",
     platform_forced_unsupported: "forced platform {id}: not supported (this build drives {prefix}* only); a drill: the register meanings are still CF-SV1",
     platform_blocked: "unsupported platform: takes no effect",
@@ -260,8 +258,7 @@ const EN: Text = Text {
     turbo_note_battery: "Turbo: forced off on battery, plug in first",
     turbo_note_unknown: "Turbo: state unknown, not changed",
     turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
-    turbo_note_mode_invalid:
-        "Turbo: the mode file is invalid; turbo is forced off - set the mode again",
+    turbo_note_mode_invalid: "Turbo: the mode file is invalid; turbo is forced off - set the mode again",
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
@@ -286,12 +283,10 @@ const ZH: Text = Text {
     tray_autostart_dry_off: "[dry-run] 将关闭托盘自启",
     trip_title: "sv: 温控哨兵已触发",
     trip_body: "风扇已交回 cool，时间 {}",
-    platform_unsupported:
-        "unsupported-platform: 本版本只支持 {prefix}*; 检测到 {id}; 未写入任何寄存器",
+    platform_unsupported: "unsupported-platform: 本版本只支持 {prefix}*; 检测到 {id}; 未写入任何寄存器",
     platform_unknown: "platform-unknown: 无法读取机型; 未写入任何寄存器 (fail-closed)",
     platform_forced: "forced platform {id}: 仅演练, 寄存器含义仍是 CF-SV1",
-    platform_forced_unsupported:
-        "forced platform {id}: 不受支持 (本版本只支持 {prefix}*); 仅演练, 寄存器含义仍是 CF-SV1",
+    platform_forced_unsupported: "forced platform {id}: 不受支持 (本版本只支持 {prefix}*); 仅演练, 寄存器含义仍是 CF-SV1",
     platform_blocked: "不支持的平台: 不生效",
 
     control_label: "控制",
@@ -796,15 +791,13 @@ pub fn language_from(get: impl Fn(&str) -> Option<String>) -> String {
         .or_else(|| normalized(&get("LANG").unwrap_or_default()))
         .unwrap_or_default();
     let c_locale = effective == "c" || effective == "posix";
-    if !c_locale {
-        if let Some(list) = get("LANGUAGE") {
-            for tag in list.split(':') {
-                if let Some(tag) = normalized(tag) {
-                    // Only the languages we actually carry: gettext moves on to the next
-                    // entry when a catalog is missing, so `de_DE:zh_CN` reaches Chinese.
-                    if tag.starts_with("zh") || tag == "en" || tag.starts_with("en_") {
-                        return tag;
-                    }
+    if !c_locale && let Some(list) = get("LANGUAGE") {
+        for tag in list.split(':') {
+            if let Some(tag) = normalized(tag) {
+                // Only the languages we actually carry: gettext moves on to the next
+                // entry when a catalog is missing, so `de_DE:zh_CN` reaches Chinese.
+                if tag.starts_with("zh") || tag == "en" || tag.starts_with("en_") {
+                    return tag;
                 }
             }
         }
@@ -1184,10 +1177,10 @@ impl View {
         ];
         let mut best: Option<(&'static str, f64)> = None;
         for (key, part) in order {
-            if let Some(Some(celsius)) = self.temps.get(key) {
-                if best.is_none_or(|(_, hottest)| *celsius > hottest) {
-                    best = Some((part, *celsius));
-                }
+            if let Some(Some(celsius)) = self.temps.get(key)
+                && best.is_none_or(|(_, hottest)| *celsius > hottest)
+            {
+                best = Some((part, *celsius));
             }
         }
         best
@@ -1364,20 +1357,12 @@ impl View {
         // TASKS r95 T124: fixed per language (zh 28, en 34), i.e. the widest left cell of
         // the design (`EC curve (quiet)` in English) plus two. A shorter value (a percentage
         // fan) must not make the right-hand column jump around.
-        if t.zh {
-            28
-        } else {
-            34
-        }
+        if t.zh { 28 } else { 34 }
     }
 
     /// TASKS r95 T124: the widest right-hand `label + ": "` (zh 6, en 9).
     fn label2_width(t: &Text) -> usize {
-        if t.zh {
-            6
-        } else {
-            9
-        }
+        if t.zh { 6 } else { 9 }
     }
 
     fn left_cell(t: &Text, label: &str, value: &str, column: usize) -> String {

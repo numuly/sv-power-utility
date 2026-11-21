@@ -1,6 +1,8 @@
 // TASKS S5 (F10): the binaries are where an unsafe block could hide; the lib crates
 // already forbid it, so the entry points must not be the exception.
-#![forbid(unsafe_code)]
+// TASKS r168 S1: production builds forbid unsafe; only `cfg(test)` may use the
+// NOTIFY_ENV-serialised unsafe env writes in this module's tests.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![cfg_attr(
     test,
     allow(
@@ -53,7 +55,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sv_client::paths::tier_index;
-use sv_client::present::{self, text, Text, View};
+use sv_client::present::{self, Text, View, text};
 
 /// Sentinel index for "no radio item is selected" (TASKS S14).
 ///
@@ -63,7 +65,7 @@ use sv_client::present::{self, text, Text, View};
 const NO_SELECTION: usize = usize::MAX;
 use sv_client::paths::DEFAULT_GOVERNOR_CONFIG as CONF;
 use sv_client::policy::write_policy_file;
-use sv_client::{governor_config, TIERS};
+use sv_client::{TIERS, governor_config};
 use sv_core::{GovernorConfig, PolicySource};
 
 /// How often a visible tray refreshes its view. The loop blocks on a channel in between, so
@@ -136,7 +138,8 @@ mod trip_watch_tests {
         let (dir, path) = scratch("baseline");
         let (notify, log) = fake_notify(&dir);
         let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        std::env::set_var("SV_NOTIFY_SEND", &notify);
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::set_var("SV_NOTIFY_SEND", &notify) };
         let text = sv_client::present::text_for("en_US.UTF-8");
         let mut watch = TripWatch::default();
 
@@ -161,7 +164,8 @@ mod trip_watch_tests {
 
         // The same trip again (a writer that rewrites the same time) is not announced twice.
         assert_eq!(watch.observe(&path), None);
-        std::env::remove_var("SV_NOTIFY_SEND");
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::remove_var("SV_NOTIFY_SEND") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -171,8 +175,10 @@ mod trip_watch_tests {
         let (dir, path) = scratch("failure");
         let (notify, _log) = fake_notify(&dir);
         let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        std::env::set_var("SV_NOTIFY_SEND", &notify);
-        std::env::set_var("FAKE_NOTIFY_FAIL", "1");
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::set_var("SV_NOTIFY_SEND", &notify) };
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::set_var("FAKE_NOTIFY_FAIL", "1") };
         let text = sv_client::present::text_for("en_US.UTF-8");
         let mut watch = TripWatch::default();
         std::fs::write(&path, "1\n").expect("trip");
@@ -181,8 +187,10 @@ mod trip_watch_tests {
         let trip = watch.observe(&path).expect("change");
         watch.notify(&text, &trip);
         assert!(watch.logged_failure, "the failure must be recorded once");
-        std::env::remove_var("SV_NOTIFY_SEND");
-        std::env::remove_var("FAKE_NOTIFY_FAIL");
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::remove_var("SV_NOTIFY_SEND") };
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        unsafe { std::env::remove_var("FAKE_NOTIFY_FAIL") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1153,15 +1161,15 @@ impl ksni::Tray for Tray {
 /// `~/.config/applications` because "config" and "data" were confused, and a second copy of
 /// this logic would let them drift again.
 fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
-    if let Some(value) = std::env::var_os(variable) {
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
+    if let Some(value) = std::env::var_os(variable)
+        && !value.is_empty()
+    {
+        return PathBuf::from(value);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(fallback);
-        }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(fallback);
     }
     std::env::temp_dir()
 }
@@ -1222,10 +1230,10 @@ fn read_quit(path: &Path) -> Option<(String, u64, Option<String>)> {
             }
         } else if let Some(value) = line.strip_prefix("quit_at=") {
             at = value.parse::<u64>().ok();
-        } else if let Some(value) = line.strip_prefix("boot_id=") {
-            if !value.is_empty() {
-                boot = Some(value.to_owned());
-            }
+        } else if let Some(value) = line.strip_prefix("boot_id=")
+            && !value.is_empty()
+        {
+            boot = Some(value.to_owned());
         }
     }
     Some((source?, at?, boot))
@@ -1637,7 +1645,7 @@ fn autostart_with(
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    return Err(format!("cannot remove {}: {err}", paths.wants().display()))
+                    return Err(format!("cannot remove {}: {err}", paths.wants().display()));
                 }
             }
             match std::fs::remove_file(&paths.unit) {

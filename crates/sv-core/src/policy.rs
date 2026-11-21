@@ -447,15 +447,15 @@ pub fn classify_auto_tier(
                     return invalid(format!("boottime {boottime} is in the future (now {now})"));
                 }
             }
-            if let Some(want) = boot {
-                if want != boot_id {
-                    return invalid("different boot".to_owned());
-                }
+            if let Some(want) = boot
+                && want != boot_id
+            {
+                return invalid("different boot".to_owned());
             }
-            if let (Some(now), Some(max_age)) = (now, max_age) {
-                if now.saturating_sub(boottime) > max_age {
-                    return invalid(format!("stale ({}s old)", now.saturating_sub(boottime)));
-                }
+            if let (Some(now), Some(max_age)) = (now, max_age)
+                && now.saturating_sub(boottime) > max_age
+            {
+                return invalid(format!("stale ({}s old)", now.saturating_sub(boottime)));
             }
             AutoTierRead {
                 tier: Some(tier),
@@ -569,35 +569,35 @@ pub fn classify_fan_source_read(
                     error: Some("fan source file invalid: no boot_id".to_owned()),
                 };
             }
-            if let Some(now) = now {
-                if boottime > now.saturating_add(2) {
-                    return FanSourceRead {
-                        value: None,
-                        duty: None,
-                        source: PolicySource::Missing,
-                        error: None,
-                    };
-                }
+            if let Some(now) = now
+                && boottime > now.saturating_add(2)
+            {
+                return FanSourceRead {
+                    value: None,
+                    duty: None,
+                    source: PolicySource::Missing,
+                    error: None,
+                };
             }
-            if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id) {
-                if stamp != current {
-                    return FanSourceRead {
-                        value: None,
-                        duty: None,
-                        source: PolicySource::Missing,
-                        error: None,
-                    };
-                }
+            if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id)
+                && stamp != current
+            {
+                return FanSourceRead {
+                    value: None,
+                    duty: None,
+                    source: PolicySource::Missing,
+                    error: None,
+                };
             }
-            if let (Some(now), Some(max_age)) = (now, max_age) {
-                if now.saturating_sub(boottime) > max_age {
-                    return FanSourceRead {
-                        value: None,
-                        duty: None,
-                        source: PolicySource::Missing,
-                        error: None,
-                    };
-                }
+            if let (Some(now), Some(max_age)) = (now, max_age)
+                && now.saturating_sub(boottime) > max_age
+            {
+                return FanSourceRead {
+                    value: None,
+                    duty: None,
+                    source: PolicySource::Missing,
+                    error: None,
+                };
             }
             FanSourceRead {
                 value: Some(source),
@@ -1417,10 +1417,10 @@ pub fn classify_manual_fan(
     if boot_id.is_none() {
         return ManualFan::Invalid("no boot_id".to_owned());
     }
-    if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id) {
-        if stamp != current {
-            return ManualFan::Inactive;
-        }
+    if let (Some(stamp), Some(current)) = (boot_id.as_deref(), current_boot_id)
+        && stamp != current
+    {
+        return ManualFan::Inactive;
     }
     // TASKS r120 T209: the duty is what lets the governor re-take the fan after leaving 0xFF.
     // A marker without a usable duty cannot be honoured -- treat it as invalid (the safe
@@ -1642,10 +1642,12 @@ mod tests {
             let invalid = classify_turbo(read);
             assert_eq!(invalid.value, Turbo::Off, "invalid must not boost");
             assert_eq!(invalid.source, PolicySource::Invalid);
-            assert!(invalid
-                .error
-                .unwrap_or_default()
-                .contains("turbo file invalid"));
+            assert!(
+                invalid
+                    .error
+                    .unwrap_or_default()
+                    .contains("turbo file invalid")
+            );
         }
     }
 

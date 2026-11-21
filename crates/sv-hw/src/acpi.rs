@@ -171,7 +171,7 @@ impl ProcAcpi {
 /// # Errors
 /// Fails when the user is unknown or the kernel refuses the change.
 pub fn drop_privileges(name: &str) -> Result<(), String> {
-    use nix::unistd::{setgid, setgroups, setuid, Gid, Uid, User};
+    use nix::unistd::{Gid, Uid, User, setgid, setgroups, setuid};
 
     let user = User::from_name(name)
         .map_err(|e| format!("cannot look up user {name:?}: {e}"))?

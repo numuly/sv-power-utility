@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use sv_core::observe::{ProfileFanConfig, StatusView};
 use sv_core::{
-    run, ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, ManualFan,
-    Params, PolicyRead, PowerLimits, Telemetry, TempSource,
+    ApplyOutcome, BootTime, Clock, Curve, GovernorConfig, Host, HwClient, Journal, ManualFan,
+    Params, PolicyRead, PowerLimits, Telemetry, TempSource, run,
 };
 
 use crate::replay::HotfixRow;

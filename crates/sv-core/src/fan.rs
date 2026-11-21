@@ -11,7 +11,7 @@
 //! (no module cycle) and keeps the journal order identical to the pre-refactor loop.
 
 use crate::port::{HwClient, Journal};
-use crate::{classify_fan_source, BootTime, FanDutyCfg, FanSource};
+use crate::{BootTime, FanDutyCfg, FanSource, classify_fan_source};
 
 /// What one tick's fan evaluation wants the daemon to do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,11 +123,7 @@ pub fn first_gate(
     let idle = skin_c.is_some_and(|skin| skin <= idle_target_c - deadband_c)
         && die_c < crate::DIE_ROOM_C
         && power_w.is_none_or(|watts| watts < idle_power_w);
-    if idle {
-        Gate::Idle
-    } else {
-        Gate::Load
-    }
+    if idle { Gate::Idle } else { Gate::Load }
 }
 
 /// Which target the continuous fan is following (TASKS r36 S1).
@@ -265,20 +261,20 @@ impl FanController {
         cfg: &IdleGateCfg,
     ) -> GateStep {
         let mut initialized = false;
-        if !self.gate_initialized {
-            if let Some(skin) = skin_c {
-                self.gate = first_gate(
-                    power_w,
-                    Some(skin),
-                    die_c,
-                    cfg.idle_target_c,
-                    cfg.deadband_c,
-                    cfg.idle_power_w,
-                );
-                self.gate_initialized = true;
-                self.gate_candidate = None;
-                initialized = true;
-            }
+        if !self.gate_initialized
+            && let Some(skin) = skin_c
+        {
+            self.gate = first_gate(
+                power_w,
+                Some(skin),
+                die_c,
+                cfg.idle_target_c,
+                cfg.deadband_c,
+                cfg.idle_power_w,
+            );
+            self.gate_initialized = true;
+            self.gate_candidate = None;
+            initialized = true;
         }
         let was = self.gate;
         let desired = match power_w {
@@ -916,7 +912,7 @@ mod tests {
                 crate::ApplyOutcome::default()
             }
             fn set_fan_speed(&self, pct: u8) -> crate::ApplyOutcome {
-                self.0 .0.lock().expect("writes").push(pct);
+                self.0.0.lock().expect("writes").push(pct);
                 crate::ApplyOutcome {
                     ok: true,
                     warnings: Vec::new(),

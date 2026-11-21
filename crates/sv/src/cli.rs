@@ -23,11 +23,11 @@
 use crate::config::{ControlMode, GovernorConfig};
 pub use sv_client::policy::write_policy_file;
 use sv_core::{
-    classify_control, classify_tier, ControlRead, Curve, FanGateRead, FanSourceRead, Intent,
-    PolicySource, PowerLimits, TierRead, TurboGuard,
+    ControlRead, Curve, FanGateRead, FanSourceRead, Intent, PolicySource, PowerLimits, TierRead,
+    TurboGuard, classify_control, classify_tier,
 };
-use sv_ipc::typed::{FanSpeed, Reply, Request};
 use sv_ipc::EcState;
+use sv_ipc::typed::{FanSpeed, Reply, Request};
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -387,8 +387,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "fan-profile",
         args: "[<quiet|cool> | list]",
-        summary:
-            "read the executor's fan claim, list the curves, or select one (selecting needs root)",
+        summary: "read the executor's fan claim, list the curves, or select one (selecting needs root)",
         notes: "With no argument it prints the executor's CLAIM: what the executor last \
                 told the EC to do. EC 0x79 (the curve) is write-only, so this is NOT an EC \
                 read-back and must never be presented as one. `list` prints the firmware \
@@ -2169,7 +2168,7 @@ pub fn completions(shell: &str) -> Result<String, CliError> {
         other => {
             return Err(CliError::usage(format!(
                 "completions takes bash|zsh|fish, not {other:?}"
-            )))
+            )));
         }
     }
     Ok(out)
@@ -2258,7 +2257,7 @@ pub fn fan_profile_request(args: &[String]) -> Result<Request, CliError> {
         other => {
             return Err(CliError::usage(format!(
                 "unknown fan profile {other:?} (expected quiet|cool)"
-            )))
+            )));
         }
     };
     Ok(Request::SetFanProfile { name })
@@ -2379,7 +2378,7 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
         _ => {
             return Err(CliError::usage(
                 "turbo takes at most one value: auto|on|off",
-            ))
+            ));
         }
     };
     let Some(want) = want else {
@@ -2431,12 +2430,12 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
             Some(false) => {
                 return Err(CliError::refused(
                     "battery: the lever is forced off; plug in first",
-                ))
+                ));
             }
             None => {
                 return Err(CliError::refused(
                     "power state unknown: cannot change turbo safely",
-                ))
+                ));
             }
         }
         // TASKS r105 T145: on the auto tier sv manages turbo; manual pins only apply to
@@ -2591,7 +2590,7 @@ pub fn intent(config: &GovernorConfig, args: &[String], json: bool) -> Result<St
         _ => {
             return Err(CliError::usage(
                 "intent takes at most one value: auto|power-saver|balanced|performance",
-            ))
+            ));
         }
     };
     if json {
@@ -3031,12 +3030,16 @@ mod tests {
             find("overview").expect("overview row").action,
             Action::Overview
         ));
-        assert!(help_for(Some("overview"), false)
-            .expect("overview help")
-            .contains("arrow keys do not work"));
-        assert!(help_for(Some("firmware"), false)
-            .expect("firmware help")
-            .contains("由固件管理"));
+        assert!(
+            help_for(Some("overview"), false)
+                .expect("overview help")
+                .contains("arrow keys do not work")
+        );
+        assert!(
+            help_for(Some("firmware"), false)
+                .expect("firmware help")
+                .contains("由固件管理")
+        );
         for alias in ["intent", "mode"] {
             assert!(
                 !short
@@ -3064,9 +3067,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(help_for(Some("doctor"), false)
-            .expect("doctor help")
-            .contains("check the stack end to end"));
+        assert!(
+            help_for(Some("doctor"), false)
+                .expect("doctor help")
+                .contains("check the stack end to end")
+        );
         assert_eq!(find("doctor").expect("doctor row").group, Group::Telemetry);
     }
 
@@ -3287,17 +3292,19 @@ mod tests {
             assert!(format_reply(&reply).is_none());
         }
         assert!(format_reply(&status_reply()).is_none());
-        assert!(format_status(
-            &status_reply(),
-            None,
-            &TierRead::default(),
-            &FanSourceRead::default(),
-            &ControlRead::default(),
-            None,
-            None,
-            &sv_client::ppd::PpdRead::default(),
-        )
-        .is_some());
+        assert!(
+            format_status(
+                &status_reply(),
+                None,
+                &TierRead::default(),
+                &FanSourceRead::default(),
+                &ControlRead::default(),
+                None,
+                None,
+                &sv_client::ppd::PpdRead::default(),
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -3462,10 +3469,12 @@ mod tests {
             parsed["fan_gate_file"],
             config.fan_gate_file.display().to_string()
         );
-        assert!(parsed["heartbeat_note"]
-            .as_str()
-            .unwrap_or("")
-            .contains("not set"));
+        assert!(
+            parsed["heartbeat_note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not set")
+        );
         assert_eq!(parsed["config"], path.display().to_string());
         // TASKS r163 S1: the INI key is `heartbeat`, not the output row name.
         std::fs::write(&path, "[governor]\nheartbeat = /tmp/x\n").expect("config");
@@ -3530,9 +3539,11 @@ mod tests {
             !zsh.contains("the trays"),
             "apostrophes are not deleted:\n{zsh}"
         );
-        assert!(completions("fish")
-            .expect("fish")
-            .contains("complete -c sv"));
+        assert!(
+            completions("fish")
+                .expect("fish")
+                .contains("complete -c sv")
+        );
         assert!(completions("csh").is_err());
     }
 
@@ -3777,20 +3788,24 @@ mod tests {
             note: "no".to_owned(),
         };
         assert!(render_reply(&refused, false).expect("refusal").is_none());
-        assert!(render_reply(&refused, true)
-            .expect("json refusal")
-            .expect("envelope")
-            .contains("\"reply\": \"refused\""));
+        assert!(
+            render_reply(&refused, true)
+                .expect("json refusal")
+                .expect("envelope")
+                .contains("\"reply\": \"refused\"")
+        );
 
         // Everything else is human by default.
         assert_eq!(
             render_reply(&Reply::Ack, false).expect("ack").as_deref(),
             Some("ok")
         );
-        assert!(render_reply(&Reply::Ack, true)
-            .expect("json ack")
-            .expect("envelope")
-            .contains("\"reply\": \"ack\""));
+        assert!(
+            render_reply(&Reply::Ack, true)
+                .expect("json ack")
+                .expect("envelope")
+                .contains("\"reply\": \"ack\"")
+        );
     }
 
     /// TASKS r138 S6: a policy FILE that cannot be used is named in the human `sv policy`
@@ -3852,7 +3867,8 @@ mod tests {
         };
         write_guard(true, "ok");
         let old_guard = std::env::var_os("SV_TURBO_GUARD");
-        std::env::set_var("SV_TURBO_GUARD", &guard_path);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_TURBO_GUARD", &guard_path) };
 
         // AC + sv: reads auto, writes all three, json is flat.
         let ac = dir.join("power");
@@ -3860,7 +3876,8 @@ mod tests {
         std::fs::write(ac.join("AC/type"), "Mains\n").unwrap();
         std::fs::write(ac.join("AC/online"), "1\n").unwrap();
         let old = std::env::var_os("SV_POWER_SUPPLY_DIR");
-        std::env::set_var("SV_POWER_SUPPLY_DIR", &ac);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &ac) };
         assert!(turbo(&config, &[], false).unwrap().starts_with("auto"));
         let json: serde_json::Value =
             serde_json::from_str(&turbo(&config, &args(&["on"]), true).unwrap()).unwrap();
@@ -3880,28 +3897,36 @@ mod tests {
             serde_json::from_str(&turbo(&config, &[], true).unwrap()).unwrap();
         assert_eq!(allowed["no_turbo_guarded"], 0);
         assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
-        assert!(turbo(&config, &args(&["off"]), false)
-            .unwrap()
-            .starts_with("off"));
-        assert!(turbo(&config, &args(&["auto"]), false)
-            .unwrap()
-            .starts_with("auto"));
+        assert!(
+            turbo(&config, &args(&["off"]), false)
+                .unwrap()
+                .starts_with("off")
+        );
+        assert!(
+            turbo(&config, &args(&["auto"]), false)
+                .unwrap()
+                .starts_with("auto")
+        );
 
         // TASKS r110 T156: system + AC allows on/off; sv still owns the turbo bit.
         std::fs::write(&config.mode_file, "system\n").unwrap();
         assert_eq!(turbo(&config, &args(&["on"]), false).unwrap(), "on");
         assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
-        assert!(turbo(&config, &[], false)
-            .unwrap()
-            .starts_with("on (system: sv turbo)"));
+        assert!(
+            turbo(&config, &[], false)
+                .unwrap()
+                .starts_with("on (system: sv turbo)")
+        );
         assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
         assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
         // System + tier auto still allows a manual pin (TASKS r110 T156).
         std::fs::write(&config.intent_file, "auto\n").unwrap();
         assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
-        assert!(turbo(&config, &[], false)
-            .unwrap()
-            .starts_with("off (system: sv turbo)"));
+        assert!(
+            turbo(&config, &[], false)
+                .unwrap()
+                .starts_with("off (system: sv turbo)")
+        );
         std::fs::write(&config.intent_file, "balanced\n").unwrap();
 
         // Tier auto refuses on/off only in sv mode.
@@ -3910,9 +3935,11 @@ mod tests {
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
         assert!(err.to_string().contains("tier auto"), "{err}");
-        assert!(turbo(&config, &args(&["auto"]), false)
-            .unwrap()
-            .starts_with("auto"));
+        assert!(
+            turbo(&config, &args(&["auto"]), false)
+                .unwrap()
+                .starts_with("auto")
+        );
 
         // Battery refuses on/off even in sv mode.
         std::fs::write(&config.intent_file, "balanced\n").unwrap();
@@ -3920,9 +3947,11 @@ mod tests {
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
         assert!(err.to_string().contains("forced off"), "{err}");
-        assert!(turbo(&config, &args(&["auto"]), false)
-            .unwrap()
-            .starts_with("auto"));
+        assert!(
+            turbo(&config, &args(&["auto"]), false)
+                .unwrap()
+                .starts_with("auto")
+        );
 
         // Unknown AC state is refused too (never guess).
         std::fs::remove_file(ac.join("AC/online")).unwrap();
@@ -3978,10 +4007,12 @@ mod tests {
         assert_eq!(json["turbo"], "off");
         assert_eq!(json["effective"], "off");
         assert_eq!(json["source"], "invalid");
-        assert!(json["error"]
-            .as_str()
-            .unwrap()
-            .contains("turbo file invalid"));
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("turbo file invalid")
+        );
         assert_eq!(json["no_turbo_guarded"], 1);
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
@@ -4015,12 +4046,16 @@ mod tests {
         );
 
         match old {
-            Some(value) => std::env::set_var("SV_POWER_SUPPLY_DIR", value),
-            None => std::env::remove_var("SV_POWER_SUPPLY_DIR"),
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            Some(value) => unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", value) },
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            None => unsafe { std::env::remove_var("SV_POWER_SUPPLY_DIR") },
         }
         match old_guard {
-            Some(value) => std::env::set_var("SV_TURBO_GUARD", value),
-            None => std::env::remove_var("SV_TURBO_GUARD"),
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            Some(value) => unsafe { std::env::set_var("SV_TURBO_GUARD", value) },
+            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            None => unsafe { std::env::remove_var("SV_TURBO_GUARD") },
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4385,16 +4420,19 @@ mod tests {
         let mailbox = dir.join("call");
         std::fs::write(&mailbox, "").expect("mailbox");
 
-        std::env::set_var("SV_ACPI_CALL", &absent);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &absent) };
         let err = CliError::unreachable("no usable answer");
         assert!(err.to_string().contains("acpi_call not found"), "{err}");
         assert!(err.to_string().contains("see sv doctor"), "{err}");
 
-        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let err = CliError::unreachable("no usable answer");
         assert_eq!(err.to_string(), "no usable answer");
 
-        std::env::remove_var("SV_ACPI_CALL");
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::remove_var("SV_ACPI_CALL") };
         std::fs::remove_dir_all(&dir).ok();
     }
 

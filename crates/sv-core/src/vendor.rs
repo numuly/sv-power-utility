@@ -176,15 +176,15 @@ pub fn decide_vendor(input: &VendorInput) -> VendorDecision {
     // 2. A manual marker owns the fan. Inside 0xFF, leaving is the fix (r120: the fan obeyed
     //    the human while the package ran uncapped). Outside it, never stage -- every staging
     //    hand-back starts with `Fsl(0)`.
-    if let Some(speed) = input.manual {
-        if input.want {
-            return match input.mode {
-                PlMode::VendorPerf => VendorDecision::LeaveManual(speed),
-                PlMode::Staging | PlMode::TierEnvelope => VendorDecision::ManualBlock,
-            };
-        }
-        // `want == false` falls through to the normal exit below.
+    if let Some(speed) = input.manual
+        && input.want
+    {
+        return match input.mode {
+            PlMode::VendorPerf => VendorDecision::LeaveManual(speed),
+            PlMode::Staging | PlMode::TierEnvelope => VendorDecision::ManualBlock,
+        };
     }
+    // `want == false` falls through to the normal exit below.
     // 3. The EC already left 0xFF (external PL write / mode round trip): only the internal
     //    mode is stale, so no EC write is owed.
     if input.want && input.mode == PlMode::VendorPerf {

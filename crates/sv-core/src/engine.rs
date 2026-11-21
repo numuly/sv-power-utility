@@ -11,16 +11,16 @@
 
 use std::time::Duration;
 
+use crate::Telemetry;
 use crate::config::{ControlMode, GovernorConfig};
 use crate::observe::parse_observed;
 use crate::port::{Clock, Host, HwClient, Journal, TempSource};
-use crate::Telemetry;
 use crate::{Curve, Governor, Observed, PowerLimits, WriteCause};
 
 // Round 31 S5: both moved to the crate root so the controllers do not depend on `engine`.
 // The re-exports keep the public paths (`sv_core::engine::DaemonError`, `…::RETRY_BACKOFF_S`).
-pub use crate::error::DaemonError;
 pub use crate::RETRY_BACKOFF_S;
+pub use crate::error::DaemonError;
 
 /// TASKS r142 S1: the number of ordered steps one tick runs. It is a CONSTANT because the
 /// docs (`AGENTS.md`, `docs/README.md`, `curve.rs`) and `scripts/check-doc-truth.sh` quote it;
@@ -233,10 +233,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             if self.clock.should_stop() {
                 break;
             }
-            if let Some(max) = self.config.max_ticks {
-                if ticks >= max {
-                    break;
-                }
+            if let Some(max) = self.config.max_ticks
+                && ticks >= max
+            {
+                break;
             }
 
             let now = self.clock.boot_time();
@@ -608,8 +608,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 }
             }
             self.curve.require_self_check(); // re-run self-check after reconnect
-                                             // Erratum B6: a reconnect means the executor (and thus the EC
-                                             // lifecycle) restarted, so rebind the cold-boot schedule.
+            // Erratum B6: a reconnect means the executor (and thus the EC
+            // lifecycle) restarted, so rebind the cold-boot schedule.
             self.curve.reset_bootstrap(now);
             // The vote reads a single snapshot; a reconnect is a fresh start, not a sensor
             // fault, so restart the settle window (§9.1/§9.4).
@@ -618,11 +618,11 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS r127 T219: the startup rebuild (executor status said `vendor`) gets the same
         // gate on the first snapshot that can answer. The first tick after a restart has no
         // CPU delta yet, so it waits one tick instead of guessing "idle".
-        if self.loop_state.vendor_gate_due {
-            if let Some(busy) = self.busy_now() {
-                self.loop_state.vendor_gate_due = false;
-                self.rebuild_vendor(&telemetry, now, "at startup", busy);
-            }
+        if self.loop_state.vendor_gate_due
+            && let Some(busy) = self.busy_now()
+        {
+            self.loop_state.vendor_gate_due = false;
+            self.rebuild_vendor(&telemetry, now, "at startup", busy);
         }
         Some(telemetry)
     }
@@ -664,10 +664,10 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             .strip_prefix("override:")
             .and_then(|duty| duty.parse::<u8>().ok())
             .filter(|duty| *duty >= crate::pl::STAGING_READY_DUTY_PCT);
-        if let Some(duty) = claim_duty {
-            if self.fan.duty() != duty {
-                self.fan.note_manual_retake(duty);
-            }
+        if let Some(duty) = claim_duty
+            && self.fan.duty() != duty
+        {
+            self.fan.note_manual_retake(duty);
         }
         let vr_ok = telemetry
             .vr_c
@@ -2209,8 +2209,8 @@ mod tests {
     use crate::port::{ApplyOutcome, Clock, Host, HwClient, Journal, TempSource};
     use crate::{ManualFan, PolicyRead};
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     struct TestClock;
@@ -4357,9 +4357,11 @@ mod tests {
         at: u64,
     ) {
         hw.inner.telemetry_down.store(true, Ordering::SeqCst);
-        assert!(daemon
-            .telemetry_step(crate::BootTime(at.saturating_sub(1)))
-            .is_none());
+        assert!(
+            daemon
+                .telemetry_step(crate::BootTime(at.saturating_sub(1)))
+                .is_none()
+        );
         hw.inner.telemetry_down.store(false, Ordering::SeqCst);
         *hw.inner.telemetry.lock().expect("telemetry lock") = Some(snapshot);
         assert!(daemon.telemetry_step(crate::BootTime(at)).is_some());

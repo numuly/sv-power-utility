@@ -21,12 +21,11 @@ pub fn read_temp_c_in(sys: &Path) -> Option<i32> {
     if let Ok(entries) = std::fs::read_dir(sys.join("class/hwmon")) {
         for entry in entries.flatten() {
             let dir = entry.path();
-            if file_trim(&dir.join("name")).as_deref() == Some("coretemp") {
-                if let Some(milli) =
+            if file_trim(&dir.join("name")).as_deref() == Some("coretemp")
+                && let Some(milli) =
                     file_trim(&dir.join("temp1_input")).and_then(|s| s.parse::<i64>().ok())
-                {
-                    values.push((milli / 1000) as i32);
-                }
+            {
+                values.push((milli / 1000) as i32);
             }
         }
     }
@@ -35,12 +34,11 @@ pub fn read_temp_c_in(sys: &Path) -> Option<i32> {
     if let Ok(entries) = std::fs::read_dir(sys.join("class/thermal")) {
         for entry in entries.flatten() {
             let dir = entry.path();
-            if file_trim(&dir.join("type")).as_deref() == Some("TCPU") {
-                if let Some(milli) =
+            if file_trim(&dir.join("type")).as_deref() == Some("TCPU")
+                && let Some(milli) =
                     file_trim(&dir.join("temp")).and_then(|s| s.parse::<i64>().ok())
-                {
-                    values.push((milli / 1000) as i32);
-                }
+            {
+                values.push((milli / 1000) as i32);
             }
         }
     }

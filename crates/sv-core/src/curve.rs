@@ -8,8 +8,8 @@
 
 use crate::port::{HwClient, Journal};
 use crate::{
-    parse_observed, plan_action, status_fingerprint, BootstrapDisposition, Curve, Governor,
-    Observed, Params, StatusView, Verdict, WriteCause,
+    BootstrapDisposition, Curve, Governor, Observed, Params, StatusView, Verdict, WriteCause,
+    parse_observed, plan_action, status_fingerprint,
 };
 
 /// What observing the firmware registers says about this tick.
@@ -320,81 +320,83 @@ impl CurveController {
         // real load).
         let backoff_ok =
             input.now.saturating_since(self.last_reconcile_attempt) >= crate::RETRY_BACKOFF_S;
-        if let Some(at) = self.due_bootstrap(input.now) {
-            if input.own_duty && input.boot_cool && backoff_ok {
-                let released = if input.dry_run {
-                    journal.event(&format!(
-                        "[dry-run] would release the continuous fan for bootstrap@{at}s \
+        if let Some(at) = self.due_bootstrap(input.now)
+            && input.own_duty
+            && input.boot_cool
+            && backoff_ok
+        {
+            let released = if input.dry_run {
+                journal.event(&format!(
+                    "[dry-run] would release the continuous fan for bootstrap@{at}s \
                          (cool/idle)"
-                    ));
-                    true
-                } else {
-                    let outcome = hw.set_fan_speed(0);
-                    for warning in &outcome.warnings {
-                        journal.warn(warning);
-                    }
-                    outcome.ok
-                };
-                self.last_reconcile_attempt = input.now;
-                if !released {
-                    // Nothing was proven: bound the retry exactly like a failed reconcile.
-                    journal.warn(&format!(
-                        "bootstrap@{at}s: releasing the continuous fan failed; will retry"
-                    ));
-                    return Ok(CurveOutcome::default());
+                ));
+                true
+            } else {
+                let outcome = hw.set_fan_speed(0);
+                for warning in &outcome.warnings {
+                    journal.warn(warning);
                 }
-                // TASKS r165 S2: only a LANDED write may be called "released". In a dry run
-                // the hypothetical is already stated above; do not print a second line that
-                // looks like a real hand-back in a shadow trace.
-                if !input.dry_run {
+                outcome.ok
+            };
+            self.last_reconcile_attempt = input.now;
+            if !released {
+                // Nothing was proven: bound the retry exactly like a failed reconcile.
+                journal.warn(&format!(
+                    "bootstrap@{at}s: releasing the continuous fan failed; will retry"
+                ));
+                return Ok(CurveOutcome::default());
+            }
+            // TASKS r165 S2: only a LANDED write may be called "released". In a dry run
+            // the hypothetical is already stated above; do not print a second line that
+            // looks like a real hand-back in a shadow trace.
+            if !input.dry_run {
+                journal.event(&format!(
+                    "temp={}C bootstrap@{at}s: released the continuous fan (cool/idle)",
+                    input.t
+                ));
+            }
+            // The executor's claim still says `override:<our duty>` (that is OUR write),
+            // which `plan_action` would call a human takeover and consume the point
+            // without writing. Apply the bootstrap directly instead.
+            let applied = if input.dry_run {
+                journal.event(&format!(
+                    "[dry-run] would apply {} (cause=bootstrap)",
+                    input.desired
+                ));
+                true
+            } else {
+                let outcome = Self::apply(
+                    input.desired,
+                    WriteCause::Bootstrap,
+                    hw,
+                    journal,
+                    input.dry_run,
+                );
+                outcome.ok
+            };
+            if applied {
+                if input.dry_run {
                     journal.event(&format!(
-                        "temp={}C bootstrap@{at}s: released the continuous fan (cool/idle)",
-                        input.t
-                    ));
-                }
-                // The executor's claim still says `override:<our duty>` (that is OUR write),
-                // which `plan_action` would call a human takeover and consume the point
-                // without writing. Apply the bootstrap directly instead.
-                let applied = if input.dry_run {
-                    journal.event(&format!(
-                        "[dry-run] would apply {} (cause=bootstrap)",
+                        "[dry-run] would force desired={} for bootstrap@{at}s",
                         input.desired
                     ));
-                    true
-                } else {
-                    let outcome = Self::apply(
-                        input.desired,
-                        WriteCause::Bootstrap,
-                        hw,
-                        journal,
-                        input.dry_run,
-                    );
-                    outcome.ok
-                };
-                if applied {
-                    if input.dry_run {
-                        journal.event(&format!(
-                            "[dry-run] would force desired={} for bootstrap@{at}s",
-                            input.desired
-                        ));
-                    } else {
-                        journal.event(&format!(
-                            "temp={}C bootstrap@{at}s: forcing desired={}",
-                            input.t, input.desired
-                        ));
-                    }
-                    self.gov.ledger.bootstrap.mark_done(at);
-                    self.last_reassert = input.now;
                 } else {
                     journal.event(&format!(
-                        "bootstrap@{at}s apply failed; will retry next loop"
+                        "temp={}C bootstrap@{at}s: forcing desired={}",
+                        input.t, input.desired
                     ));
                 }
-                return Ok(CurveOutcome {
-                    applied,
-                    bootstrap_released: Some(at),
-                });
+                self.gov.ledger.bootstrap.mark_done(at);
+                self.last_reassert = input.now;
+            } else {
+                journal.event(&format!(
+                    "bootstrap@{at}s apply failed; will retry next loop"
+                ));
             }
+            return Ok(CurveOutcome {
+                applied,
+                bootstrap_released: Some(at),
+            });
         }
         let boot = match self.due_bootstrap(input.now) {
             Some(at) if input.own_duty => {

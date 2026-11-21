@@ -535,7 +535,7 @@ impl SkinTrust {
         match skin {
             None => return Some("skin unreadable"),
             Some(v) if v < SKIN_RANGE_C.0 || v > SKIN_RANGE_C.1 => {
-                return Some("skin out of range")
+                return Some("skin out of range");
             }
             Some(_) => {}
         }
@@ -551,13 +551,14 @@ impl SkinTrust {
         // (the vendor 0xFF path runs 28 W, VR 53, skin 31; both fits were calibrated at
         // 3-20 W / VR 45-52). The range check and the hard lines still protect.
         let in_domain = !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W);
-        if !s.idle_released && in_domain {
-            if let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag) {
-                // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
-                // comparison a steady-state test instead of a noise test.
-                if f64::from(v) < die_lag - delta_hi_c(power_lag) - f64::from(DIE_VOTE_MARGIN_C) {
-                    return Some("skin below the die envelope");
-                }
+        if !s.idle_released
+            && in_domain
+            && let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag)
+        {
+            // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
+            // comparison a steady-state test instead of a noise test.
+            if f64::from(v) < die_lag - delta_hi_c(power_lag) - f64::from(DIE_VOTE_MARGIN_C) {
+                return Some("skin below the die envelope");
             }
         }
 
@@ -623,18 +624,18 @@ impl SkinTrust {
 
         let failed = self.vote(s, now);
 
-        if let Some(v) = s.skin_max() {
-            if self.last_skin != Some(v) {
-                self.last_skin = Some(v);
-                self.last_die = s.die_c;
-                self.die_moved_since = None;
-                self.move_since = Some(now);
-                // A new skin value starts a new freeze window; the actuator history must not
-                // carry over, or an old fan move would excuse a later real freeze.
-                self.duty_hist.clear();
-                if let Some(duty) = s.fan_duty_pct {
-                    self.duty_hist.push_back((now, duty));
-                }
+        if let Some(v) = s.skin_max()
+            && self.last_skin != Some(v)
+        {
+            self.last_skin = Some(v);
+            self.last_die = s.die_c;
+            self.die_moved_since = None;
+            self.move_since = Some(now);
+            // A new skin value starts a new freeze window; the actuator history must not
+            // carry over, or an old fan move would excuse a later real freeze.
+            self.duty_hist.clear();
+            if let Some(duty) = s.fan_duty_pct {
+                self.duty_hist.push_back((now, duty));
             }
         }
 

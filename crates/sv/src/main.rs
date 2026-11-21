@@ -1,6 +1,8 @@
 // TASKS S5 (F10): the binaries are where an unsafe block could hide; the lib crates
 // already forbid it, so the entry points must not be the exception.
-#![forbid(unsafe_code)]
+// TASKS r168 S1: production builds forbid unsafe; only `cfg(test)` may use the
+// env_guard()-serialised unsafe env writes in this module's tests.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![cfg_attr(
     test,
     allow(
@@ -22,13 +24,13 @@ use std::process::ExitCode;
 
 use sv::cli::{self, Action, CliError, EXIT_ERROR, EXIT_OK};
 use sv::client::unix_client;
-use sv::config::{GovernorConfig, DEFAULT_GOVERNOR_CONFIG};
+use sv::config::{DEFAULT_GOVERNOR_CONFIG, GovernorConfig};
 use sv::daemon::DaemonError;
 use sv::doctor;
 use sv::follow;
 use sv::menu;
 use sv::service;
-use sv::{init_logging, run, StderrJournal, SysfsTemps, SystemClock};
+use sv::{StderrJournal, SysfsTemps, SystemClock, init_logging, run};
 use sv::{say, say_err, say_raw};
 use sv_ipc::typed::{Reply, Request};
 
@@ -409,7 +411,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     other => {
                         return Err(CliError::usage(format!(
                             "policy takes --json or --kv, not {other:?}"
-                        )))
+                        )));
                     }
                 }
             }
@@ -632,7 +634,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         (snapshot.status, Some(snapshot.state))
                     }
                     Ok(_) => {
-                        return Err(CliError::error("executor answered with a non-status reply"))
+                        return Err(CliError::error("executor answered with a non-status reply"));
                     }
                     // TASKS r129 T222: with no EC writer (no socket answer AND no acpi_call)
                     // the four honest lines below replace the old exit-3 error. `Broken` (the
@@ -1366,11 +1368,13 @@ mod tests {
         let _env = env_guard();
         let mailbox = std::env::temp_dir().join(format!("sv-r146-mailbox-{}", std::process::id()));
         std::fs::write(&mailbox, "").expect("mailbox");
-        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let err = run(&["--json", "--socket", "/nonexistent/sv-r146.sock"])
             .expect_err("an unreachable executor is exit 3");
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
-        std::env::remove_var("SV_ACPI_CALL");
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::remove_var("SV_ACPI_CALL") };
     }
 
     /// TASKS r146 S1: with no acpi_call mailbox BOTH `overview` and `status` answer the
@@ -1379,7 +1383,8 @@ mod tests {
     fn a_dark_overview_and_status_both_exit_zero() {
         let _env = env_guard();
         let absent = std::env::temp_dir().join(format!("sv-r146-absent-{}", std::process::id()));
-        std::env::set_var("SV_ACPI_CALL", &absent);
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &absent) };
         let code =
             run(&["--socket", "/nonexistent/sv-r146.sock", "overview"]).expect("dark overview");
         assert_eq!(
@@ -1387,7 +1392,8 @@ mod tests {
             ExitCode::SUCCESS,
             "overview without a mailbox is not an error"
         );
-        std::env::remove_var("SV_ACPI_CALL");
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::remove_var("SV_ACPI_CALL") };
     }
 
     #[test]
@@ -1547,11 +1553,13 @@ mod tests {
         let mailbox = dir.join("acpi-call");
         std::fs::write(&mailbox, "").unwrap();
         let _env = env_guard();
-        std::env::set_var("SV_ACPI_CALL", &mailbox);
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let start = Instant::now();
         let err = run(&["--socket", path.to_str().unwrap(), "status"]).unwrap_err();
         let elapsed = start.elapsed();
-        std::env::remove_var("SV_ACPI_CALL");
+        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        unsafe { std::env::remove_var("SV_ACPI_CALL") };
 
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
         assert!(

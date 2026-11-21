@@ -13,7 +13,9 @@
 //! temperatures, speaks the typed protocol to `sv-hw` over `/run/sv/control.sock`,
 //! and runs the pure state machine from `sv-core`. `sv-hw` is the privileged EC
 //! executor and the single writer of the EC registers.
-#![forbid(unsafe_code)]
+// TASKS r168 S1: production builds forbid unsafe; only `cfg(test)` may use the
+// env-lock-serialised unsafe `set_var`/`remove_var` calls in the test modules.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![deny(missing_debug_implementations)]
 
 // TASKS r56: the CLI's terminal output is best-effort. `println!`/`eprintln!` PANIC when the
@@ -80,10 +82,10 @@ pub mod menu;
 pub mod service;
 
 pub use client::{
-    unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport,
+    ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport, unix_client,
 };
 pub use clock::{Clock, SystemClock};
 pub use config::GovernorConfig;
-pub use daemon::{run, Daemon, DaemonError, SysfsTemps, TempSource};
+pub use daemon::{Daemon, DaemonError, SysfsTemps, TempSource, run};
 pub use host::FileHost;
-pub use journal::{init_logging, Journal, StderrJournal};
+pub use journal::{Journal, StderrJournal, init_logging};

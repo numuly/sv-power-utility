@@ -6,7 +6,7 @@
 //! explicit (`UPDATE_TRACE=1`) and the resulting diff must be reviewed against the task book's
 //! "intentional changes" list -- never auto-accepted.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::scenario::Scenario;
 use crate::world::run_scenario;

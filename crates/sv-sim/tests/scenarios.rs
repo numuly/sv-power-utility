@@ -10,7 +10,7 @@
 //! These are the defect classes that a millisecond test can catch (#1, #2, #8, #9, #11, #12);
 //! the rest stay on the machine and are listed in the task book.
 
-use sv_sim::{parse, run_scenario, Outcome};
+use sv_sim::{Outcome, parse, run_scenario};
 
 fn check(name: &str, text: &str) -> Outcome {
     let scenario = parse(text).unwrap_or_else(|err| panic!("{name}: {err}"));

@@ -21,7 +21,9 @@
 //!
 //! The tray is still a **policy client**: it reads snapshots and writes the intent/mode files.
 //! Nothing here sends an EC write on its own.
-#![forbid(unsafe_code)]
+// TASKS r168 S1: production builds forbid unsafe; only `cfg(test)` may use the
+// test_env::lock()-serialised unsafe env writes in this crate's tests.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![deny(missing_debug_implementations)]
 
 pub mod acpi;
@@ -50,11 +52,11 @@ pub mod snapshot;
 pub mod state;
 
 pub use config::{governor_config, load_ini};
-pub use paths::{mode_index, tier_index, TIERS};
+pub use paths::{TIERS, mode_index, tier_index};
 pub use policy::{unique_suffix, write_policy_file};
-pub use ppd::{read_active_profile, PpdRead};
-pub use present::{details_rows, tooltip_line, view as present_view, Text, View as PresentView};
-pub use rpc::{unix_client, ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport};
+pub use ppd::{PpdRead, read_active_profile};
+pub use present::{Text, View as PresentView, details_rows, tooltip_line, view as present_view};
+pub use rpc::{ApplyOutcome, Client, HwClient, Telemetry, Transport, UnixTransport, unix_client};
 pub use sensors::read_temp_c as cpu_temp_c;
 pub use snapshot::Snapshot;
 pub use state::read_policy_snapshot;

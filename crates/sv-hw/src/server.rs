@@ -7,8 +7,8 @@
 //! [`crate::executor::run`] and the mode is consulted there.
 
 use crate::acpi::{Acpi, AcpiAction};
-use crate::executor::{run, state_from_readings, Execution, RunMode};
-use crate::planner::{plan, Context, Plan, ReadKind, ReplyPlan};
+use crate::executor::{Execution, RunMode, run, state_from_readings};
+use crate::planner::{Context, Plan, ReadKind, ReplyPlan, plan};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -272,11 +272,7 @@ pub trait Journal: Send {
 /// `warn` lands at 6 (info) and no evidence filter can see it. A plain file/journald-absent
 /// sink gets no marker: `<4>` in a text log is noise, not information.
 fn warn_prefix(journal_stream: bool) -> &'static str {
-    if journal_stream {
-        "<4>"
-    } else {
-        ""
-    }
+    if journal_stream { "<4>" } else { "" }
 }
 
 /// A journal writing timestamped lines to a file, or to stderr when no path is set.
@@ -1142,6 +1138,11 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                     continue;
                 }
             }
+            // TASKS r168 S1 SIGN-OFF (Rust 2024 temporary drop order): the `accept()` result
+            // temporary now drops at the end of this match instead of the enclosing block.
+            // It holds only an unused `TcpStream`/`SocketAddr` (Drop closes an fd; no lock,
+            // no message). The accepted `stream` is moved into the spawned thread in the Ok
+            // arm, so connection handling and the admission guard are unaffected.
             match listener.accept() {
                 Ok((stream, _)) => {
                     // Round 31 S8: capture the peer uid ONCE, for the priority slot and for
@@ -1547,11 +1548,13 @@ mod tests {
         // Shadow keeps its own planned line (not part of this gate).
         let mut shadow = server(RunMode::Shadow, &[]);
         shadow.handle_line(r#"{"command":"pin-durable-curve"}"#);
-        assert!(shadow
-            .journal
-            .lines()
-            .iter()
-            .any(|line| line.contains("shadow: planned")));
+        assert!(
+            shadow
+                .journal
+                .lines()
+                .iter()
+                .any(|line| line.contains("shadow: planned"))
+        );
     }
 
     /// A fake that only models `event` must keep working: `warn` defaults to it rather than
@@ -1769,9 +1772,10 @@ mod tests {
             r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":null,"pl_mode":null,"limits_known":false}"#
         );
         let mut live = server(RunMode::Live, &[]);
-        assert!(live
-            .handle_line(r#"{"command":"status"}"#)
-            .contains(r#""authoritative":true"#));
+        assert!(
+            live.handle_line(r#"{"command":"status"}"#)
+                .contains(r#""authoritative":true"#)
+        );
     }
 
     /// SV-TASKS §7.2: the status shows the tier the OS lever is effectively following -- the
@@ -2172,27 +2176,32 @@ mod tests {
         assert_eq!(mode(&mut s), None, "nothing decided yet");
 
         // Clear first (what the governor does), then apply the system performance profile.
-        assert!(s
-            .handle_line(r#"{"command":"clear-power-limits"}"#)
-            .contains("ack"));
+        assert!(
+            s.handle_line(r#"{"command":"clear-power-limits"}"#)
+                .contains("ack")
+        );
         assert_eq!(mode(&mut s).as_deref(), Some("none"));
-        assert!(s
-            .handle_line(r#"{"command":"apply-system-power-profile","spp":"performance"}"#)
-            .contains("ack"));
+        assert!(
+            s.handle_line(r#"{"command":"apply-system-power-profile","spp":"performance"}"#)
+                .contains("ack")
+        );
         assert_eq!(mode(&mut s).as_deref(), Some("vendor"));
-        assert!(s
-            .handle_line(r#"{"command":"status"}"#)
-            .contains(r#""limits":null"#));
+        assert!(
+            s.handle_line(r#"{"command":"status"}"#)
+                .contains(r#""limits":null"#)
+        );
 
         // A cap in force is the envelope regime again.
-        assert!(s
-            .handle_line(r#"{"command":"set-power-limits","pl1":17,"pl2":17}"#)
-            .contains("ack"));
+        assert!(
+            s.handle_line(r#"{"command":"set-power-limits","pl1":17,"pl2":17}"#)
+                .contains("ack")
+        );
         assert_eq!(mode(&mut s).as_deref(), Some("envelope"));
         // And a clear returns to `none`.
-        assert!(s
-            .handle_line(r#"{"command":"clear-power-limits"}"#)
-            .contains("ack"));
+        assert!(
+            s.handle_line(r#"{"command":"clear-power-limits"}"#)
+                .contains("ack")
+        );
         assert_eq!(mode(&mut s).as_deref(), Some("none"));
     }
 

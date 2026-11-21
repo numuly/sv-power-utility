@@ -14,7 +14,7 @@
 
 use sv_core::{Curve, PowerLimits, Spp};
 use sv_hw::acpi::{Acpi, AcpiAction, MockAcpi};
-use sv_hw::planner::{plan, Context, ReadKind, ReplyPlan};
+use sv_hw::planner::{Context, ReadKind, ReplyPlan, plan};
 use sv_hw::platform;
 use sv_ipc::{Reply, Request};
 
@@ -466,9 +466,11 @@ fn mock_transport_sees_the_whole_sequence() {
 
     let mut failing = MockAcpi::new();
     failing.fail = true;
-    assert!(failing
-        .call(r"\_SB.PC00.LPCB.EC0.CEFM")
-        .unwrap_err()
-        .to_string()
-        .contains("AE_NOT_FOUND"));
+    assert!(
+        failing
+            .call(r"\_SB.PC00.LPCB.EC0.CEFM")
+            .unwrap_err()
+            .to_string()
+            .contains("AE_NOT_FOUND")
+    );
 }

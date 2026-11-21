@@ -10,9 +10,9 @@
 use std::path::Path;
 
 use sv_core::{
+    FAN_SOURCE_MAX_AGE_S, GovernorConfig, ManualFanState, PolicyRead, PolicySnapshot,
     classify_control, classify_fan_gate_read, classify_fan_source_read, classify_tier,
-    on_battery_from, GovernorConfig, ManualFanState, PolicyRead, PolicySnapshot,
-    FAN_SOURCE_MAX_AGE_S,
+    on_battery_from,
 };
 
 /// `CLOCK_BOOTTIME` in whole seconds; `None` when `/proc/uptime` cannot be read.
@@ -420,7 +420,8 @@ mod tests {
     struct AcOnly(std::path::PathBuf);
     impl Drop for AcOnly {
         fn drop(&mut self) {
-            std::env::remove_var("SV_POWER_SUPPLY_DIR");
+            // SAFETY: AcOnly is created only by tests holding crate::test_env::lock(); restoration stays under that same lock.
+            unsafe { std::env::remove_var("SV_POWER_SUPPLY_DIR") };
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -431,7 +432,8 @@ mod tests {
         std::fs::create_dir_all(&ac).expect("fake AC node");
         std::fs::write(ac.join("type"), "Mains\n").expect("type");
         std::fs::write(ac.join("online"), "1\n").expect("online");
-        std::env::set_var("SV_POWER_SUPPLY_DIR", &supply);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &supply) };
         AcOnly(supply)
     }
 
@@ -492,7 +494,8 @@ mod tests {
         std::fs::create_dir_all(&ac).expect("fake AC node");
         std::fs::write(ac.join("type"), "Mains\n").expect("type");
         // No `online` file: the state is unreadable.
-        std::env::set_var("SV_POWER_SUPPLY_DIR", &supply);
+        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &supply) };
         let _guard = AcOnly(supply);
         std::fs::write(dir.join("mode"), "sv\n").unwrap();
         std::fs::write(dir.join("tier"), "performance\n").unwrap();

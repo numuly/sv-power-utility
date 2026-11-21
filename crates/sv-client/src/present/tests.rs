@@ -3,7 +3,7 @@
 
 use super::*;
 use sv_core::{
-    classify_control, classify_tier, ControlMode, ControlRead, PolicyRead, PolicySource,
+    ControlMode, ControlRead, PolicyRead, PolicySource, classify_control, classify_tier,
 };
 
 /// A reachable, healthy auto/balanced view; the tests below turn one field at a time.
@@ -155,12 +155,14 @@ fn the_tooltip_is_the_status_sentence() {
         }),
         t.executor_silent()
     );
-    assert!(tip(&View {
-        t_max: Some(46.0),
-        temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
-        ..view_at(true)
-    })
-    .ends_with(t.overheated()));
+    assert!(
+        tip(&View {
+            t_max: Some(46.0),
+            temps: temps(&[("skin1", 44.0), ("vr", 46.0)]),
+            ..view_at(true)
+        })
+        .ends_with(t.overheated())
+    );
 }
 
 /// TASKS r95 T129: five tray-details rows -- the state sentence, then power, CPU, the
@@ -620,16 +622,20 @@ fn a_normal_vr_reading_is_not_overheating() {
     };
     assert!(!view.hot(), "VR 46 / skin 31 is a normal load");
     // The governor's own lines still trip it.
-    assert!(View {
-        temps: temps(&[("skin1", 43.0), ("vr", 47.0)]),
-        ..view_at(true)
-    }
-    .hot());
-    assert!(View {
-        temps: temps(&[("skin1", 31.0), ("vr", 52.0)]),
-        ..view_at(true)
-    }
-    .hot());
+    assert!(
+        View {
+            temps: temps(&[("skin1", 43.0), ("vr", 47.0)]),
+            ..view_at(true)
+        }
+        .hot()
+    );
+    assert!(
+        View {
+            temps: temps(&[("skin1", 31.0), ("vr", 52.0)]),
+            ..view_at(true)
+        }
+        .hot()
+    );
 }
 
 /// TASKS r138 S4: at a load edge the governor's own acquisition (`override:<n>` + the last
@@ -678,12 +684,14 @@ fn the_record_row_names_the_actual_record_problem() {
         "a fresh record must not add a row"
     );
     assert!(last(PolicySource::Missing, None, None).contains(t.no_record));
-    assert!(last(
-        PolicySource::Invalid,
-        Some("auto-tier file invalid: different boot"),
-        None
-    )
-    .contains(t.previous_boot));
+    assert!(
+        last(
+            PolicySource::Invalid,
+            Some("auto-tier file invalid: different boot"),
+            None
+        )
+        .contains(t.previous_boot)
+    );
     let stale = last(
         PolicySource::Invalid,
         Some("auto-tier file invalid: stale (240s old)"),
@@ -770,9 +778,11 @@ fn a_manual_source_is_the_only_non_marker_manual() {
         manual: false,
         ..view_at(true)
     };
-    assert!(view(sv_core::FanSource::Manual)
-        .status_sentence(&t)
-        .contains("手动"));
+    assert!(
+        view(sv_core::FanSource::Manual)
+            .status_sentence(&t)
+            .contains("手动")
+    );
     for source in [
         sv_core::FanSource::Released,
         sv_core::FanSource::Ec,
