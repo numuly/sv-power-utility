@@ -25,8 +25,8 @@ Python `panafanpwrd` 已退役；回滚默认是**上一版 v2 release**（`roll
 sudo scripts/run-all-tests.sh
 ```
 
-它依次执行：`cargo test --offline --locked --all-features` → **hostile-env** 全套（缺
-`acpi_call`、伪电池、临时 HOME/XDG，并行）→ offline locked build → `check-core-layering.sh`
+它依次执行：`cargo test --offline --locked --all-features -- --test-threads=1` → **hostile-env** 全套（缺
+`acpi_call`、伪电池、临时 HOME/XDG，同样 `--test-threads=1` 串行）→ offline locked build → `check-core-layering.sh`
 → **`check-write-sites.sh`（含 --self-test：每个 `hw.<write>(` 必须登记副作用）** →
 **`platform-drill.sh`（不支持机型零写入 + 删掉判定必须失败的反证）** →
 `cargo clippy --all-features --all-targets -- -D warnings` → `cargo fmt --all -- --check` →
