@@ -420,7 +420,7 @@ mod tests {
     struct AcOnly(std::path::PathBuf);
     impl Drop for AcOnly {
         fn drop(&mut self) {
-            // SAFETY: AcOnly is created only by tests holding crate::test_env::lock(); restoration stays under that same lock.
+            // SAFETY: AcOnly is created only by tests holding crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             unsafe { std::env::remove_var("SV_POWER_SUPPLY_DIR") };
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -432,7 +432,7 @@ mod tests {
         std::fs::create_dir_all(&ac).expect("fake AC node");
         std::fs::write(ac.join("type"), "Mains\n").expect("type");
         std::fs::write(ac.join("online"), "1\n").expect("online");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &supply) };
         AcOnly(supply)
     }
@@ -494,7 +494,7 @@ mod tests {
         std::fs::create_dir_all(&ac).expect("fake AC node");
         std::fs::write(ac.join("type"), "Mains\n").expect("type");
         // No `online` file: the state is unreadable.
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &supply) };
         let _guard = AcOnly(supply);
         std::fs::write(dir.join("mode"), "sv\n").unwrap();

@@ -1368,12 +1368,12 @@ mod tests {
         let _env = env_guard();
         let mailbox = std::env::temp_dir().join(format!("sv-r146-mailbox-{}", std::process::id()));
         std::fs::write(&mailbox, "").expect("mailbox");
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let err = run(&["--json", "--socket", "/nonexistent/sv-r146.sock"])
             .expect_err("an unreachable executor is exit 3");
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_ACPI_CALL") };
     }
 
@@ -1383,7 +1383,7 @@ mod tests {
     fn a_dark_overview_and_status_both_exit_zero() {
         let _env = env_guard();
         let absent = std::env::temp_dir().join(format!("sv-r146-absent-{}", std::process::id()));
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_ACPI_CALL", &absent) };
         let code =
             run(&["--socket", "/nonexistent/sv-r146.sock", "overview"]).expect("dark overview");
@@ -1392,7 +1392,7 @@ mod tests {
             ExitCode::SUCCESS,
             "overview without a mailbox is not an error"
         );
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_ACPI_CALL") };
     }
 
@@ -1553,12 +1553,12 @@ mod tests {
         let mailbox = dir.join("acpi-call");
         std::fs::write(&mailbox, "").unwrap();
         let _env = env_guard();
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let start = Instant::now();
         let err = run(&["--socket", path.to_str().unwrap(), "status"]).unwrap_err();
         let elapsed = start.elapsed();
-        // SAFETY: serialized by this module's env_guard() mutex; cargo test runs env-mutating tests one at a time.
+        // SAFETY: serialized by this module's env_guard() mutex, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_ACPI_CALL") };
 
         assert_eq!(err.code(), sv::cli::EXIT_UNREACHABLE, "{err}");

@@ -216,13 +216,13 @@ mod tests {
     fn governor_lock_path_honours_the_override() {
         let _env = crate::test_env::lock();
         let default = lock_path();
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var(LOCK_ENV, "/tmp/opencode/r67-explicit.lock") };
         assert_eq!(
             lock_path(),
             PathBuf::from("/tmp/opencode/r67-explicit.lock")
         );
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var(LOCK_ENV) };
         assert_eq!(lock_path(), default);
         assert_eq!(default, PathBuf::from(DEFAULT_GOVERNOR_LOCK));

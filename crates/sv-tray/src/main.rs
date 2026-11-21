@@ -138,7 +138,7 @@ mod trip_watch_tests {
         let (dir, path) = scratch("baseline");
         let (notify, log) = fake_notify(&dir);
         let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_NOTIFY_SEND", &notify) };
         let text = sv_client::present::text_for("en_US.UTF-8");
         let mut watch = TripWatch::default();
@@ -164,7 +164,7 @@ mod trip_watch_tests {
 
         // The same trip again (a writer that rewrites the same time) is not announced twice.
         assert_eq!(watch.observe(&path), None);
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_NOTIFY_SEND") };
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -175,9 +175,9 @@ mod trip_watch_tests {
         let (dir, path) = scratch("failure");
         let (notify, _log) = fake_notify(&dir);
         let _guard = NOTIFY_ENV.lock().unwrap_or_else(|err| err.into_inner());
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_NOTIFY_SEND", &notify) };
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("FAKE_NOTIFY_FAIL", "1") };
         let text = sv_client::present::text_for("en_US.UTF-8");
         let mut watch = TripWatch::default();
@@ -187,9 +187,9 @@ mod trip_watch_tests {
         let trip = watch.observe(&path).expect("change");
         watch.notify(&text, &trip);
         assert!(watch.logged_failure, "the failure must be recorded once");
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_NOTIFY_SEND") };
-        // SAFETY: serialized by the NOTIFY_ENV mutex in this module; no other test thread reads these keys.
+        // SAFETY: serialized by the NOTIFY_ENV mutex in this module, and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("FAKE_NOTIFY_FAIL") };
         let _ = std::fs::remove_dir_all(&dir);
     }

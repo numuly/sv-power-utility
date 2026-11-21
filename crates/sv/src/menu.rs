@@ -857,12 +857,12 @@ mod tests {
         let _env = crate::test_env::lock();
         let restore = std::env::var_os("SV_TRAY_BIN");
         if restore.is_none() {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             unsafe { std::env::set_var("SV_TRAY_BIN", "/nonexistent/sv-tray") };
         }
         let out = drive_unlocked_with(config, script, in_place, acpi_present, cpu_c);
         if restore.is_none() {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             unsafe { std::env::remove_var("SV_TRAY_BIN") };
         }
         out
@@ -1027,11 +1027,11 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("t\nt\nq\n"), true);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
 
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
@@ -1090,11 +1090,11 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("h\n?\ntray status\nq\n"), true);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
         assert!(
             out.matches(text.bad_choice).count() >= 3,
@@ -1115,7 +1115,7 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let out = drive_unlocked(
             &config,
@@ -1127,7 +1127,7 @@ mod tests {
             ],
             true,
         );
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert_eq!(
@@ -1149,11 +1149,11 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         let text = present::text();
         let out = drive_unlocked(&config, events("d\nt\nq\n"), true);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();
         assert!(
@@ -1356,7 +1356,7 @@ boot_id={boot}
             ),
         )
         .expect("record");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_PLATFORM_RECORD", &record) };
 
         let text = present::text_for("zh_CN.UTF-8");
@@ -1408,7 +1408,7 @@ boot_id={boot}
         assert!(normal.contains('●'), "{normal}");
         assert!(!blocked.contains('●'), "{blocked}");
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_PLATFORM_RECORD") };
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1419,15 +1419,15 @@ boot_id={boot}
         let _guard = crate::test_env::lock();
         let (config, dir) = temp_config();
         let (tray, _tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("FAKE_TRAY_FAIL", "1") };
         let text = present::text();
         let out = drive_unlocked(&config, events("t\nq\n"), true);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("FAKE_TRAY_FAIL") };
         assert!(out.contains("boom"), "the reason is shown: {out}");
         assert!(
@@ -1545,7 +1545,7 @@ boot_id={boot}
         let _guard = crate::test_env::lock();
         let (mut config, dir) = temp_config();
         let (tray, tray_log) = fake_tray(&dir);
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TRAY_BIN", &tray) };
         config.dry_run = true;
         let out = drive_unlocked(
@@ -1557,7 +1557,7 @@ q
             ),
             true,
         );
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_TRAY_BIN") };
 
         let calls = std::fs::read_to_string(&tray_log).unwrap_or_default();

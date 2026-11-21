@@ -3867,7 +3867,7 @@ mod tests {
         };
         write_guard(true, "ok");
         let old_guard = std::env::var_os("SV_TURBO_GUARD");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_TURBO_GUARD", &guard_path) };
 
         // AC + sv: reads auto, writes all three, json is flat.
@@ -3876,7 +3876,7 @@ mod tests {
         std::fs::write(ac.join("AC/type"), "Mains\n").unwrap();
         std::fs::write(ac.join("AC/online"), "1\n").unwrap();
         let old = std::env::var_os("SV_POWER_SUPPLY_DIR");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &ac) };
         assert!(turbo(&config, &[], false).unwrap().starts_with("auto"));
         let json: serde_json::Value =
@@ -4046,15 +4046,15 @@ mod tests {
         );
 
         match old {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             Some(value) => unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", value) },
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             None => unsafe { std::env::remove_var("SV_POWER_SUPPLY_DIR") },
         }
         match old_guard {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             Some(value) => unsafe { std::env::set_var("SV_TURBO_GUARD", value) },
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             None => unsafe { std::env::remove_var("SV_TURBO_GUARD") },
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -4420,18 +4420,18 @@ mod tests {
         let mailbox = dir.join("call");
         std::fs::write(&mailbox, "").expect("mailbox");
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_ACPI_CALL", &absent) };
         let err = CliError::unreachable("no usable answer");
         assert!(err.to_string().contains("acpi_call not found"), "{err}");
         assert!(err.to_string().contains("see sv doctor"), "{err}");
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_ACPI_CALL", &mailbox) };
         let err = CliError::unreachable("no usable answer");
         assert_eq!(err.to_string(), "no usable answer");
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_ACPI_CALL") };
         std::fs::remove_dir_all(&dir).ok();
     }

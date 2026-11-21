@@ -593,7 +593,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let path = dir.join("stat");
         let old = std::env::var_os("SV_PROC_STAT");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_PROC_STAT", &path) };
         let host = crate::host::FileHost::new(&GovernorConfig::default());
         let proc_stat = |user: u64| {
@@ -638,10 +638,10 @@ mod tests {
         assert_eq!(host.cpu_busy_pct(), None);
         assert_eq!(host.cpu_busy_cores(), None, "zero delta is not a sample");
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_PROC_STAT") };
         if let Some(old) = old {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             unsafe { std::env::set_var("SV_PROC_STAT", old) };
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -663,7 +663,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let path = dir.join("stat");
         let old = std::env::var_os("SV_PROC_STAT");
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::set_var("SV_PROC_STAT", &path) };
         let host = crate::host::FileHost::new(&GovernorConfig::default());
         // Real /proc/stat shape: the aggregate `cpu` row is the SUM of the per-core rows.
@@ -734,10 +734,10 @@ mod tests {
         );
         assert_eq!(host.cpu_busy_cores(), Some((8, 8)));
 
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_PROC_STAT") };
         if let Some(old) = old {
-            // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+            // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
             unsafe { std::env::set_var("SV_PROC_STAT", old) };
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -818,7 +818,7 @@ mod tests {
             std::fs::create_dir_all(&path).expect("create the fake cpufreq dir");
             std::fs::write(path.join("energy_performance_preference"), value).expect("write epp");
         }
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe {
             std::env::set_var(
                 "SV_EPP_GLOB",
@@ -826,7 +826,7 @@ mod tests {
             )
         };
         assert_eq!(super::sysfs_epp().as_deref(), Some("performance"));
-        // SAFETY: serialized by crate::test_env::lock(); cargo test runs env-mutating tests under one mutex.
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("SV_EPP_GLOB") };
         let _ = std::fs::remove_dir_all(dir);
     }
