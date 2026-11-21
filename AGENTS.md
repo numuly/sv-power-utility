@@ -42,8 +42,8 @@ sudo scripts/run-all-tests.sh
 - 缺 Python oracle 时门禁硬 FAIL：`run-all-tests.sh` 会先探测 `$ROOT/../sv-legacy/legacy/nagi`、
   `/root/sv-legacy/legacy/nagi`、`/root/sv-backup`；都没有就按提示 clone `mint/sv-legacy`
   并把 `PY_ORACLE_DIR` 指向 `legacy/nagi`。**不要新建目录或套件去凑**。
-- 工具链锁在 `rust-toolchain.toml`（channel 1.93.1，rustup 用户的 pin）。本机是 Fedora 45，
-  rustc 来自发行版包（`rustc 1.99.1`，Fedora 1.99.1-2.fc45）而非 rustup，所以该文件在本机
+- 工具链锁在 `rust-toolchain.toml`（channel 1.100.0，rustup 用户的复现 pin）。本机是 Fedora 45，
+  rustc 来自发行版包（`rustc 1.100.0`，Fedora 1.100.0-1.fc45）而非 rustup，所以该文件在本机
   是惰性的；clippy/rustfmt 是配套 RPM 包。换机器前先确认版本。
 - 复现构建 / 校验和：`scripts/repro-build.sh`。
 
@@ -110,8 +110,8 @@ hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步�
 - 代码注释用英文、文档用中文（现状），同一文件保持一致。
 - lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
 - edition 2021。三个数字分开说，别再混成“MSRV”：**编译契约 = `Cargo.toml` 的
-  `rust-version = 1.89`**；**rustup pin = `rust-toolchain.toml` 的 1.93.1**；
-  **本机发行版 rustc = 1.99.1**。不要顺手升。
+  `rust-version = 1.89`**；**rustup 复现 pin = `rust-toolchain.toml` 的 1.100.0**；
+  **本机发行版 rustc = 1.100.0**。MSRV 与复现 pin 是两个概念，不要混，也不要顺手升。
 
 ## 真机部署（危险区）
 

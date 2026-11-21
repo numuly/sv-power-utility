@@ -50,8 +50,8 @@ sv-v2/
 ## 构建
 
 离线、锁定依赖。三个版本数字分开说：编译契约 = `Cargo.toml` 的 `rust-version = 1.89`；
-rustup pin = `rust-toolchain.toml` 的 1.93.1；本机发行版 rustc = 1.99.1（该文件在非 rustup
-环境是惰性的，以 `rustc --version` 为准）：
+rustup pin = `rust-toolchain.toml` 的 1.100.0；本机发行版 rustc = 1.100.0（该文件在非 rustup
+环境是惰性的，以 `rustc --version` 为准；MSRV `rust-version = 1.89` 是另一回事）：
 
 ```sh
 cargo build --release --offline --locked -p sv

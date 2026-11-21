@@ -7,7 +7,7 @@ sha256。
 
 | 项 | 落点 |
 |---|---|
-| rustc 版本 | `rust-toolchain.toml`（1.93.1），CI/脚本用 `--locked` |
+| rustc 版本 | `rust-toolchain.toml`（rustup pin 1.100.0；本机无 rustup，实际 rustc 1.100.0），CI/脚本用 `--locked` |
 | 依赖图 | `Cargo.lock`（已提交）；`--offline --locked` 保证不拉网络 |
 | 依赖源码 | `cargo vendor`（可选）；本机即离线 registry |
 | 路径无关 | `--remap-path-prefix=$PWD=/sv`（顶层 cargo 参数；`repro-build.sh` 已设） |
@@ -17,14 +17,14 @@ sha256。
 
 ## 工具链与 lint（`scripts/run-all-tests.sh` 的硬门禁）
 
-2026-11-08 现状：Fedora 45，rustc 1.99.1（发行版包 `rustc-1.99.1-2.fc45`，**无 rustup**），
+2026-11-21 现状：Fedora 45，rustc 1.100.0（发行版包 `rustc-1.100.0-1.fc45`，**无 rustup**），
 lint 工具是配套 RPM：
 
 ```sh
 sudo dnf install -y rustfmt clippy   # 与发行版 rustc 配套
 ```
 
-（上一代 Ubuntu 环境锁的是 rustup channel 1.93.1；`rust-toolchain.toml` 在本机是惰性的。）
+（rustup 用户由 `rust-toolchain.toml` 的 channel 1.100.0 复现；该文件在本机是惰性的。MSRV 是 Cargo.toml 的 `rust-version = 1.89`，与复现 pin 是两个概念。）
 
 装好后 `run-all-tests.sh` 会真正执行并作为**硬门禁**（任一失败即整体失败）：
 
