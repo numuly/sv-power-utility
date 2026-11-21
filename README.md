@@ -213,7 +213,9 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 
 ## 安全 / fail-safe
 
-- 治理器 `#![forbid(unsafe_code)]`，无特权，沿用 `10-hardening.conf` 沙箱。
+- 治理器生产构建 forbid unsafe（4 个 crate 根是 `cfg_attr(not(test), …)`），无特权，
+  沿用 `10-hardening.conf` 沙箱；测试构建有 60 处受控 unsafe，依据见
+  `ec/evidence/r169-unsafe-audit-20261121.md`。
 - 基线 cool；`ExecStopPost` 拉回 cool；`RestartSteps` 防抖；`panic=abort`。
 - 独立热哨兵（`sentinel/` + timer）三条触发路径**均已接线**（温度、`failed`、心跳超时都
   有断言用例；温度那条是**阈值置 0 的隔离演练**，真实 90 °C 过热未做 —— 见 `DEPLOYMENT.md`）：
