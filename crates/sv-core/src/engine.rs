@@ -913,12 +913,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS r164 S2: the bootstrap released our own duty on a cool machine. The fan
         // controller must follow in the SAME tick: left in Load, the fan step below would aim
         // at the 28 C load target and re-acquire `_FSL`, undoing the release.
+        // TASKS r165 S2: a DRY RUN writes neither `_FSL` nor the fan state, so it must not claim
+        // the release happened (and must not move our in-memory gate either). `curve.rs` already
+        // says `[dry-run] would release the continuous fan`; keep that wording and make this
+        // edge conditional too.
         if let Some(at) = outcome.bootstrap_released {
-            self.fan.force_idle();
-            self.journal.event(&format!(
-                "fan gate: -> idle (bootstrap@{at}s released the continuous fan; {}C)",
-                ctx.t
-            ));
+            if self.config.dry_run {
+                self.journal.event(&format!(
+                    "[dry-run] fan gate would go idle (bootstrap@{at}s would release the \
+                     continuous fan; {}C)",
+                    ctx.t
+                ));
+            } else {
+                self.fan.force_idle();
+                self.journal.event(&format!(
+                    "fan gate: -> idle (bootstrap@{at}s released the continuous fan; {}C)",
+                    ctx.t
+                ));
+            }
         }
         if outcome.applied {
             self.loop_state.pending_resume = false;

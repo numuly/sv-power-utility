@@ -343,10 +343,15 @@ impl CurveController {
                     ));
                     return Ok(CurveOutcome::default());
                 }
-                journal.event(&format!(
-                    "temp={}C bootstrap@{at}s: released the continuous fan (cool/idle)",
-                    input.t
-                ));
+                // TASKS r165 S2: only a LANDED write may be called "released". In a dry run
+                // the hypothetical is already stated above; do not print a second line that
+                // looks like a real hand-back in a shadow trace.
+                if !input.dry_run {
+                    journal.event(&format!(
+                        "temp={}C bootstrap@{at}s: released the continuous fan (cool/idle)",
+                        input.t
+                    ));
+                }
                 // The executor's claim still says `override:<our duty>` (that is OUR write),
                 // which `plan_action` would call a human takeover and consume the point
                 // without writing. Apply the bootstrap directly instead.
@@ -367,10 +372,17 @@ impl CurveController {
                     outcome.ok
                 };
                 if applied {
-                    journal.event(&format!(
-                        "temp={}C bootstrap@{at}s: forcing desired={}",
-                        input.t, input.desired
-                    ));
+                    if input.dry_run {
+                        journal.event(&format!(
+                            "[dry-run] would force desired={} for bootstrap@{at}s",
+                            input.desired
+                        ));
+                    } else {
+                        journal.event(&format!(
+                            "temp={}C bootstrap@{at}s: forcing desired={}",
+                            input.t, input.desired
+                        ));
+                    }
                     self.gov.ledger.bootstrap.mark_done(at);
                     self.last_reassert = input.now;
                 } else {
