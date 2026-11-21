@@ -591,8 +591,9 @@ pub const COMMANDS: &[Command] = &[
                 plus the path of the file itself. `heartbeat` is the INI key; the output row \
                 is `heartbeat_file` (path or `none`) plus `heartbeat_note`. The runtime \
                 `--heartbeat` overrides it. `lever`/`lever_dirty` honour SV_LEVER_PATH/\
-                SV_LEVER_DIRTY_PATH; `auto_tier_file`/`fan_source_file`/`manual_fan_file` are \
-                fixed defaults with no INI key and no env override. The live heartbeat age \
+                SV_LEVER_DIRTY_PATH; `auto_tier_file`/`fan_source_file`/`fan_gate_file`/\
+                `manual_fan_file` are fixed defaults with no INI key and no env override. \
+                The live heartbeat age \
                 is in `sv doctor`/`sv status`. Read-only: writes nothing.",
         action: Action::Config,
         group: Group::Telemetry,
@@ -1999,6 +2000,12 @@ pub fn format_config(config: &GovernorConfig, path: &std::path::Path, json: bool
         (
             "fan_source_file",
             config.fan_source_file.display().to_string(),
+        ),
+        // TASKS r165 S3: the gate record is the sibling of fan-source; a reader must be able
+        // to find it without guessing the fixed default path.
+        (
+            "fan_gate_file",
+            config.fan_gate_file.display().to_string(),
         ),
         (
             "manual_fan_file",
@@ -3416,10 +3423,15 @@ mod tests {
             "lever_dirty",
             "auto_tier_file",
             "fan_source_file",
+            "fan_gate_file",
             "manual_fan_file",
         ] {
             assert!(value(key).is_some(), "missing {key} in {text}");
         }
+        assert_eq!(
+            value("fan_gate_file").as_deref(),
+            Some(config.fan_gate_file.display().to_string().as_str())
+        );
 
         // TASKS r90 T116: EVERY line is `key` + at least one space + value. The longest key
         // (`fan_target_c_performance`) used to swallow its separator.
@@ -3446,6 +3458,10 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(parsed["vendor_min_busy_pct"], "70");
         assert_eq!(parsed["heartbeat_file"], "none");
+        assert_eq!(
+            parsed["fan_gate_file"],
+            config.fan_gate_file.display().to_string()
+        );
         assert!(parsed["heartbeat_note"]
             .as_str()
             .unwrap_or("")
