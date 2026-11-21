@@ -9,6 +9,7 @@
 #   /run/sv-sentinel                 0755 sv   sv-ctl   (group may read, not write)
 #   /run/sv-sentinel/governor.lock   0644 sv   sv-ctl   (owner writes the holder record)
 #   /run/sv-sentinel/epp-applied     0644 root root    (diagnostic, not a secret)
+#   /run/sv-sentinel/fan-gate        0644 sv   sv-ctl   (gate record, governor-written)
 #
 # Read-only: no file is created or modified. Needs root for `runuser` and the owner checks.
 set -euo pipefail
@@ -17,6 +18,7 @@ DIR=/run/sv-sentinel
 LOCK="$DIR/governor.lock"
 APPLIED="$DIR/epp-applied"
 GUARD="$DIR/turbo-guard"
+GATE="$DIR/fan-gate"
 # TASKS r118 T203: overridable so the negative self-test can use a user that does not exist:
 #   SV_PERMS_USER=no-such-user scripts/check-runtime-perms.sh   # must FAIL, not pass
 USER="${SV_PERMS_USER:-fedora}"
@@ -65,6 +67,20 @@ check "governor.lock is 0644 sv sv-ctl (saw $lock_mode $lock_owner $lock_group)"
   test "$lock_mode $lock_owner $lock_group" = "644 sv sv-ctl"
 check "the sv governor can write governor.lock" runuser -u sv -- test -w "$LOCK"
 check "$USER cannot write governor.lock" not_writable_by "$LOCK"
+
+# TASKS r165 S4: the idle/load gate record is published by the governor (atomic write), so it
+# has the same contract as the fan source: 0644 sv:sv-ctl, readable by the panel, not writable.
+# No tmpfiles entry: an empty file created at boot would only be a stale record.
+if [ -f "$GATE" ]; then
+  read -r gate_mode gate_owner gate_group <<<"$(stat -c '%a %U %G' "$GATE")"
+  check "fan-gate is 0644 sv sv-ctl (saw $gate_mode $gate_owner $gate_group)" \
+    test "$gate_mode $gate_owner $gate_group" = "644 sv sv-ctl"
+  check "$USER can read fan-gate" runuser -u "$USER" -- test -r "$GATE"
+  check "$USER cannot write fan-gate" not_writable_by "$GATE"
+else
+  echo "FAIL $GATE is missing (the governor has not published a gate yet)" >&2
+  fail=1
+fi
 
 # TASKS r173: `sv-epp.sh` used to claim 0640 root:sv-ctl and silently fall back to 0644
 # (the unit has CAP_DAC_OVERRIDE, not CAP_CHOWN). The file is a diagnostic; assert the real
