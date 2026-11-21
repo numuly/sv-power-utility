@@ -77,8 +77,9 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 | `RUSTSEC-2026-0370` | `zvariant` | unmaintained；同上 |
 | `RUSTSEC-2026-0372` | `zvariant_derive` | unmaintained；同上 |
 
-- 现状：`zbus 5.19.0` + `ksni 0.3.6`；索引里 13 个 ksni 版本全部声明 `zbus = "^5"`，
-  没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在本机源码缓存，不能离线 `--locked` 构建。
+- 现状：`zbus 5.19.0` + `ksni 0.3.7`；crates.io 目前 16 个 ksni 版本（全部已发布版本）
+  全部声明 `zbus = "^5"`，没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在本机源码缓存，
+  不能离线 `--locked` 构建。
 - **不跑托盘就没有这条链**：`sv`/`sv-hw`/`sv-epp`/sentinel 不依赖 zbus；即使托盘不上，
   治理器照常工作。
 - **升级条件**：ksni 发布支持 zbus 6 的版本 **并且** 本机能离线源码构建（`--offline
