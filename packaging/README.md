@@ -56,9 +56,12 @@ sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environm
 
 ## 账号声明（sv.sysusers）
 
-`packaging/sv.sysusers` 声明组 `sv-ctl`、用户 `sv`（主组 sv-ctl）和用户 `sv-hw`，
-全部动态分配 uid/gid，不写数字。`sv-hw` 不是多余的：`/etc/sv-hw.conf` 的
-`run_as = sv-hw` 让执行器打开 EC 后降权到该用户；本机实测进程 Uid/Gid 均为 sv-hw、CapEff 0。
+`packaging/sv.sysusers` 声明组 `sv-ctl`、用户 `sv` 和用户 `sv-hw`，全部动态分配 uid/gid，
+不写数字。`sv` 行用 `-:sv-ctl` **显式指定主组**为已声明的 `sv-ctl`（UID 动态分配）：
+这样不会隐式创建同名 `sv` 组，与本机 `id sv`（gid=sv-ctl）一致；`sv.service` 里的
+`Group=sv-ctl` 仍保留，两者一致而不是靠单元兜底。`sv-hw` 行保持动态 uid/gid、主组 sv-hw，
+不是多余的：`/etc/sv-hw.conf` 的 `run_as = sv-hw` 让执行器打开 EC 后降权到该用户；
+本机实测进程 Uid/Gid 均为 sv-hw、CapEff 0。
 
 - RPM：`Source1: sv.sysusers`，`%pre` 里 `%sysusers_create_package sv %{SOURCE1}`。
 - DEB：把文件装成 `debian/sv.sysusers`（systemd-sysusers 会读取），或在 `postinst` 调
