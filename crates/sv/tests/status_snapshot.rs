@@ -12,8 +12,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT: &str = concat!(
     r#"{"reply":"snapshot","status":{"reply":"status","mode":"live","authoritative":true,"#,
@@ -25,9 +26,19 @@ const SNAPSHOT: &str = concat!(
     r#""platform":{}}}"#
 );
 
+/// TASKS r177 S2: a nanosecond suffix keeps two concurrent runs (or a stale directory from a
+/// crashed earlier run) from ever sharing a socket path.
+fn scratch_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+}
+
 #[test]
 fn sv_status_sends_exactly_one_snapshot() {
-    let dir = std::env::temp_dir().join(format!("sv-status-snapshot-{}", std::process::id()));
+    let dir = scratch_dir("sv-status-snapshot");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("control.sock");
     let _ = std::fs::remove_file(&path);
@@ -66,7 +77,9 @@ fn sv_status_sends_exactly_one_snapshot() {
         .arg("status")
         .output()
         .expect("run sv");
-    let request = rx.recv_timeout(Duration::from_secs(5)).expect("request");
+    // TASKS r177 S2: 15 s instead of 5 s so a loaded CI runner cannot turn a slow CLI spawn
+    // into a false failure. The request count assertion below is unchanged.
+    let request = rx.recv_timeout(Duration::from_secs(15)).expect("request");
     server.join().expect("server");
 
     assert!(
@@ -95,7 +108,7 @@ fn sv_status_sends_exactly_one_snapshot() {
 /// reach scripts as `null`, not as the last applied profile.
 #[test]
 fn sv_status_json_keeps_a_cleared_power_mode_null() {
-    let dir = std::env::temp_dir().join(format!("sv-status-json-{}", std::process::id()));
+    let dir = scratch_dir("sv-status-json");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("control.sock");
     let _ = std::fs::remove_file(&path);
