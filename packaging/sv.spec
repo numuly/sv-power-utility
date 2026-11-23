@@ -1,0 +1,209 @@
+Name:           sv
+Version:        2.0.0
+Release:        1%{?dist}
+Summary:        Temperature-driven fan and power governor for Panasonic CF-SV1
+License:        MIT
+URL:            https://github.com/mint/sv
+Source0:        %{name}-%{version}.tar.gz
+Source1:        vendor.tar.gz
+Source2:        sv.sysusers
+
+ExclusiveArch:  x86_64
+
+# This is a virtual workspace: the declarative cargo buildsystem would call the cargo
+# install macro (which cannot install a virtual manifest) before our install body. Keep
+# the explicit prep/build/check macros below and disable the auto-selected stages.
+%global __buildsystem nil
+# The manifest hashes the installed binaries. RPM's debuginfo stripping rewrites them after
+# %install, so keep the binaries byte-for-byte as built; unstripped is acceptable for a
+# small in-tree Rust stack and keeps `sv doctor` from reporting a false hash mismatch.
+%global __strip /bin/true
+%global _enable_debug_package 0
+%global debug_package %{nil}
+# Override the auto-selected declarative install stage: a virtual manifest cannot be
+# installed by the cargo install macro, and this spec installs the three binaries by hand.
+%define buildsystem_cargo_install() %{nil}
+
+# Hardware contract: ONLY CFSV1* / Panasonic Let's Note CF-SV1. The AML path, command
+# bytes, registers and temperature tables are CF-SV1 constants; no other model is supported.
+BuildRequires:  cargo-rpm-macros
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  rustfmt
+BuildRequires:  clippy
+BuildRequires:  systemd-rpm-macros
+BuildRequires:  glibc-langpack-zh
+
+Requires:       systemd
+Requires:       python3
+Requires:       bash
+# acpi_call-dkms is supplied by COPR (1.2.2-1.fc45 on this machine), not by Fedora proper.
+# Configure the COPR before installing this package; the build itself is offline/vendored.
+Requires:       acpi_call-dkms
+Requires:       dkms
+# The accounts are created by the %pre sysusers scriptlet, so declare them as provided.
+Provides:       user(sv) = %{version}-%{release}
+Provides:       group(sv) = %{version}-%{release}
+Provides:       group(sv-ctl) = %{version}-%{release}
+Provides:       user(sv-hw) = %{version}-%{release}
+Provides:       group(sv-hw) = %{version}-%{release}
+%{?systemd_requires}
+
+%description
+SV v2 is a temperature-driven fan and power governor for the Panasonic CF-SV1.
+It has an unprivileged governor and a single-writer EC executor.
+Only CFSV1* hardware is supported.
+
+Installation does not enable the closed loop. The owner must enable the units
+and run sv mode sv after reviewing the machine.
+
+%package -n sv-tray
+Summary:        Status-notifier tray for SV (optional; headless installs can skip it)
+Requires:       sv = %{version}-%{release}
+
+%description -n sv-tray
+The optional status-notifier tray for the SV governor.
+It is a policy client only and never writes EC registers.
+
+%prep
+%autosetup -n %{name}-%{version}
+# Source1 is a cargo vendor tarball containing a top-level vendor/ directory.
+tar -xf %{SOURCE1}
+%cargo_prep -v vendor
+
+# Relocate every runtime path listed in packaging/README.md. The upstream defaults stay
+# untouched in the git repository (the production CF-SV1 keeps /usr/local/...); only this
+# build tree is rewritten. Do the manifest first: it lives in datadir, not libexecdir.
+sed -i \
+  -e 's|/usr/local/lib/sv/manifest.sha256|%{_datadir}/sv/manifest.sha256|g' \
+  -e 's|/usr/local/bin|%{_bindir}|g' \
+  -e 's|/usr/local/lib/sv|%{_libexecdir}/sv|g' \
+  -e 's|/usr/local/share/doc/sv|%{_datadir}/doc/sv|g' \
+  -e 's|/root/sv1/ec/evidence|/var/lib/sv/evidence|g' \
+  systemd/*.service systemd/*.timer systemd/*.path \
+  systemd/sv.service.d/*.conf systemd/sv-sentinel.service.d/*.conf \
+  scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
+  crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
+# The installed helpers import soak_common from the package libexecdir, not from /usr/bin.
+sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "%{_libexecdir}/sv")|' \
+  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
+
+# These two are libraries that are sourced/imported, not programs. Drop their shebangs so
+# rpmlint does not treat a 0644 helper as a broken executable.
+sed -i '1{/^#!/d}' scripts/soak_common.py scripts/sv-paths.sh
+
+# Fedora's buildrequire generator resolves crate() dependencies against the distro registry;
+# this package vendors its exact lockfile, so per Fedora Rust guidelines that step is skipped.
+# The cargo config written by the prep macro with the vendor directory is the only source.
+
+%build
+%cargo_build -a
+
+%install
+# The cargo install macro cannot install a virtual workspace manifest; install the three
+# binaries from the rpm profile explicitly instead. The test suite runs in the check section.
+install -d -m 0755 %{buildroot}%{_bindir}
+for bin in sv sv-hw sv-tray; do
+  install -m 0755 target/rpm/$bin %{buildroot}%{_bindir}/$bin
+done
+
+install -d -m 0755 %{buildroot}%{_libexecdir}/sv
+install -m 0755 scripts/sv-epp.sh %{buildroot}%{_libexecdir}/sv/sv-epp.sh
+install -m 0755 scripts/sv-acpi-guard.sh %{buildroot}%{_libexecdir}/sv/sv-acpi-guard.sh
+install -m 0755 sentinel/sv-sentinel.sh %{buildroot}%{_libexecdir}/sv/sv-sentinel.sh
+install -m 0644 scripts/sv-paths.sh %{buildroot}%{_libexecdir}/sv/sv-paths.sh
+install -m 0755 scripts/soak-sample.py %{buildroot}%{_bindir}/sv-soak-sample
+install -m 0755 scripts/soak-verdict.py %{buildroot}%{_bindir}/sv-soak-verdict
+install -m 0755 scripts/soak-drive.py %{buildroot}%{_bindir}/sv-soak-drive
+install -m 0644 scripts/soak_common.py %{buildroot}%{_libexecdir}/sv/soak_common.py
+
+install -d -m 0755 %{buildroot}%{_unitdir}
+for unit in sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path \
+            sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer \
+            sv-acpi-guard.service; do
+  install -m 0644 systemd/$unit %{buildroot}%{_unitdir}/$unit
+done
+install -d -m 0755 %{buildroot}%{_unitdir}/sv.service.d
+install -d -m 0755 %{buildroot}%{_unitdir}/sv-sentinel.service.d
+install -m 0644 systemd/sv.service.d/*.conf %{buildroot}%{_unitdir}/sv.service.d/
+install -m 0644 systemd/sv-sentinel.service.d/*.conf %{buildroot}%{_unitdir}/sv-sentinel.service.d/
+
+install -D -m 0644 systemd/sv.conf.example %{buildroot}%{_sysconfdir}/sv.conf
+install -D -m 0644 systemd/sv-hw.conf.example %{buildroot}%{_sysconfdir}/sv-hw.conf
+install -D -m 0644 systemd/sv-profiles.conf.example %{buildroot}%{_sysconfdir}/sv-profiles.conf
+install -D -m 0644 systemd/64-sv-epp-power.rules %{buildroot}%{_udevrulesdir}/64-sv-epp-power.rules
+install -D -m 0644 systemd/sv-sentinel.tmpfiles.conf %{buildroot}%{_tmpfilesdir}/sv-sentinel.conf
+
+install -d -m 0755 %{buildroot}%{_datadir}/sv
+( cd %{buildroot}%{_bindir} && sha256sum sv sv-hw sv-tray ) \
+  > %{buildroot}%{_datadir}/sv/manifest.sha256
+install -d -m 0755 %{buildroot}/var/lib/sv/evidence
+
+install -D -m 0644 docs/man/sv.1 %{buildroot}%{_mandir}/man1/sv.1
+gzip -n %{buildroot}%{_mandir}/man1/sv.1
+%cargo_vendor_manifest
+%cargo_license_summary -a
+%cargo_license -a
+
+%check
+# The menu tests assert the zh_CN wording in several places; the build root defaults to C
+# and would pick the English Text table. zh_CN.utf8 is part of glibc-langpack-zh on Fedora.
+export LANG=zh_CN.utf8
+export LC_ALL=zh_CN.utf8
+%{__cargo} test --offline --locked --all-features --profile rpm -- --test-threads=1
+
+%pre
+%sysusers_create_package sv %{SOURCE2}
+
+%post
+%systemd_post sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
+systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
+
+%preun
+%systemd_preun sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
+
+%postun
+%systemd_postun_with_restart sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
+
+%files
+%license LICENSE cargo-vendor.txt
+%doc README.md DESIGN.md REPRODUCIBLE.md DEPLOYMENT.md
+%doc docs/FINDINGS.md docs/GATES.md docs/GLOSSARY.md docs/OWNERSHIP.md
+%doc docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md
+%{_bindir}/sv
+%{_bindir}/sv-hw
+%{_bindir}/sv-soak-sample
+%{_bindir}/sv-soak-verdict
+%{_bindir}/sv-soak-drive
+%dir %{_libexecdir}/sv
+%{_libexecdir}/sv/soak_common.py
+%{_libexecdir}/sv/sv-epp.sh
+%{_libexecdir}/sv/sv-sentinel.sh
+%{_libexecdir}/sv/sv-acpi-guard.sh
+%{_libexecdir}/sv/sv-paths.sh
+%{_unitdir}/*.service
+%{_unitdir}/*.timer
+%{_unitdir}/*.path
+%dir %{_unitdir}/sv.service.d
+%{_unitdir}/sv.service.d/*.conf
+%dir %{_unitdir}/sv-sentinel.service.d
+%{_unitdir}/sv-sentinel.service.d/*.conf
+%config(noreplace) %{_sysconfdir}/sv.conf
+%config(noreplace) %{_sysconfdir}/sv-hw.conf
+%config(noreplace) %{_sysconfdir}/sv-profiles.conf
+%{_udevrulesdir}/64-sv-epp-power.rules
+%{_tmpfilesdir}/sv-sentinel.conf
+%{_datadir}/sv/manifest.sha256
+%dir /var/lib/sv
+%dir /var/lib/sv/evidence
+%ghost %attr(0755,sv,sv-ctl) /run/sv-sentinel
+%ghost %attr(0644,sv,sv-ctl) /run/sv-sentinel/governor.lock
+%ghost %attr(0755,root,root) /run/sv-platform
+%{_mandir}/man1/sv.1*
+
+%files -n sv-tray
+%{_bindir}/sv-tray
+
+%changelog
+* Mon Nov 23 2026 sv v2 <sv@example.invalid> - 2.0.0-1
+- Initial offline-vendored Fedora package for CF-SV1; no automatic enablement.
