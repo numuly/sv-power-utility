@@ -1476,14 +1476,20 @@ enum State {
 /// The four reading VALUES (power, CPU, hottest EC part, fan). `-` when the executor is unreachable
 /// or a value is missing; the band only with an effective tier.
 fn readings(view: &View, t: &Text) -> [String; 4] {
+    readings_with_power_hint(view, t, true)
+}
+
+/// The four cells. `power_hint` is true for the terminal surfaces (`sv overview`, the menu
+/// page): they have room for the settable band. The tray passes false (TASKS r173 S2).
+fn readings_with_power_hint(view: &View, t: &Text, power_hint: bool) -> [String; 4] {
     let power = if view.reachable {
         view.power_w.map_or_else(
             || "-".to_owned(),
             |watts| match view.power_band() {
-                Some((low, high)) => {
+                Some((low, high)) if power_hint => {
                     format!("{watts:.1} W ({low}-{high} W {})", t.band_hint)
                 }
-                None => format!("{watts:.1} W"),
+                _ => format!("{watts:.1} W"),
             },
         )
     } else {
@@ -1527,12 +1533,27 @@ pub fn readings_rows(view: &View, t: &Text) -> Vec<String> {
         .collect()
 }
 
-/// The tray's five rows (TASKS r58/r61, r95 T129): the SAME status sentence the tooltip and
-/// the terminal show, FIRST (no `状态:` label), then the four readings with colons.
+/// The tray's four reading rows (TASKS r173 S2): `label: value` using the shared colon (it
+/// already carries the single trailing space) and NO `display_width` padding. The tray renders
+/// proportional text, where the terminal's column alignment looks ragged. The power cell also
+/// drops the settable-band hint; the terminal's `readings_rows` keeps both.
+#[must_use]
+pub fn tray_readings_rows(view: &View, t: &Text) -> Vec<String> {
+    let [power, cpu, hottest, fan] = readings_with_power_hint(view, t, false);
+    let labels = [t.power_label, t.cpu_label, t.hottest_label, t.fan_label];
+    labels
+        .iter()
+        .zip([power, cpu, hottest, fan])
+        .map(|(label, value)| format!("{label}{}{value}", t.colon))
+        .collect()
+}
+
+/// The tray's five rows (TASKS r58/r61, r95 T129, r173 S2): the SAME status sentence the
+/// tooltip and the terminal show, FIRST (no `状态:` label), then the four tray readings.
 #[must_use]
 pub fn details_rows(view: &View, t: &Text) -> Vec<String> {
     let mut rows = vec![view.status_text(t)];
-    rows.extend(readings_rows(view, t));
+    rows.extend(tray_readings_rows(view, t));
     rows
 }
 

@@ -186,22 +186,9 @@ fn the_details_rows_are_five_and_in_user_words() {
     let details = rows(&view);
     assert_eq!(details.len(), 5, "{details:?}");
     assert_eq!(details[0], view.status_text(&t), "the sentence comes first");
-    let cell = |label: &str| {
-        let width = [t.power_label, t.cpu_label, t.hottest_label, t.fan_label]
-            .iter()
-            .map(|label| display_width(label))
-            .max()
-            .unwrap_or(0);
-        format!(
-            "{label}{}{}",
-            t.colon,
-            " ".repeat(width.saturating_sub(display_width(label)))
-        )
-    };
-    assert_eq!(
-        details[1],
-        format!("{}{}", cell(t.power_label), "3.0 W (3-17 W 本档可设)")
-    );
+    // TASKS r173 S2: the tray is proportional text, so no column padding and no band hint.
+    let cell = |label: &str| format!("{label}{}", t.colon);
+    assert_eq!(details[1], format!("{}{}", cell(t.power_label), "3.0 W"));
     assert_eq!(details[2], format!("{}{}", cell(t.cpu_label), "33 °C"));
     assert_eq!(
         details[3],
@@ -211,6 +198,17 @@ fn the_details_rows_are_five_and_in_user_words() {
     assert_eq!(
         details[4],
         format!("{}{}({})", cell(t.fan_label), t.fan_ec, t.quiet)
+    );
+    for row in &details[1..] {
+        assert!(
+            !row.contains("  "),
+            "the tray rows carry no column padding: {row:?}"
+        );
+    }
+    assert!(
+        !details[1].contains("本档可设") && !details[1].contains(" W ("),
+        "the tray power cell drops the settable range: {:?}",
+        details[1]
     );
 
     // The tray rows are the four readings only: no technical detail rows.
@@ -1090,7 +1088,7 @@ fn only_the_accent_danger_and_dim_sgr_codes_are_used() {
 #[test]
 fn the_power_row_carries_the_tiers_range() {
     let t = text_for("zh_CN.UTF-8");
-    let power = |view: &View| rows(view)[1].clone();
+    let power = |view: &View| readings_rows(view, &t)[0].clone();
 
     for (tier, range) in [
         ("power-saver", "3-10"),
@@ -1171,6 +1169,10 @@ fn the_power_row_carries_the_tiers_range() {
 
     // `sv overview` carries the same row (the JSON `details`).
     assert!(overview(&view_at(true), &t).1[0].contains("3-17 W 本档可设"));
+    // The tray row is the bare value (r173 S2), and has no column padding either.
+    let tray = details_rows(&view_at(true), &t);
+    assert_eq!(tray[1], format!("{}{}3.0 W", t.power_label, t.colon));
+    assert!(!tray[1].contains("本档可设"), "{:?}", tray[1]);
 }
 
 /// TASKS r51/r54/r57: firmware keeps the readings, has no tier marker, and its status
