@@ -364,6 +364,8 @@ fi
 #     the intel_pstate nodes, so this small root oneshot does -- on a timer, reading the same
 #     intent file. Idempotent, so a steady intent writes nothing.
 install -D -m 0755 "$ROOT/scripts/sv-epp.sh" /usr/local/lib/sv/sv-epp.sh
+# r176 S1: the shared shell path reader, sourced by both helper scripts from this directory.
+install -m 0644 "$ROOT/scripts/sv-paths.sh" /usr/local/lib/sv/sv-paths.sh
 install -m 0644 "$ROOT/systemd/sv-epp.service" /etc/systemd/system/sv-epp.service
 install -m 0644 "$ROOT/systemd/sv-epp.timer" /etc/systemd/system/sv-epp.timer
 # Round 33.2 S2 / r143 S1: the event trigger on the governor's lever (+ mode/tier/turbo).

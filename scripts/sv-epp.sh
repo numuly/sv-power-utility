@@ -22,10 +22,13 @@ APPLIED_FILE="${SV_EPP_APPLIED:-/run/sv-sentinel/epp-applied}"
 # Overridable for the isolated drill (scripts/epp-drill.sh); production uses the real nodes.
 NO_TURBO="${SV_NO_TURBO_PATH:-/sys/devices/system/cpu/intel_pstate/no_turbo}"
 EPP_GLOB="${SV_EPP_GLOB:-/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference}"
-SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
+# TASKS r176 S1: one shell read point for the packaging path overrides.
+# shellcheck source=sv-paths.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/sv-paths.sh"
+SV_BIN="$(sv_bin)"
 # TASKS r147 S1: the executor's platform record (same boot) and the read-only probe used when
 # it is missing/stale. Both are overridable for the zero-write drill.
-SV_HW_BIN="${SV_HW_BIN:-/usr/local/bin/sv-hw}"
+SV_HW_BIN="$(sv_hw_bin)"
 PLATFORM_RECORD="${SV_PLATFORM_RECORD:-/run/sv-platform/platform}"
 # TASKS r66 T75: the SAME governor config the CLI/tray use. Passing no `--config` made this
 # read the default `/etc/sv.conf` even when the stack was configured elsewhere, so the lever

@@ -200,6 +200,10 @@ python3 "$ROOT/scripts/soak-sample-pairing-test.py"
 echo "== soak-verdict self-test (malformed-line tolerance)"
 python3 "$ROOT/scripts/soak-verdict.py" --self-test
 
+# r176 S1/S2: one reader per language for the packaging path overrides.
+echo "== packaging path overrides (r176 S1/S2)"
+python3 "$ROOT/scripts/path-override-test.py"
+
 # §7.2: replay each protected unit's REAL sandbox and prove it can still write its state dir.
 # A static `systemd-analyze verify` passed while the empty CapabilityBoundingSet was silently
 # breaking those writes, so this check exists precisely because it is NOT static.

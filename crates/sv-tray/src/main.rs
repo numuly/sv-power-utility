@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sv_client::paths::tier_index;
+use sv_client::paths::{installed_tray_bin, tier_index};
 use sv_client::present::{self, Text, View, text};
 
 /// Sentinel index for "no radio item is selected" (TASKS S14).
@@ -93,9 +93,13 @@ const TEMP_STALE_AFTER: Duration = Duration::from_secs(30);
 /// display reads closer than its 0.5 s RAPL window), so a single empty frame must not blank the
 /// header; a permanently broken RAPL path ends at no `W` instead of an old number.
 const POWER_STALE_AFTER: Duration = Duration::from_secs(15);
-/// The deployed path. Hard-coded on purpose: `current_exe()` would bake in
-/// `target/release/...` when `autostart on` is run from a development build.
-const DEPLOYED_BIN: &str = "/usr/local/bin/sv-tray";
+/// The installed tray path written into the user unit and the desktop entry. Never use
+/// `current_exe()` here: `autostart on` from a development build would bake in
+/// `target/release/...` (r43.3 T10). r176 S1: the shared reader honours
+/// `SV_TRAY_INSTALLED_BIN`, then `SV_BINDIR`, then the single-node default.
+fn deployed_bin() -> String {
+    installed_tray_bin().to_string_lossy().into_owned()
+}
 
 #[cfg(test)]
 mod trip_watch_tests {
@@ -1459,12 +1463,13 @@ fn unit_body() -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={DEPLOYED_BIN} --at-login\n\
+         ExecStart={} --at-login\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n"
+         WantedBy=default.target\n",
+        deployed_bin()
     )
 }
 
@@ -1527,10 +1532,11 @@ fn app_entry() -> String {
          Type=Application\n\
          Name=SV Power Utility\n\
          Comment=Show the SV tray icon\n\
-         Exec={DEPLOYED_BIN}\n\
+         Exec={}\n\
          Icon=temperature-normal\n\
          Terminal=false\n\
-         {NO_STARTUP_NOTIFY}"
+         {NO_STARTUP_NOTIFY}",
+        deployed_bin()
     )
 }
 
@@ -2225,7 +2231,7 @@ mod invocation_tests {
         assert!(unit.contains("RestartSec=5"), "{unit}");
         assert!(unit.contains("WantedBy=default.target"), "{unit}");
         assert!(
-            unit.contains(&format!("ExecStart={DEPLOYED_BIN} --at-login")),
+            unit.contains(&format!("ExecStart={} --at-login", deployed_bin())),
             "{unit}"
         );
     }
@@ -2392,7 +2398,7 @@ mod invocation_tests {
     #[test]
     fn the_app_entry_starts_the_deployed_binary() {
         let app = app_entry();
-        assert!(app.contains(DEPLOYED_BIN));
+        assert!(app.contains(&deployed_bin()));
         assert!(!app.contains("--at-login"), "the app entry always shows");
         assert!(!app.contains("panafanpwr"));
     }

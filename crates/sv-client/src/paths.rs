@@ -12,6 +12,53 @@ pub use sv_core::config::{
     DEFAULT_MODE_FILE, DEFAULT_SOCKET,
 };
 
+// TASKS r176 S1/S3: ONE read point for the packaging path overrides. Defaults are this
+// machine's single-node layout; a package may point them at %{_bindir}, %{_libexecdir}, etc.
+// Empty values fall back to the default, so `SV_BINDIR=` cannot silently disable the layout.
+const DEFAULT_BINDIR: &str = "/usr/local/bin";
+const DEFAULT_LIBEXECDIR: &str = "/usr/local/lib/sv";
+const DEFAULT_DOCDIR: &str = "/usr/local/share/doc/sv";
+const DEFAULT_DEPLOY_MANIFEST: &str = "/usr/local/lib/sv/manifest.sha256";
+
+fn path_override(key: &str, default: impl Into<PathBuf>) -> PathBuf {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default.into())
+}
+
+/// Directory holding `sv`, `sv-hw`, `sv-tray` and the soak helpers (`SV_BINDIR`).
+#[must_use]
+pub fn bindir() -> PathBuf {
+    path_override("SV_BINDIR", DEFAULT_BINDIR)
+}
+
+/// Directory holding the three helper scripts and the deploy manifest (`SV_LIBEXECDIR`).
+#[must_use]
+pub fn libexecdir() -> PathBuf {
+    path_override("SV_LIBEXECDIR", DEFAULT_LIBEXECDIR)
+}
+
+/// Directory holding the design doc named in the units' `Documentation=` (`SV_DOCDIR`).
+#[must_use]
+pub fn docdir() -> PathBuf {
+    path_override("SV_DOCDIR", DEFAULT_DOCDIR)
+}
+
+/// The installed tray binary written into its user unit and desktop entry.
+/// `SV_TRAY_INSTALLED_BIN` wins, then `SV_BINDIR/sv-tray`, then the default layout.
+/// `SV_TRAY_BIN` is a separate test/drill override and is deliberately NOT read here.
+#[must_use]
+pub fn installed_tray_bin() -> PathBuf {
+    path_override("SV_TRAY_INSTALLED_BIN", bindir().join("sv-tray"))
+}
+
+/// The deploy manifest read by `sv doctor` (`SV_DEPLOY_MANIFEST`).
+#[must_use]
+pub fn deploy_manifest() -> PathBuf {
+    path_override("SV_DEPLOY_MANIFEST", DEFAULT_DEPLOY_MANIFEST)
+}
+
 /// The three tiers in menu order (`power-saver` .. `performance`).
 /// The tier menu: `auto` (round 33 S3) plus the three fixed presets.
 pub const TIERS: [&str; 4] = ["auto", "power-saver", "balanced", "performance"];
@@ -78,5 +125,78 @@ mod tests {
             "a directory must be invalid, got {read:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r176 S1/S3: defaults are unchanged and each override has one reader.
+    #[test]
+    fn packaging_path_overrides_and_precedence() {
+        let _env = crate::test_env::lock();
+        let keys = [
+            "SV_BINDIR",
+            "SV_LIBEXECDIR",
+            "SV_DOCDIR",
+            "SV_TRAY_INSTALLED_BIN",
+            "SV_DEPLOY_MANIFEST",
+        ];
+        let saved: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
+        unsafe {
+            for key in keys {
+                std::env::remove_var(key);
+            }
+        }
+        assert_eq!(bindir(), PathBuf::from("/usr/local/bin"));
+        assert_eq!(libexecdir(), PathBuf::from("/usr/local/lib/sv"));
+        assert_eq!(docdir(), PathBuf::from("/usr/local/share/doc/sv"));
+        assert_eq!(
+            installed_tray_bin(),
+            PathBuf::from("/usr/local/bin/sv-tray")
+        );
+        assert_eq!(
+            deploy_manifest(),
+            PathBuf::from("/usr/local/lib/sv/manifest.sha256")
+        );
+
+        // SAFETY: same lock and mitigation as above.
+        unsafe {
+            std::env::set_var("SV_BINDIR", "/tmp/opencode/bin");
+            std::env::set_var("SV_LIBEXECDIR", "/tmp/opencode/lib");
+            std::env::set_var("SV_DOCDIR", "/tmp/opencode/doc");
+            std::env::set_var("SV_DEPLOY_MANIFEST", "/tmp/opencode/manifest.sha256");
+            std::env::set_var("SV_BINDIR", ""); // empty must fall back, not become "."
+        }
+        assert_eq!(bindir(), PathBuf::from("/usr/local/bin"));
+        // SAFETY: same lock and mitigation as above.
+        unsafe { std::env::set_var("SV_BINDIR", "/tmp/opencode/bin") };
+        assert_eq!(bindir(), PathBuf::from("/tmp/opencode/bin"));
+        assert_eq!(libexecdir(), PathBuf::from("/tmp/opencode/lib"));
+        assert_eq!(docdir(), PathBuf::from("/tmp/opencode/doc"));
+        assert_eq!(
+            deploy_manifest(),
+            PathBuf::from("/tmp/opencode/manifest.sha256")
+        );
+        assert_eq!(
+            installed_tray_bin(),
+            PathBuf::from("/tmp/opencode/bin/sv-tray")
+        );
+        // SAFETY: same lock and mitigation as above.
+        unsafe { std::env::set_var("SV_TRAY_INSTALLED_BIN", "/tmp/opencode/other-tray") };
+        assert_eq!(
+            installed_tray_bin(),
+            PathBuf::from("/tmp/opencode/other-tray")
+        );
+
+        // SAFETY: same lock and mitigation as above.
+        unsafe {
+            for (key, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
     }
 }

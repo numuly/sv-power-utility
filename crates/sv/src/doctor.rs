@@ -20,6 +20,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sv_client::paths;
 use sv_core::{ControlRead, TierRead, classify_control, classify_tier};
 use sv_ipc::typed::{Reply, Request};
 
@@ -42,10 +43,11 @@ pub const HEARTBEAT_STALE_SECS: u64 = sv_core::HEARTBEAT_STALE_S;
 /// The sentinel's resume grace, same source (TASKS C5).
 pub const HEARTBEAT_GRACE_SECS: u64 = sv_core::GRACE_S;
 
-/// The manifest `deploy.sh` writes next to the installed binaries (round 28 S1). It is
-/// world-readable on purpose: an unprivileged `sv doctor` can then verify the deployed set
-/// against what was installed, without access to a build checkout.
-pub const DEPLOY_MANIFEST: &str = "/usr/local/lib/sv/manifest.sha256";
+// The manifest `deploy.sh` writes next to the installed binaries (round 28 S1) is read through
+// `paths::deploy_manifest` (r176 S3): `SV_DEPLOY_MANIFEST` overrides the default
+// `/usr/local/lib/sv/manifest.sha256`, so a package can point it at its own datadir. It stays
+// world-readable on purpose: an unprivileged `sv doctor` can verify the deployed set without
+// access to a build checkout.
 
 /// Where a root/dev run looks for the binaries it built. `SV_BUILD_DIR` overrides the
 /// checkout compiled into this binary (round 28 S5: no hard-coded `/root/...`).
@@ -120,7 +122,7 @@ pub struct BinaryHash {
     pub name: &'static str,
     /// sha256 of `/usr/local/bin/<name>`.
     pub installed: Option<String>,
-    /// sha256 recorded by `deploy.sh` in [`DEPLOY_MANIFEST`]; `None` when the file is missing,
+    /// sha256 recorded by `deploy.sh` in the deploy manifest; `None` when the file is missing,
     /// unreadable or has no valid line for this binary.
     pub manifest: Option<String>,
     /// sha256 in the build checkout's `target/release`; `None` when there is no checkout
@@ -1308,10 +1310,11 @@ fn is_live_executor(cmdline: &[u8]) -> bool {
 fn probe_hashes() -> Vec<BinaryHash> {
     let manifest = read_deploy_manifest();
     let build_dir = build_dir();
+    let bindir = paths::bindir();
     ["sv", "sv-hw", "sv-tray"]
         .into_iter()
         .map(|name| {
-            let installed = sha256(&Path::new("/usr/local/bin").join(name));
+            let installed = sha256(&bindir.join(name));
             let built = build_dir.as_ref().and_then(|dir| sha256(&dir.join(name)));
             BinaryHash {
                 name,
@@ -1426,7 +1429,7 @@ fn build_dir() -> Option<PathBuf> {
 /// Parse `deploy.sh`'s manifest: `<sha256>  <name>` lines, `#` comments and `key=value`
 /// header lines ignored. A torn or corrupt line is skipped, never guessed.
 fn read_deploy_manifest() -> BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(DEPLOY_MANIFEST) else {
+    let Ok(text) = std::fs::read_to_string(paths::deploy_manifest()) else {
         return BTreeMap::new();
     };
     let mut hashes = BTreeMap::new();
@@ -1677,6 +1680,45 @@ mod tests {
         })
         .to_string();
         serde_json::from_str(&raw).expect("a status reply")
+    }
+
+    /// TASKS r176 S3: the deploy check follows SV_DEPLOY_MANIFEST, and the hash check follows
+    /// SV_BINDIR, while the defaults still describe this machine.
+    #[test]
+    fn deploy_paths_follow_the_packaging_overrides() {
+        let _env = crate::test_env::lock();
+        let dir = std::env::temp_dir().join(format!("sv-doctor-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("manifest.sha256");
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(&manifest, format!("{hash}  sv\n")).expect("manifest");
+
+        let saved_manifest = std::env::var_os("SV_DEPLOY_MANIFEST");
+        let saved_bindir = std::env::var_os("SV_BINDIR");
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
+        unsafe {
+            std::env::set_var("SV_DEPLOY_MANIFEST", &manifest);
+            std::env::set_var("SV_BINDIR", &dir);
+        }
+        assert_eq!(paths::deploy_manifest(), manifest);
+        assert_eq!(paths::bindir(), dir);
+        assert_eq!(
+            read_deploy_manifest().get("sv").map(String::as_str),
+            Some(hash)
+        );
+
+        // SAFETY: same lock and mitigation as above.
+        unsafe {
+            match saved_manifest {
+                Some(value) => std::env::set_var("SV_DEPLOY_MANIFEST", value),
+                None => std::env::remove_var("SV_DEPLOY_MANIFEST"),
+            }
+            match saved_bindir {
+                Some(value) => std::env::set_var("SV_BINDIR", value),
+                None => std::env::remove_var("SV_BINDIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hash(

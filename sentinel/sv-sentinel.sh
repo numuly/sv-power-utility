@@ -75,7 +75,17 @@ ACPI_CALL="${SV_SENTINEL_ACPI_CALL:-/proc/acpi/call}"
 # drill records every command here to prove both the release and the cool curve were sent
 # (round 28 S2). Unset in production.
 ACPI_TRACE="${SV_SENTINEL_ACPI_TRACE:-}"
-SV_BIN="${SV_BIN:-/usr/local/bin/sv}"
+# TASKS r176 S1: one shell read point for the packaging path overrides. In the checkout this
+# lives in ../scripts; installed, both files sit in $SV_LIBEXECDIR.
+_here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$_here/../scripts/sv-paths.sh" ]; then
+  # shellcheck source=../scripts/sv-paths.sh
+  . "$_here/../scripts/sv-paths.sh"
+else
+  # shellcheck source=sv-paths.sh
+  . "$_here/sv-paths.sh"
+fi
+SV_BIN="$(sv_bin)"
 # The governor's socket is configured in /etc/sv.conf; without passing it the
 # fail-safe would force cool through a default socket path (ROADMAP §15.6).
 GOV_CONF="${SV_SENTINEL_GOVERNOR_CONF:-/etc/sv.conf}"
