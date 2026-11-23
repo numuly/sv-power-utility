@@ -274,7 +274,8 @@ mod tests {
 
     /// TASKS r132 T228: no acpi_call is not "unknown". The turbo row still cycles (policy
     /// file + die-only line), while the firmware switch is checked-but-disabled, labelled
-    /// n/a, and a stale click writes nothing.
+    /// only `由固件管理` (r173 S1: no redundant `(不适用)` on a greyed row), and a stale
+    /// click writes nothing.
     #[test]
     fn a_dark_tray_cycles_turbo_and_disables_the_firmware_switch() {
         use ksni::Tray as _;
@@ -329,9 +330,11 @@ mod tests {
                 _ => None,
             })
             .expect("the firmware toggle");
-        assert_eq!(
-            label,
-            format!("{}({})", text().menu_firmware, text().not_applicable)
+        assert_eq!(label, text().menu_firmware);
+        assert!(
+            !label.contains(text().not_applicable),
+            "the disabled row must not repeat `{}`: {label:?}",
+            text().not_applicable
         );
         assert!(checked, "the firmware already owns fan/PL");
         assert!(!enabled, "the switch has nothing to do");
@@ -1076,8 +1079,10 @@ impl ksni::Tray for Tray {
         // as checked-but-not-applicable instead of pretending it controls the fan.
         let firmware_inert = present::firmware_inert(&view, &t).is_some();
         let firmware = firmware_inert || present::firmware_on(&view.control);
+        // TASKS r173 S1: the row is already greyed out (enabled=false); the nested `(n/a)` made
+        // the disabled state say the same thing twice in a proportional font.
         let firmware_label = if firmware_inert {
-            format!("{}{}({})", t.menu_firmware, t.paren_gap, t.not_applicable)
+            t.menu_firmware.to_owned()
         } else {
             t.firmware_toggle.to_owned()
         };
