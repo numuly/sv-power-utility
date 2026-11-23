@@ -945,8 +945,8 @@ fn turbo_action(view: &View) -> TurboAction {
     TurboAction::Cycle
 }
 
-/// The turbo row's label. When a click is inert the LABEL carries the reason (ksni has no
-/// transient notification), so the menu never looks like it accepted a change it refused.
+/// The turbo row's label. Only the `Cycle` arm reaches the tray menu (r174 S1 omits an inert
+/// row entirely); the inert arms keep the five-state wording pinned by unit tests.
 fn turbo_menu_label(view: &View, t: &Text) -> String {
     match turbo_action(view) {
         TurboAction::Inert(TurboInert::ModeInvalid) => t.turbo_note_mode_invalid.to_owned(),
@@ -1134,11 +1134,17 @@ impl ksni::Tray for Tray {
                 activate: Box::new(Tray::toggle_firmware_guarded),
                 ..Default::default()
             }),
-            item(
+        ]);
+        // TASKS r174 S1: an inert turbo row is a greyed explanation the owner does not want.
+        // Only insert it when a click would actually cycle the policy file.
+        if matches!(turbo_action(&view), TurboAction::Cycle) && platform_ok {
+            items.push(item(
                 turbo_menu_label(&view, &t),
-                matches!(turbo_action(&view), TurboAction::Cycle) && platform_ok,
+                true,
                 Tray::cycle_turbo_guarded,
-            ),
+            ));
+        }
+        items.extend(vec![
             MenuItem::Separator,
             submenu(t.details, {
                 let mut rows = details(&view, &t);
@@ -2587,7 +2593,14 @@ mod menu_refresh_tests {
             sv_client::policy::unique_suffix()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut tray = tray_with(view_at(true), &dir.join("none.sock"));
+        let mut tray = tray_with(
+            View {
+                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+                effective_tier: "balanced".to_owned(),
+                ..view_at(true)
+            },
+            &dir.join("none.sock"),
+        );
         tray.config.intent_file = dir.join("tier");
         tray.platform_override = Some(PlatformRead::new("XPS-13", false, PlatformSource::Dmi));
 
@@ -2619,8 +2632,10 @@ mod menu_refresh_tests {
             .expect("the firmware toggle");
         assert!(!firmware.enabled, "firmware is disabled");
         assert!(
-            items.iter().any(|item| matches!(item, MenuItem::Standard(row) if row.label.contains("睿频") && !row.enabled)),
-            "the turbo row is disabled"
+            !labels
+                .iter()
+                .any(|label| label.contains(text().turbo_label)),
+            "an inert turbo row is omitted: {labels:?}"
         );
         // The click path is guarded too: a stale callback cannot write the intent file.
         tray.set_tier_guarded("performance");
@@ -2633,6 +2648,15 @@ mod menu_refresh_tests {
             labels.iter().any(|label| label.contains("forced platform")),
             "{labels:?}"
         );
+        let turbo = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(row) if row.label.contains(text().turbo_label) => Some(row),
+                _ => None,
+            })
+            .expect("a driven platform keeps the clickable turbo row");
+        assert!(turbo.enabled, "the turbo row is clickable");
         let group = tray
             .menu()
             .into_iter()
@@ -2807,8 +2831,8 @@ mod menu_refresh_tests {
         }
     }
 
-    /// r43 T1: the top level is FOUR tiers + the firmware toggle + turbo + details + quit.
-    /// Diagnostics moved into the submenu, so the label count is bounded (r114 T176: 8).
+    /// r43 T1: the top level is FOUR tiers + the firmware toggle + details + quit; a pinned
+    /// tier (2-4) on AC adds the turbo row (r174 S1: auto omits it, so the count is 7 or 8).
     #[test]
     fn the_top_level_menu_has_one_axis_and_at_most_eight_labels() {
         let tray = tray_with(view_at(true), Path::new("/tmp/does-not-matter"));
@@ -2816,8 +2840,8 @@ mod menu_refresh_tests {
         // TASKS r58 T45: no gray status row any more -- the menu starts with the radios.
         assert_eq!(
             labels.len(),
-            8,
-            "4 tiers + 1 firmware + 1 turbo + 1 details + 1 quit: {labels:?}"
+            7,
+            "4 tiers + 1 firmware + 1 details + 1 quit (auto has no turbo row): {labels:?}"
         );
         assert!(
             labels[0].starts_with(text().tier_labels[0]),
@@ -2826,12 +2850,87 @@ mod menu_refresh_tests {
         assert_eq!(&labels[1..4], &text().tier_labels[1..], "one tier axis");
         assert!(labels[0].contains(text().recommended), "{labels:?}");
         assert_eq!(labels[4], text().firmware_toggle);
-        // r114 T176: the turbo row shares the terminal menu's five-state rule.
-        assert!(labels[5].contains(text().turbo_label), "{labels:?}");
-        assert_eq!(labels[6], text().details);
-        assert_eq!(labels[7], text().quit);
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains(text().turbo_label)),
+            "the auto tier omits the inert turbo row: {labels:?}"
+        );
+        assert_eq!(labels[5], text().details);
+        assert_eq!(labels[6], text().quit);
         // The menu ITEM count (separators included) also stays inside the design's bound.
         assert!(tray.menu().len() <= 9, "{} items", tray.menu().len());
+    }
+
+    /// TASKS r174 S1: the turbo row exists only when a click would cycle it. An inert row
+    /// used to be inserted disabled with the reason in its label; the owner wants it gone.
+    #[test]
+    fn the_turbo_row_is_omitted_when_it_would_not_cycle() {
+        let turbo = text().turbo_label;
+        let pinned = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+            effective_tier: "balanced".to_owned(),
+            ..view_at(true)
+        };
+
+        // Pinned 2-4 on AC: the row is present and clickable, so 4 tiers + firmware + turbo
+        // + details + quit = 8 labels.
+        let tray = tray_with(pinned.clone(), Path::new("/tmp/does-not-matter"));
+        let labels = top_labels(&tray);
+        assert_eq!(labels.len(), 8, "{labels:?}");
+        assert!(labels[5].contains(turbo), "{labels:?}");
+        assert!(
+            tray.menu().into_iter().any(|item| matches!(
+                item,
+                MenuItem::Standard(row) if row.label.contains(turbo) && row.enabled
+            )),
+            "the turbo row is enabled"
+        );
+
+        // Auto: sv owns turbo, so the row is omitted and the top level has 7 labels.
+        let auto = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            effective_tier: "auto".to_owned(),
+            ..pinned.clone()
+        };
+        let tray = tray_with(auto, Path::new("/tmp/does-not-matter"));
+        let labels = top_labels(&tray);
+        assert_eq!(labels.len(), 7, "{labels:?}");
+        assert!(
+            !labels.iter().any(|label| label.contains(turbo)),
+            "{labels:?}"
+        );
+
+        // Battery: the same omission.
+        let battery = View {
+            on_ac: Some(false),
+            ..pinned.clone()
+        };
+        let tray = tray_with(battery, Path::new("/tmp/does-not-matter"));
+        let labels = top_labels(&tray);
+        assert_eq!(labels.len(), 7, "{labels:?}");
+        assert!(
+            !labels.iter().any(|label| label.contains(turbo)),
+            "{labels:?}"
+        );
+
+        // Unsupported platform: no turbo row; the platform notice is its own row.
+        let mut tray = tray_with(pinned, Path::new("/tmp/does-not-matter"));
+        tray.platform_override = Some(sv_core::platform::PlatformRead::new(
+            "XPS-13",
+            false,
+            sv_core::platform::PlatformSource::Dmi,
+        ));
+        let labels = top_labels(&tray);
+        assert!(
+            !labels.iter().any(|label| label.contains(turbo)),
+            "{labels:?}"
+        );
+        let without_notice: Vec<_> = labels
+            .iter()
+            .filter(|label| !label.contains("unsupported-platform"))
+            .collect();
+        assert_eq!(without_notice.len(), 7, "{labels:?}");
     }
 
     /// r43.1 (owner): the icon NEVER changes. Every state returns the same name -- the state
