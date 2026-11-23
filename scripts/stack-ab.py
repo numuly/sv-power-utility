@@ -41,7 +41,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "scripts" / "bench-sv.py"
-EVID = Path("/root/sv1/ec/evidence")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak_common import evidence_dir  # noqa: E402
+
+EVID = evidence_dir()
 CONF = Path("/etc/sv.conf")
 BACKUP_BIN = Path("/root/sv-v2-backup/usr/local/bin")
 
@@ -197,10 +200,11 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--secs", type=int, default=25)
     ap.add_argument("--settle", type=int, default=70)
+    ap.add_argument("--jsonl", default=None, help="output jsonl (default: $SV_EVIDENCE_DIR)")
     args = ap.parse_args()
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    jsonl = EVID / f"stack-ab-{stamp}.jsonl"
+    jsonl = Path(args.jsonl) if args.jsonl else EVID / f"stack-ab-{stamp}.jsonl"
     jsonl.unlink(missing_ok=True)
     rows: dict = {"at": stamp, "secs": args.secs, "settle": args.settle, "runs": []}
     stacks = Stacks()

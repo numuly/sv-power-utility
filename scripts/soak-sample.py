@@ -25,11 +25,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-EVID = Path("/root/sv1/ec/evidence")
+# TASKS r176 S1/S2: the installed copy lives next to soak_common.py in SV_BINDIR.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak_common import evidence_dir, sv_bin  # noqa: E402
+
+EVID = evidence_dir()
 # TASKS C2: everything about the policy files comes from `sv policy --json`, the ONE reader.
 # This used to parse /etc/sv.conf for the socket and /run/sv-sentinel/fan-source by hand.
 # Overridable so a self-test can drive a fake `policy`/socket pair (round 27 S3).
-SV_BIN = os.environ.get("SV_SOAK_SV_BIN", "/usr/local/bin/sv")
+SV_BIN = sv_bin()
 # `panafanpwrd-ppd.service` is checked ON PURPOSE: the Python executor is retired, so the
 # verdict's "no second EC writer" evidence is the assertion that it is inactive/absent. It is
 # not a supported unit (TASKS D2).

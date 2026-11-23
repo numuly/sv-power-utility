@@ -40,9 +40,14 @@ from pathlib import Path
 # TASKS r118 T196: one vocabulary for both soak tools; the installed copies sit side by side
 # in /usr/local/bin (`sv-soak-*` and `soak_common.py`).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soak_common import CLAIM_AUTO, CLAIM_PREFIXES, claim_in_vocabulary  # noqa: E402
+from soak_common import (  # noqa: E402
+    CLAIM_AUTO,
+    CLAIM_PREFIXES,
+    claim_in_vocabulary,
+    evidence_dir,
+)
 
-EVID = Path("/root/sv1/ec/evidence")
+EVID = evidence_dir()
 UNITS = ("sv-hw.service", "sv.service", "sv-sentinel.timer")
 MIN_HOURS = 24.0
 

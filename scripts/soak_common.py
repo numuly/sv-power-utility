@@ -12,6 +12,29 @@ so the importing script only has to put its own directory on `sys.path`.
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+# TASKS r176 S2: ONE Python read point for the evidence directory and the sv binary.
+# Defaults keep this machine's layout; a package overrides them through the environment.
+DEFAULT_EVIDENCE_DIR = Path("/root/sv1/ec/evidence")
+
+
+def evidence_dir() -> Path:
+    """Evidence directory: SV_EVIDENCE_DIR overrides the single-node default."""
+    value = os.environ.get("SV_EVIDENCE_DIR")
+    return Path(value) if value else DEFAULT_EVIDENCE_DIR
+
+
+def sv_bin() -> str:
+    """The sv CLI: the drill override wins, then SV_BINDIR, then the default layout."""
+    explicit = os.environ.get("SV_SOAK_SV_BIN")
+    if explicit:
+        return explicit
+    bindir = os.environ.get("SV_BINDIR") or "/usr/local/bin"
+    return str(Path(bindir) / "sv")
+
+
 #: The executor's "nothing claimed yet" value: legal, but not judgeable.
 CLAIM_AUTO = "auto"
 #: A claim that names a state: `auto:<curve>` (EC two-state curve) or `override:<duty>`.

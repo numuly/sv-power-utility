@@ -36,12 +36,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CONF = Path("/etc/sv.conf")
-EVID = Path("/root/sv1/ec/evidence")
 UNITS = ["sv-hw.service", "sv.service", "sv-sentinel.timer"]
 # TASKS r118 T196: the vocabulary is NOT duplicated here. `soak_common.py` is installed next
 # to this script (`/usr/local/bin/soak_common.py`), so the same list drives both soak tools.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soak_common import claim_in_vocabulary  # noqa: E402
+from soak_common import claim_in_vocabulary, evidence_dir, sv_bin  # noqa: E402
+
+EVID = evidence_dir()
 
 #: The two curves a bare `auto` may be paired with when a row names its state.
 CLAIM_OK = re.compile(r"^(auto:quiet|auto:cool)$")
@@ -49,7 +50,7 @@ HARD_LINE_C = 43.0
 TIERS = ["power-saver", "balanced", "performance"]
 INTENT = Path("/var/lib/sv/tier")
 # TASKS C2: read the policy through `sv policy`, never by parsing the files here.
-SV_BIN = "/usr/local/bin/sv"
+SV_BIN = sv_bin()
 
 
 def log(msg: str) -> None:
