@@ -170,6 +170,8 @@ pub struct Text {
     pub platform_forced_unsupported: &'static str,
     /// TASKS r147 S2: the tier row's dim reason on an unsupported platform.
     pub platform_blocked: &'static str,
+    /// TASKS r175 S1: the plain exit note after five idle minutes in the interactive menu.
+    pub menu_idle_exit: &'static str,
 }
 
 const EN: Text = Text {
@@ -262,6 +264,7 @@ const EN: Text = Text {
     unreachable_readings: "readings unavailable",
     tier_inert: "takes no effect under firmware",
     tier_inert_invalid: "takes no effect while the mode file is invalid",
+    menu_idle_exit: "idle for 5 minutes, auto-exit",
 };
 
 const ZH: Text = Text {
@@ -353,6 +356,7 @@ const ZH: Text = Text {
     unreachable_readings: "读数暂时不可用",
     tier_inert: "由固件管理时不生效",
     tier_inert_invalid: "mode 文件无效时不生效",
+    menu_idle_exit: "空闲 5 分钟，自动退出",
 };
 
 impl Text {

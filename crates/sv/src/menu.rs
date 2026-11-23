@@ -46,6 +46,11 @@ const TIER_CHOICES: [&str; 4] = ["auto", "power-saver", "balanced", "performance
 /// Refresh period: the governor's own tick, like the tray.
 pub const REFRESH_S: u64 = 5;
 
+/// TASKS r175 S1: a forgotten interactive menu exits after 5 minutes without a key.
+/// `REFRESH_S * 60` = 300 s. Only the interactive menu loop uses this; no other subcommand,
+/// no daemon, no `--once`/`--max-ticks` path.
+pub const MENU_IDLE_TICKS: u64 = 60;
+
 /// The narrowest terminal the menu draws on: the English tier row is exactly this wide
 /// (TASKS r95 T128). Below it, print the READ-ONLY overview instead (r131 T221), not the
 /// menu -- the command still answers.
@@ -215,6 +220,9 @@ pub fn run<W: Write, F: FnMut() -> Event>(
     );
     let mut height = physical_height(&body, cols);
     let mut last_body = body.clone();
+    // TASKS r175 S1: consecutive refreshes with no key. A `Line` resets it; EOF/`q` exit
+    // independently of this count.
+    let mut idle_ticks: u64 = 0;
     draw_first(out, &body, present::PROMPT, in_place)?;
 
     loop {
@@ -264,8 +272,15 @@ pub fn run<W: Write, F: FnMut() -> Event>(
                     }
                 }
                 last_body = body;
+                // Count only a refresh that actually ran; a key resets this below.
+                idle_ticks += 1;
+                if idle_ticks >= MENU_IDLE_TICKS {
+                    writeln!(out, "{}", text.menu_idle_exit)?;
+                    break;
+                }
             }
             Event::Line(line) => {
+                idle_ticks = 0;
                 // The erase height is the frame that is ON SCREEN (tracked, because the
                 // details page can grow a `记录: 已过期` row).
                 let on_screen = height;
@@ -1105,6 +1120,69 @@ mod tests {
             !calls.split_whitespace().any(|word| word == "--status"),
             "the menu must not run `tray status` any more: {calls}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r175 S1: sixty refreshes (5 min) without a key close a forgotten menu.
+    #[test]
+    fn the_interactive_menu_exits_after_five_idle_minutes() {
+        let (config, dir) = temp_config();
+        let note = present::text().menu_idle_exit;
+        let mut short: Vec<Event> = vec![Event::Timeout; MENU_IDLE_TICKS as usize - 1];
+        short.push(Event::Eof);
+        let out = drive_with(&config, short, true);
+        assert!(!out.contains(note), "59 refreshes must not exit: {out}");
+
+        let long: Vec<Event> = vec![Event::Timeout; MENU_IDLE_TICKS as usize];
+        let out = drive_with(&config, long, true);
+        // `drive_with` unwraps run()'s Result, so a successful exit here is exit code 0.
+        assert_eq!(
+            out.matches(note).count(),
+            1,
+            "the 60th refresh prints one plain exit note: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r175 S1: ANY line -- even an unknown key or an empty one -- resets the counter.
+    #[test]
+    fn any_key_resets_the_idle_counter() {
+        let (config, dir) = temp_config();
+        let note = present::text().menu_idle_exit;
+        for key in ["x", ""] {
+            let mut script: Vec<Event> = vec![Event::Timeout; MENU_IDLE_TICKS as usize - 1];
+            script.push(Event::Line(key.to_owned()));
+            script.extend(vec![Event::Timeout; MENU_IDLE_TICKS as usize - 1]);
+            script.push(Event::Eof);
+            let out = drive_with(&config, script.clone(), true);
+            assert!(
+                !out.contains(note),
+                "{key:?} must reset the count (59 after it is not enough): {out}"
+            );
+            // One refresh more does exit -- the counter was really reset, not disabled.
+            *script.last_mut().unwrap() = Event::Timeout;
+            let out = drive_with(&config, script, true);
+            assert!(out.contains(note), "the next refresh exits: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS r175 S1: `q` and EOF still win at any idle count, even with more timeouts
+    /// queued behind them (those would trigger the note if the loop kept running).
+    #[test]
+    fn q_and_eof_beat_the_idle_counter() {
+        let (config, dir) = temp_config();
+        let note = present::text().menu_idle_exit;
+        for end in [Event::Line("q".to_owned()), Event::Eof] {
+            let mut script: Vec<Event> = vec![Event::Timeout; MENU_IDLE_TICKS as usize - 1];
+            script.push(end.clone());
+            script.extend(vec![Event::Timeout; MENU_IDLE_TICKS as usize + 1]);
+            let out = drive_with(&config, script, true);
+            assert!(
+                !out.contains(note),
+                "{end:?} exits immediately, no idle note: {out}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
