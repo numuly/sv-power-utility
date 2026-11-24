@@ -1,0 +1,6 @@
+sv (2.0.0-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu package for the Panasonic CF-SV1 governor.
+  * Offline-vendored build; no preset enables the closed loop automatically.
+
+ -- sv v2 <sv@example.invalid>  Tue, 24 Nov 2026 14:00:00 +0800

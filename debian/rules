@@ -1,0 +1,83 @@
+#!/usr/bin/make -f
+# r179: Debian packaging for the CF-SV1 governor. Build is fully offline from the
+# vendored crate tree that is also used by the Fedora spec (packaging/vendor.tar.gz).
+
+export DH_VERBOSE=1
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR=target/debian
+export DEB_BUILD_MAINT_OPTIONS=hardening=+all
+
+%:
+	dh $@ --buildsystem=cargo
+
+# dh_cargo's normal build/install paths assume a single crate. This workspace is a
+# virtual manifest, so prepare the vendor config and relocate the runtime paths here.
+override_dh_auto_configure:
+	cp Cargo.lock /tmp/sv-cargo.lock
+	dh_auto_configure
+	mkdir -p vendor .cargo
+	tar -xzf packaging/vendor.tar.gz -C vendor --strip-components=1
+	printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' \
+	  '[source.vendored-sources]' 'directory = "vendor"' \
+	  '[net]' 'offline = true' > .cargo/config.toml
+	# All runtime paths from packaging/README.md; the source tree keeps the
+	# single-node /usr/local defaults for the production machine.
+	sed -i \
+	  -e 's|/usr/local/lib/sv/manifest.sha256|/usr/share/sv/manifest.sha256|g' \
+	  -e 's|/usr/local/bin|/usr/bin|g' \
+	  -e 's|/usr/local/lib/sv|/usr/libexec/sv|g' \
+	  -e 's|/usr/local/share/doc/sv|/usr/share/doc/sv|g' \
+	  -e 's|/root/sv1/ec/evidence|/var/lib/sv/evidence|g' \
+	  systemd/*.service systemd/*.timer systemd/*.path \
+	  systemd/sv.service.d/*.conf systemd/sv-sentinel.service.d/*.conf \
+	  scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
+	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py \
+	  crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
+	sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/libexec/sv")|' \
+	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
+	# dh_cargo's configure step removes Cargo.lock; restore the committed one so
+	# `cargo build --locked` can use the exact vendored dependency set.
+	cp /tmp/sv-cargo.lock Cargo.lock
+
+override_dh_auto_build:
+	cargo build --offline --locked --release --workspace
+
+override_dh_auto_test:
+	# The gate runs this separately with --test-threads=1; keep the package build lean.
+	:
+
+override_dh_auto_install:
+	install -d -m 0755 debian/sv/usr/bin debian/sv-tray/usr/bin debian/sv/etc debian/sv/usr/lib/tmpfiles.d debian/sv/usr/libexec/sv
+	for bin in sv sv-hw; do \
+	  install -m 0755 target/debian/release/$$bin debian/sv/usr/bin/$$bin; \
+	done
+	install -m 0755 target/debian/release/sv-tray debian/sv-tray/usr/bin/sv-tray
+	# dh_install turns a renamed source into a directory; install these by hand instead.
+	install -m 0755 scripts/soak-sample.py debian/sv/usr/bin/sv-soak-sample
+	install -m 0755 scripts/soak-verdict.py debian/sv/usr/bin/sv-soak-verdict
+	install -m 0755 scripts/soak-drive.py debian/sv/usr/bin/sv-soak-drive
+	install -m 0644 systemd/sv.conf.example debian/sv/etc/sv.conf
+	install -m 0644 systemd/sv-hw.conf.example debian/sv/etc/sv-hw.conf
+	install -m 0644 systemd/sv-profiles.conf.example debian/sv/etc/sv-profiles.conf
+	install -m 0644 systemd/sv-sentinel.tmpfiles.conf debian/sv/usr/lib/tmpfiles.d/sv-sentinel.conf
+	install -d -m 0755 debian/sv/usr/share/sv debian/sv/var/lib/sv/evidence
+	( cd target/debian/release && sha256sum sv sv-hw sv-tray ) \
+	  > debian/sv/usr/share/sv/manifest.sha256
+
+override_dh_install:
+	dh_install
+	chmod 0644 debian/sv/usr/libexec/sv/soak_common.py debian/sv/usr/libexec/sv/sv-paths.sh
+
+# debhelper 13 does not put dh_installsysusers in the default sequence; call it before
+# dh_installdeb so the sysusers file is shipped and the postinst creates the accounts.
+execute_before_dh_installtmpfiles:
+	dh_installsysusers
+
+# No preset and no automatic enablement: the owner runs systemctl enable + sv mode sv.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
+# Stripping would rewrite the binaries after the manifest is generated, so keep the
+# bytes as built (the Fedora spec does the same).
+override_dh_strip:
+	:

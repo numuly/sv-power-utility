@@ -1,0 +1,25 @@
+Source: sv
+Section: utils
+Priority: optional
+Maintainer: sv v2 <sv@example.invalid>
+Build-Depends: debhelper-compat (= 13), dh-sequence-cargo, cargo, rustc,
+ pkg-config, systemd, build-essential, ca-certificates
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: sv
+Architecture: amd64
+Depends: ${misc:Depends}, ${shlibs:Depends}, systemd, python3, bash (>= 5.2), acpi-call-dkms, dkms
+Description: temperature-driven fan and power governor for CF-SV1
+ SV v2 is the unprivileged governor and the single-writer EC executor for the
+ Panasonic Let's Note CF-SV1. Only CFSV1* hardware is supported.
+ .
+ Installation does not enable the closed loop. The owner must enable the units
+ and run sv mode sv after reviewing the machine.
+
+Package: sv-tray
+Architecture: amd64
+Depends: sv (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
+Description: status-notifier tray for the SV governor
+ Optional KDE/GNOME tray for SV. It is a policy client only and never writes
+ EC registers. Headless installations can skip this package.
