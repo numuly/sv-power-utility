@@ -81,6 +81,9 @@ pub struct TurboGuardInput {
     pub now: u64,
     /// `None` = the AC state could not be read (treated as deny).
     pub on_battery: Option<bool>,
+    /// r186 S1: only `sv` + a manual tier may ask for turbo on battery. The guard still
+    /// applies every thermal/sensor/executor test below for that case.
+    pub sv_manual_tier: bool,
     pub mode_source: PolicySource,
     pub skin1: Option<i32>,
     pub skin2: Option<i32>,
@@ -139,7 +142,9 @@ impl TurboGuardState {
             die: input.die,
             recover_since,
         };
-        if input.on_battery == Some(true) {
+        // r186 S1: battery is no longer a blanket deny. Only a manual tier under sv may
+        // ask for turbo there; auto tier and mode=system keep the old hard refusal.
+        if input.on_battery == Some(true) && !input.sv_manual_tier {
             return denied("battery".to_owned(), self.recover_since);
         }
         if input.on_battery.is_none() {
@@ -350,6 +355,7 @@ mod tests {
         TurboGuardInput {
             now,
             on_battery: Some(false),
+            sv_manual_tier: false,
             mode_source: PolicySource::File,
             skin1: skin,
             skin2: skin,
@@ -407,6 +413,7 @@ mod tests {
         );
         let mut battery = dark(100, Some(60));
         battery.on_battery = Some(true);
+        battery.sv_manual_tier = false;
         assert_eq!(TurboGuardState::default().step(battery).reason, "battery");
         let mut invalid = dark(100, Some(60));
         invalid.mode_source = PolicySource::Invalid;
@@ -537,5 +544,39 @@ mod tests {
             "a future boottime must be stale, got {guard:?}"
         );
         assert_eq!(age, None, "no age can be computed for a future stamp");
+    }
+
+    /// r186 S1: battery is only relaxed for a manual tier under sv. Every thermal/sensor
+    /// deny stays in force for that shape.
+    #[test]
+    fn a_manual_tier_on_battery_keeps_the_thermal_guard() {
+        let mut manual = input(100, Some(30), Some(40), Some(60));
+        manual.on_battery = Some(true);
+        manual.sv_manual_tier = true;
+        let out = TurboGuardState::default().step(manual);
+        assert!(out.allow, "cool manual tier on battery: {out:?}");
+
+        let mut hot = manual;
+        hot.skin1 = Some(45);
+        hot.skin2 = Some(40);
+        assert!(
+            !TurboGuardState::default().step(hot).allow,
+            "the skin hard line still denies on battery"
+        );
+
+        let mut no_sensor = manual;
+        no_sensor.skin1 = None;
+        no_sensor.skin2 = None;
+        assert!(
+            !TurboGuardState::default().step(no_sensor).allow,
+            "missing skin sensors still deny"
+        );
+
+        let mut system = manual;
+        system.mode_source = PolicySource::Invalid;
+        assert!(
+            !TurboGuardState::default().step(system).allow,
+            "an invalid mode file still denies"
+        );
     }
 }

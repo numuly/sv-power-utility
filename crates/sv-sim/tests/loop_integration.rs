@@ -121,7 +121,7 @@ struct State {
     plant: Option<(f64, f64)>,
     /// The last PL the fake executor was asked to write (the plant's input).
     pl_last: u8,
-    /// Hottest skin reading the fake executor reports, if any (TASKS T8 gate tests).
+    /// Warmest skin reading the fake executor reports, if any (TASKS T8 gate tests).
     skin_c: Option<i32>,
     /// The AML state the fake `state` reply reports (`CEFM`/`EPLE`), for drift tests (§7.5).
     aml: BTreeMap<String, String>,

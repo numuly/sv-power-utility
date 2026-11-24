@@ -450,6 +450,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         let input = crate::TurboGuardInput {
             now: now.0,
             on_battery: self.loop_state.battery_now,
+            sv_manual_tier: self.policy.mode == ControlMode::Sv
+                && !matches!(self.policy.intent, crate::Intent::Auto),
             mode_source: self.policy.mode_source,
             skin1: telemetry.and_then(|t| t.skin1),
             skin2: telemetry.and_then(|t| t.skin2),
@@ -5907,6 +5909,7 @@ mod tests {
                 let outcome = daemon.guard.step(crate::TurboGuardInput {
                     now: 0,
                     on_battery: battery,
+                    sv_manual_tier: false,
                     mode_source,
                     skin1: Some(50),
                     skin2: Some(50),

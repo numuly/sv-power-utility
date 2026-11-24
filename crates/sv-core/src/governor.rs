@@ -828,7 +828,7 @@ pub const DIE_REFLEX_C: i32 = DIE_HARD_C;
 /// The skin-first inputs for one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SkinInputs {
-    /// Hottest skin reading, if the executor can report it.
+    /// Warmest skin reading, if the executor can report it.
     pub skin_c: Option<i32>,
     /// Package temperature, if known.
     pub die_c: Option<i32>,

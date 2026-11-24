@@ -465,9 +465,11 @@ pub const COMMANDS: &[Command] = &[
                 sv (睿频(sv), the effective tier decides: off only for power-saver); tiers 2-4 \
                 are a plain on/off choice -- `auto` is REFUSED there (exit 4) unless the turbo \
                 file is invalid, in which case `auto` repairs it. Switching between the auto \
-                tier and a manual tier writes the resulting on/off/auto once. `on`/`off` are \
-                REFUSED (exit 4) on battery, when the AC state is unknown, for an invalid/empty \
-                mode file and on the sv auto tier. An invalid mode is \
+                tier and a manual tier writes the resulting on/off/auto once. On battery, \
+                tiers 2-4 under sv may choose on/off (EPP stays power, the thermal guard still \
+                applies); the auto tier and mode=system keep refusing. `on`/`off` are REFUSED \
+                (exit 4) when the AC state is unknown, for an invalid/empty mode file and on \
+                the sv auto tier. An invalid mode is \
                 NOT firmware hand-back: turbo is FORCED OFF. The guard forces turbo off when \
                 a hard line is crossed (skin 43 °C, VR 52 °C, die 85 °C), a sensor is \
                 missing, the executor is unreachable, or the guard file is missing/stale/ \
@@ -2418,7 +2420,13 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
             let why = if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
             } else if snapshot.on_ac == Some(false) {
-                " (battery)"
+                if snapshot.control == sv_core::ControlMode::Sv
+                    && matches!(snapshot.intent, sv_core::Intent::Manual(_))
+                {
+                    " (battery: manual choice)"
+                } else {
+                    " (battery: forced off)"
+                }
             } else if snapshot.on_ac.is_none() {
                 " (power unknown)"
             } else if snapshot.control == sv_core::ControlMode::System {
@@ -2447,26 +2455,33 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
                 "mode file invalid: turbo is forced off; set the mode again",
             ));
         }
+        // TASKS r105 T145: on the auto tier sv manages turbo; manual pins only apply to
+        // tiers 2-4. Check this BEFORE the battery branch so the reason names the tier.
+        if snapshot.control == sv_core::ControlMode::Sv && snapshot.intent == sv_core::Intent::Auto
+        {
+            return Err(CliError::refused(
+                "tier auto: sv manages turbo; pick tiers 2-4 to pin it",
+            ));
+        }
         match snapshot.on_ac {
             Some(true) => {}
             Some(false) => {
-                return Err(CliError::refused(
-                    "battery: the lever is forced off; plug in first",
-                ));
+                // r186 S1: a manual tier under sv keeps the user's on/off choice on battery;
+                // the in-memory turbo guard still decides whether `on` is actually applied.
+                // mode=system keeps the old refusal.
+                if !(snapshot.control == sv_core::ControlMode::Sv
+                    && matches!(snapshot.intent, sv_core::Intent::Manual(_)))
+                {
+                    return Err(CliError::refused(
+                        "battery: the lever is forced off; plug in first",
+                    ));
+                }
             }
             None => {
                 return Err(CliError::refused(
                     "power state unknown: cannot change turbo safely",
                 ));
             }
-        }
-        // TASKS r105 T145: on the auto tier sv manages turbo; manual pins only apply to
-        // tiers 2-4. The file keeps the request, but `on`/`off` here would be a lie.
-        if snapshot.control == sv_core::ControlMode::Sv && snapshot.intent == sv_core::Intent::Auto
-        {
-            return Err(CliError::refused(
-                "tier auto: sv manages turbo; pick tiers 2-4 to pin it",
-            ));
         }
     }
     if config.dry_run {
@@ -4027,21 +4042,25 @@ mod tests {
                 .starts_with("auto")
         );
 
-        // Battery refuses on/off even in sv mode.
+        // r186 S1: battery + sv manual tier allows on/off (the in-memory guard still decides).
         std::fs::write(&config.intent_file, "balanced\n").unwrap();
         std::fs::write(ac.join("AC/online"), "0\n").unwrap();
+        assert_eq!(turbo(&config, &args(&["on"]), false).unwrap(), "on");
+        // The auto tier still refuses a manual `on` on battery.
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
-        assert!(err.to_string().contains("forced off"), "{err}");
+        assert!(err.to_string().contains("tier auto"), "{err}");
         // r184 S1: `auto` is only offered to the auto tier (or as an invalid-file repair).
-        std::fs::write(&config.intent_file, "auto\n").unwrap();
         assert!(
             turbo(&config, &args(&["auto"]), false)
                 .unwrap()
                 .starts_with("auto")
         );
 
-        // Unknown AC state is refused too (never guess).
+        // Unknown AC state is refused too (never guess) -- use a manual tier so the
+        // auto-tier check does not name a different reason.
+        std::fs::write(&config.intent_file, "balanced\n").unwrap();
         std::fs::remove_file(ac.join("AC/online")).unwrap();
         std::fs::write(&config.turbo_file, "auto\n").unwrap();
         std::fs::write(ac.join("AC/online"), "garbage\n").unwrap();
@@ -4054,7 +4073,7 @@ mod tests {
             std::fs::write(&config.mode_file, format!("{mode}\n")).unwrap();
             std::fs::write(ac.join("AC/online"), "0\n").unwrap();
             assert!(
-                turbo(&config, &[], false).unwrap().contains("(battery)"),
+                turbo(&config, &[], false).unwrap().contains("battery"),
                 "mode={mode} battery"
             );
             let policy = format_policy(&sv_client::read_policy_snapshot(&config));

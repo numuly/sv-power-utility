@@ -722,6 +722,18 @@ pub fn classify_turbo(read: PolicyRead) -> TurboRead {
 /// hand-back and the battery safe direction ignore it: those two paths must stay predictable.
 #[must_use]
 pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> (u8, &'static str) {
+    epp_for_tier_choice(control, intent, on_ac, turbo, false)
+}
+
+/// r186 S1: the same EPP rule with the auto/manual tier distinction. Only a manual tier
+/// under `sv` may keep a requested turbo `on` on battery; EPP stays `"power"` there.
+fn epp_for_tier_choice(
+    control: ControlMode,
+    tier: Spp,
+    on_ac: bool,
+    turbo: Turbo,
+    manual_tier: bool,
+) -> (u8, &'static str) {
     match control {
         // TASKS r105 T147 (owner's B): handing the lever back does not mean pinning turbo
         // off on AC. The firmware/PPD/CPU decide boost, with our PL/temperature/fan limits
@@ -736,9 +748,16 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
             };
             (no_turbo, "balance_performance")
         }
-        ControlMode::Sv if !on_ac => (1, "power"),
+        ControlMode::Sv if !on_ac => {
+            let no_turbo = if manual_tier && turbo == Turbo::On {
+                0
+            } else {
+                1
+            };
+            (no_turbo, "power")
+        }
         ControlMode::Sv => {
-            let epp = match intent {
+            let epp = match tier {
                 Spp::Performance => "performance",
                 Spp::PowerSaver => "power",
                 Spp::Balanced => "balance_performance",
@@ -750,7 +769,7 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
                 // AC for balanced AND performance; only power-saver keeps it off. Measured
                 // on this CF-SV1: balance_performance + no_turbo=0 boosts single-thread
                 // ~4.4 GHz vs 2.6 GHz with `off` (evidence r150-balanced-turbo).
-                Turbo::Auto => u8::from(intent == Spp::PowerSaver),
+                Turbo::Auto => u8::from(tier == Spp::PowerSaver),
             };
             (no_turbo, epp)
         }
@@ -833,7 +852,9 @@ pub fn desired_lever(
     } else {
         turbo
     };
-    epp_for(control, tier, on_ac, turbo)
+    // r186 S1: the ONLY extra freedom is a manual-tier turbo pin on battery; EPP unchanged.
+    let manual_tier = intent != Intent::Auto;
+    epp_for_tier_choice(control, tier, on_ac, turbo, manual_tier)
 }
 
 /// TASKS r143 S1: what the OS lever should be, and whether the machine disagrees.
@@ -1898,6 +1919,38 @@ mod tests {
             (1, "balance_performance"),
             "system + battery stays off"
         );
+
+        // r186 S1: `epp_for` keeps the auto-tier rule; the manual freedom lives in desired_lever.
+        assert_eq!(
+            epp_for(ControlMode::Sv, Spp::Performance, false, Turbo::Auto),
+            (1, "power")
+        );
+        assert_eq!(
+            desired_lever(
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Manual(Spp::Performance),
+                Spp::PowerSaver,
+                false,
+                Turbo::On,
+                PolicySource::File,
+            ),
+            (0, "power"),
+            "manual tier on battery: on opens turbo, EPP stays power"
+        );
+        assert_eq!(
+            desired_lever(
+                ControlMode::Sv,
+                PolicySource::File,
+                Intent::Auto,
+                Spp::PowerSaver,
+                false,
+                Turbo::On,
+                PolicySource::File,
+            ),
+            (1, "power"),
+            "auto tier on battery stays off even with a stale pin"
+        );
     }
 
     /// TASKS r98 T135 / r110 T156: the full turbo matrix. In firmware mode sv owns only the
@@ -2400,7 +2453,7 @@ mod tests {
             .0,
             1
         );
-        // Unknown AC -> battery fail-safe (the old engine treated `None` as AC).
+        // r186 S1: manual tier + battery follows the user's turbo pin; EPP stays "power".
         assert_eq!(
             desired_lever(
                 Sv,
@@ -2411,7 +2464,7 @@ mod tests {
                 Turbo::On,
                 PolicySource::File,
             ),
-            (1, "power")
+            (0, "power")
         );
 
         let check =

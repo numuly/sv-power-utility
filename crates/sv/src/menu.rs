@@ -2087,7 +2087,13 @@ q
             power_w: Some(12.3),
             t_max: Some(30.0),
             cpu_c: Some(33),
-            temps: [("vr".to_owned(), Some(30.0))].into_iter().collect(),
+            temps: [
+                ("vr".to_owned(), Some(30.0)),
+                ("skin1".to_owned(), Some(32.0)),
+                ("skin2".to_owned(), Some(29.0)),
+            ]
+            .into_iter()
+            .collect(),
             claim: "auto:cool".to_owned(),
             tier: sv_core::classify_tier(sv_core::PolicyRead::Missing),
             effective_tier: "balanced".to_owned(),
@@ -2099,10 +2105,11 @@ q
             ..View::default()
         };
         let page = menu_page(&view, &text, Style::plain(), None, DEFAULT_COLS).join("\n");
-        assert!(page.contains("功率:     12.3 W"), "{page}");
-        // TASKS r95 T129: CPU and the hottest EC part are separate rows.
-        assert!(page.contains("CPU:      33 °C"), "{page}");
-        assert!(page.contains("机身最热: 供电 30 °C"), "{page}");
+        // r186 S2: the shorter "机身" label also narrows the aligned value column.
+        assert!(page.contains("功率: 12.3 W"), "{page}");
+        assert!(page.contains("CPU:  33 °C"), "{page}");
+        assert!(page.contains("机身: 32 °C"), "{page}");
+        assert!(!page.contains("机身最热"), "{page}");
         assert!(!page.contains("最高部件"), "{page}");
         let details = details_page(&view, &text, Style::plain(), DEFAULT_COLS).join("\n");
         assert!(details.contains("12.3 W"), "{details}");

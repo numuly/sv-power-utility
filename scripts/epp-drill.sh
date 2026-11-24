@@ -367,8 +367,9 @@ expect_lever 1 performance "turbo off pins no_turbo"
 
 printf 'on\n' > "$SB/turbo"
 printf 'performance\n' > "$SB/tier"
+# r186 S1: a manual tier under sv keeps the user's turbo choice on battery; EPP stays power.
 run_case "sv + battery + performance + turbo on" SV_POWER_SUPPLY_DIR="$SB/power-battery"
-expect_lever 1 power "battery ignores turbo on"
+expect_lever 0 power "manual tier on battery honors turbo on, EPP stays power"
 
 printf 'on\n' > "$SB/turbo"
 printf 'system\n' > "$SB/mode"

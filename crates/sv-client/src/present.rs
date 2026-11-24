@@ -42,7 +42,8 @@ pub struct Text {
     pub power_label: &'static str,
     /// `CPU` (a technical name, the same in both languages).
     pub cpu_label: &'static str,
-    /// `机身最热` / `Hottest` (the hottest EC sensor, with its part name).
+    /// `机身` / `Body` (the skin surface temperature; older builds said `机身最热`/`Hottest`
+    /// and named the hottest EC part, removed in r186 S2).
     pub hottest_label: &'static str,
     /// The PL regime words (technical, not translated): the details page's `limit:` cell.
     pub pl_vendor: &'static str,
@@ -193,7 +194,7 @@ const EN: Text = Text {
     hot_word: "hot",
     power_label: "Power",
     cpu_label: "CPU",
-    hottest_label: "Hottest",
+    hottest_label: "Body",
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "firmware table (cleared)",
     fan_label: "Fan",
@@ -259,7 +260,7 @@ const EN: Text = Text {
     turbo_note_on: "Turbo: on requested (applies in ~1 s)",
     turbo_note_off: "Turbo: off requested",
     turbo_note_auto: "Turbo: auto (follows the tier and power source)",
-    turbo_note_battery: "Turbo: forced off on battery, plug in first",
+    turbo_note_battery: "Turbo: on/off can be chosen on battery (thermal guard applies; uses power)",
     turbo_note_unknown: "Turbo: state unknown, not changed",
     turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
     turbo_note_mode_invalid: "Turbo: the mode file is invalid; turbo is forced off - set the mode again",
@@ -310,13 +311,13 @@ const ZH: Text = Text {
     turbo_note_on: "睿频: 已请求开(约1秒生效)",
     turbo_note_off: "睿频: 已请求关",
     turbo_note_auto: "睿频: 自动(跟随档位/电源)",
-    turbo_note_battery: "睿频: 电池上强制关，插电后再切",
+    turbo_note_battery: "睿频: 电池上可手动开/关 (受温度护栏约束, 注意耗电)",
     turbo_note_unknown: "睿频: 状态未知，未更改",
     turbo_note_auto_tier: "睿频: 自动档由 sv 管理(切到 2-4 再手动)",
     turbo_note_mode_invalid: "睿频: mode 文件无效，已强制关，先重设 mode",
     power_label: "功率",
     cpu_label: "CPU",
-    hottest_label: "机身最热",
+    hottest_label: "机身",
     pl_vendor: "vendor (0xFF)",
     pl_cleared: "固件表(已释放)",
     fan_label: "风扇",
@@ -1193,11 +1194,17 @@ impl View {
         best
     }
 
-    fn hottest_text(&self, t: &Text) -> String {
-        self.hottest_part(t).map_or_else(
-            || "-".to_owned(),
-            |(part, celsius)| format!("{part} {celsius:.0} °C"),
-        )
+    /// r186 S2: the body row is the skin surface temperature only (the hotter of skin1/skin2),
+    /// with no part name. `hottest_part()` stays for diagnostics/tests but never enters text.
+    fn hottest_text(&self, _t: &Text) -> String {
+        let skin = [self.temps.get("skin1"), self.temps.get("skin2")]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| *value)
+            .fold(None::<f64>, |best, celsius| {
+                Some(best.map_or(celsius, |current| current.max(celsius)))
+            });
+        skin.map_or_else(|| "-".to_owned(), |celsius| format!("{celsius:.0} °C"))
     }
 
     /// TASKS r95 T124: the details table's left values, with no label prefix.

@@ -243,9 +243,17 @@ mod tests {
             TurboAction::Inert(TurboInert::ModeInvalid)
         );
 
+        // r186 S1: a manual tier under sv keeps the two-way choice on battery.
         view.control = sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned()));
         view.on_ac = Some(false);
-        assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Battery));
+        assert_eq!(turbo_action(&view), TurboAction::Cycle);
+
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned()));
+        assert!(
+            matches!(turbo_action(&view), TurboAction::Inert(_)),
+            "the auto tier stays hidden on battery"
+        );
+        view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned()));
 
         view.on_ac = None;
         assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Unknown));
@@ -936,7 +944,11 @@ fn turbo_action(view: &View) -> TurboAction {
     if view.control.source == PolicySource::Invalid {
         return TurboAction::Inert(TurboInert::ModeInvalid);
     }
-    if view.on_ac == Some(false) {
+    // r186 S1: a manual tier under sv may choose on/off on battery; auto tier and mode=system
+    // keep the old battery refusal. The temperature guard still decides whether `on` applies.
+    let sv_manual =
+        view.control.name() == Some("sv") && view.tier.name().is_some_and(|name| name != "auto");
+    if view.on_ac == Some(false) && !sv_manual {
         return TurboAction::Inert(TurboInert::Battery);
     }
     // TASKS r132 T228: the turbo policy file (plus the die-only safety line) still works
@@ -2786,7 +2798,14 @@ mod menu_refresh_tests {
         let last = now - Duration::from_secs(29);
         let mut cached = fresh.clone();
         cached.t_max = Some(41.5);
-        cached.temps = [("vr".to_owned(), Some(41.5))].into_iter().collect();
+        // r186 S2: the body row reads skin sensors, so carry a skin reading here too.
+        cached.temps = [
+            ("vr".to_owned(), Some(41.5)),
+            ("skin1".to_owned(), Some(41.5)),
+            ("skin2".to_owned(), Some(40.0)),
+        ]
+        .into_iter()
+        .collect();
 
         // < 30 s: carry the value, and the carried view equals the cache, so the A1
         // "no change -> no handle update" path still sees equality.
@@ -2836,7 +2855,13 @@ mod menu_refresh_tests {
         let recovered_at = stale_at + Duration::from_secs(5);
         let mut recovered = stale;
         recovered.t_max = Some(32.0);
-        recovered.temps = [("vr".to_owned(), Some(32.0))].into_iter().collect();
+        recovered.temps = [
+            ("vr".to_owned(), Some(32.0)),
+            ("skin1".to_owned(), Some(32.0)),
+            ("skin2".to_owned(), Some(31.0)),
+        ]
+        .into_iter()
+        .collect();
         merge_carry(&mut recovered, &cached, &stamps, recovered_at);
         assert_eq!(recovered.t_max, Some(32.0));
         let details = details_labels(&tray_with(recovered, &path));
@@ -2946,17 +2971,18 @@ mod menu_refresh_tests {
             "{labels:?}"
         );
 
-        // Battery: the same omission.
+        // r186 S1: a manual tier on battery is actionable, so the two options stay.
         let battery = View {
             on_ac: Some(false),
             ..pinned.clone()
         };
         let tray = tray_with(battery, Path::new("/tmp/does-not-matter"));
         let labels = top_labels(&tray);
-        assert_eq!(labels.len(), 7, "{labels:?}");
-        assert!(
-            !labels.iter().any(|label| label.contains(turbo)),
-            "{labels:?}"
+        assert_eq!(labels.len(), 9, "{labels:?}");
+        assert_eq!(
+            labels.iter().filter(|label| label.contains(turbo)).count(),
+            2,
+            "battery manual offers on/off only: {labels:?}"
         );
 
         // Unsupported platform: no turbo row; the platform notice is its own row.
@@ -3088,6 +3114,44 @@ mod menu_refresh_tests {
             "off\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r186 S1: a manual tier on battery still shows the two-way turbo choice.
+    #[test]
+    fn a_manual_tier_shows_turbo_on_battery_but_auto_does_not() {
+        let manual = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("performance".to_owned())),
+            effective_tier: "power-saver".to_owned(),
+            on_ac: Some(false),
+            reachable: true,
+            turbo: sv_core::Turbo::Off,
+            ..view_at(true)
+        };
+        let labels = top_labels(&tray_with(
+            manual.clone(),
+            Path::new("/tmp/does-not-matter"),
+        ));
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|label| label.contains(text().turbo_label))
+                .count(),
+            2,
+            "manual tier on battery keeps on/off: {labels:?}"
+        );
+
+        let auto = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            ..manual
+        };
+        let labels = top_labels(&tray_with(auto, Path::new("/tmp/does-not-matter")));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains(text().turbo_label)),
+            "auto tier on battery stays hidden: {labels:?}"
+        );
     }
 
     /// r184 S1: crossing the auto/manual boundary writes the effective turbo once; staying

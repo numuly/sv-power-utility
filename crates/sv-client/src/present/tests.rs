@@ -192,8 +192,8 @@ fn the_details_rows_are_five_and_in_user_words() {
     assert_eq!(details[2], format!("{}{}", cell(t.cpu_label), "33 °C"));
     assert_eq!(
         details[3],
-        format!("{}{}", cell(t.hottest_label), "供电 39 °C"),
-        "vr is the hottest valid EC sensor"
+        format!("{}{}", cell(t.hottest_label), "33 °C"),
+        "r186 S2: the body row is the skin surface, not the hottest part"
     );
     assert_eq!(
         details[4],
@@ -1166,7 +1166,7 @@ fn the_power_row_carries_the_tiers_range() {
         reachable: false,
         ..view_at(true)
     };
-    assert_eq!(power(&dead), format!("{}{}    -", t.power_label, t.colon));
+    assert_eq!(power(&dead), format!("{}{}-", t.power_label, t.colon));
 
     // `sv overview` carries the same row (the JSON `details`).
     assert!(overview(&view_at(true), &t).1[0].contains("3-17 W 本档可设"));
@@ -1188,9 +1188,9 @@ fn the_firmware_view_keeps_the_readings_and_disables_the_tier() {
     assert_eq!(view.status_sentence(&t), "由固件管风扇/功耗，睿频由 sv");
     let rows = readings_rows(&view, &t);
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0], "功率:     3.0 W");
+    assert_eq!(rows[0], "功率: 3.0 W");
     assert!(rows[1].starts_with("CPU:"), "{rows:?}");
-    assert!(rows[2].starts_with("机身最热:"), "{rows:?}");
+    assert!(rows[2].starts_with("机身:"), "{rows:?}");
     assert_eq!(view.power_band(), None);
     assert_eq!(tier_inert(&view, &t), Some(t.tier_inert));
 
@@ -1392,10 +1392,10 @@ fn the_reading_rows_use_colons_and_align_the_values() {
     let zh = text_for("zh_CN.UTF-8");
     let rows = readings_rows(&view_at(true), &zh);
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0], "功率:     3.0 W (3-17 W 本档可设)");
-    assert_eq!(rows[1], "CPU:      -");
-    assert_eq!(rows[2], "机身最热: -");
-    assert_eq!(rows[3], "风扇:     EC 曲线(静音)");
+    assert_eq!(rows[0], "功率: 3.0 W (3-17 W 本档可设)");
+    assert_eq!(rows[1], "CPU:  -");
+    assert_eq!(rows[2], "机身: -");
+    assert_eq!(rows[3], "风扇: EC 曲线(静音)");
 
     let en = text_for("en_US.UTF-8");
     let rows = readings_rows(&view_at(true), &en);
@@ -1561,8 +1561,11 @@ mod r66_claims {
         let rows = readings_rows(&view, &zh);
         assert_eq!(rows.len(), 4);
         assert!(rows[1].ends_with("35 °C"), "the CPU row: {rows:?}");
-        assert!(rows[2].ends_with("供电 35 °C"), "vr wins: {rows:?}");
-        assert_eq!(zh.hottest_label, "机身最热");
+        assert!(
+            rows[2].ends_with("30 °C"),
+            "the skin surface wins: {rows:?}"
+        );
+        assert_eq!(zh.hottest_label, "机身");
         // The details page still shows the skin pair, so both numbers are available.
         let details = details_page_rows(&view, &zh);
         assert!(
@@ -1580,8 +1583,8 @@ mod r66_claims {
             ..view_at(true)
         };
         assert!(
-            readings_rows(&memory, &zh)[2].ends_with("内存 36 °C"),
-            "{:?}",
+            readings_rows(&memory, &zh)[2].ends_with("30 °C"),
+            "memory no longer wins the body row: {:?}",
             readings_rows(&memory, &zh)
         );
         let skin = View {
@@ -1594,8 +1597,8 @@ mod r66_claims {
             ..view_at(true)
         };
         assert!(
-            readings_rows(&skin, &zh)[2].ends_with("皮肤 30 °C"),
-            "{:?}",
+            readings_rows(&skin, &zh)[2].ends_with("30 °C"),
+            "the skin pair is the body row, with no part name: {:?}",
             readings_rows(&skin, &zh)
         );
     }
