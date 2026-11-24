@@ -67,3 +67,35 @@ sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environm
 - DEB：把文件装成 `debian/sv.sysusers`（systemd-sysusers 会读取），或在 `postinst` 调
   `systemd-sysusers /usr/lib/sysusers.d/sv.conf`。
 - 本机自检：`systemd-sysusers --dry-run packaging/sv.sysusers` 应只报“Would write …”，无冲突。
+
+## 包结构与默认配置（r184）
+
+- **托盘并入主包**：三种本地包都只产出一个二进制包（`sv`），`/usr/bin/sv-tray` 在主包
+  文件列表里；不再有 `sv-tray` 子包。托盘不装 `.desktop`/autostart，默认不运行。
+- **安装默认允许 0xFF**：`systemd/sv.conf.example` 仍是 sim 基线（`vendor_perf` 注释为
+  `false`），`GovernorConfig::default` 也不动；三份打包规则在把 example 安装成
+  `/etc/sv.conf` 后，把下面两行变成恰好一条 active 行：
+  ```
+  vendor_perf = true
+  vendor_vr_fallback_c = 55
+  ```
+  这是真机实测配置（r74/r150），不是稳定性承诺；改控制律仍需走任务书。
+
+## 从 /usr/local 迁移后的 initrd 残留（r184 S5）
+
+旧 `/usr/local` 部署曾把 sv 的 tmpfiles/sysusers 声明打进 initramfs。卸载旧布局、安装本地包后，
+initramfs 里可能仍残留旧规则，开机早期产生假的 journal 错误，污染 soak 的 `journal_errors`
+判据。迁移完成后执行：
+
+```
+lsinitrd /boot/initramfs-$(uname -r).img | grep -i sv
+```
+
+若有命中，重建并重启：
+
+```
+sudo dracut -f --kver $(uname -r)
+sudo reboot
+```
+
+无命中则不需要处理。本轮只写说明，不执行 dracut/reboot。

@@ -1,6 +1,6 @@
 # Arch local package for SV v2 (Panasonic CF-SV1, CFSV1* only).
 # Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
-pkgname=(sv sv-tray)
+pkgname=(sv)
 pkgver=2.0.0
 pkgrel=1
 pkgdesc='Temperature-driven fan and power governor for the Panasonic CF-SV1'
@@ -64,6 +64,7 @@ package_sv() {
   install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/lib/sv"
   install -m 0755 target/release/sv "$pkgdir/usr/bin/sv"
   install -m 0755 target/release/sv-hw "$pkgdir/usr/bin/sv-hw"
+  install -m 0755 target/release/sv-tray "$pkgdir/usr/bin/sv-tray"
   install -m 0755 scripts/soak-sample.py "$pkgdir/usr/bin/sv-soak-sample"
   install -m 0755 scripts/soak-verdict.py "$pkgdir/usr/bin/sv-soak-verdict"
   install -m 0755 scripts/soak-drive.py "$pkgdir/usr/bin/sv-soak-drive"
@@ -90,6 +91,10 @@ package_sv() {
 
   install -d -m 0755 "$pkgdir/etc"
   install -m 0644 systemd/sv.conf.example "$pkgdir/etc/sv.conf"
+  # r184 S4: example stays the sim baseline; installed config enables the measured 0xFF path.
+  sed -i -e 's/^# vendor_perf = .*/vendor_perf = true/' \
+    -e 's/^# vendor_vr_fallback_c = .*/vendor_vr_fallback_c = 55/' \
+    "$pkgdir/etc/sv.conf"
   install -m 0644 systemd/sv-hw.conf.example "$pkgdir/etc/sv-hw.conf"
   install -m 0644 systemd/sv-profiles.conf.example "$pkgdir/etc/sv-profiles.conf"
 
@@ -104,11 +109,4 @@ package_sv() {
     docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md \
     "$pkgdir/usr/share/doc/sv/"
   # No preset and no *.wants symlinks: the owner must enable + `sv mode sv` explicitly.
-}
-
-package_sv-tray() {
-  cd "$srcdir/sv-$pkgver"
-  depends=('sv')
-  install -d -m 0755 "$pkgdir/usr/bin"
-  install -m 0755 target/release/sv-tray "$pkgdir/usr/bin/sv-tray"
 }

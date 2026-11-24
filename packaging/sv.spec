@@ -57,13 +57,7 @@ Only CFSV1* hardware is supported.
 Installation does not enable the closed loop. The owner must enable the units
 and run sv mode sv after reviewing the machine.
 
-%package -n sv-tray
-Summary:        Status-notifier tray for SV (optional; headless installs can skip it)
-Requires:       sv = %{version}-%{release}
-
-%description -n sv-tray
-The optional status-notifier tray for the SV governor.
-It is a policy client only and never writes EC registers.
+# r184 S3: the tray ships in the main package (no subpackage). It is not enabled here.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -129,6 +123,12 @@ install -m 0644 systemd/sv.service.d/*.conf %{buildroot}%{_unitdir}/sv.service.d
 install -m 0644 systemd/sv-sentinel.service.d/*.conf %{buildroot}%{_unitdir}/sv-sentinel.service.d/
 
 install -D -m 0644 systemd/sv.conf.example %{buildroot}%{_sysconfdir}/sv.conf
+# r184 S4: the shipped example stays the sim baseline; only the installed config enables
+# the measured 0xFF path, with exactly one active line per key.
+sed -i \
+  -e 's/^# vendor_perf = .*/vendor_perf = true/' \
+  -e 's/^# vendor_vr_fallback_c = .*/vendor_vr_fallback_c = 55/' \
+  %{buildroot}%{_sysconfdir}/sv.conf
 install -D -m 0644 systemd/sv-hw.conf.example %{buildroot}%{_sysconfdir}/sv-hw.conf
 install -D -m 0644 systemd/sv-profiles.conf.example %{buildroot}%{_sysconfdir}/sv-profiles.conf
 install -D -m 0644 systemd/64-sv-epp-power.rules %{buildroot}%{_udevrulesdir}/64-sv-epp-power.rules
@@ -172,6 +172,7 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %doc docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md
 %{_bindir}/sv
 %{_bindir}/sv-hw
+%{_bindir}/sv-tray
 %{_bindir}/sv-soak-sample
 %{_bindir}/sv-soak-verdict
 %{_bindir}/sv-soak-drive
@@ -200,9 +201,6 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %ghost %attr(0644,sv,sv-ctl) /run/sv-sentinel/governor.lock
 %ghost %attr(0755,root,root) /run/sv-platform
 %{_mandir}/man1/sv.1*
-
-%files -n sv-tray
-%{_bindir}/sv-tray
 
 %changelog
 * Mon Nov 23 2026 sv v2 <sv@example.invalid> - 2.0.0-1

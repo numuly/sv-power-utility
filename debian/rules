@@ -47,16 +47,20 @@ override_dh_auto_test:
 	:
 
 override_dh_auto_install:
-	install -d -m 0755 debian/sv/usr/bin debian/sv-tray/usr/bin debian/sv/etc debian/sv/usr/lib/tmpfiles.d debian/sv/usr/libexec/sv
-	for bin in sv sv-hw; do \
+	install -d -m 0755 debian/sv/usr/bin debian/sv/etc debian/sv/usr/lib/tmpfiles.d debian/sv/usr/libexec/sv
+	for bin in sv sv-hw sv-tray; do \
 	  install -m 0755 target/debian/release/$$bin debian/sv/usr/bin/$$bin; \
 	done
-	install -m 0755 target/debian/release/sv-tray debian/sv-tray/usr/bin/sv-tray
 	# dh_install turns a renamed source into a directory; install these by hand instead.
 	install -m 0755 scripts/soak-sample.py debian/sv/usr/bin/sv-soak-sample
 	install -m 0755 scripts/soak-verdict.py debian/sv/usr/bin/sv-soak-verdict
 	install -m 0755 scripts/soak-drive.py debian/sv/usr/bin/sv-soak-drive
 	install -m 0644 systemd/sv.conf.example debian/sv/etc/sv.conf
+	# r184 S4: the example stays the sim baseline; the installed config enables the
+	# measured 0xFF path with exactly one active line per key.
+	sed -i -e 's/^# vendor_perf = .*/vendor_perf = true/' \
+	  -e 's/^# vendor_vr_fallback_c = .*/vendor_vr_fallback_c = 55/' \
+	  debian/sv/etc/sv.conf
 	install -m 0644 systemd/sv-hw.conf.example debian/sv/etc/sv-hw.conf
 	install -m 0644 systemd/sv-profiles.conf.example debian/sv/etc/sv-profiles.conf
 	install -m 0644 systemd/sv-sentinel.tmpfiles.conf debian/sv/usr/lib/tmpfiles.d/sv-sentinel.conf
