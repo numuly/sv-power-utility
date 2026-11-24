@@ -2710,6 +2710,7 @@ mod menu_refresh_tests {
         let mut tray = tray_with(View::default(), &dir.join("none.sock"));
         tray.config.intent_file = PathBuf::from("/proc/sv-tray-no-write/tier");
         tray.config.turbo_file = dir.join("turbo");
+        tray.config.mode_file = dir.join("mode");
         tray.set_tier("performance");
         let labels = top_labels(&tray);
         assert!(
