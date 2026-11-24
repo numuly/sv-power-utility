@@ -204,6 +204,16 @@ pub trait Host: Send + Sync {
         Ok(())
     }
 
+    /// r187 S1: persist the manual-tier defaults on a real AC/battery edge. The governor
+    /// detects the edge; the production host writes both policy files atomically. Defaulted
+    /// to a no-op so mocks/sim stay unchanged.
+    ///
+    /// # Errors
+    /// Either policy file could not be written.
+    fn write_ac_defaults(&self, _tier: &str, _turbo: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The control-mode file, classified (missing / value / invalid).
     fn read_mode(&self) -> crate::PolicyRead;
 

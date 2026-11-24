@@ -310,6 +310,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.refresh_intent();
             self.refresh_mode();
             self.refresh_manual(now.0);
+            self.ac_edge_step();
             self.note_effective_tier();
 
             match self.temps.read() {
@@ -2157,6 +2158,42 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         self.policy
             .note_effective_tier(self.loop_state.battery_now, &mut self.journal);
     }
+
+    /// r187 S1: an AC plug/unplug edge in `sv` + a manual tier writes the tier/turbo defaults
+    /// once. First read, `None`, a reboot's first frame and repeated same-state ticks never
+    /// write. `auto` and `mode=system` are untouched; the thermal guard still decides whether
+    /// a written `turbo=on` actually opens the lever.
+    fn ac_edge_step(&mut self) {
+        let now_battery = self.loop_state.battery_now;
+        let previous = self.loop_state.battery_prev;
+        self.loop_state.battery_prev = now_battery;
+        let (Some(battery), Some(was_battery)) = (now_battery, previous) else {
+            return;
+        };
+        if battery == was_battery
+            || self.policy.mode != ControlMode::Sv
+            || !matches!(self.policy.intent, crate::Intent::Manual(_))
+        {
+            return;
+        }
+        let (tier, turbo, edge) = if battery {
+            ("power-saver", "off", "AC unplugged")
+        } else {
+            ("balanced", "on", "AC plugged back in")
+        };
+        match self.host.write_ac_defaults(tier, turbo) {
+            Ok(()) => {
+                self.journal.event(&format!(
+                    "{edge}: manual tier -> {tier}, turbo -> {turbo} (no further write until the next edge)"
+                ));
+                // Keep this tick's policy view in step with what we just wrote.
+                self.refresh_intent();
+            }
+            Err(err) => self
+                .journal
+                .event(&format!("{edge}: could not write AC defaults: {err}")),
+        }
+    }
 }
 
 /// Assemble and run a production governor.
@@ -2323,6 +2360,97 @@ mod tests {
         /// silent old behaviour the task book warns about).
         fn cpu_busy_pct(&self) -> Option<u8> {
             Some(100)
+        }
+    }
+
+    /// r187 S1: a host that replays an AC sequence and records the policy writes the
+    /// governor asks for on true edges.
+    #[derive(Clone, Default)]
+    struct EdgeHost {
+        battery: std::sync::Arc<std::sync::Mutex<Vec<Option<bool>>>>,
+        mode: std::sync::Arc<std::sync::Mutex<String>>,
+        intent: std::sync::Arc<std::sync::Mutex<String>>,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl EdgeHost {
+        fn new(mode: &str, intent: &str, battery: Vec<Option<bool>>) -> Self {
+            Self {
+                battery: std::sync::Arc::new(std::sync::Mutex::new(battery)),
+                mode: std::sync::Arc::new(std::sync::Mutex::new(mode.to_owned())),
+                intent: std::sync::Arc::new(std::sync::Mutex::new(intent.to_owned())),
+                writes: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn writes(&self) -> Vec<(String, String)> {
+            self.writes.lock().expect("writes lock").clone()
+        }
+    }
+
+    impl Host for EdgeHost {
+        fn read_mode(&self) -> PolicyRead {
+            PolicyRead::Value(self.mode.lock().expect("mode lock").clone())
+        }
+        fn read_intent(&self) -> PolicyRead {
+            PolicyRead::Value(self.intent.lock().expect("intent lock").clone())
+        }
+        fn write_ac_defaults(&self, tier: &str, turbo: &str) -> Result<(), String> {
+            self.writes
+                .lock()
+                .expect("writes lock")
+                .push((tier.to_owned(), turbo.to_owned()));
+            Ok(())
+        }
+        fn on_battery(&self) -> Option<bool> {
+            let mut queue = self.battery.lock().expect("battery lock");
+            if queue.len() > 1 {
+                queue.remove(0)
+            } else {
+                queue.first().copied().flatten()
+            }
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                busy,
+                busy_cores,
+                ncpu,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn cpu_busy_pct(&self) -> Option<u8> {
+            Some(0)
         }
     }
 
@@ -2779,6 +2907,55 @@ mod tests {
             hw.inner.fan_calls.load(Ordering::SeqCst),
             hw.inner.clear_calls.load(Ordering::SeqCst),
         )
+    }
+
+    /// r187 S1: only a real AC edge in sv + a manual tier writes defaults, exactly once per
+    /// edge. Same-state ticks, first reads, auto and mode=system write nothing.
+    #[test]
+    fn an_ac_edge_writes_manual_defaults_only_once() {
+        let run = |mode: &str, intent: &str, battery: Vec<Option<bool>>| {
+            let ticks = battery.len() as u64;
+            let host = EdgeHost::new(mode, intent, battery);
+            let seen = host.clone();
+            let config = GovernorConfig {
+                max_ticks: Some(ticks),
+                ..GovernorConfig::default()
+            };
+            let mut daemon = Daemon::new(
+                TestClock,
+                TestTemps,
+                TestHw::default(),
+                TestJournal,
+                host,
+                config,
+            );
+            daemon.run().expect("AC sequence runs");
+            seen.writes()
+        };
+
+        assert_eq!(
+            run(
+                "sv",
+                "performance",
+                vec![
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                ],
+            ),
+            vec![
+                ("power-saver".to_owned(), "off".to_owned()),
+                ("balanced".to_owned(), "on".to_owned()),
+            ]
+        );
+        // The first known reading and an unknown->known transition are not edges.
+        assert!(run("sv", "performance", vec![None, Some(true), Some(true)]).is_empty());
+        assert!(run("sv", "performance", vec![Some(false), None, Some(false)]).is_empty());
+        // auto and mode=system are not taken over by this rule.
+        assert!(run("sv", "auto", vec![Some(false), Some(true)]).is_empty());
+        assert!(run("system", "performance", vec![Some(false), Some(true)]).is_empty());
     }
 
     /// Round 31 S4: the `mode=system` hand-back is ONE `clear-power-limits` sequence when both

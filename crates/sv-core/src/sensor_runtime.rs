@@ -17,6 +17,10 @@ pub struct LoopState {
     /// The AC state read ONCE per tick, shared by the PL envelope, the battery cap and the
     /// effective-tier journal.
     pub battery_now: Option<bool>,
+    /// r187 S1: the previous tick's AC state, so a real `Some(true) <-> Some(false)` edge
+    /// can write the manual-tier defaults exactly once. `None` (first read/unknown) is not an
+    /// edge and resets the memory so the next known read is treated as a first read.
+    pub battery_prev: Option<bool>,
     /// TASKS r127 T219: the CPU-busy sample read ONCE per tick. The 0xFF rebuild gate needs a
     /// ONE-TICK delta: sampling it only when a build decision happens made the delta span the
     /// downtime and read 20 % on a fully loaded machine.

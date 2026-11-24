@@ -992,7 +992,7 @@ fn full_help() -> String {
     out.push_str(
         "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
     );
-    out.push_str("  turbo: system AC allows on/off; sv auto tier = sv manages; 2-4 on/off on AC\n");
+    out.push_str("  turbo: 2-4 on/off; AC edges reset tier/turbo defaults; auto = sv manages\n");
     out.push_str("  turbo: hot/stale guard forces off (see sv policy)\n");
     out.push_str(&command_rows(false));
     out.push('\n');
@@ -2374,8 +2374,9 @@ pub fn set_firmware(config: &GovernorConfig, on: bool) -> Result<ControlMode, Cl
 ///
 /// With no argument it prints the EFFECTIVE policy: a missing file reads as `auto`, an
 /// unreadable/unparsable one as `off (file invalid: ...)` (TASKS r114 T169). Setting
-/// `on`/`off` is refused on battery, under a `tier auto` intent, and when the file is
-/// invalid: the battery safe direction and the error own the lever there. `mode=system` on
+/// On a manual tier `on`/`off` works on battery (guarded by temperature) and a real AC edge
+/// rewrites the tier/turbo defaults once (r187); an `auto` intent and an invalid file still
+/// refuse. `mode=system` on
 /// AC still allows `on`/`off` (sv keeps the turbo bit; TASKS r110 T156). `auto` is always
 /// writable and is also how an invalid file is repaired.
 ///

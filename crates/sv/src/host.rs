@@ -207,6 +207,14 @@ impl Host for FileHost {
         sv_client::platform::read()
     }
 
+    fn write_ac_defaults(&self, tier: &str, turbo: &str) -> Result<(), String> {
+        // r187 S1: same atomic temp+rename writer the CLI uses; never in-place redirection.
+        sv_client::policy::write_policy_file(&self.intent_file, tier)
+            .map_err(|err| format!("{}: {err}", self.intent_file.display()))?;
+        sv_client::policy::write_policy_file(&self.turbo_file, turbo)
+            .map_err(|err| format!("{}: {err}", self.turbo_file.display()))
+    }
+
     fn read_mode(&self) -> PolicyRead {
         PolicyRead::from_io(std::fs::read_to_string(&self.mode_file))
     }

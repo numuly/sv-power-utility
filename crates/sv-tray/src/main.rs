@@ -268,20 +268,12 @@ mod tests {
             TurboAction::Inert(TurboInert::AutoTier)
         );
 
-        // Firmware mode can still pin it (r110 T156); the label shows the current value.
+        // Firmware mode can still pin it (r110 T156); mode=system on battery stays inert.
         view.control = sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned()));
         view.tier = sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned()));
         assert_eq!(turbo_action(&view), TurboAction::Cycle);
-        let text = sv_client::present::text();
-        assert_eq!(
-            turbo_menu_label(&view, &text),
-            format!("{}: {}", text.turbo_label, text.on_word)
-        );
-
-        // An inert label carries the reason (no transient notification in ksni).
         view.on_ac = Some(false);
-        let label = turbo_menu_label(&view, &text);
-        assert_eq!(label, text.turbo_note_battery);
+        assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Battery));
     }
 
     /// TASKS r132 T228: no acpi_call is not "unknown". The turbo row still cycles (policy
@@ -781,7 +773,17 @@ impl Tray {
         self.toggle_firmware();
     }
 
-    /// r184 S1: a manual-tier radio choice writes on/off directly; no three-state cycle.
+    /// r187 S2: the single tray row is a checkmark; clicking writes the opposite on/off.
+    fn toggle_turbo_guarded(&mut self) {
+        let next = if self.snapshot().effective_turbo_onoff() == sv_core::Turbo::On {
+            "off"
+        } else {
+            "on"
+        };
+        self.set_turbo_guarded(next);
+    }
+
+    /// r184 S1: a manual-tier on/off choice writes the policy file directly.
     fn set_turbo_guarded(&mut self, value: &'static str) {
         if let Some(notice) = self.platform_refusal() {
             self.note_write(Err(notice));
@@ -963,26 +965,6 @@ fn turbo_action(view: &View) -> TurboAction {
     TurboAction::Cycle
 }
 
-/// The turbo row's label as tested under r174/r183. r184 S1 replaced the single cycling row
-/// with a two-option radio group, so this helper is test-only now.
-#[cfg(test)]
-fn turbo_menu_label(view: &View, t: &Text) -> String {
-    match turbo_action(view) {
-        TurboAction::Inert(TurboInert::ModeInvalid) => t.turbo_note_mode_invalid.to_owned(),
-        TurboAction::Inert(TurboInert::Battery) => t.turbo_note_battery.to_owned(),
-        TurboAction::Inert(TurboInert::Unknown) => t.turbo_note_unknown.to_owned(),
-        TurboAction::Inert(TurboInert::AutoTier) => t.turbo_note_auto_tier.to_owned(),
-        TurboAction::Cycle => {
-            let word = match view.turbo {
-                sv_core::Turbo::Auto => t.turbo_auto,
-                sv_core::Turbo::On => t.on_word,
-                sv_core::Turbo::Off => t.off_word,
-            };
-            format!("{}: {word}", t.turbo_label)
-        }
-    }
-}
-
 fn item(label: impl Into<String>, enabled: bool, f: fn(&mut Tray)) -> MenuItem<Tray> {
     MenuItem::Standard(StandardItem {
         label: label.into(),
@@ -1155,23 +1137,15 @@ impl ksni::Tray for Tray {
             }),
         ]);
         // TASKS r174 S1: an inert turbo row is a greyed explanation the owner does not want.
-        // r184 S1: when it IS actionable, manual tiers get a plain two-way on/off radio;
-        // `auto` is an auto-tier state and is never offered as a choice.
+        // r187 S2: when actionable, a SINGLE checkmark row says 睿频; the tick shows on/off.
         if matches!(turbo_action(&view), TurboAction::Cycle) && platform_ok {
-            let current = view.effective_turbo_onoff();
-            items.push(
-                RadioGroup {
-                    selected: usize::from(current == sv_core::Turbo::Off),
-                    select: Box::new(|tray: &mut Tray, i: usize| {
-                        tray.set_turbo_guarded(if i == 0 { "on" } else { "off" });
-                    }),
-                    options: vec![
-                        radio(format!("{}: {}", t.turbo_label, t.on_word), true),
-                        radio(format!("{}: {}", t.turbo_label, t.off_word), true),
-                    ],
-                }
-                .into(),
-            );
+            items.push(MenuItem::Checkmark(ksni::menu::CheckmarkItem {
+                label: t.turbo_label.to_owned(),
+                checked: view.effective_turbo_onoff() == sv_core::Turbo::On,
+                enabled: true,
+                activate: Box::new(Tray::toggle_turbo_guarded),
+                ..Default::default()
+            }));
         }
         items.extend(vec![
             MenuItem::Separator,
@@ -2683,22 +2657,11 @@ mod menu_refresh_tests {
             .menu()
             .into_iter()
             .find_map(|item| match item {
-                MenuItem::RadioGroup(group)
-                    if group
-                        .options
-                        .iter()
-                        .any(|option| option.label.contains(text().turbo_label)) =>
-                {
-                    Some(group)
-                }
+                MenuItem::Checkmark(row) if row.label == text().turbo_label => Some(row),
                 _ => None,
             })
-            .expect("a driven platform keeps the clickable turbo choice");
-        assert_eq!(turbo.options.len(), 2, "manual turbo is on/off only");
-        assert!(
-            turbo.options.iter().all(|option| option.enabled),
-            "the turbo choices are clickable"
-        );
+            .expect("a driven platform keeps the single turbo row");
+        assert!(turbo.enabled, "the turbo row is clickable");
         let group = tray
             .menu()
             .into_iter()
@@ -2930,32 +2893,17 @@ mod menu_refresh_tests {
             ..view_at(true)
         };
 
-        // Pinned 2-4 on AC: two turbo choices, so 4 tiers + firmware + on/off + details +
-        // quit = 9 labels.
+        // Pinned 2-4 on AC: 4 tiers + firmware + one turbo row + details + quit = 8 labels.
         let tray = tray_with(pinned.clone(), Path::new("/tmp/does-not-matter"));
         let labels = top_labels(&tray);
-        assert_eq!(labels.len(), 9, "{labels:?}");
-        assert!(labels[5].contains(turbo), "{labels:?}");
-        let group = tray
+        assert_eq!(labels.len(), 8, "{labels:?}");
+        assert_eq!(labels[5], turbo, "{labels:?}");
+        let rows = tray
             .menu()
             .into_iter()
-            .find_map(|item| match item {
-                MenuItem::RadioGroup(group)
-                    if group
-                        .options
-                        .iter()
-                        .any(|option| option.label.contains(turbo)) =>
-                {
-                    Some(group)
-                }
-                _ => None,
-            })
-            .expect("the manual tier has a two-way turbo choice");
-        assert_eq!(
-            group.options.len(),
-            2,
-            "no auto option on a manual tier: {labels:?}"
-        );
+            .filter(|item| matches!(item, MenuItem::Checkmark(row) if row.label == turbo))
+            .count();
+        assert_eq!(rows, 1, "exactly one turbo row: {labels:?}");
 
         // Auto: sv owns turbo, so the row is omitted and the top level has 7 labels.
         let auto = View {
@@ -2971,18 +2919,18 @@ mod menu_refresh_tests {
             "{labels:?}"
         );
 
-        // r186 S1: a manual tier on battery is actionable, so the two options stay.
+        // r186 S1: a manual tier on battery is actionable, so the single row stays.
         let battery = View {
             on_ac: Some(false),
             ..pinned.clone()
         };
         let tray = tray_with(battery, Path::new("/tmp/does-not-matter"));
         let labels = top_labels(&tray);
-        assert_eq!(labels.len(), 9, "{labels:?}");
+        assert_eq!(labels.len(), 8, "{labels:?}");
         assert_eq!(
             labels.iter().filter(|label| label.contains(turbo)).count(),
-            2,
-            "battery manual offers on/off only: {labels:?}"
+            1,
+            "battery manual keeps one turbo row: {labels:?}"
         );
 
         // Unsupported platform: no turbo row; the platform notice is its own row.
@@ -3051,7 +2999,7 @@ mod menu_refresh_tests {
     /// r184 S1: a manual tier's turbo is a plain on/off radio, selected by the value actually
     /// in force, and a click writes that value without any three-state cycle.
     #[test]
-    fn the_manual_turbo_radio_is_two_way_and_writes_the_choice() {
+    fn the_manual_turbo_checkmark_toggles_the_choice() {
         let dir = std::env::temp_dir().join(format!(
             "sv-tray-turbo-radio-{}-{}",
             std::process::id(),
@@ -3084,31 +3032,17 @@ mod menu_refresh_tests {
             last_error: Arc::new(Mutex::new(None)),
             platform_override: Some(sv_core::platform::PlatformRead::assumed()),
         };
-        let group = tray
+        let turbo = tray
             .menu()
             .into_iter()
             .find_map(|item| match item {
-                MenuItem::RadioGroup(group)
-                    if group
-                        .options
-                        .iter()
-                        .any(|opt| opt.label.contains(text().turbo_label)) =>
-                {
-                    Some(group)
-                }
+                MenuItem::Checkmark(row) if row.label == text().turbo_label => Some(row),
                 _ => None,
             })
-            .expect("a two-way turbo group");
-        assert_eq!(group.options.len(), 2);
-        assert_eq!(group.selected, 0, "on is selected");
-        assert!(
-            group
-                .options
-                .iter()
-                .all(|opt| !opt.label.contains(text().turbo_auto)),
-            "no auto option in a manual tier"
-        );
-        (group.select)(&mut tray, 1);
+            .expect("a single turbo checkmark row");
+        assert!(turbo.checked, "effective on is checked");
+        assert!(turbo.enabled);
+        (turbo.activate)(&mut tray);
         assert_eq!(
             std::fs::read_to_string(&config.turbo_file).unwrap(),
             "off\n"
@@ -3137,8 +3071,8 @@ mod menu_refresh_tests {
                 .iter()
                 .filter(|label| label.contains(text().turbo_label))
                 .count(),
-            2,
-            "manual tier on battery keeps on/off: {labels:?}"
+            1,
+            "manual tier on battery keeps one turbo row: {labels:?}"
         );
 
         let auto = View {

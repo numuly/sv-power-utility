@@ -722,24 +722,29 @@ fn read_tray_autostart() -> Option<bool> {
     Some(word == "enabled")
 }
 
-/// TASKS r98 T134: the `r` key. Refuse (with the reason) in firmware mode, on battery and
-/// with an unknown power state; otherwise write the next value and return its note.
+/// TASKS r98 T134: the `r` key. Refuse with the reason in firmware mode, on the auto tier,
+/// on battery outside an sv manual tier, and with an unknown power state; otherwise flip
+/// on/off and return its note (r186 battery freedom, r187 keeps this client in sync).
 fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     if view.control.source == sv_core::PolicySource::Invalid {
         return text.turbo_note_mode_invalid.to_owned();
     }
-    if view.on_ac == Some(false) {
+    // TASKS r105 T145: the auto tier is sv-managed; a manual request is preserved but not
+    // applied until tiers 2-4. Check before battery so the reason names the tier.
+    if view.control.name() == Some("sv") && view.tier.name() == Some("auto") {
+        return text.turbo_note_auto_tier.to_owned();
+    }
+    // r186 S1: a manual tier under sv keeps on/off on battery; mode=system still refuses.
+    if view.on_ac == Some(false)
+        && !(view.control.name() == Some("sv")
+            && view.tier.name().is_some_and(|name| name != "auto"))
+    {
         return text.turbo_note_battery.to_owned();
     }
     // TASKS r132 T228: turbo is a policy file plus the die-only safety line, so it still
     // works with no acpi_call. Only a SILENT executor (a mailbox that exists) is unknown.
     if (!view.reachable && !view.no_ec_writer) || view.on_ac.is_none() {
         return text.turbo_note_unknown.to_owned();
-    }
-    // TASKS r105 T145: the auto tier is sv-managed; a manual request is preserved but not
-    // applied until tiers 2-4.
-    if view.control.name() == Some("sv") && view.tier.name() == Some("auto") {
-        return text.turbo_note_auto_tier.to_owned();
     }
     // r184 S1: manual tiers only toggle on/off; `auto` is an auto-tier state and never a
     // choice here. Resolve through the effective tier so a stale pin cannot be cycled.
@@ -1367,8 +1372,9 @@ mod tests {
             "off\n"
         );
         let _ = std::fs::remove_file(&config.turbo_file);
+        // mode=system on battery still refuses (r110); sv manual tiers are covered below.
         let battery = View {
-            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("system".to_owned())),
             on_ac: Some(false),
             reachable: true,
             turbo: sv_core::Turbo::Auto,
@@ -1377,6 +1383,7 @@ mod tests {
         assert_eq!(run_turbo(&config, &battery, &text), text.turbo_note_battery);
         let unknown = View {
             control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
             on_ac: None,
             reachable: true,
             turbo: sv_core::Turbo::Auto,
@@ -1418,6 +1425,31 @@ mod tests {
             !config.turbo_file.exists(),
             "no state outside AC+sv may write the turbo file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r187 S3: the terminal `r` key follows r186's battery rule for sv manual tiers,
+    /// while the auto tier still explains that sv manages turbo.
+    #[test]
+    fn r_key_flips_turbo_on_battery_for_a_manual_tier() {
+        let (config, dir) = temp_config();
+        let text = present::text_for("zh_CN.UTF-8");
+        let manual = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+            effective_tier: "power-saver".to_owned(),
+            on_ac: Some(false),
+            reachable: true,
+            turbo: sv_core::Turbo::Off,
+            ..View::default()
+        };
+        assert_eq!(run_turbo(&config, &manual, &text), text.turbo_note_on);
+        assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
+        let auto = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("auto".to_owned())),
+            ..manual
+        };
+        assert_eq!(run_turbo(&config, &auto, &text), text.turbo_note_auto_tier);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -9,7 +9,10 @@
 #                 POWER-AWARE (SV-TASKS §7.2): on battery the machine takes the power-saver
 #                 personality (no_turbo=1 + epp=power) whatever tier is on file, so a
 #                 perf/balanced tier never runs flat out against the 10 W battery cap; the
-#                 tier FILE is left untouched, so plugging back in restores the user's tier.
+#                 the tier file is left untouched BY THIS SCRIPT. The governor instead writes
+#                 defaults ON A REAL AC EDGE (r187): AC->battery sets tier=power-saver and
+#                 turbo=off; battery->AC sets tier=balanced and turbo=on. After the edge the
+#                 user may still change either file manually.
 #   * `system` -- hand EPP back to PPD: set the neutral ONCE on the transition and then never
 #                 touch it again, so a later PPD profile change is not fought. Turbo is still
 #                 sv's: `no_turbo` follows the lever (off/on/auto) on every run, independent
