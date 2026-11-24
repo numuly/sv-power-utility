@@ -10,7 +10,9 @@
 use crate::Snapshot;
 use crate::paths::tier_index;
 use sv_core::policy::EppApplied;
-use sv_core::{ControlRead, PolicySnapshot, PolicySource, TierRead};
+use sv_core::{
+    ControlMode, ControlRead, Intent, PolicySnapshot, PolicySource, Spp, TierRead, Turbo,
+};
 
 /// UI strings, chosen from the environment so the tray follows the system language (the
 /// retired panel did the same; HISTORY gui commits). English is the fallback.
@@ -465,44 +467,26 @@ impl Text {
         }
     }
 
-    fn auto_idle(&self, label: &str, cores: Option<&str>) -> String {
-        let tail = cores.map_or_else(String::new, |c| {
-            if self.zh {
-                format!(" (核 {c})")
-            } else {
-                format!(" (cores {c})")
-            }
-        });
+    /// TASKS r184 S2: the busy-core shape is an internal/diagnostic value, not a user-facing
+    /// reading. `auto_cores` stays on the JSON/`--kv` paths but never reaches this sentence.
+    fn auto_idle(&self, label: &str) -> String {
         if self.zh {
-            format!("{}，现在空闲{tail}", self.auto_hold(label))
+            format!("{}，现在空闲", self.auto_hold(label))
         } else {
-            format!("{}, now idle{tail}", self.auto_hold(label))
+            format!("{}, now idle", self.auto_hold(label))
         }
     }
 
-    fn auto_load(&self, label: &str, load: &str, busy: Option<u8>, cores: Option<&str>) -> String {
-        let cores = cores.map_or_else(String::new, |c| {
-            if self.zh {
-                format!(" (核 {c})")
-            } else {
-                format!(" (cores {c})")
-            }
-        });
+    fn auto_load(&self, label: &str, load: &str, busy: Option<u8>) -> String {
         match (self.zh, busy) {
             (true, Some(busy)) => {
-                format!(
-                    "{}，负载 {load} W (忙闲 {busy}%){cores}",
-                    self.auto_hold(label)
-                )
+                format!("{}，负载 {load} W (忙闲 {busy}%)", self.auto_hold(label))
             }
             (false, Some(busy)) => {
-                format!(
-                    "{}, load {load} W (busy {busy}%){cores}",
-                    self.auto_hold(label)
-                )
+                format!("{}, load {load} W (busy {busy}%)", self.auto_hold(label))
             }
-            (true, None) => format!("{}，负载 {load} W (忙闲 --){cores}", self.auto_hold(label)),
-            (false, None) => format!("{}, load {load} W (busy --){cores}", self.auto_hold(label)),
+            (true, None) => format!("{}，负载 {load} W (忙闲 --)", self.auto_hold(label)),
+            (false, None) => format!("{}, load {load} W (busy --)", self.auto_hold(label)),
         }
     }
 
@@ -896,6 +880,31 @@ pub struct View {
 }
 
 impl View {
+    /// r184 S1: the on/off a manual tier actually has in force. `auto` is resolved from the
+    /// effective tier through the same `epp_for` rule the governor uses, so a stale manual
+    /// pin cannot highlight a state the lever is not in. The guard is not applied here: it is
+    /// an in-memory safety correction, not a persisted tier choice.
+    pub fn effective_turbo_onoff(&self) -> Turbo {
+        let control = match self.control.name() {
+            Some("sv") => ControlMode::Sv,
+            _ => ControlMode::System,
+        };
+        let intent = self
+            .tier
+            .name()
+            .and_then(|name| Intent::parse(name).ok())
+            .unwrap_or(Intent::Auto);
+        let tier = Spp::parse(&self.effective_tier).unwrap_or(Spp::Balanced);
+        sv_core::policy::effective_turbo_onoff(
+            control,
+            intent,
+            tier,
+            self.on_ac.unwrap_or(false),
+            self.turbo,
+            PolicySource::File,
+        )
+    }
+
     /// The localized tier label for a wire name.
     pub fn tier_label(&self, name: &str, t: &Text) -> String {
         match name {
@@ -1088,7 +1097,6 @@ impl View {
             reason: self.auto_reason.clone().unwrap_or_default(),
             load: self.auto_load,
             busy: self.auto_busy,
-            cores: self.auto_cores.clone(),
         }
     }
 
@@ -1109,19 +1117,14 @@ impl View {
             State::Battery => t.battery_hold(t.tier_labels[1]),
             State::BatteryManual(name) => t.battery_manual(&self.tier_label(&name, t)),
             State::Fixed(name) => t.fixed_manual(&self.tier_label(&name, t)),
-            State::Auto {
-                reason,
-                load,
-                busy,
-                cores,
-            } => {
+            State::Auto { reason, load, busy } => {
                 let label = self.effective_label(t);
                 let load = load.map_or_else(|| "-".to_owned(), |w| format!("{w:.1}"));
                 match reason.as_str() {
                     "load (entry pending)" => t.auto_up(&load, t.tier_labels[3]),
                     "idle (exit pending)" => t.auto_down(&load, t.tier_labels[2]),
-                    "load" => t.auto_load(&label, &load, busy, cores.as_deref()),
-                    "idle" => t.auto_idle(&label, cores.as_deref()),
+                    "load" => t.auto_load(&label, &load, busy),
+                    "idle" => t.auto_idle(&label),
                     "hold (no power)" => t.hold_no_power(&label),
                     "hold (sensor lost)" => t.hold_sensor(&label),
                     // TASKS r138 S4: 7-13 W is the normal steady state, not "reading".
@@ -1473,7 +1476,6 @@ enum State {
         reason: String,
         load: Option<f64>,
         busy: Option<u8>,
-        cores: Option<String>,
     },
 }
 

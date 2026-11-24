@@ -757,6 +757,49 @@ pub fn epp_for(control: ControlMode, intent: Spp, on_ac: bool, turbo: Turbo) -> 
     }
 }
 
+/// Resolve the turbo choice that is actually in force to the on/off a manual tier can store.
+/// `Auto` is only an auto-tier state: the effective tier decides it through [`epp_for`]
+/// (r150: AC balanced/performance open turbo, power-saver and battery close it).
+fn resolve_turbo_onoff(control: ControlMode, tier: Spp, on_ac: bool, effective: Turbo) -> Turbo {
+    match effective {
+        Turbo::On | Turbo::Off => effective,
+        Turbo::Auto => {
+            let (no_turbo, _) = epp_for(control, tier, on_ac, Turbo::Auto);
+            if no_turbo == 0 { Turbo::On } else { Turbo::Off }
+        }
+    }
+}
+
+/// r184 S1: the turbo value to persist when the user changes tier. `None` means "do not
+/// write" (auto→auto, manual→manual): only a boundary crossing touches the turbo file,
+/// and only once per click -- never on a governor tick.
+pub fn turbo_for_tier_change(old: Intent, new: Intent, snapshot: &PolicySnapshot) -> Option<Turbo> {
+    match (old, new) {
+        (Intent::Auto, Intent::Manual(_)) => Some(snapshot.effective_turbo_onoff()),
+        (Intent::Manual(_), Intent::Auto) => Some(Turbo::Auto),
+        _ => None,
+    }
+}
+
+/// The on/off resolution for callers that have a raw policy snapshot (tray/menu).
+pub fn effective_turbo_onoff(
+    control: ControlMode,
+    intent: Intent,
+    effective_tier: Spp,
+    on_ac: bool,
+    turbo: Turbo,
+    turbo_source: PolicySource,
+) -> Turbo {
+    let effective = if turbo_source == PolicySource::Invalid {
+        Turbo::Off
+    } else if control == ControlMode::Sv && intent == Intent::Auto {
+        Turbo::Auto
+    } else {
+        turbo
+    };
+    resolve_turbo_onoff(control, effective_tier, on_ac, effective)
+}
+
 /// TASKS r143 S1 / r144 S1: the ONE expected-lever algorithm.
 ///
 /// `PolicySnapshot::lever()` and the governor's per-tick check both call this; r143 had a
@@ -1043,6 +1086,19 @@ impl PolicySnapshot {
         } else {
             self.turbo
         }
+    }
+
+    /// The `auto` choice resolved to the on/off a manual tier can persist (r184 S1).
+    /// Uses the effective tier and AC state, never the turbo guard (which is in-memory only).
+    pub fn effective_turbo_onoff(&self) -> Turbo {
+        effective_turbo_onoff(
+            self.control,
+            self.intent,
+            self.effective_tier,
+            self.on_ac.unwrap_or(false),
+            self.turbo,
+            self.turbo_source,
+        )
     }
 
     /// The OS lever this snapshot implies: `(no_turbo, epp)`.
@@ -1670,6 +1726,48 @@ mod tests {
         snapshot.turbo = Turbo::On;
         assert_eq!(snapshot.effective_turbo(), Turbo::Auto);
         assert_eq!(snapshot.lever(), (0, "performance"));
+    }
+
+    /// r184 S1: switching out of auto pins what auto was actually doing, computed from the
+    /// effective tier (not from the ignored manual pin), exactly once per tier click.
+    #[test]
+    fn a_tier_switch_pins_the_effective_turbo_once() {
+        let mut snapshot = bare_snapshot();
+        snapshot.control = ControlMode::Sv;
+        snapshot.intent = Intent::Auto;
+        snapshot.effective_tier = Spp::Balanced;
+        snapshot.on_ac = Some(true);
+        snapshot.turbo = Turbo::Off; // a stale manual pin, ignored while auto owns turbo
+        assert_eq!(snapshot.effective_turbo_onoff(), Turbo::On);
+
+        let balanced = Intent::Manual(Spp::Balanced);
+        assert_eq!(
+            turbo_for_tier_change(Intent::Auto, balanced, &snapshot),
+            Some(Turbo::On)
+        );
+        snapshot.effective_tier = Spp::PowerSaver;
+        snapshot.on_ac = Some(false);
+        assert_eq!(snapshot.effective_turbo_onoff(), Turbo::Off);
+        assert_eq!(
+            turbo_for_tier_change(Intent::Auto, balanced, &snapshot),
+            Some(Turbo::Off)
+        );
+        assert_eq!(
+            turbo_for_tier_change(balanced, Intent::Auto, &snapshot),
+            Some(Turbo::Auto)
+        );
+        assert_eq!(
+            turbo_for_tier_change(balanced, Intent::Manual(Spp::Performance), &snapshot),
+            None
+        );
+        assert_eq!(
+            turbo_for_tier_change(Intent::Auto, Intent::Auto, &snapshot),
+            None
+        );
+
+        // An invalid file is forced off even while auto owns the lever.
+        snapshot.turbo_source = PolicySource::Invalid;
+        assert_eq!(snapshot.effective_turbo_onoff(), Turbo::Off);
     }
 
     /// TASKS r114 T175: the compatibility views (`control_read`/`tier_read`/

@@ -523,7 +523,8 @@ fn the_status_sentence_table() {
     };
     assert_eq!(
         sentence(&with_cores),
-        "自动保持平衡档，负载 17.0 W (忙闲 70%) (核 8/8)"
+        "自动保持平衡档，负载 17.0 W (忙闲 70%)",
+        "r184 S2: the busy-core shape is not shown in text"
     );
     assert_eq!(
         sentence(&auto("idle", Some(1.2))),

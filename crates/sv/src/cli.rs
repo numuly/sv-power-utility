@@ -457,16 +457,17 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "turbo",
         args: "[auto|on|off]",
-        summary: "read or set turbo (auto|on|off; on/off: AC, tiers 2-4 when sv)",
+        summary: "read or set turbo (on/off on tiers 2-4; auto only on the auto tier)",
         notes: "Writes the policy file /var/lib/sv/turbo; `sv-epp.path` applies it in about a \
                 second, through the turbo guard (the timer backstop is 5 s). In mode=system \
                 sv owns ONLY turbo: the firmware/PPD keep EPP/fan/PL, while `auto`/`on` allow \
                 boost on AC and `off` pins no_turbo=1. In mode=sv the auto tier is managed by \
-                sv (睿频(sv), the effective tier decides: off only for power-saver); in tiers \
-                2-4 `auto` follows the tier (power-saver off; balanced/performance on AC) and \
-                `on`/`off` pin it. `on`/`off` are REFUSED \
-                (exit 4) on battery, when the AC state is unknown, for an invalid/empty mode \
-                file and on the sv auto tier; `auto` is always allowed. An invalid mode is \
+                sv (睿频(sv), the effective tier decides: off only for power-saver); tiers 2-4 \
+                are a plain on/off choice -- `auto` is REFUSED there (exit 4) unless the turbo \
+                file is invalid, in which case `auto` repairs it. Switching between the auto \
+                tier and a manual tier writes the resulting on/off/auto once. `on`/`off` are \
+                REFUSED (exit 4) on battery, when the AC state is unknown, for an invalid/empty \
+                mode file and on the sv auto tier. An invalid mode is \
                 NOT firmware hand-back: turbo is FORCED OFF. The guard forces turbo off when \
                 a hard line is crossed (skin 43 °C, VR 52 °C, die 85 °C), a sensor is \
                 missing, the executor is unreachable, or the guard file is missing/stale/ \
@@ -989,7 +990,7 @@ fn full_help() -> String {
     out.push_str(
         "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
     );
-    out.push_str("  turbo: system AC allows on/off; sv auto tier = sv manages; 2-4 manual on AC\n");
+    out.push_str("  turbo: system AC allows on/off; sv auto tier = sv manages; 2-4 on/off on AC\n");
     out.push_str("  turbo: hot/stale guard forces off (see sv policy)\n");
     out.push_str(&command_rows(false));
     out.push('\n');
@@ -1141,7 +1142,6 @@ pub fn format_status(
         control,
         auto_load,
         None,
-        None,
         auto_reason,
         ppd_local,
         None,
@@ -1160,7 +1160,6 @@ pub fn format_status_with_cpu(
     control: &ControlRead,
     auto_load: Option<f64>,
     auto_busy: Option<u8>,
-    auto_cores: Option<&str>,
     auto_reason: Option<&str>,
     ppd_local: &sv_client::ppd::PpdRead,
     cpu_c: Option<i32>,
@@ -1260,11 +1259,11 @@ pub fn format_status_with_cpu(
             let load =
                 auto_load.map_or_else(|| "load ?".to_owned(), |watts| format!("load {watts:.1} W"));
             let busy = auto_busy.map_or_else(|| "busy --".to_owned(), |pct| format!("busy {pct}%"));
-            let cores = auto_cores.map_or_else(|| "cores --".to_owned(), |c| format!("cores {c}"));
+            // TASKS r184 S2: the busy-core shape stays in JSON/`--kv` only.
             let why = auto_reason.unwrap_or("auto");
             match effective {
-                Some(tier) => format!("auto: {tier} ({why}; {cores}; {busy}; {load})"),
-                None => format!("auto ({why}; {cores}; {busy}; {load})"),
+                Some(tier) => format!("auto: {tier} ({why}; {busy}; {load})"),
+                None => format!("auto ({why}; {busy}; {load})"),
             }
         }
         // A missing file is classified as the normal default, so `effective` is `Some`;
@@ -2324,12 +2323,25 @@ pub fn mode(config: &GovernorConfig, args: &[String], json: bool) -> Result<Stri
 pub fn set_tier(config: &GovernorConfig, name: &str) -> Result<Intent, CliError> {
     let parsed = Intent::parse(name).map_err(CliError::usage)?;
     if !config.dry_run {
+        // r184 S1: a tier BOUNDARY crossing pins the turbo the old tier was effectively
+        // applying. Read once, write once per click -- never on a governor tick.
+        let snapshot = sv_client::read_policy_snapshot(config);
+        let turbo_write =
+            sv_core::policy::turbo_for_tier_change(snapshot.intent, parsed, &snapshot);
         write_policy_file(&config.intent_file, parsed.name()).map_err(|err| {
             CliError::error(format!(
                 "writing the intent file {}: {err}",
                 config.intent_file.display()
             ))
         })?;
+        if let Some(turbo) = turbo_write {
+            write_policy_file(&config.turbo_file, turbo.name()).map_err(|err| {
+                CliError::error(format!(
+                    "tier changed, but writing the turbo file {}: {err}",
+                    config.turbo_file.display()
+                ))
+            })?;
+        }
     }
     Ok(parsed)
 }
@@ -2381,6 +2393,16 @@ pub fn turbo(config: &GovernorConfig, args: &[String], json: bool) -> Result<Str
             ));
         }
     };
+    // r184 S1: `auto` is an internal auto-tier state, not a normal manual-tier option.
+    // The one exception is repairing an invalid turbo file.
+    if want == Some(sv_core::Turbo::Auto)
+        && snapshot.turbo_source != sv_core::PolicySource::Invalid
+        && matches!(snapshot.intent, sv_core::Intent::Manual(_))
+    {
+        return Err(CliError::refused(
+            "tier auto is managed by sv; tiers 2-4 offer only on/off",
+        ));
+    }
     let Some(want) = want else {
         return Ok(if json {
             turbo_json(&snapshot)
@@ -2819,7 +2841,6 @@ mod tests {
                 &control("sv"),
                 Some(1.4),
                 Some(25),
-                Some("8/8"),
                 Some("idle"),
                 &sv_client::ppd::PpdRead::default(),
                 cpu,
@@ -3602,6 +3623,7 @@ mod tests {
         sv_core::GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
             socket: dir.join("control.sock"),
             ..sv_core::GovernorConfig::default()
         }
@@ -3835,6 +3857,68 @@ mod tests {
         }
     }
 
+    /// r184 S1: the CLI tier path pins the effective turbo on an auto<->manual boundary and
+    /// writes nothing on a manual->manual move or under --dry-run.
+    #[test]
+    fn setting_a_tier_pins_turbo_only_on_the_boundary() {
+        let _guard = crate::test_env::lock();
+        let dir = std::env::temp_dir().join(format!(
+            "sv-cli-tier-turbo-{}",
+            sv_client::policy::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = temp_config(&dir);
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
+        std::fs::write(&config.turbo_file, "off\n").unwrap();
+        let ac = dir.join("power");
+        std::fs::create_dir_all(ac.join("AC")).unwrap();
+        std::fs::write(ac.join("AC/type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("AC/online"), "1\n").unwrap();
+        let old_ac = std::env::var_os("SV_POWER_SUPPLY_DIR");
+        // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
+        unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &ac) };
+
+        set_tier(&config, "balanced").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).unwrap(),
+            "balanced\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "on\n",
+            "AC balanced auto had turbo open; pin it on"
+        );
+
+        set_tier(&config, "performance").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "on\n",
+            "manual -> manual writes nothing"
+        );
+
+        set_tier(&config, "auto").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "auto\n"
+        );
+
+        let mut dry = config.clone();
+        dry.dry_run = true;
+        std::fs::write(&dry.intent_file, "auto\n").unwrap();
+        set_tier(&dry, "balanced").unwrap();
+        assert_eq!(std::fs::read_to_string(&dry.intent_file).unwrap(), "auto\n");
+        assert_eq!(std::fs::read_to_string(&dry.turbo_file).unwrap(), "auto\n");
+        // SAFETY: same lock and mitigation as above.
+        unsafe {
+            match old_ac {
+                Some(value) => std::env::set_var("SV_POWER_SUPPLY_DIR", value),
+                None => std::env::remove_var("SV_POWER_SUPPLY_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TASKS r98 T135: read/write the turbo file, and refuse on/off under firmware and on
     /// battery while `auto` stays allowed. `SV_POWER_SUPPLY_DIR` is process-global.
     #[test]
@@ -3902,11 +3986,10 @@ mod tests {
                 .unwrap()
                 .starts_with("off")
         );
-        assert!(
-            turbo(&config, &args(&["auto"]), false)
-                .unwrap()
-                .starts_with("auto")
-        );
+        // r184 S1: on a manual tier `auto` is not a normal option any more.
+        let err = turbo(&config, &args(&["auto"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        assert!(err.to_string().contains("tier auto"), "{err}");
 
         // TASKS r110 T156: system + AC allows on/off; sv still owns the turbo bit.
         std::fs::write(&config.mode_file, "system\n").unwrap();
@@ -3918,9 +4001,12 @@ mod tests {
                 .starts_with("on (system: sv turbo)")
         );
         assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
+        // r184 S1: a manual tier refuses `auto` even in mode=system; the auto tier allows it.
+        let err = turbo(&config, &args(&["auto"]), false).unwrap_err();
+        assert_eq!(err.code(), EXIT_REFUSED);
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
         assert_eq!(turbo(&config, &args(&["auto"]), false).unwrap(), "auto");
         // System + tier auto still allows a manual pin (TASKS r110 T156).
-        std::fs::write(&config.intent_file, "auto\n").unwrap();
         assert_eq!(turbo(&config, &args(&["off"]), false).unwrap(), "off");
         assert!(
             turbo(&config, &[], false)
@@ -3947,6 +4033,8 @@ mod tests {
         let err = turbo(&config, &args(&["on"]), false).unwrap_err();
         assert_eq!(err.code(), EXIT_REFUSED);
         assert!(err.to_string().contains("forced off"), "{err}");
+        // r184 S1: `auto` is only offered to the auto tier (or as an invalid-file repair).
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
         assert!(
             turbo(&config, &args(&["auto"]), false)
                 .unwrap()
@@ -4776,7 +4864,6 @@ mod tests {
             &TierRead::default(),
             &fan_source(Some("continuous")),
             &control("sv"),
-            None,
             None,
             None,
             None,

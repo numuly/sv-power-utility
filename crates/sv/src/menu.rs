@@ -741,7 +741,12 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
     if view.control.name() == Some("sv") && view.tier.name() == Some("auto") {
         return text.turbo_note_auto_tier.to_owned();
     }
-    let next = view.turbo.next();
+    // r184 S1: manual tiers only toggle on/off; `auto` is an auto-tier state and never a
+    // choice here. Resolve through the effective tier so a stale pin cannot be cycled.
+    let next = match view.effective_turbo_onoff() {
+        sv_core::Turbo::Off => sv_core::Turbo::On,
+        _ => sv_core::Turbo::Off,
+    };
     if config.dry_run {
         return turbo_note(next, text).to_owned();
     }
@@ -1258,10 +1263,12 @@ mod tests {
             turbo: sv_core::Turbo::Auto,
             ..View::default()
         };
-        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_on);
+        // r184 S1: the first press pins the currently effective `on` to `off`; a manual
+        // on/off then flips between the two, and `auto` is never written by `r`.
+        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_off);
         assert_eq!(
             std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
-            "on\n"
+            "off\n"
         );
         let view = View {
             turbo: sv_core::Turbo::On,
@@ -1276,10 +1283,10 @@ mod tests {
             turbo: sv_core::Turbo::Off,
             ..view
         };
-        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_auto);
+        assert_eq!(run_turbo(&config, &view, &text), text.turbo_note_on);
         assert_eq!(
             std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
-            "auto\n"
+            "on\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1299,10 +1306,11 @@ mod tests {
             turbo: sv_core::Turbo::Auto,
             ..View::default()
         };
-        assert_eq!(run_turbo(&config, &dark, &text), text.turbo_note_on);
+        // r184 S1: `auto` resolves to the effective on/off and the first press flips it.
+        assert_eq!(run_turbo(&config, &dark, &text), text.turbo_note_off);
         assert_eq!(
             std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
-            "on\n"
+            "off\n"
         );
 
         // The auto tier still owns turbo (r105 T145) -- the dark does not change that.
@@ -1351,11 +1359,12 @@ mod tests {
             turbo: sv_core::Turbo::Auto,
             ..View::default()
         };
-        // TASKS r110 T156: system mode now cycles and writes (only EPP/fan/PL stay firmware).
-        assert_eq!(run_turbo(&config, &firmware, &text), text.turbo_note_on);
+        // TASKS r110 T156: system mode writes the turbo bit (EPP/fan/PL stay firmware);
+        // r184 S1: only on/off, never `auto` from a key press.
+        assert_eq!(run_turbo(&config, &firmware, &text), text.turbo_note_off);
         assert_eq!(
             std::fs::read_to_string(&config.turbo_file).expect("turbo file"),
-            "on\n"
+            "off\n"
         );
         let _ = std::fs::remove_file(&config.turbo_file);
         let battery = View {

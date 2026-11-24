@@ -674,7 +674,6 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                 &control,
                 policy.auto_load,
                 policy.auto_busy,
-                policy.auto_cores.as_deref(),
                 policy.auto_reason.as_deref(),
                 &ppd_local,
                 sv_client::cpu_temp_c(),

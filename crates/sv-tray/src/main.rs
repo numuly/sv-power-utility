@@ -462,8 +462,21 @@ mod tests {
 /// group-writable (sv-ctl), so creating our own temp file there and renaming over the
 /// target needs only directory write, and the rename is atomic for the governor reading it.
 fn set_intent(config: &GovernorConfig, tier: &str) -> Result<(), String> {
+    // r184 S1: a tier boundary crossing pins the effective turbo once, then the intent.
+    let snapshot = sv_client::read_policy_snapshot(config);
+    let parsed = sv_core::Intent::parse(tier).map_err(|err| format!("cannot set intent {err}"))?;
+    let turbo_write = sv_core::policy::turbo_for_tier_change(snapshot.intent, parsed, &snapshot);
     write_policy_file(&config.intent_file, tier)
-        .map_err(|err| format!("cannot set intent {}: {err}", config.intent_file.display()))
+        .map_err(|err| format!("cannot set intent {}: {err}", config.intent_file.display()))?;
+    if let Some(turbo) = turbo_write {
+        write_policy_file(&config.turbo_file, turbo.name()).map_err(|err| {
+            format!(
+                "tier changed, but writing the turbo file {}: {err}",
+                config.turbo_file.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn read_view(config: &GovernorConfig) -> View {
@@ -739,25 +752,6 @@ impl Tray {
         self.set_mode(mode);
     }
 
-    /// Cycle the turbo policy (TASKS r114 T176): `auto -> on -> off -> auto`. This is a
-    /// POLICY-file write like the terminal menu's `run_turbo`; it never sends an executor
-    /// request. An inert state refreshes the label (which carries the reason) and writes
-    /// nothing.
-    fn cycle_turbo(&mut self) {
-        let view = self.snapshot();
-        if let TurboAction::Cycle = turbo_action(&view) {
-            let next = view.turbo.next();
-            let result = write_policy_file(&self.config.turbo_file, next.name()).map_err(|err| {
-                format!(
-                    "cannot set turbo {}: {err}",
-                    self.config.turbo_file.display()
-                )
-            });
-            self.note_write(result);
-        }
-        self.refresh();
-    }
-
     /// TASKS r147 S2: the menu callbacks go through these. The plain `set_tier`/`set_mode`
     /// stay unguarded (tests drive them directly); the CLICK path refuses on an unsupported
     /// platform, so a disabled item plus a stale click cannot write a policy file.
@@ -779,13 +773,21 @@ impl Tray {
         self.toggle_firmware();
     }
 
-    fn cycle_turbo_guarded(&mut self) {
+    /// r184 S1: a manual-tier radio choice writes on/off directly; no three-state cycle.
+    fn set_turbo_guarded(&mut self, value: &'static str) {
         if let Some(notice) = self.platform_refusal() {
             self.note_write(Err(notice));
             self.refresh();
             return;
         }
-        self.cycle_turbo();
+        let result = write_policy_file(&self.config.turbo_file, value).map_err(|err| {
+            format!(
+                "cannot set turbo {}: {err}",
+                self.config.turbo_file.display()
+            )
+        });
+        self.note_write(result);
+        self.refresh();
     }
 
     /// The platform decision (test override, else the real chain).
@@ -949,8 +951,9 @@ fn turbo_action(view: &View) -> TurboAction {
     TurboAction::Cycle
 }
 
-/// The turbo row's label. Only the `Cycle` arm reaches the tray menu (r174 S1 omits an inert
-/// row entirely); the inert arms keep the five-state wording pinned by unit tests.
+/// The turbo row's label as tested under r174/r183. r184 S1 replaced the single cycling row
+/// with a two-option radio group, so this helper is test-only now.
+#[cfg(test)]
 fn turbo_menu_label(view: &View, t: &Text) -> String {
     match turbo_action(view) {
         TurboAction::Inert(TurboInert::ModeInvalid) => t.turbo_note_mode_invalid.to_owned(),
@@ -1140,13 +1143,23 @@ impl ksni::Tray for Tray {
             }),
         ]);
         // TASKS r174 S1: an inert turbo row is a greyed explanation the owner does not want.
-        // Only insert it when a click would actually cycle the policy file.
+        // r184 S1: when it IS actionable, manual tiers get a plain two-way on/off radio;
+        // `auto` is an auto-tier state and is never offered as a choice.
         if matches!(turbo_action(&view), TurboAction::Cycle) && platform_ok {
-            items.push(item(
-                turbo_menu_label(&view, &t),
-                true,
-                Tray::cycle_turbo_guarded,
-            ));
+            let current = view.effective_turbo_onoff();
+            items.push(
+                RadioGroup {
+                    selected: usize::from(current == sv_core::Turbo::Off),
+                    select: Box::new(|tray: &mut Tray, i: usize| {
+                        tray.set_turbo_guarded(if i == 0 { "on" } else { "off" });
+                    }),
+                    options: vec![
+                        radio(format!("{}: {}", t.turbo_label, t.on_word), true),
+                        radio(format!("{}: {}", t.turbo_label, t.off_word), true),
+                    ],
+                }
+                .into(),
+            );
         }
         items.extend(vec![
             MenuItem::Separator,
@@ -2658,11 +2671,22 @@ mod menu_refresh_tests {
             .menu()
             .into_iter()
             .find_map(|item| match item {
-                MenuItem::Standard(row) if row.label.contains(text().turbo_label) => Some(row),
+                MenuItem::RadioGroup(group)
+                    if group
+                        .options
+                        .iter()
+                        .any(|option| option.label.contains(text().turbo_label)) =>
+                {
+                    Some(group)
+                }
                 _ => None,
             })
-            .expect("a driven platform keeps the clickable turbo row");
-        assert!(turbo.enabled, "the turbo row is clickable");
+            .expect("a driven platform keeps the clickable turbo choice");
+        assert_eq!(turbo.options.len(), 2, "manual turbo is on/off only");
+        assert!(
+            turbo.options.iter().all(|option| option.enabled),
+            "the turbo choices are clickable"
+        );
         let group = tray
             .menu()
             .into_iter()
@@ -2685,6 +2709,7 @@ mod menu_refresh_tests {
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let mut tray = tray_with(View::default(), &dir.join("none.sock"));
         tray.config.intent_file = PathBuf::from("/proc/sv-tray-no-write/tier");
+        tray.config.turbo_file = dir.join("turbo");
         tray.set_tier("performance");
         let labels = top_labels(&tray);
         assert!(
@@ -2879,18 +2904,31 @@ mod menu_refresh_tests {
             ..view_at(true)
         };
 
-        // Pinned 2-4 on AC: the row is present and clickable, so 4 tiers + firmware + turbo
-        // + details + quit = 8 labels.
+        // Pinned 2-4 on AC: two turbo choices, so 4 tiers + firmware + on/off + details +
+        // quit = 9 labels.
         let tray = tray_with(pinned.clone(), Path::new("/tmp/does-not-matter"));
         let labels = top_labels(&tray);
-        assert_eq!(labels.len(), 8, "{labels:?}");
+        assert_eq!(labels.len(), 9, "{labels:?}");
         assert!(labels[5].contains(turbo), "{labels:?}");
-        assert!(
-            tray.menu().into_iter().any(|item| matches!(
-                item,
-                MenuItem::Standard(row) if row.label.contains(turbo) && row.enabled
-            )),
-            "the turbo row is enabled"
+        let group = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::RadioGroup(group)
+                    if group
+                        .options
+                        .iter()
+                        .any(|option| option.label.contains(turbo)) =>
+                {
+                    Some(group)
+                }
+                _ => None,
+            })
+            .expect("the manual tier has a two-way turbo choice");
+        assert_eq!(
+            group.options.len(),
+            2,
+            "no auto option on a manual tier: {labels:?}"
         );
 
         // Auto: sv owns turbo, so the row is omitted and the top level has 7 labels.
@@ -2983,6 +3021,129 @@ mod menu_refresh_tests {
         }
     }
 
+    /// r184 S1: a manual tier's turbo is a plain on/off radio, selected by the value actually
+    /// in force, and a click writes that value without any three-state cycle.
+    #[test]
+    fn the_manual_turbo_radio_is_two_way_and_writes_the_choice() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-turbo-radio-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: dir.join("control.sock"),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            ..GovernorConfig::default()
+        };
+        std::fs::write(&config.turbo_file, "on\n").unwrap();
+        let pinned = View {
+            control: sv_core::classify_control(sv_core::PolicyRead::Value("sv".to_owned())),
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
+            effective_tier: "balanced".to_owned(),
+            on_ac: Some(true),
+            reachable: true,
+            turbo: sv_core::Turbo::On,
+            ..View::default()
+        };
+        let (signals, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            view: Arc::new(Mutex::new(pinned)),
+            config: config.clone(),
+            signals,
+            stamps: Arc::new(Mutex::new(CarryStamps::default())),
+            last_error: Arc::new(Mutex::new(None)),
+            platform_override: Some(sv_core::platform::PlatformRead::assumed()),
+        };
+        let group = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::RadioGroup(group)
+                    if group
+                        .options
+                        .iter()
+                        .any(|opt| opt.label.contains(text().turbo_label)) =>
+                {
+                    Some(group)
+                }
+                _ => None,
+            })
+            .expect("a two-way turbo group");
+        assert_eq!(group.options.len(), 2);
+        assert_eq!(group.selected, 0, "on is selected");
+        assert!(
+            group
+                .options
+                .iter()
+                .all(|opt| !opt.label.contains(text().turbo_auto)),
+            "no auto option in a manual tier"
+        );
+        (group.select)(&mut tray, 1);
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "off\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r184 S1: crossing the auto/manual boundary writes the effective turbo once; staying
+    /// within one kind of tier writes nothing.
+    #[test]
+    fn a_tier_click_pins_turbo_only_on_the_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-tray-tier-turbo-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = GovernorConfig {
+            socket: dir.join("control.sock"),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            ..GovernorConfig::default()
+        };
+        std::fs::write(&config.mode_file, "sv\n").unwrap();
+        std::fs::write(&config.intent_file, "auto\n").unwrap();
+        std::fs::write(&config.turbo_file, "off\n").unwrap(); // stale pin, ignored while auto
+        let ac = dir.join("power");
+        std::fs::create_dir_all(ac.join("AC")).unwrap();
+        std::fs::write(ac.join("AC/type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("AC/online"), "1\n").unwrap();
+        let old_ac = std::env::var_os("SV_POWER_SUPPLY_DIR");
+        // SAFETY: the gate runs tests with --test-threads=1; this is a test-only env write,
+        // restored before the test ends. No production code touches the environment.
+        unsafe { std::env::set_var("SV_POWER_SUPPLY_DIR", &ac) };
+        let mut tray = tray_with(view_at(true), &config.socket);
+        tray.config = config.clone();
+        tray.set_tier("balanced"); // auto -> manual on AC: effective was on
+        assert_eq!(
+            std::fs::read_to_string(&config.intent_file).unwrap(),
+            "balanced\n"
+        );
+        assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
+
+        tray.set_tier("performance"); // manual -> manual: no turbo write
+        assert_eq!(std::fs::read_to_string(&config.turbo_file).unwrap(), "on\n");
+
+        tray.set_tier("auto"); // manual -> auto: restore the internal auto state
+        assert_eq!(
+            std::fs::read_to_string(&config.turbo_file).unwrap(),
+            "auto\n"
+        );
+        // SAFETY: same mitigation as above.
+        unsafe {
+            match old_ac {
+                Some(value) => std::env::set_var("SV_POWER_SUPPLY_DIR", value),
+                None => std::env::remove_var("SV_POWER_SUPPLY_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// r43 §2: the tier radio writes the intent and is inert in firmware mode; the firmware
     /// toggle writes the mode. Both are the two policy files -- nothing else.
     #[test]
@@ -2997,6 +3158,7 @@ mod menu_refresh_tests {
             socket: dir.join("control.sock"),
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
             ..GovernorConfig::default()
         };
         let (signals, _rx) = mpsc::channel();
@@ -3222,6 +3384,7 @@ mod menu_refresh_tests {
             socket: path.clone(),
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
             ..GovernorConfig::default()
         };
         let cached = View {

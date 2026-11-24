@@ -26,7 +26,7 @@
 | 档位 | 托盘菜单标签 | 同一个轴的中文界面名。 |
 
 - **别混**：`intent` 是“我想要”，`tier`/`effective_tier` 是“实际生效”；两者在电池上可以不同。
-- `auto_busy`/`auto_load` 是 auto 记录里的**显示值**：档位/核形（`auto_cores`）变化立即写；显示值变化时按 10 s 去抖刷新（`publish_state.rs::publish_auto`）；无变化的记录仍由 60 s 兜底刷新（`sv policy --kv` 的 `auto_age` 是记录年龄）。所以 `sv status` 同一屏里 `power`（当前 RAPL）和 `load`（记录）可以不同；档位判定不看它们（r154 起只看 `busy_cores`）。
+- `auto_busy`/`auto_load` 是 auto 记录里的**显示值**：显示值变化时按 10 s 去抖刷新（`publish_state.rs::publish_auto`）；无变化的记录仍由 60 s 兜底刷新（`sv policy --kv` 的 `auto_age` 是记录年龄）。`auto_cores`（忙核数/总核数）只保留在 `--json` 与 `sv policy --kv` 中作诊断，不再出现在人类可读的 `sv status`/`sv overview`/托盘详情里（r184 S2）。档位判定不看这些显示值（r154 起只看 `busy_cores==ncpu`）。
 
 ### 1.3 三个风扇来源
 
