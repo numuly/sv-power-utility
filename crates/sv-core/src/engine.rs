@@ -310,7 +310,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             self.refresh_intent();
             self.refresh_mode();
             self.refresh_manual(now.0);
-            self.ac_edge_step();
+            self.ac_edge_step(now);
             self.note_effective_tier();
 
             match self.temps.read() {
@@ -2163,35 +2163,64 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
     /// once. First read, `None`, a reboot's first frame and repeated same-state ticks never
     /// write. `auto` and `mode=system` are untouched; the thermal guard still decides whether
     /// a written `turbo=on` actually opens the lever.
-    fn ac_edge_step(&mut self) {
+    fn ac_edge_step(&mut self, now: crate::BootTime) {
         let now_battery = self.loop_state.battery_now;
         let previous = self.loop_state.battery_prev;
         self.loop_state.battery_prev = now_battery;
-        let (Some(battery), Some(was_battery)) = (now_battery, previous) else {
+        // Edge detection is independent of the pending retry: a true edge in sv + a manual
+        // tier sets (or overwrites) the pending defaults; first reads/unknown never do.
+        if let (Some(battery), Some(was_battery)) = (now_battery, previous)
+            && battery != was_battery
+            && self.policy.mode == ControlMode::Sv
+            && matches!(self.policy.intent, crate::Intent::Manual(_))
+        {
+            let (tier, turbo) = if battery {
+                ("power-saver", "off")
+            } else {
+                ("balanced", "on")
+            };
+            self.loop_state.ac_edge_pending = Some((tier.to_owned(), turbo.to_owned()));
+        }
+        let Some((tier, turbo)) = self.loop_state.ac_edge_pending.clone() else {
             return;
         };
-        if battery == was_battery
-            || self.policy.mode != ControlMode::Sv
+        // If the user left the manual tier before the retry landed, the pending write would
+        // be wrong now; drop it instead of writing into an auto/system policy.
+        if self.policy.mode != ControlMode::Sv
             || !matches!(self.policy.intent, crate::Intent::Manual(_))
         {
+            self.loop_state.ac_edge_pending = None;
+            self.loop_state.ac_edge_warn_at = None;
             return;
         }
-        let (tier, turbo, edge) = if battery {
-            ("power-saver", "off", "AC unplugged")
-        } else {
-            ("balanced", "on", "AC plugged back in")
-        };
-        match self.host.write_ac_defaults(tier, turbo) {
+        match self.host.write_ac_defaults(&tier, &turbo) {
             Ok(()) => {
+                self.loop_state.ac_edge_pending = None;
+                self.loop_state.ac_edge_warn_at = None;
+                let edge = if turbo == "off" {
+                    "AC unplugged"
+                } else {
+                    "AC plugged back in"
+                };
                 self.journal.event(&format!(
-                    "{edge}: manual tier -> {tier}, turbo -> {turbo} (no further write until the next edge)"
+                    "{edge}: manual tier -> {tier}, turbo -> {turbo} (one write per edge)"
                 ));
                 // Keep this tick's policy view in step with what we just wrote.
                 self.refresh_intent();
             }
-            Err(err) => self
-                .journal
-                .event(&format!("{edge}: could not write AC defaults: {err}")),
+            Err(err) => {
+                // r188 S2: a failure is a WARNING (soak/journal_errors sees it) and the
+                // edge is NOT consumed -- retry next tick. Rate-limit repeated warnings.
+                let due = self
+                    .loop_state
+                    .ac_edge_warn_at
+                    .is_none_or(|at| now.0.saturating_sub(at) >= 60);
+                if due {
+                    self.journal
+                        .warn(&format!("AC edge defaults not written (retrying): {err}"));
+                    self.loop_state.ac_edge_warn_at = Some(now.0);
+                }
+            }
         }
     }
 }
@@ -2371,6 +2400,7 @@ mod tests {
         mode: std::sync::Arc<std::sync::Mutex<String>>,
         intent: std::sync::Arc<std::sync::Mutex<String>>,
         writes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        fail_next: std::sync::Arc<std::sync::Mutex<usize>>,
     }
 
     impl EdgeHost {
@@ -2380,11 +2410,16 @@ mod tests {
                 mode: std::sync::Arc::new(std::sync::Mutex::new(mode.to_owned())),
                 intent: std::sync::Arc::new(std::sync::Mutex::new(intent.to_owned())),
                 writes: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_next: std::sync::Arc::new(std::sync::Mutex::new(0)),
             }
         }
 
         fn writes(&self) -> Vec<(String, String)> {
             self.writes.lock().expect("writes lock").clone()
+        }
+
+        fn fail_next(&self, count: usize) {
+            *self.fail_next.lock().expect("fail lock") = count;
         }
     }
 
@@ -2396,6 +2431,12 @@ mod tests {
             PolicyRead::Value(self.intent.lock().expect("intent lock").clone())
         }
         fn write_ac_defaults(&self, tier: &str, turbo: &str) -> Result<(), String> {
+            let mut fails = self.fail_next.lock().expect("fail lock");
+            if *fails > 0 {
+                *fails -= 1;
+                return Err("forced sandbox EROFS".to_owned());
+            }
+            drop(fails);
             self.writes
                 .lock()
                 .expect("writes lock")
@@ -2956,6 +2997,64 @@ mod tests {
         // auto and mode=system are not taken over by this rule.
         assert!(run("sv", "auto", vec![Some(false), Some(true)]).is_empty());
         assert!(run("system", "performance", vec![Some(false), Some(true)]).is_empty());
+    }
+
+    /// r188 S2: a failed AC-edge write warns (notice is not enough) and is retried on the
+    /// next tick; a steady failure warns only once.
+    #[test]
+    fn a_failed_ac_edge_is_warned_and_retried() {
+        let host = EdgeHost::new(
+            "sv",
+            "performance",
+            vec![Some(false), Some(true), Some(true), Some(true)],
+        );
+        host.fail_next(1);
+        let seen = host.clone();
+        let journal = RecordingJournal::default();
+        let seen_journal = journal.clone();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal,
+            host,
+            GovernorConfig {
+                max_ticks: Some(4),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("AC retry sequence runs");
+        assert_eq!(
+            seen.writes(),
+            vec![("power-saver".to_owned(), "off".to_owned())],
+            "the first write failed; the retry landed exactly once"
+        );
+        assert_eq!(seen_journal.count("AC edge defaults not written"), 1);
+        assert_eq!(seen_journal.count("AC unplugged"), 1);
+
+        // Permanent failure: warning is rate-limited and the pending edge stays visible.
+        let host = EdgeHost::new(
+            "sv",
+            "performance",
+            vec![Some(false), Some(true), Some(true), Some(true)],
+        );
+        host.fail_next(99);
+        let journal = RecordingJournal::default();
+        let seen_journal = journal.clone();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal,
+            host,
+            GovernorConfig {
+                max_ticks: Some(4),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("AC failure sequence runs");
+        assert_eq!(seen_journal.count("AC edge defaults not written"), 1);
+        assert_eq!(seen_journal.count("AC unplugged"), 0);
     }
 
     /// Round 31 S4: the `mode=system` hand-back is ONE `clear-power-limits` sequence when both

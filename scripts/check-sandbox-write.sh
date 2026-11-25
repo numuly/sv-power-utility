@@ -11,7 +11,8 @@
 # Self-proving: set the unit's `CapabilityBoundingSet=` empty (the v2.0.3 bug) and it FAILS.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# SBS_ROOT lets --self-test replay the units from a modified copy (negative self-proof).
+ROOT="${SBS_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 SYSTEMD_DIR="$ROOT/systemd"
 TMPFILES="$SYSTEMD_DIR/sv-sentinel.tmpfiles.conf"
 
@@ -26,6 +27,9 @@ CASES=(
   # ProtectSystem=strict, and the governor already writes the heartbeat in this directory;
   # this probe proves the real `User=sv`/`Group=sv-ctl` identity can create the file.
   "sv.service:/run/sv-sentinel/.sandbox-probe-sv-fan-source"
+  # r188 S1: AC-edge defaults are written to /var/lib/sv; ProtectSystem=strict alone makes
+  # this read-only for the unprivileged governor (owner's 2026-11-25 EROFS evidence).
+  "sv.service:/var/lib/sv/.sandbox-probe-ac-defaults"
   # 2026-11-04: the acpi_call guard writes the restored source tree; under
   # ProtectSystem=strict that write only lands because of its ReadWritePaths.
   "sv-acpi-guard.service:/usr/src/.sandbox-probe-guard"
@@ -136,4 +140,20 @@ if [ "$fail" -ne 0 ]; then
   echo "SANDBOX WRITE CHECK FAILED" >&2
   exit 1
 fi
+
+# r188 S1 self-proof: remove ONLY sv.service's /var/lib/sv hole and the new probe must fail.
+if [ "${1:-}" = "--self-test" ]; then
+  TMP="$(mktemp -d /tmp/opencode/sbs-selftest.XXXXXX)"
+  trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/systemd"
+  cp -r "$ROOT/systemd/." "$TMP/systemd/"
+  sed -i '/^ReadWritePaths=\/var\/lib\/sv$/d' "$TMP/systemd/sv.service.d/10-hardening.conf"
+  if SBS_ROOT="$TMP" bash "$0" >/dev/null 2>&1; then
+    echo "SANDBOX WRITE SELF-TEST FAILED: removing ReadWritePaths still passed" >&2
+    exit 1
+  fi
+  echo "SANDBOX WRITE SELF-TEST OK"
+  exit 0
+fi
+
 echo "SANDBOX WRITE CHECK OK"

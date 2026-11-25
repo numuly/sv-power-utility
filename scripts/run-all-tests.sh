@@ -234,6 +234,7 @@ echo "== runtime permission contract (/run/sv-sentinel, r114 T168/T173)"
 
 echo "== sandbox runtime write check (§7.2)"
 "$ROOT/scripts/check-sandbox-write.sh"
+"$ROOT/scripts/check-sandbox-write.sh" --self-test
 
 lint_status="clippy=$([ "$CLIPPY_RAN" = 1 ] && echo ran || echo skipped), rustfmt=$([ "$FMT_RAN" = 1 ] && echo ran || echo skipped)"
 echo "ALL GATES PASSED (lint: $lint_status)"

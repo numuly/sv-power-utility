@@ -21,6 +21,12 @@ pub struct LoopState {
     /// can write the manual-tier defaults exactly once. `None` (first read/unknown) is not an
     /// edge and resets the memory so the next known read is treated as a first read.
     pub battery_prev: Option<bool>,
+    /// r188 S2: an AC edge whose policy write failed is kept here and retried on later ticks
+    /// until it lands (a new edge overwrites it). `(tier, turbo)`.
+    pub ac_edge_pending: Option<(String, String)>,
+    /// Last time the pending-write failure was warned about (BOOTTIME seconds); a steady
+    /// failure warns once, then at most every 60 s.
+    pub ac_edge_warn_at: Option<u64>,
     /// TASKS r127 T219: the CPU-busy sample read ONCE per tick. The 0xFF rebuild gate needs a
     /// ONE-TICK delta: sampling it only when a build decision happens made the delta span the
     /// downtime and read 20 % on a fully loaded machine.
