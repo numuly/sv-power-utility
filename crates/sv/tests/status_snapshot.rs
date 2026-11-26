@@ -11,7 +11,7 @@
 //! binary is spawned against it, so this is the CLI path, not a unit-level approximation.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,9 +63,10 @@ fn one_snapshot_attempt() -> Attempt {
         tx.send(line.trim().to_owned()).expect("send request");
         stream.write_all(SNAPSHOT.as_bytes()).expect("write");
         stream.write_all(b"\n").expect("newline");
-        // r195 S1: half-close the WRITE side only. `Shutdown::Both` can reset the socket
-        // before the client has read the snapshot, which surfaced as a status failure with
-        // empty stderr under load. We keep the READ side until the client disconnects.
+        // r195 S1 / r197 S1: the failure was EPIPE on the CLIENT's request, not a lost reply.
+        // `Shutdown::Both` also closed the server's READ end; a delayed client then wrote into
+        // a reset socket and got EPIPE (rc=3, empty stderr, error JSON on stdout). Half-close
+        // the WRITE side and drain the READ side so the client can always send its request.
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let _ = std::io::copy(&mut stream, &mut std::io::sink());
 
@@ -108,10 +109,8 @@ fn one_snapshot_attempt() -> Attempt {
 
 #[test]
 fn sv_status_sends_exactly_one_snapshot() {
-    let attempt = (0..2)
-        .map(|_| one_snapshot_attempt())
-        .find(|attempt| attempt.ok && !attempt.stdout.is_empty())
-        .expect("a clean snapshot attempt");
+    // r197 S2: no retry. A real intermittent regression must fail the gate, not be hidden.
+    let attempt = one_snapshot_attempt();
     assert!(attempt.ok, "sv status failed: {}", attempt.stderr);
     assert_eq!(
         attempt.request, r#"{"command":"snapshot-lean"}"#,
@@ -147,7 +146,8 @@ fn one_json_attempt() -> (bool, String, String) {
         let (mut stream, _) = listener.accept().expect("accept");
         stream.write_all(SNAPSHOT.as_bytes()).expect("write");
         stream.write_all(b"\n").expect("newline");
-        // r195 S1: half-close, never reset before the client has read the reply.
+        // r195 S1 / r197 S1: half-close WRITE and drain READ; closing READ early makes a
+        // delayed client's request hit EPIPE (the real root cause, proven by r197).
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let _ = std::io::copy(&mut stream, &mut std::io::sink());
     });
@@ -170,14 +170,55 @@ fn one_json_attempt() -> (bool, String, String) {
 
 #[test]
 fn sv_status_json_keeps_a_cleared_power_mode_null() {
-    let (ok, stdout, stderr) = (0..2)
-        .map(|_| one_json_attempt())
-        .find(|(ok, stdout, _)| *ok && !stdout.is_empty())
-        .expect("a clean JSON attempt");
+    // r197 S2: one attempt only -- a real regression must be visible.
+    let (ok, stdout, stderr) = one_json_attempt();
     assert!(ok, "{stderr}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
     assert!(value["power_mode"].is_null(), "{value}");
     // TASKS r151: the auto controller's threshold is additive; an old/absent record is null.
     assert!(value.get("auto_busy").is_some(), "{value}");
     assert!(value.get("auto_cores").is_some(), "{value}");
+}
+
+/// r197 S2: a controlled version of the flake. The server writes the reply, then delays
+/// 20 ms BEFORE half-closing; the client delays 2 ms after connect before writing its
+/// request. The server's READ end stays open throughout, so the write cannot EPIPE.
+#[test]
+fn a_delayed_client_write_does_not_hit_epipe() {
+    use std::io::Read;
+    let dir = scratch_dir("sv-status-delay");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("control.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).expect("bind");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.write_all(SNAPSHOT.as_bytes()).expect("write reply");
+        stream.write_all(b"\n").expect("newline");
+        std::thread::sleep(Duration::from_millis(20));
+        let mut request = String::new();
+        BufReader::new(stream.try_clone().expect("clone"))
+            .read_line(&mut request)
+            .expect("read request");
+        assert_eq!(request.trim(), r#"{"command":"snapshot-lean"}"#);
+        // Only the WRITE half is shut; do not drain here, or the client's read_to_string
+        // would wait for EOF while we wait for the client to close (deadlock in the test).
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    });
+
+    let mut client = UnixStream::connect(&path).expect("connect");
+    std::thread::sleep(Duration::from_millis(2));
+    client
+        .write_all(br#"{"command":"snapshot-lean"}"#)
+        .expect("the delayed request must not hit EPIPE");
+    client.write_all(b"\n").expect("newline");
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).expect("read reply");
+    server.join().expect("server");
+    assert!(
+        reply.contains(r#""reply":"snapshot""#),
+        "the snapshot survived the delayed write: {reply}"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
 }
