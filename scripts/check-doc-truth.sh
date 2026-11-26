@@ -242,6 +242,24 @@ check_primary_commands() { # <root>; returns 1 when a hidden alias is taught as 
   return "$fail"
 }
 
+# r204 D1: eight retired SKIN-THERMAL phrasings are not in the r116 STALE_RE, so the
+# ordinary scan cannot catch a regression. Check them explicitly; a line marked 历史/当时
+# is allowed (the document keeps a historical design section on purpose).
+SKIN_STALE_RE='只用封装温度|一路没用|（不用）风扇转速 0x77|已实现、默认关|v1（现状）|待拍板|high = 硬线 46|skin < 48'
+check_skin_thermal_truth() { # <root>; returns 1 on an unmarked retired phrase
+  local root="$1" fail=0 no line f
+  f="$root/docs/SKIN-THERMAL.md"
+  [ -f "$f" ] || return 0
+  while IFS=: read -r no line; do
+    if [[ "$line" =~ 历史 ]] || [[ "$line" =~ 当时 ]]; then
+      continue
+    fi
+    echo "DOC TRUTH FAILED: docs/SKIN-THERMAL.md:$no retired wording: $line" >&2
+    fail=1
+  done < <(grep -nE "$SKIN_STALE_RE" "$f" 2>/dev/null || true)
+  return "$fail"
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-doc-truth.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
@@ -263,6 +281,17 @@ if [ "${1:-}" = "--self-test" ]; then
     exit 1
   fi
   printf '菜单包含档位、固件、turbo、详情和退出。\n' > "$tmp/README.md"
+
+  printf '只用封装温度，Skin1/Skin2 一路没用。\n' > "$tmp/docs/SKIN-THERMAL.md"
+  if check_skin_thermal_truth "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a retired skin-thermal phrase passed" >&2
+    exit 1
+  fi
+  printf '（历史）只用封装温度，Skin1/Skin2 一路没用。\n' > "$tmp/docs/SKIN-THERMAL.md"
+  if ! check_skin_thermal_truth "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a marked historical phrase was rejected" >&2
+    exit 1
+  fi
 
   # TASKS r118 T202: the computable gates must accept a correct tree and reject a drifted one.
   mkdir -p "$tmp/crates/sv-sim/tests" "$tmp/crates/sv-sim/traces"
@@ -401,6 +430,9 @@ if ! check_platform_truth "$ROOT"; then
   failed=1
 fi
 if ! check_primary_commands "$ROOT"; then
+  failed=1
+fi
+if ! check_skin_thermal_truth "$ROOT"; then
   failed=1
 fi
 [ "$failed" -eq 0 ] || exit 1

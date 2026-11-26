@@ -149,7 +149,7 @@ EC0 = `PNP0C09`，I/O 0x62/0x66，`OperationRegion (ECR, EmbeddedControl, 0, 0xF
 2/2 独立复现（`gap` 5.5s / 23.3s，均 `s2idle`）。
 **混淆已排除**：`panafanpwrd-resume.service` 全程 `inactive dead`（未运行）；`sv.service` 全程
 `daemon unreachable`（socket 已死）——故 9.96 W 只能来自固件 `WAK → REPL` 链。
-**范围 caveat**：本机 `mem` 即 `s2idle`（无 `deep`）；`S4`/休眠路径未测。
+**范围 caveat**：本机 `mem` 即 `s2idle`（无 `deep`）；`S4`/休眠**本机不适用**（swap 512 MiB、`resume=0:0`），见 `docs/sv-spec.md:249-252` §9，非缺口。
 详见 `docs/ROADMAP.md §7`、`docs/sv-spec.md §5/§9`。
 
 ## 7. 修订记录（AI）
