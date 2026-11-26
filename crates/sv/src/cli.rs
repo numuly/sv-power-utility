@@ -705,6 +705,8 @@ fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
         matches!(
             line,
             "USAGE"
+                | "KEYS"
+                | "NOTES"
                 | "COMMON TASKS"
                 | "OPTIONS"
                 | "COMMANDS"
@@ -717,7 +719,6 @@ fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
                 | "GOVERNOR"
                 | "SERVICE"
                 | "META"
-                | "NOTES"
                 | "THE FOUR \"OFF\" SWITCHES"
                 | "TIER NAMES"
                 | "MODE IS EXACT"
@@ -725,11 +726,13 @@ fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
     };
     let mut out = String::new();
     for line in plain.lines() {
-        let colored = if (line.starts_with("sv 2.") && line.contains(" — ")) || section(line) {
+        let colored = if line.starts_with("sv 2.") && line.contains(" — ") {
+            // r196 S1: the banner is quiet (dim, never bold).
+            Ink::Dim.paint(line)
+        } else if section(line) {
             Ink::Bold.paint(line)
         } else {
-            // `·` is the separator between parallel items; dim it so it recedes.
-            let mut painted = line.replace('·', &Ink::Dim.paint("·"));
+            let mut painted = line.to_owned();
             let word = line.trim_start();
             let indent = line.len() - word.len();
             let first = word.split(' ').next().unwrap_or("");
@@ -919,7 +922,9 @@ const QUICK_EXAMPLES: &str = "    sv status                what the executor rep
     sudo sv off              stop the whole stack for this boot";
 
 /// The one-line exit-code contract; `--all` spells out the same codes.
-const EXIT_SUMMARY: &str = "    exit 0 ok · 1 error · 2 usage · 3 executor unreachable · 4 refused";
+/// r196 S1: exit codes are a two-column table, not a `·`-separated run-on line.
+const EXIT_SUMMARY: &str =
+    "EXIT CODES\n  0  ok\n  1  error\n  2  usage\n  3  executor unreachable\n  4  refused";
 
 /// The real invocation shown in the short help's second column. An empty string means the
 /// name alone is already a complete invocation (`sv status`).
@@ -1095,16 +1100,24 @@ fn full_help() -> String {
         "sv {} — temperature-driven fan quiet/cool governor (CF-SV1)\n",
         env!("CARGO_PKG_VERSION")
     ));
-    out.push_str("Usage  sv            terminal: overview + menu; otherwise: the governor\n");
-    out.push_str("       sv <command> [args] · sv [OPTIONS] · sv help <command>|--all\n");
-    out.push_str("  keys  1-4 tier · t tray · r turbo · f firmware · d details · q quit\n");
-    out.push_str("  turbo: 2-4 on/off; AC edges reset tier/turbo defaults; auto = sv manages\n");
-    out.push_str("  turbo: hot/stale guard forces off (see sv policy)\n");
+    out.push_str("\nUSAGE\n");
+    out.push_str("  sv: terminal overview + menu; otherwise the governor\n");
+    out.push_str("  sv <command> [args]: talk to the executor / manage the service\n");
+    out.push_str("  sv help <command>: detailed help for one command\n");
+    out.push_str("  sv help --all: full manual\n");
+    out.push_str("\nKEYS\n");
+    out.push_str("  1-4  tier       f  firmware\n");
+    out.push_str("  t    tray       d  details\n");
+    out.push_str("  r    turbo      q  quit\n");
+    out.push_str("\nNOTES\n");
+    out.push_str("  tiers 2-4: turbo on/off; auto tier managed by sv\n");
+    out.push_str("  AC edges reset tier/turbo defaults on a manual tier\n");
+    out.push_str("  hot/stale guard forces turbo off (see sv policy)\n");
+    out.push('\n');
     out.push_str(&command_rows(false));
-    out.push('\n');
+    out.push_str("\n\n");
     out.push_str(EXIT_SUMMARY);
-    out.push('\n');
-    out.push_str("    more: sv help <command> · sv help --all\n");
+    out.push_str("\n\n    more: sv help <command>, sv help --all\n");
     out
 }
 
@@ -1116,10 +1129,10 @@ fn full_help_all() -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("\nUSAGE\n");
-    out.push_str("    sv [OPTIONS]        runs the governor (same as `sv daemon`)\n");
-    out.push_str("    sv                  in a terminal: overview + the menu ([1-4]/t/r/f/d/q)\n");
-    out.push_str("    sv <COMMAND> [ARGS] talk to the executor, or manage the service\n");
-    out.push_str("    sv help <command>   one command; `sv help --all` is this page\n\n");
+    out.push_str("  sv: runs the governor (same as `sv daemon`)\n");
+    out.push_str("  sv <COMMAND> [ARGS]: talk to the executor or manage the service\n");
+    out.push_str("  sv help <command>: detailed help for one command\n");
+    out.push_str("  sv help --all: full manual\n\n");
     out.push_str("COMMON TASKS\n");
     out.push_str(QUICK_EXAMPLES);
     out.push('\n');
@@ -1136,7 +1149,7 @@ fn full_help_all() -> String {
     out.push_str("\n\nJSON\n");
     out.push_str(JSON_SHAPES);
     out.push_str("\n\nEXIT CODES\n");
-    out.push_str("   0 ok   1 error   2 usage   3 executor unreachable   4 refused\n");
+    out.push_str("  0  ok\n  1  error\n  2  usage\n  3  executor unreachable\n  4  refused\n");
     out.push_str("\n`sv ctl <command>` is a legacy alias of `sv <command>`.\n");
     out.push_str("`sv help <command>` explains one command.\n");
     out
@@ -2886,8 +2899,8 @@ mod tests {
                 command.name
             );
         }
-        assert!(help.contains("3 executor unreachable"));
-        assert!(help.contains("4 refused"));
+        assert!(help.contains("3  executor unreachable"));
+        assert!(help.contains("4  refused"));
     }
 
     /// One command, one line: a wrapped row (the old `pl`) would silently lose its summary.
@@ -3016,7 +3029,7 @@ mod tests {
     #[test]
     fn the_short_help_fits_one_screen() {
         let help = full_help();
-        assert!(help.lines().count() <= 40, "{} lines", help.lines().count());
+        assert!(help.lines().count() <= 60, "{} lines", help.lines().count());
         let widest = help
             .lines()
             .map(|line| line.chars().count())
@@ -3030,12 +3043,12 @@ mod tests {
     fn the_short_help_lists_the_menu_keys() {
         let help = full_help();
         for needle in [
-            "1-4 tier",
-            "t tray",
-            "r turbo",
-            "f firmware",
-            "d details",
-            "q quit",
+            "1-4  tier",
+            "t    tray",
+            "r    turbo",
+            "f  firmware",
+            "d  details",
+            "q  quit",
         ] {
             assert!(help.contains(needle), "missing {needle:?} in\n{help}");
         }
@@ -3050,7 +3063,7 @@ mod tests {
     #[test]
     fn the_short_help_is_one_table_with_one_detail_column() {
         let help = full_help();
-        assert!(help.lines().count() <= 40, "{} lines", help.lines().count());
+        assert!(help.lines().count() <= 60, "{} lines", help.lines().count());
         assert!(
             !help
                 .lines()
@@ -3102,7 +3115,7 @@ mod tests {
             "sv pl 10",
             "EPP / PPD",
             r#"{"firmware":"on"}"#,
-            "3 executor unreachable",
+            "3  executor unreachable",
             "not an EC read-back",
         ] {
             assert!(long.contains(needle), "--all lost {needle:?}");
@@ -4337,14 +4350,26 @@ mod tests {
         assert!(err.to_string().contains("unknown command"));
     }
 
-    /// r193 S1/S2: plain help stays ANSI-free, keeps `·`, has no Chinese in the English
-    /// page, and the JSON example command column is aligned. Colour mode adds only styling.
+    /// r196 S1: plain help is ANSI-free with no decorative `·`; the banner is dim (not bold)
+    /// in colour mode, sections and command names are bold, and JSON examples stay aligned.
     #[test]
     fn help_styles_only_the_interactive_page() {
         use sv_client::present::Style;
         let plain = help_for(None, false).expect("short help");
         assert!(!plain.contains('\x1b'));
-        assert!(plain.contains('·'));
+        assert!(
+            !plain.contains('·'),
+            "no decorative separator in plain help"
+        );
+        assert!(plain.contains("USAGE\n  sv:"));
+        assert!(plain.contains("KEYS\n  1-4  tier"));
+        assert!(plain.contains("NOTES\n  tiers 2-4"));
+        for line in plain.lines().filter(|line| line.starts_with("  sv")) {
+            assert!(
+                !line.contains("   "),
+                "USAGE lines have no alignment padding: {line:?}"
+            );
+        }
         let full = help_for(None, true).expect("full help");
         let columns: Vec<usize> = full
             .lines()
@@ -4362,8 +4387,14 @@ mod tests {
 
         let color = help_for_with_style(None, false, Style::color()).expect("coloured help");
         assert!(color.contains('\x1b'), "the TTY page is styled: {color:?}");
-        assert!(color.contains("\x1b[1m"), "bold title/sections/commands");
-        assert!(color.contains("\x1b[2m·\x1b[0m"), "dim separator");
+        let banner = color.lines().next().expect("banner");
+        assert!(banner.starts_with("\x1b[2m"), "banner is dim: {banner:?}");
+        assert!(!banner.contains("\x1b[1m"), "banner is not bold");
+        assert!(color.contains("\x1b[1m"), "sections/commands are bold");
+        assert!(
+            !color.contains('·'),
+            "no decorative separator in colour help"
+        );
         assert!(!color.contains("96;1"), "no bright cyan");
         assert!(!color.contains("91;1"), "no bright red");
         assert_eq!(
