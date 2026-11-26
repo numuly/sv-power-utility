@@ -130,7 +130,7 @@ pub struct Text {
     pub epp_label: &'static str,
     /// `睿频` / `Turbo` (TASKS r98 T132).
     pub turbo_label: &'static str,
-    /// `电池关` / `battery off`: the `[R]` state on battery.
+    /// `电池关` / `battery`: the `[R]` state on battery (short grid-safe English word).
     pub turbo_battery: &'static str,
     /// `自动` / `auto`: the `[R]` auto state (lower case in English, unlike the tier word).
     pub turbo_auto: &'static str,
@@ -253,7 +253,7 @@ const EN: Text = Text {
     ac_word: "AC",
     epp_label: "EPP",
     turbo_label: "Turbo",
-    turbo_battery: "battery off",
+    turbo_battery: "battery",
     turbo_auto: "auto",
     turbo_forced_off: "forced off",
     turbo_sv: "sv",
@@ -1141,8 +1141,13 @@ impl View {
         }
     }
 
-    /// TASKS r146 S1: the details record row, or `None` for a FRESH record.
+    /// TASKS r146 S1: the details record row, or `None` for a FRESH record. r192 S1: this row
+    /// diagnoses the AUTO controller's record, so a manual tier must not show a meaningless
+    /// `记录: 无记录`.
     fn record_row(&self, t: &Text) -> Option<String> {
+        if self.tier.name() != Some("auto") || self.control.name() != Some("sv") {
+            return None;
+        }
         let source = self.auto_source?;
         let value = match source {
             PolicySource::File => return None,
@@ -1290,7 +1295,7 @@ impl View {
             return t.turbo_sv;
         }
         // r190 S1: on battery a manual tier's real state is the effective on/off, not
-        // "battery off" -- the user may have explicitly opened turbo there.
+        // "battery" -- the user may have explicitly opened turbo there.
         if sv_manual && self.on_ac == Some(false) {
             return match self.effective_turbo_onoff() {
                 sv_core::Turbo::On => t.on_word,
@@ -1965,7 +1970,8 @@ pub fn details_menu_row(t: &Text) -> String {
 fn tier_columns(t: &Text, gap: usize) -> [usize; 4] {
     let mut widths = [0usize; 4];
     for (index, label) in t.tier_labels.iter().enumerate() {
-        widths[index] = display_width(&format!("[{}] {label}", index + 1)) + 2 + gap;
+        // One space plus a reserved one-cell marker slot (`●` or blank) after every label.
+        widths[index] = display_width(&format!("[{}] {label}", index + 1)) + 3 + gap;
     }
     widths[3] = widths[3].saturating_sub(gap);
     widths
@@ -2033,7 +2039,12 @@ pub fn menu_lines_platform(
         .iter()
         .enumerate()
         .map(|(index, label)| {
-            let marker = if current == Some(index) { " ●" } else { "  " };
+            // Reserved three-cell slot: two spaces then the marker (or three blanks).
+            let marker = if current == Some(index) {
+                "  ●"
+            } else {
+                "   "
+            };
             (format!("[{}] {label}", index + 1), marker)
         })
         .collect();
@@ -2075,22 +2086,16 @@ pub fn menu_lines_platform(
         },
     );
     let turbo_state = view.turbo_word(t);
-    let parts = |compact: bool| {
-        let fw_label = if compact {
-            t.menu_firmware_short
-        } else {
-            t.menu_firmware
-        };
+    // r192 S2: one vocabulary everywhere -- short action labels only. The long names stay
+    // in `sv help`/details, never in the fixed-width menu grid.
+    let parts = || {
+        let fw_label = t.menu_firmware_short;
         let fw_state = if fw_inert {
             t.not_applicable
         } else {
             firmware_state
         };
-        let tray_label = if compact {
-            t.tray_word_short
-        } else {
-            t.tray_autostart_word
-        };
+        let tray_label = t.tray_word_short;
         (
             format!("[F] {fw_label}{}({fw_state})", t.paren_gap),
             format!("[T] {tray_label}{}({tray_state})", t.paren_gap),
@@ -2104,8 +2109,8 @@ pub fn menu_lines_platform(
 
     // The 4+1 aligned layout: columns are as wide as the tier cell OR the widest action
     // cell that lands there, plus the two-cell gap. `[Q]` starts the second row's `[2]`.
-    let build_aligned = |compact: bool| {
-        let (f, tr, r, d, q, fw_label, tray_label) = parts(compact);
+    let build_aligned = || {
+        let (f, tr, r, d, q, fw_label, tray_label) = parts();
         let fw = |state: &str| format!("[F] {fw_label}{}({state})", t.paren_gap);
         let tray = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
         let turbo = |state: &str| format!("[R] {}{}({state})", t.turbo_label, t.paren_gap);
@@ -2133,10 +2138,16 @@ pub fn menu_lines_platform(
         ]);
         let tier_width =
             |index: usize| display_width(&cells[index].0) + display_width(cells[index].1);
-        let mut widths = [0usize; 4];
-        for (index, action) in [col0, col1, col2, 0].iter().enumerate() {
-            widths[index] = (tier_width(index) + 2).max(*action) + 2;
-        }
+        // r192 S2: ONE column width for all four cells, so the marker column and every
+        // action start line up regardless of which state word is currently shown.
+        let column = [col0, col1, col2, 0]
+            .iter()
+            .enumerate()
+            .map(|(index, action)| tier_width(index).max(*action))
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let widths = [column; 4];
         let mut starts = [2usize; 4];
         for index in 1..4 {
             starts[index] = starts[index - 1] + widths[index - 1];
@@ -2181,29 +2192,22 @@ pub fn menu_lines_platform(
         (tier, ftr, dq)
     };
 
-    let threshold = if t.zh { 68 } else { 82 };
     let fits = |rows: &(String, String, String)| {
         [&rows.0, &rows.1, &rows.2]
             .iter()
             .all(|row| display_width(&strip_ansi(row)) <= width)
     };
-    if width >= threshold {
-        let full = build_aligned(false);
-        if fits(&full) {
-            return vec![full.0, full.1, full.2];
-        }
-        let compact = build_aligned(true);
-        if fits(&compact) {
-            return vec![compact.0, compact.1, compact.2];
-        }
+    let aligned = build_aligned();
+    if fits(&aligned) {
+        return vec![aligned.0, aligned.1, aligned.2];
     }
 
-    // 3+2 fallback: the tier row keeps its own grid, actions use the short words.
+    // 3+2 fallback: the tier row keeps its own grid, actions use the same short words.
     let mut first = tier_row(2);
     if display_width(&strip_ansi(&first)) > width {
         first = tier_row(1);
     }
-    let (f, tr, r, d, q, _, _) = parts(true);
+    let (f, tr, r, d, q, _, _) = parts();
     let ftr = format!("  {f}  {tr}  {r}");
     let dq = format!("  {d}  {q}");
     vec![first, ftr.trim_end().to_owned(), dq.trim_end().to_owned()]

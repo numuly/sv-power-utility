@@ -1092,14 +1092,8 @@ mod tests {
             "the off note: {out}"
         );
         // The first screen says 关 (not installed), the redraw after `t` says 开.
-        assert!(out.contains(&format!(
-            "[T] {}({})",
-            text.tray_autostart_word, text.off_word
-        )));
-        assert!(out.contains(&format!(
-            "[T] {}({})",
-            text.tray_autostart_word, text.on_word
-        )));
+        assert!(out.contains(&format!("[T] {}({})", text.tray_word_short, text.off_word)));
+        assert!(out.contains(&format!("[T] {}({})", text.tray_word_short, text.on_word)));
         assert!(
             !config.intent_file.exists(),
             "the toggle must not write a tier file"
@@ -1550,19 +1544,13 @@ boot_id={boot}
         unsafe { std::env::remove_var("FAKE_TRAY_FAIL") };
         assert!(out.contains("boom"), "the reason is shown: {out}");
         assert!(
-            out.matches(&format!(
-                "[T] {}({})",
-                text.tray_autostart_word, text.off_word
-            ))
-            .count()
+            out.matches(&format!("[T] {}({})", text.tray_word_short, text.off_word))
+                .count()
                 >= 2,
             "the row still says 关 after the failure: {out}"
         );
         assert!(
-            !out.contains(&format!(
-                "[T] {}({})",
-                text.tray_autostart_word, text.on_word
-            )),
+            !out.contains(&format!("[T] {}({})", text.tray_word_short, text.on_word)),
             "a failed toggle must not pretend it is on: {out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2062,12 +2050,12 @@ q
         );
         // The details page has the `[D]` back row; the menu page has the `[F]` row instead.
         assert!(out.contains(&format!("[D] {}", text.back_word)), "{out:?}");
-        assert!(out.contains(text.menu_firmware), "{out:?}");
+        assert!(out.contains(text.menu_firmware_short), "{out:?}");
         let details_at = out
             .find(&format!("[D] {}", text.back_word))
             .expect("details page");
         let menu_after = out[details_at..]
-            .find(text.menu_firmware)
+            .find(text.menu_firmware_short)
             .expect("menu page after the details page");
         assert!(menu_after > 0);
         let _ = std::fs::remove_dir_all(&dir);

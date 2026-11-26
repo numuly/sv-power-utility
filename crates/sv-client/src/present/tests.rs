@@ -682,6 +682,30 @@ fn the_record_row_names_the_actual_record_problem() {
             .any(|row| row.contains(t.record_label)),
         "a fresh record must not add a row"
     );
+    // r192 S1: the row diagnoses the auto controller; manual tiers and mode=system never
+    // show it, even when the record is broken.
+    let manual = View {
+        tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+        auto_source: Some(PolicySource::Missing),
+        ..view_at(true)
+    };
+    assert!(
+        !details_page_rows(&manual, &t)
+            .iter()
+            .any(|row| row.contains(t.record_label)),
+        "a manual tier must not show the auto record row"
+    );
+    let firmware = View {
+        control: classify_control(PolicyRead::Value("system".to_owned())),
+        auto_source: Some(PolicySource::Missing),
+        ..view_at(true)
+    };
+    assert!(
+        !details_page_rows(&firmware, &t)
+            .iter()
+            .any(|row| row.contains(t.record_label)),
+        "mode=system must not show the auto record row"
+    );
     assert!(last(PolicySource::Missing, None, None).contains(t.no_record));
     assert!(
         last(
@@ -883,13 +907,14 @@ fn the_menu_is_generated_from_the_shared_tier_labels() {
     // 64 columns use the 3+2 fallback: tiers keep their own 46-cell grid.
     let lines = menu_lines_in(&view, &zh, Style::plain(), 64);
     assert_eq!(lines.len(), 3, "tiers + F/T/R + D/Q (TASKS r102 T140)");
-    assert_eq!(
-        lines[0],
-        format!(
-            "  [1] {} ●  [2] {}    [3] {}    [4] {}",
-            zh.tier_labels[0], zh.tier_labels[1], zh.tier_labels[2], zh.tier_labels[3]
-        )
+    assert!(
+        lines[0].contains(&format!("[1] {}  ●", zh.tier_labels[0])),
+        "{:?}",
+        lines[0]
     );
+    for label in &zh.tier_labels[1..] {
+        assert!(lines[0].contains(label), "{:?}", lines[0]);
+    }
     assert!(
         lines[1].contains(&format!(
             "[F] {}{}({})",
@@ -951,7 +976,7 @@ fn the_menu_indents_and_marks_the_current_tier_without_colour() {
         }
         // Exactly one marker, in the selected cell's reserved slot.
         assert_eq!(lines[0].matches('●').count(), 1, "{tier}: {:?}", lines[0]);
-        let marked_cell = format!("{} ●", t.tier_labels[marked]);
+        let marked_cell = format!("{}  ●", t.tier_labels[marked]);
         assert!(lines[0].contains(&marked_cell), "{tier}: {:?}", lines[0]);
         // The `[n]` cells advance by identical widths, marker or not (no jitter).
         let columns: Vec<usize> = (1..=4)
@@ -1653,7 +1678,7 @@ mod r66_claims {
             view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
             "开"
         );
-        // The auto tier and mode=system still say "battery off" on battery.
+        // The auto tier and mode=system still say "battery" on battery.
         assert_eq!(
             view("sv", Some(false), sv_core::Turbo::On).turbo_word(&zh),
             "电池关"
@@ -1689,9 +1714,9 @@ mod r66_claims {
         assert_eq!(invalid.turbo_word(&zh), "强制关");
         assert_eq!(invalid.turbo_word(&en), "forced off");
         let menu = menu_lines(&invalid, &zh, Style::plain());
-        assert!(menu[1].contains("[F] 由固件管理(无效)"), "{menu:?}");
+        assert!(menu[1].contains("[F] 固件(无效)"), "{menu:?}");
         assert!(menu[1].contains("[R] 睿频(强制关)"), "{menu:?}");
-        assert!(!menu[1].contains("[F] 由固件管理(开)"), "{menu:?}");
+        assert!(!menu[1].contains("[F] 固件(开)"), "{menu:?}");
         assert_eq!(
             View {
                 reachable: false,
@@ -1714,7 +1739,7 @@ mod r66_claims {
         );
         assert_eq!(
             view("sv", Some(false), sv_core::Turbo::Auto).turbo_word(&en),
-            "battery off"
+            "battery"
         );
 
         let row = &menu_lines(
@@ -1841,10 +1866,10 @@ mod r66_claims {
                     display_width(line)
                 );
             }
-            // zh 83 uses the full words; en 83 uses the short ones so the 82-cell grid fits.
+            // r192 S2: both languages use the short action words in the menu grid.
             if lang.starts_with("zh") {
-                assert!(ftr.contains(t.tray_autostart_word), "{ftr}");
-                assert_eq!(starts, [2, 22, 40, 58], "{lang}: {starts:?}");
+                assert!(ftr.contains(t.tray_word_short), "{ftr}");
+                assert_eq!(starts, [2, 20, 38, 56], "{lang}: {starts:?}");
             } else {
                 assert!(
                     ftr.contains("Tray (on)") && !ftr.contains("Tray autostart"),
@@ -2085,17 +2110,17 @@ fn the_firmware_switch_is_not_applicable_without_acpi_call() {
     assert_eq!(firmware_inert(&broken, &zh), None);
 
     let joined = menu_lines(&dark, &zh, Style::plain()).join("\n");
-    assert!(joined.contains("[F] 由固件管理(不适用)"), "{joined}");
+    assert!(joined.contains("[F] 固件(不适用)"), "{joined}");
     // 120 columns force the full English label (at 80 the layout picks the compact word).
     let joined = menu_lines_in(&dark, &en, Style::plain(), 120).join("\n");
-    assert!(joined.contains("[F] Firmware control (n/a)"), "{joined}");
+    assert!(joined.contains("[F] Firmware (n/a)"), "{joined}");
     // The 3+2 fallback (narrow) uses the short label but the same token.
     let joined = menu_lines_in(&dark, &zh, Style::plain(), 60).join("\n");
     assert!(joined.contains("[F] 固件(不适用)"), "{joined}");
 
     // Live keeps the old on/off states.
     let joined = menu_lines(&live, &zh, Style::plain()).join("\n");
-    assert!(joined.contains("[F] 由固件管理(关)"), "{joined}");
+    assert!(joined.contains("[F] 固件(关)"), "{joined}");
 }
 
 /// TASKS r133 T229: the CPU package temperature is a LOCAL sysfs read, so it stays visible
