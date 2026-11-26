@@ -1,7 +1,12 @@
 #!/bin/sh
 # r204 E1: dpkg does not change directory ownership/mode on upgrade (Debian Policy §6),
-# so assert /var/lib/sv explicitly. Idempotent; the accounts come from sv.sysusers.
+# so assert /var/lib/sv explicitly. Idempotent.
 set -e
+
+# DEBHELPER must run FIRST: it contains dh_installsysusers (creates sv:sv-ctl),
+# dh_installtmpfiles and dh_installsystemd. Asserting ownership before the account
+# exists would fail on a clean install.
+#DEBHELPER#
 
 if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] \
    || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
@@ -10,7 +15,5 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] \
         chmod 2775 /var/lib/sv
     fi
 fi
-
-#DEBHELPER#
 
 exit 0
