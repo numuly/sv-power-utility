@@ -462,7 +462,7 @@ pub const COMMANDS: &[Command] = &[
                 second, through the turbo guard (the timer backstop is 5 s). In mode=system \
                 sv owns ONLY turbo: the firmware/PPD keep EPP/fan/PL, while `auto`/`on` allow \
                 boost on AC and `off` pins no_turbo=1. In mode=sv the auto tier is managed by \
-                sv (睿频(sv), the effective tier decides: off only for power-saver); tiers 2-4 \
+                sv (turbo=sv, the effective tier decides: off only for power-saver); tiers 2-4 \
                 are a plain on/off choice -- `auto` is REFUSED there (exit 4) unless the turbo \
                 file is invalid, in which case `auto` repairs it. Switching between the auto \
                 tier and a manual tier writes the resulting on/off/auto once. On battery, \
@@ -631,14 +631,124 @@ pub const COMMANDS: &[Command] = &[
 /// # Errors
 /// Returns a usage error for an unknown command name.
 pub fn help_for(name: Option<&str>, all: bool) -> Result<String, CliError> {
-    match name {
-        None => Ok(if all { full_help_all() } else { full_help() }),
-        Some("sv-tray") => Ok(tray_help()),
+    help_for_with_style(name, all, sv_client::present::Style::plain())
+}
+
+/// Same page, with ANSI styling only when `style.color` is true. Pipes, `NO_COLOR` and the
+/// JSON failure path keep calling [`help_for`] and stay byte-compatible plain text.
+pub fn help_for_with_style(
+    name: Option<&str>,
+    all: bool,
+    style: sv_client::present::Style,
+) -> Result<String, CliError> {
+    let plain = match name {
+        None => {
+            if all {
+                align_json_examples(&full_help_all())
+            } else {
+                full_help()
+            }
+        }
+        Some("sv-tray") => tray_help(),
         Some(name) => {
             let command = find(name).ok_or_else(|| unknown_command(name))?;
-            Ok(command_help(command))
+            command_help(command)
         }
+    };
+    Ok(colorize_help(&plain, style))
+}
+
+/// r193 S2: the JSON example table lines up its command column at the widest JSON fragment
+/// plus two spaces. Applied to plain text too (still ANSI-free).
+fn align_json_examples(block: &str) -> String {
+    use sv_client::present::display_width;
+    let examples: Vec<(&str, &str)> = block
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("      {")?;
+            let cut = rest.find("  ")?;
+            let (json, tail) = rest.split_at(cut);
+            Some((json.trim_end(), tail.trim_start()))
+        })
+        .collect();
+    let widest = examples
+        .iter()
+        .map(|(json, _)| display_width(json))
+        .max()
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for line in block.lines() {
+        let rest = line.strip_prefix("      {");
+        if let Some(rest) = rest {
+            let cut = rest.find("  ");
+            if let Some(cut) = cut {
+                let (json, tail) = rest.split_at(cut);
+                let json = json.trim_end();
+                let pad = " ".repeat(widest.saturating_sub(display_width(json)) + 2);
+                out.push(format!("      {{{json}{pad}{}", tail.trim_start()));
+                continue;
+            }
+        }
+        out.push(line.to_owned());
     }
+    out.join("\n") + "\n"
+}
+
+/// r193 S1: restrained ANSI for interactive terminals only. The plain string is left alone
+/// when `style.color` is false; no command semantics or exit codes are involved.
+fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
+    use sv_client::present::Ink;
+    if !style.color {
+        return plain.to_owned();
+    }
+    let section = |line: &str| {
+        matches!(
+            line,
+            "USAGE"
+                | "COMMON TASKS"
+                | "OPTIONS"
+                | "COMMANDS"
+                | "EXAMPLES"
+                | "GLOSSARY"
+                | "JSON"
+                | "EXIT CODES"
+                | "TELEMETRY"
+                | "CONTROL"
+                | "GOVERNOR"
+                | "SERVICE"
+                | "META"
+                | "NOTES"
+                | "THE FOUR \"OFF\" SWITCHES"
+                | "TIER NAMES"
+                | "MODE IS EXACT"
+        )
+    };
+    let mut out = String::new();
+    for line in plain.lines() {
+        let colored = if line.starts_with("sv 2.") && line.contains(" — ") {
+            Ink::Accent.paint(line)
+        } else if section(line) {
+            Ink::Bold.paint(line)
+        } else {
+            // `·` is the separator between parallel items; dim it so it recedes.
+            let mut painted = line.replace('·', &Ink::Dim.paint("·"));
+            let word = line.trim_start();
+            let indent = line.len() - word.len();
+            let first = word.split(' ').next().unwrap_or("");
+            if (word.starts_with("sv ") || find(first).is_some())
+                && let Some(at) = painted.find(first)
+                && at >= indent
+            {
+                let prefix = painted[..at].to_owned();
+                let rest = painted[at + first.len()..].to_owned();
+                painted = format!("{}{}{}", prefix, Ink::Accent.paint(first), rest);
+            }
+            painted
+        };
+        out.push_str(&colored);
+        out.push('\n');
+    }
+    out
 }
 
 /// TASKS r95 T126: `sv help sv-tray` must exit 0 even though the tray is a separate binary.
@@ -988,17 +1098,15 @@ fn full_help() -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("Usage  sv            terminal: overview + menu; otherwise: the governor\n");
-    out.push_str("       sv <command> [args]  ·  sv [OPTIONS]  ·  sv help <command>|--all\n");
-    out.push_str(
-        "  keys  1-4 tier  ·  t tray  ·  r turbo  ·  f firmware  ·  d details  ·  q quit\n",
-    );
+    out.push_str("       sv <command> [args] · sv [OPTIONS] · sv help <command>|--all\n");
+    out.push_str("  keys  1-4 tier · t tray · r turbo · f firmware · d details · q quit\n");
     out.push_str("  turbo: 2-4 on/off; AC edges reset tier/turbo defaults; auto = sv manages\n");
     out.push_str("  turbo: hot/stale guard forces off (see sv policy)\n");
     out.push_str(&command_rows(false));
     out.push('\n');
     out.push_str(EXIT_SUMMARY);
     out.push('\n');
-    out.push_str("    more: sv help <command>  ·  sv help --all\n");
+    out.push_str("    more: sv help <command> · sv help --all\n");
     out
 }
 
@@ -4229,6 +4337,41 @@ mod tests {
         let err = help_for(Some("nope"), false).unwrap_err();
         assert_eq!(err.code(), EXIT_USAGE);
         assert!(err.to_string().contains("unknown command"));
+    }
+
+    /// r193 S1/S2: plain help stays ANSI-free, keeps `·`, has no Chinese in the English
+    /// page, and the JSON example command column is aligned. Colour mode adds only styling.
+    #[test]
+    fn help_styles_only_the_interactive_page() {
+        use sv_client::present::Style;
+        let plain = help_for(None, false).expect("short help");
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains('·'));
+        let full = help_for(None, true).expect("full help");
+        let columns: Vec<usize> = full
+            .lines()
+            .filter(|line| line.starts_with("      {") && line.contains("  "))
+            .map(|line| line.find("  ").expect("gap"))
+            .collect();
+        assert!(!columns.is_empty());
+        assert!(
+            columns.iter().all(|at| *at == columns[0]),
+            "JSON examples share one column: {columns:?}"
+        );
+        let turbo = help_for(Some("turbo"), false).expect("turbo help");
+        assert!(!turbo.contains('睿'));
+        assert!(turbo.contains("turbo=sv"));
+
+        let color = help_for_with_style(None, false, Style::color()).expect("coloured help");
+        assert!(color.contains('\x1b'), "the TTY page is styled: {color:?}");
+        assert!(color.contains("\x1b[96;1m"), "title accent");
+        assert!(color.contains("\x1b[1m"), "section bold");
+        assert!(color.contains("\x1b[2m·\x1b[0m"), "dim separator");
+        assert_eq!(
+            help_for_with_style(None, false, Style::plain()).expect("plain"),
+            plain,
+            "plain is byte-identical to the legacy API"
+        );
     }
 
     /// A typo close to a real verb gets one suggestion, like `gh stat`.

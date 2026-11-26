@@ -393,10 +393,19 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
             Ok(ExitCode::from(EXIT_OK))
         }
         Action::Help => {
+            // r193 S1: colour only for a real interactive terminal that has not opted out.
+            let style = if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+            {
+                sv_client::present::Style::color()
+            } else {
+                sv_client::present::Style::plain()
+            };
             match extra.as_slice() {
-                [] => say_raw!("{}", cli::help_for(None, false)?),
-                [flag] if flag == "--all" => say_raw!("{}", cli::help_for(None, true)?),
-                [name] => say_raw!("{}", cli::help_for(Some(name), false)?),
+                [] => say_raw!("{}", cli::help_for_with_style(None, false, style)?),
+                [flag] if flag == "--all" => {
+                    say_raw!("{}", cli::help_for_with_style(None, true, style)?)
+                }
+                [name] => say_raw!("{}", cli::help_for_with_style(Some(name), false, style)?),
                 _ => return Err(CliError::usage("help takes one command name, or --all")),
             }
             Ok(ExitCode::from(EXIT_OK))

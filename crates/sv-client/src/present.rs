@@ -1750,7 +1750,7 @@ impl Style {
 /// states that need attention, and dim for numbers. Colouring each tier differently was too
 /// busy; the tier is already named in words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ink {
+pub enum Ink {
     /// The current state: the tier, the selected menu cell, the firmware switch when on.
     Accent,
     /// Hot or unreachable -- nothing else.
@@ -1773,7 +1773,7 @@ impl Ink {
         }
     }
 
-    fn paint(self, text: &str) -> String {
+    pub fn paint(self, text: &str) -> String {
         if text.is_empty() {
             String::new()
         } else {
