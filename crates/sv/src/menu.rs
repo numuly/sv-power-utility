@@ -360,7 +360,7 @@ fn act(
                 *tray_autostart = state;
                 return Step::Stay(Some(note));
             }
-            // TASKS r98 T134: `r` cycles the turbo policy, but only when sv owns the lever on
+            // TASKS r98 T134: `r` toggles the turbo policy, but only when sv owns the lever on
             // AC. The other two states are shown AND explained, never written.
             if key.eq_ignore_ascii_case("r") {
                 // TASKS r147 S2: a write action on an unsupported platform is refused with
@@ -747,7 +747,7 @@ fn run_turbo(config: &GovernorConfig, view: &View, text: &Text) -> String {
         return text.turbo_note_unknown.to_owned();
     }
     // r184 S1: manual tiers only toggle on/off; `auto` is an auto-tier state and never a
-    // choice here. Resolve through the effective tier so a stale pin cannot be cycled.
+    // choice here. Resolve through the effective tier so a stale pin cannot be flipped.
     let next = match view.effective_turbo_onoff() {
         sv_core::Turbo::Off => sv_core::Turbo::On,
         _ => sv_core::Turbo::Off,
@@ -1254,10 +1254,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TASKS r98 T134: `r` cycles only on AC + sv and writes the policy file; the exact
+    /// TASKS r98 T134: `r` toggles only on AC + sv and writes the policy file; the exact
     /// notes are the presenter's copy.
     #[test]
-    fn r_cycles_turbo_on_ac_sv() {
+    fn r_toggles_turbo_on_ac_sv() {
         let (config, dir) = temp_config();
         let text = present::text_for("zh_CN.UTF-8");
         let view = View {
@@ -1297,9 +1297,9 @@ mod tests {
     }
 
     /// TASKS r132 T228: no acpi_call is not "unknown". Turbo is a policy file plus the
-    /// die-only safety line, so it still cycles; the firmware key explains and writes nothing.
+    /// die-only safety line, so it still toggles; the firmware key explains and writes nothing.
     #[test]
-    fn a_dark_machine_can_cycle_turbo_but_not_the_firmware_switch() {
+    fn a_dark_machine_can_toggle_turbo_but_not_the_firmware_switch() {
         let (config, dir) = temp_config();
         let text = present::text_for("zh_CN.UTF-8");
         let dark = View {

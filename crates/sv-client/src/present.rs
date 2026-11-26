@@ -260,7 +260,7 @@ const EN: Text = Text {
     turbo_note_on: "Turbo: on requested (applies in ~1 s)",
     turbo_note_off: "Turbo: off requested",
     turbo_note_auto: "Turbo: auto (follows the tier and power source)",
-    turbo_note_battery: "Turbo: on/off can be chosen on battery (thermal guard applies; uses power)",
+    turbo_note_battery: "Turbo: forced off on battery; plug in first",
     turbo_note_unknown: "Turbo: state unknown, not changed",
     turbo_note_auto_tier: "Turbo: the auto tier is managed by sv (pick tiers 2-4 to pin it)",
     turbo_note_mode_invalid: "Turbo: the mode file is invalid; turbo is forced off - set the mode again",
@@ -311,7 +311,7 @@ const ZH: Text = Text {
     turbo_note_on: "睿频: 已请求开(约1秒生效)",
     turbo_note_off: "睿频: 已请求关",
     turbo_note_auto: "睿频: 自动(跟随档位/电源)",
-    turbo_note_battery: "睿频: 电池上可手动开/关 (受温度护栏约束, 注意耗电)",
+    turbo_note_battery: "睿频: 电池上强制关，插电后再切",
     turbo_note_unknown: "睿频: 状态未知，未更改",
     turbo_note_auto_tier: "睿频: 自动档由 sv 管理(切到 2-4 再手动)",
     turbo_note_mode_invalid: "睿频: mode 文件无效，已强制关，先重设 mode",
@@ -1265,14 +1265,17 @@ impl View {
         }
     }
 
-    /// TASKS r98 T134: the `[R]` state word. The firmware/battery/unknown states win over the
-    /// policy value because the lever is not sv's to change there.
+    /// TASKS r98 T134: the `[R]` state word. r186 S1 gave manual tiers back the on/off choice
+    /// on battery, so only the auto tier / mode=system / unknown power keep the old battery
+    /// or `?` word; a manual tier shows the effective on/off even when unplugged.
     #[must_use]
     pub fn turbo_word(&self, t: &Text) -> &'static str {
         if self.control.source == PolicySource::Invalid {
             return t.turbo_forced_off;
         }
-        if self.on_ac == Some(false) {
+        let sv_manual = self.control.name() == Some("sv")
+            && self.tier.name().is_some_and(|name| name != "auto");
+        if self.on_ac == Some(false) && !sv_manual {
             return t.turbo_battery;
         }
         // TASKS r132 T228: a dark machine can still cycle turbo (a policy file plus the
@@ -1285,6 +1288,14 @@ impl View {
         // in the file but does not label the lever.
         if self.control.name() == Some("sv") && self.tier.name() == Some("auto") {
             return t.turbo_sv;
+        }
+        // r190 S1: on battery a manual tier's real state is the effective on/off, not
+        // "battery off" -- the user may have explicitly opened turbo there.
+        if sv_manual && self.on_ac == Some(false) {
+            return match self.effective_turbo_onoff() {
+                sv_core::Turbo::On => t.on_word,
+                _ => t.off_word,
+            };
         }
         match self.turbo {
             sv_core::Turbo::Auto => t.turbo_auto,

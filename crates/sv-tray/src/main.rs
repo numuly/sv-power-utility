@@ -226,7 +226,7 @@ mod tests {
 
     /// TASKS r114 T176: the tray's turbo row shares the terminal menu's five-state rule.
     #[test]
-    fn the_tray_turbo_row_cycles_or_says_why_not() {
+    fn the_tray_turbo_row_toggles_or_says_why_not() {
         let mut view = View {
             reachable: true,
             on_ac: Some(true),
@@ -276,12 +276,12 @@ mod tests {
         assert_eq!(turbo_action(&view), TurboAction::Inert(TurboInert::Battery));
     }
 
-    /// TASKS r132 T228: no acpi_call is not "unknown". The turbo row still cycles (policy
+    /// TASKS r132 T228: no acpi_call is not "unknown". The turbo row still toggles (policy
     /// file + die-only line), while the firmware switch is checked-but-disabled, labelled
     /// only `由固件管理` (r173 S1: no redundant `(不适用)` on a greyed row), and a stale
     /// click writes nothing.
     #[test]
-    fn a_dark_tray_cycles_turbo_and_disables_the_firmware_switch() {
+    fn a_dark_tray_toggles_turbo_and_disables_the_firmware_switch() {
         use ksni::Tray as _;
         let mut view = View {
             reachable: false,
@@ -933,15 +933,16 @@ enum TurboInert {
 /// What a click on the tray's turbo row should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurboAction {
-    /// `auto -> on -> off -> auto`, writing only the turbo file.
+    /// Actionable: the single checkmark flips on/off by writing only the turbo file.
     Cycle,
-    /// Refused: show the reason in the label instead of pretending a write happened.
+    /// Refused: no row is shown (r174) instead of pretending a write happened.
     Inert(TurboInert),
 }
 
 /// The ONE rule for the tray's turbo row, shared with the terminal menu's `run_turbo`
 /// semantics: a policy-file write only, never an executor request. Five states are covered:
-/// mode invalid, battery, power unknown/unreachable, the sv+auto tier, and the cycling case.
+/// mode invalid, battery, power unknown/unreachable, the sv+auto tier, and the actionable
+/// manual-tier case (r186 allows on/off on battery; r190 keeps that wording accurate).
 fn turbo_action(view: &View) -> TurboAction {
     if view.control.source == PolicySource::Invalid {
         return TurboAction::Inert(TurboInert::ModeInvalid);
@@ -2882,10 +2883,10 @@ mod menu_refresh_tests {
         assert!(tray.menu().len() <= 9, "{} items", tray.menu().len());
     }
 
-    /// TASKS r174 S1: the turbo row exists only when a click would cycle it. An inert row
+    /// TASKS r174 S1: the turbo row exists only when a click would toggle it. An inert row
     /// used to be inserted disabled with the reason in its label; the owner wants it gone.
     #[test]
-    fn the_turbo_row_is_omitted_when_it_would_not_cycle() {
+    fn the_turbo_row_is_omitted_when_it_would_not_toggle() {
         let turbo = text().turbo_label;
         let pinned = View {
             tier: sv_core::classify_tier(sv_core::PolicyRead::Value("balanced".to_owned())),
@@ -2997,7 +2998,7 @@ mod menu_refresh_tests {
     }
 
     /// r184 S1: a manual tier's turbo is a plain on/off radio, selected by the value actually
-    /// in force, and a click writes that value without any three-state cycle.
+    /// in force, and a click writes that value without invoking the legacy three-state helper.
     #[test]
     fn the_manual_turbo_checkmark_toggles_the_choice() {
         let dir = std::env::temp_dir().join(format!(

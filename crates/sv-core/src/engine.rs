@@ -2180,6 +2180,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 ("balanced", "on")
             };
             self.loop_state.ac_edge_pending = Some((tier.to_owned(), turbo.to_owned()));
+            // r190 S3: a NEW edge gets its own first-failure warning, even if the previous
+            // edge failed less than 60 s ago.
+            self.loop_state.ac_edge_warn_at = None;
         }
         let Some((tier, turbo)) = self.loop_state.ac_edge_pending.clone() else {
             return;
@@ -3055,6 +3058,51 @@ mod tests {
         daemon.run().expect("AC failure sequence runs");
         assert_eq!(seen_journal.count("AC edge defaults not written"), 1);
         assert_eq!(seen_journal.count("AC unplugged"), 0);
+    }
+
+    /// r190 S3: each new edge gets its own first-failure warning even when the previous
+    /// edge failed less than 60 s earlier; a steady failing edge stays rate-limited.
+    #[test]
+    fn each_failing_ac_edge_warns_once() {
+        let host = EdgeHost::new("sv", "performance", vec![]);
+        host.fail_next(99);
+        let journal = RecordingJournal::default();
+        let seen_journal = journal.clone();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            journal,
+            host,
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+
+        // Edge 1: AC -> battery at t=100, write fails -> one warning.
+        daemon.loop_state.battery_prev = Some(false);
+        daemon.loop_state.battery_now = Some(true);
+        daemon.ac_edge_step(crate::BootTime(100));
+        // Edge 2 only 5 s later: still its OWN first-failure warning.
+        daemon.loop_state.battery_prev = Some(true);
+        daemon.loop_state.battery_now = Some(false);
+        daemon.ac_edge_step(crate::BootTime(105));
+        assert_eq!(
+            seen_journal.count("AC edge defaults not written"),
+            2,
+            "each new edge warns on its first failure"
+        );
+        // Same edge, repeated failures inside 60 s: rate-limited, no extra warning.
+        for at in [110, 115, 120] {
+            daemon.loop_state.battery_prev = Some(false);
+            daemon.loop_state.battery_now = Some(false);
+            daemon.ac_edge_step(crate::BootTime(at));
+        }
+        assert_eq!(
+            seen_journal.count("AC edge defaults not written"),
+            2,
+            "steady retries of the same edge stay rate-limited inside 60 s"
+        );
     }
 
     /// Round 31 S4: the `mode=system` hand-back is ONE `clear-power-limits` sequence when both

@@ -1653,10 +1653,26 @@ mod r66_claims {
             view("system", Some(true), sv_core::Turbo::On).turbo_word(&zh),
             "开"
         );
+        // The auto tier and mode=system still say "battery off" on battery.
         assert_eq!(
             view("sv", Some(false), sv_core::Turbo::On).turbo_word(&zh),
             "电池关"
         );
+        let battery_manual = View {
+            tier: classify_tier(PolicyRead::Value("balanced".to_owned())),
+            effective_tier: "power-saver".to_owned(),
+            ..view("sv", Some(false), sv_core::Turbo::On)
+        };
+        assert_eq!(
+            battery_manual.turbo_word(&zh),
+            "开",
+            "r190 S1: manual on on battery"
+        );
+        let battery_off = View {
+            turbo: sv_core::Turbo::Off,
+            ..battery_manual.clone()
+        };
+        assert_eq!(battery_off.turbo_word(&zh), "关");
         assert_eq!(view("sv", None, sv_core::Turbo::On).turbo_word(&zh), "?");
         let invalid = View {
             control: classify_control(PolicyRead::Value("s v".to_owned())),

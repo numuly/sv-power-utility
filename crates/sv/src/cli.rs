@@ -1719,7 +1719,13 @@ pub fn format_policy(snapshot: &sv_core::PolicySnapshot) -> String {
             if snapshot.control_source == sv_core::PolicySource::Invalid {
                 " (mode invalid: forced off)"
             } else if snapshot.on_ac == Some(false) {
-                " (battery)"
+                if snapshot.control == sv_core::ControlMode::Sv
+                    && matches!(snapshot.intent, sv_core::Intent::Manual(_))
+                {
+                    " (battery: manual choice)"
+                } else {
+                    " (battery)"
+                }
             } else if snapshot.on_ac.is_none() {
                 " (power unknown)"
             } else if snapshot.control == sv_core::ControlMode::System {
@@ -4080,9 +4086,12 @@ mod tests {
             let policy = format_policy(&sv_client::read_policy_snapshot(&config));
             assert!(policy.contains("turbo          "), "{policy}");
             assert!(
-                policy
-                    .lines()
-                    .any(|line| line.starts_with("turbo          ") && line.ends_with("(battery)")),
+                policy.lines().any(|line| {
+                    line.starts_with("turbo          ")
+                        && line.contains("battery")
+                        && (line.ends_with("(battery)")
+                            || line.ends_with("(battery: manual choice)"))
+                }),
                 "mode={mode}: {policy}"
             );
             std::fs::remove_file(ac.join("AC/online")).unwrap();

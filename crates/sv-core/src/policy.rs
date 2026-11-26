@@ -659,7 +659,8 @@ impl Turbo {
         }
     }
 
-    /// The next value in the menu's `auto -> on -> off -> auto` cycle.
+    /// Legacy three-state helper. No production caller since r184/r187: manual tiers offer
+    /// only on/off and the auto tier is managed by sv. Kept for serialization/legacy readers.
     pub const fn next(self) -> Self {
         match self {
             Turbo::Auto => Turbo::On,
