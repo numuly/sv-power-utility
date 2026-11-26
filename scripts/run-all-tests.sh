@@ -44,6 +44,17 @@ fi
 echo "== Rust tests (--all-features, --test-threads=1)"
 (cd "$ROOT" && cargo test --offline --locked --all-features -- --test-threads=1)
 
+# r195 S1: the socket mock used to reset the connection with Shutdown::Both and produce a
+# rare "status failed, empty stderr" flake. Replay the real test binary 20x with parallelism
+# so a regression shows up in the gate instead of at 3 a.m.
+echo "== status_snapshot stress (--test-threads=4, 20 runs)"
+for i in $(seq 1 20); do
+  (cd "$ROOT" && cargo test --offline --locked -p sv --test status_snapshot -- --test-threads=4) || {
+    echo "FAIL: status_snapshot stress run $i" >&2
+    exit 1
+  }
+done
+
 # TASKS r141 S2: the same suite with a HOSTILE environment -- no acpi_call, a fake battery,
 # and throwaway HOME/XDG dirs. This is what catches the "test inherits the host" family
 # (T235, r138 S1, r139 S2) instead of relying on the reviewer's machine. TASKS r169 S1:

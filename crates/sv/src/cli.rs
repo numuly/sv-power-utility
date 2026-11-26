@@ -725,9 +725,7 @@ fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
     };
     let mut out = String::new();
     for line in plain.lines() {
-        let colored = if line.starts_with("sv 2.") && line.contains(" — ") {
-            Ink::Accent.paint(line)
-        } else if section(line) {
+        let colored = if (line.starts_with("sv 2.") && line.contains(" — ")) || section(line) {
             Ink::Bold.paint(line)
         } else {
             // `·` is the separator between parallel items; dim it so it recedes.
@@ -741,7 +739,7 @@ fn colorize_help(plain: &str, style: sv_client::present::Style) -> String {
             {
                 let prefix = painted[..at].to_owned();
                 let rest = painted[at + first.len()..].to_owned();
-                painted = format!("{}{}{}", prefix, Ink::Accent.paint(first), rest);
+                painted = format!("{}{}{}", prefix, Ink::Bold.paint(first), rest);
             }
             painted
         };
@@ -4364,9 +4362,10 @@ mod tests {
 
         let color = help_for_with_style(None, false, Style::color()).expect("coloured help");
         assert!(color.contains('\x1b'), "the TTY page is styled: {color:?}");
-        assert!(color.contains("\x1b[96;1m"), "title accent");
-        assert!(color.contains("\x1b[1m"), "section bold");
+        assert!(color.contains("\x1b[1m"), "bold title/sections/commands");
         assert!(color.contains("\x1b[2m·\x1b[0m"), "dim separator");
+        assert!(!color.contains("96;1"), "no bright cyan");
+        assert!(!color.contains("91;1"), "no bright red");
         assert_eq!(
             help_for_with_style(None, false, Style::plain()).expect("plain"),
             plain,
