@@ -177,35 +177,17 @@ mod tests {
         assert!(describe_holder(&lock).contains(&format!("pid={}", std::process::id())));
 
         drop(first);
-        // TASKS r141 S2: the close happens on `drop`; retry ONLY on `WouldBlock` (a real
-        // transient), never on another error -- and name the kind + path when it persists.
-        let mut last = None;
-        // TASKS r168 S1 SIGN-OFF (Rust 2024 temporary drop order): the failed-attempt
-        // `File` temporary now drops at the end of the match, before `last`. `File::drop`
-        // only closes its fd (releasing the advisory flock); the loop keeps the SUCCESSFUL
-        // holder in `last`, so there is never a second live holder. No lock/message side
-        // effect depends on the old order.
-        for _ in 0..100 {
-            match acquire_governor_lock(&lock, &config) {
-                Ok(file) => {
-                    last = Some(Ok(file));
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    last = Some(Err(err));
-                    std::thread::yield_now();
-                }
-                Err(err) => {
-                    last = Some(Err(err));
-                    break;
-                }
-            }
-        }
-        let again = last.expect("at least one attempt");
+        // r198 S1: the real fix was the process-level `test_env::lock()` (r139/r141), not a
+        // retry. One attempt only: a genuine "flock not released" regression must fail here
+        // instead of being hidden by 100 tries. TASKS r168 S1 SIGN-OFF (Rust 2024 drop order):
+        // `File::drop` only closes the fd, so the successful holder below is the only live
+        // holder; no lock/message side effect depends on temporary drop order.
+        let again = acquire_governor_lock(&lock, &config);
         assert!(
             again.is_ok(),
-            "dropping the lock must release it ({}): {:?}",
+            "dropping the lock must release it ({}; kind={:?}): {:?}",
             lock.display(),
+            again.as_ref().err().map(std::io::Error::kind),
             again.err()
         );
         let _ = std::fs::remove_dir_all(&dir);

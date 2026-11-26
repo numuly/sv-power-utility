@@ -3027,7 +3027,7 @@ mod tests {
 
     /// The short page must fit an 80x40 terminal; the old one was 87 lines and 97 columns.
     #[test]
-    fn the_short_help_fits_one_screen() {
+    fn the_short_help_stays_bounded() {
         let help = full_help();
         assert!(help.lines().count() <= 60, "{} lines", help.lines().count());
         let widest = help

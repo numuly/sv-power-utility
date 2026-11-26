@@ -36,8 +36,9 @@ fn scratch_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
 }
 
-/// What one CLI attempt observed. r195 S1: a half-closed server plus one test-only retry
-/// removes the rare "status failed with empty stderr" flake without touching the protocol.
+/// What one CLI attempt observed. r195 S1 / r197 S2: the server half-closes its WRITE side
+/// and keeps the READ side open (drained), so a delayed client request cannot EPIPE. There is
+/// deliberately NO retry: a real regression must fail the gate instead of being hidden.
 struct Attempt {
     ok: bool,
     stdout: String,

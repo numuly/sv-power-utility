@@ -55,6 +55,16 @@ for i in $(seq 1 20); do
   }
 done
 
+# r198 S1: the governor_lock retry was redundant once the env lock landed. Replay its tests
+# 50x with parallelism so a real "flock not released" regression is exposed, not retried away.
+echo "== governor_lock stress (--test-threads=4, 50 runs)"
+for i in $(seq 1 50); do
+  (cd "$ROOT" && cargo test --offline --locked -p sv --lib governor_lock -- --test-threads=4) || {
+    echo "FAIL: governor_lock stress run $i" >&2
+    exit 1
+  }
+done
+
 # TASKS r141 S2: the same suite with a HOSTILE environment -- no acpi_call, a fake battery,
 # and throwaway HOME/XDG dirs. This is what catches the "test inherits the host" family
 # (T235, r138 S1, r139 S2) instead of relying on the reviewer's machine. TASKS r169 S1:
