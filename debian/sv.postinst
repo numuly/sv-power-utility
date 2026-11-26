@@ -1,0 +1,16 @@
+#!/bin/sh
+# r204 E1: dpkg does not change directory ownership/mode on upgrade (Debian Policy §6),
+# so assert /var/lib/sv explicitly. Idempotent; the accounts come from sv.sysusers.
+set -e
+
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] \
+   || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+    if [ -d /var/lib/sv ]; then
+        chown sv:sv-ctl /var/lib/sv
+        chmod 2775 /var/lib/sv
+    fi
+fi
+
+#DEBHELPER#
+
+exit 0

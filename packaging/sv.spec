@@ -1,5 +1,5 @@
 Name:           sv
-Version:        2.0.0
+Version:        2.1.0
 Release:        1%{?dist}
 Summary:        Temperature-driven fan and power governor for Panasonic CF-SV1
 License:        MIT
@@ -137,6 +137,8 @@ install -D -m 0644 systemd/sv-sentinel.tmpfiles.conf %{buildroot}%{_tmpfilesdir}
 install -d -m 0755 %{buildroot}%{_datadir}/sv
 ( cd %{buildroot}%{_bindir} && sha256sum sv sv-hw sv-tray ) \
   > %{buildroot}%{_datadir}/sv/manifest.sha256
+# Ownership is set by %attr below, not at build time (sv is an install-time account).
+install -d -m 2775 %{buildroot}/var/lib/sv
 install -d -m 0755 %{buildroot}/var/lib/sv/evidence
 
 install -D -m 0644 docs/man/sv.1 %{buildroot}%{_mandir}/man1/sv.1
@@ -195,7 +197,7 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %{_udevrulesdir}/64-sv-epp-power.rules
 %{_tmpfilesdir}/sv-sentinel.conf
 %{_datadir}/sv/manifest.sha256
-%dir /var/lib/sv
+%attr(2775,sv,sv-ctl) %dir /var/lib/sv
 %dir /var/lib/sv/evidence
 %ghost %attr(0755,sv,sv-ctl) /run/sv-sentinel
 %ghost %attr(0644,sv,sv-ctl) /run/sv-sentinel/governor.lock
@@ -203,5 +205,5 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %{_mandir}/man1/sv.1*
 
 %changelog
-* Mon Nov 23 2026 sv v2 <sv@example.invalid> - 2.0.0-1
+* Mon Nov 23 2026 sv v2 <sv@example.invalid> - 2.1.0-1
 - Initial offline-vendored Fedora package for CF-SV1; no automatic enablement.

@@ -1,7 +1,7 @@
 # Arch local package for SV v2 (Panasonic CF-SV1, CFSV1* only).
 # Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
 pkgname=(sv)
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc='Temperature-driven fan and power governor for the Panasonic CF-SV1'
 arch=('x86_64')
@@ -26,7 +26,7 @@ prepare() {
   sed -i \
     -e 's|/usr/local/lib/sv/manifest.sha256|/usr/share/sv/manifest.sha256|g' \
     -e 's|/usr/local/bin|/usr/bin|g' \
-    -e 's|/usr/local/lib/sv|/usr/lib/sv|g' \
+    -e 's|/usr/local/lib/sv|/usr/libexec/sv|g' \
     -e 's|/usr/local/share/doc/sv|/usr/share/doc/sv|g' \
     -e 's|/root/sv1/ec/evidence|/var/lib/sv/evidence|g' \
     systemd/*.service systemd/*.timer systemd/*.path \
@@ -34,7 +34,7 @@ prepare() {
     scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
     scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py \
     crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
-  sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/lib/sv")|' \
+  sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/libexec/sv")|' \
     scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
 }
 
@@ -61,18 +61,18 @@ package_sv() {
   depends=('systemd' 'python' 'bash' 'acpi_call-dkms' 'dkms')
   backup=('etc/sv.conf' 'etc/sv-hw.conf' 'etc/sv-profiles.conf')
 
-  install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/lib/sv"
+  install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/libexec/sv"
   install -m 0755 target/release/sv "$pkgdir/usr/bin/sv"
   install -m 0755 target/release/sv-hw "$pkgdir/usr/bin/sv-hw"
   install -m 0755 target/release/sv-tray "$pkgdir/usr/bin/sv-tray"
   install -m 0755 scripts/soak-sample.py "$pkgdir/usr/bin/sv-soak-sample"
   install -m 0755 scripts/soak-verdict.py "$pkgdir/usr/bin/sv-soak-verdict"
   install -m 0755 scripts/soak-drive.py "$pkgdir/usr/bin/sv-soak-drive"
-  install -m 0644 scripts/soak_common.py "$pkgdir/usr/lib/sv/soak_common.py"
-  install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/lib/sv/sv-epp.sh"
-  install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/lib/sv/sv-acpi-guard.sh"
-  install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/lib/sv/sv-sentinel.sh"
-  install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/lib/sv/sv-paths.sh"
+  install -m 0644 scripts/soak_common.py "$pkgdir/usr/libexec/sv/soak_common.py"
+  install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/libexec/sv/sv-epp.sh"
+  install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/libexec/sv/sv-acpi-guard.sh"
+  install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/libexec/sv/sv-sentinel.sh"
+  install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/libexec/sv/sv-paths.sh"
 
   install -d -m 0755 "$pkgdir/usr/lib/systemd/system/sv.service.d" \
     "$pkgdir/usr/lib/systemd/system/sv-sentinel.service.d"
@@ -99,6 +99,7 @@ package_sv() {
   install -m 0644 systemd/sv-profiles.conf.example "$pkgdir/etc/sv-profiles.conf"
 
   install -d -m 0755 "$pkgdir/usr/share/sv" "$pkgdir/var/lib/sv/evidence"
+  install -d -m 2775 "$pkgdir/var/lib/sv"
   ( cd target/release && sha256sum sv sv-hw sv-tray ) \
     > "$pkgdir/usr/share/sv/manifest.sha256"
 
@@ -109,4 +110,11 @@ package_sv() {
     docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md \
     "$pkgdir/usr/share/doc/sv/"
   # No preset and no *.wants symlinks: the owner must enable + `sv mode sv` explicitly.
+}
+
+post_install() {
+  # sysusers.d is shipped by the package; ensure the accounts exist before chown.
+  systemd-sysusers /usr/lib/sysusers.d/sv.conf >/dev/null 2>&1 || :
+  chown sv:sv-ctl /var/lib/sv
+  chmod 2775 /var/lib/sv
 }
