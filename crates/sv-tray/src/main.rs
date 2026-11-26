@@ -311,6 +311,11 @@ mod tests {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         std::fs::write(&config.mode_file, "sv\n").unwrap();
@@ -2495,8 +2500,19 @@ mod menu_refresh_tests {
     /// The config the test tray follows: the test listener's socket plus the documented policy
     /// paths (read-only in these tests). TASKS r42 S3 moved these paths INTO the config.
     fn test_config(socket: &Path) -> GovernorConfig {
+        // r200 S1: the tray's click paths WRITE tier/turbo/mode; never let a test use the
+        // production policy paths just because only the socket was overridden.
+        let dir = socket.parent().unwrap_or_else(|| Path::new("/tmp"));
         GovernorConfig {
             socket: socket.to_path_buf(),
+            intent_file: dir.join("tier"),
+            mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         }
     }
@@ -3020,6 +3036,11 @@ mod menu_refresh_tests {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         std::fs::write(&config.turbo_file, "on\n").unwrap();
@@ -3112,6 +3133,11 @@ mod menu_refresh_tests {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         std::fs::write(&config.mode_file, "sv\n").unwrap();
@@ -3167,6 +3193,11 @@ mod menu_refresh_tests {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         let (signals, _rx) = mpsc::channel();
@@ -3393,6 +3424,11 @@ mod menu_refresh_tests {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         let cached = View {

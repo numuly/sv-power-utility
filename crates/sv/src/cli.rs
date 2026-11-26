@@ -3771,6 +3771,11 @@ mod tests {
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
             socket: dir.join("control.sock"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..sv_core::GovernorConfig::default()
         }
     }
@@ -3986,6 +3991,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let config = temp_config(&dir);
+        // r200 S1: the poison must stay in the test dir, never in the live /run record.
+        assert!(config.auto_tier_file.starts_with(&dir), "{config:?}");
+        assert_ne!(
+            config.auto_tier_file,
+            std::path::PathBuf::from(sv_core::policy::AUTO_TIER_FILE)
+        );
         std::fs::write(&config.turbo_file, "of\n").unwrap();
         std::fs::write(&config.auto_tier_file, "not a record\n").unwrap();
         let text = format_policy(&sv_client::read_policy_snapshot(&config));
@@ -3995,10 +4006,17 @@ mod tests {
     }
 
     fn temp_config(dir: &std::path::Path) -> GovernorConfig {
+        // r200 S1: EVERY policy path must be under the test dir. A missing override here
+        // used to let a root-run gate write the live /run/sv-sentinel/auto-tier record.
         GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         }
     }
@@ -4516,6 +4534,12 @@ mod tests {
         let config = GovernorConfig {
             intent_file: dir.join("tier"),
             mode_file: dir.join("mode"),
+            turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             dry_run: true,
             ..GovernorConfig::default()
         };
@@ -4584,6 +4608,11 @@ mod tests {
             mode_file: dir.join("mode"),
             intent_file: dir.join("tier"),
             turbo_file: dir.join("turbo"),
+            fan_source_file: dir.join("fan-source"),
+            fan_gate_file: dir.join("fan-gate"),
+            auto_tier_file: dir.join("auto-tier"),
+            manual_fan_file: dir.join("manual-fan"),
+            heartbeat: None,
             ..GovernorConfig::default()
         };
         std::fs::write(&config.mode_file, "sv\n").unwrap();

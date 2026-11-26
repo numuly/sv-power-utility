@@ -270,6 +270,10 @@ echo "== sandbox runtime write check (§7.2)"
 "$ROOT/scripts/check-sandbox-write.sh"
 "$ROOT/scripts/check-sandbox-write.sh" --self-test
 
+echo "== no test may write a production path (r200 S1)"
+"$ROOT/scripts/check-test-prod-path.sh"
+"$ROOT/scripts/check-test-prod-path.sh" --self-test
+
 echo "== stress timeout self-proof (r199 A3)"
 "$ROOT/scripts/run-all-tests.sh" --stress-self-test
 
