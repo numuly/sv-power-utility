@@ -568,7 +568,7 @@ fn details_page(view: &View, text: &Text, style: Style, cols: usize) -> Vec<Stri
         lines.push(indent(row));
     }
     lines.push(String::new());
-    lines.push(present::details_menu_row(text));
+    lines.push(present::details_menu_row(view, text));
     lines.push(String::new());
     lines
 }

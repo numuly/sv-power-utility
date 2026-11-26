@@ -3,7 +3,7 @@
 > **历史文档（2026-11-08 标注）**：下面的 Phase 1/2 讲的是已退役的 `sv.py` / `gen_oracle.py` /
 > `shadow_*` 流程，保留作迁移过程的记录。**现在的部署只有两条路**：`sudo scripts/deploy.sh
 > --build`（先 `--dry-run`）与 `sudo scripts/rollback.sh`；灰度/证据回放见 `README.md` 与
-> `scripts/run-all-tests.sh`。当前的档位/auto 行为以 `README.md`（`sv intent`）与**代码**为准；
+> `scripts/run-all-tests.sh`。当前的档位/auto 行为以 `README.md`（`sv tier`）与**代码**为准；
 > `docs/ROADMAP.md` 是历史记录（`docs/README.md` 已这样定层级），本文不描述策略层。
 
 ## 本机启用项（`/etc/sv.conf`，与 `systemd/sv.conf.example` 的差异）
@@ -87,8 +87,9 @@ release（二进制/单元/脚本/配置），先 `--check` 再动手。Python �
 `deploy.sh` 不会替你切换（这是安全默认），它会在结束时提示；确认并打开：
 
 ```sh
-sv mode          # 打印当前模式；要看到 sv
-sudo sv mode sv  # 切到闭环控制（哨兵随之武装）
+sv firmware          # 打印当前模式（on=固件接管 / off=闭环）
+sudo sv firmware off # 切到闭环控制（哨兵随之武装）
+# `sv mode system|sv` 是隐藏兼容别名，不是主入口
 ```
 
 `--python` 回滚同理：`rollback.sh` 先检查快照里是否真有 `/usr/local/bin/sv.py`，以及单元

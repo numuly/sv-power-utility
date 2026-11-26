@@ -217,8 +217,8 @@ impl Spp {
     }
 
     /// Parse a tier name from the wire: the kebab-case [`Self::name`] verbs OR the
-    /// Panasonic-official display names (docs/archive/UI-DESIGN.md §6.6),
-    /// so `sv intent` takes either and a label pasted from the tray is not rejected.
+    /// Panasonic-official display names (docs/archive/UI-DESIGN.md §6.6 is a DRAFT; only its
+    /// §6.4 applies), so `sv tier` takes either and a label pasted from the tray is not rejected.
     ///
     /// The user's three tiers are the SPP vocabulary, so a tier chosen in the tray and a
     /// profile reported by PPD speak one language (TASKS T3).

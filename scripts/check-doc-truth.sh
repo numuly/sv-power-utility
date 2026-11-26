@@ -225,6 +225,23 @@ check_platform_truth() { # <root>; returns 1 on any mismatch
   return "$fail"
 }
 
+# r199 C6: `intent`/`mode` are hidden compatibility aliases. Live docs may mention them only
+# with an explicit alias/hidden marker; the primary entry must be `sv tier`/`sv firmware`.
+check_primary_commands() { # <root>; returns 1 when a hidden alias is taught as a main command
+  local root="$1" fail=0 f line no
+  for f in README.md DEPLOYMENT.md docs/man/sv.1; do
+    [ -f "$root/$f" ] || continue
+    while IFS=: read -r no line; do
+      if [[ "$line" =~ sv\ (intent|mode) ]] \
+        && [[ ! "$line" =~ (alias|hidden|兼容|legacy|旧别名) ]]; then
+        echo "DOC TRUTH FAILED: hidden alias as primary command: $f:$no: $line" >&2
+        fail=1
+      fi
+    done < <(grep -nE 'sv (intent|mode)' "$root/$f" 2>/dev/null || true)
+  done
+  return "$fail"
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/sv-doc-truth.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
@@ -239,6 +256,13 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: the cleaned tree still fails" >&2
     exit 1
   fi
+
+  printf 'sv intent balanced\n' >> "$tmp/README.md"
+  if check_primary_commands "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: a hidden alias taught as primary passed" >&2
+    exit 1
+  fi
+  printf '菜单包含档位、固件、turbo、详情和退出。\n' > "$tmp/README.md"
 
   # TASKS r118 T202: the computable gates must accept a correct tree and reject a drifted one.
   mkdir -p "$tmp/crates/sv-sim/tests" "$tmp/crates/sv-sim/traces"
@@ -374,6 +398,9 @@ if ! check_live_facts "$ROOT"; then
   failed=1
 fi
 if ! check_platform_truth "$ROOT"; then
+  failed=1
+fi
+if ! check_primary_commands "$ROOT"; then
   failed=1
 fi
 [ "$failed" -eq 0 ] || exit 1

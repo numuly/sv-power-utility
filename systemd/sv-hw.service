@@ -7,8 +7,9 @@
 # (independent of this process, DESIGN.md §11.3(a)), not a ping nobody sends.
 [Unit]
 Description=Panasonic EC executor (sv-hw, privileged, minimal)
-After=dbus.socket
-Requires=dbus.socket
+# r199 A4: the binary no longer links zbus/tokio, so dbus.socket is not a dependency.
+# Keeping Requires= let a dbus stop take down the ONLY EC writer (normal stops are not
+# retried by Restart=on-failure). PPD is read on the unprivileged side by sv-client.
 # The acpi_call module must be loaded BEFORE this unit: it hard-binds /proc/acpi/call
 # (ReadWritePaths below), and systemd aborts the whole start with 226/NAMESPACE when that
 # path is absent -- a bare namespace failure that says nothing about the real cause.

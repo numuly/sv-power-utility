@@ -41,15 +41,6 @@ impl Snapshot {
         }
     }
 
-    /// The PPD profile, when PPD is enabled and readable.
-    #[must_use]
-    pub fn ppd(&self) -> Option<&str> {
-        match &self.status {
-            Reply::Status { ppd, .. } => ppd.as_deref(),
-            _ => None,
-        }
-    }
-
     /// The custom PL pair in force, or `None` when the firmware table governs.
     #[must_use]
     pub fn limits(&self) -> Option<(u8, u8)> {

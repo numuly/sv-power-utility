@@ -245,12 +245,11 @@ impl AutoTier {
                         self.reason = "load (entry pending)".to_owned();
                     }
                 } else {
+                    // r199 A6: this is the `else` of `if all_busy`, so `!all_busy` is always
+                    // true; the old "between" arm was unreachable. No display/control logic
+                    // consumes "between", so removing it changes nothing.
                     self.entry_since = None;
-                    self.reason = if !all_busy {
-                        "idle".to_owned()
-                    } else {
-                        "between".to_owned()
-                    };
+                    self.reason = "idle".to_owned();
                 }
             }
             Spp::Performance => {

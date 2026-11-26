@@ -41,29 +41,42 @@ if [ "${serial_cmd_count:-0}" -lt 2 ]; then
   exit 1
 fi
 
+# r199 A3: a stress run must never be able to hang the gate forever. `timeout` returns
+# non-zero on expiry and the helper FAILS the gate -- it never turns a timeout into SKIP.
+if [ "${1:-}" = "--stress-self-test" ]; then
+  if timeout 1s sleep 3 >/dev/null 2>&1; then
+    echo "FAIL: timeout did not expire" >&2
+    exit 1
+  fi
+  echo "STRESS TIMEOUT SELF-TEST OK"
+  exit 0
+fi
+
+run_stress() { # <name> <runs> <seconds> <cargo test args...>
+  local name="$1" runs="$2" seconds="$3"
+  shift 3
+  local i
+  for i in $(seq 1 "$runs"); do
+    (cd "$ROOT" && timeout "$seconds" cargo test --offline --locked "$@") || {
+      echo "FAIL: $name stress run $i (timeout or test failure)" >&2
+      exit 1
+    }
+  done
+}
+
 echo "== Rust tests (--all-features, --test-threads=1)"
 (cd "$ROOT" && cargo test --offline --locked --all-features -- --test-threads=1)
 
 # r195 S1: the socket mock used to reset the connection with Shutdown::Both and produce a
 # rare "status failed, empty stderr" flake. Replay the real test binary 20x with parallelism
 # so a regression shows up in the gate instead of at 3 a.m.
-echo "== status_snapshot stress (--test-threads=4, 20 runs)"
-for i in $(seq 1 20); do
-  (cd "$ROOT" && cargo test --offline --locked -p sv --test status_snapshot -- --test-threads=4) || {
-    echo "FAIL: status_snapshot stress run $i" >&2
-    exit 1
-  }
-done
+echo "== status_snapshot stress (--test-threads=4, 20 runs, 180s each)"
+run_stress status_snapshot 20 180 -p sv --test status_snapshot -- --test-threads=4
 
 # r198 S1: the governor_lock retry was redundant once the env lock landed. Replay its tests
 # 50x with parallelism so a real "flock not released" regression is exposed, not retried away.
-echo "== governor_lock stress (--test-threads=4, 50 runs)"
-for i in $(seq 1 50); do
-  (cd "$ROOT" && cargo test --offline --locked -p sv --lib governor_lock -- --test-threads=4) || {
-    echo "FAIL: governor_lock stress run $i" >&2
-    exit 1
-  }
-done
+echo "== governor_lock stress (--test-threads=4, 50 runs, 180s each)"
+run_stress governor_lock 50 180 -p sv --lib governor_lock -- --test-threads=4
 
 # TASKS r141 S2: the same suite with a HOSTILE environment -- no acpi_call, a fake battery,
 # and throwaway HOME/XDG dirs. This is what catches the "test inherits the host" family
@@ -256,6 +269,9 @@ echo "== runtime permission contract (/run/sv-sentinel, r114 T168/T173)"
 echo "== sandbox runtime write check (§7.2)"
 "$ROOT/scripts/check-sandbox-write.sh"
 "$ROOT/scripts/check-sandbox-write.sh" --self-test
+
+echo "== stress timeout self-proof (r199 A3)"
+"$ROOT/scripts/run-all-tests.sh" --stress-self-test
 
 lint_status="clippy=$([ "$CLIPPY_RAN" = 1 ] && echo ran || echo skipped), rustfmt=$([ "$FMT_RAN" = 1 ] && echo ran || echo skipped)"
 echo "ALL GATES PASSED (lint: $lint_status)"

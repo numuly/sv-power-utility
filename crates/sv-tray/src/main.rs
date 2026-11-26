@@ -14,11 +14,11 @@
 )]
 //! sv-tray — the SV Power Utility tray icon.
 //!
-//! A **policy client** (docs/archive/UI-DESIGN.md §6.4): it READS status/state from the executor's socket to
-//! display them, and its only WRITE is the governor's intent file. It never sends the executor
-//! a command, so it cannot become a second strategy source -- and it never touches
-//! /proc/acpi/call, because the EC has exactly one serialized accessor and a tray poking the
-//! mailbox would be a second one (docs/archive/UI-DESIGN.md §0, hard constraint 1).
+//! A **policy client** (docs/archive/UI-DESIGN.md §6.4 is a DRAFT: only §6.4 still applies):
+//! it READS status/state from the executor's socket to display them, and its WRITES are only
+//! policy files -- tier, turbo and mode (r199 C5). It never sends the executor a command and
+//! never touches /proc/acpi/call, because the EC has exactly one serialized accessor and a
+//! tray poking the mailbox would be a second one.
 //!
 //! ## Show / hide / quit
 //!
@@ -35,7 +35,7 @@
 //! * `sv-tray --show`      — no-op when running, otherwise start visible
 //! * `sv-tray --hide`      — remember hidden and stop the running tray (or just remember it)
 //! * `sv-tray --quit`      — stop the tray; the remembered state is unchanged
-//! * `sv-tray --status`    — running / not running (hidden|visible at next login)
+//! * `sv-tray --status`    — running / not running FOR THIS USER (hidden|visible at next login)
 //! * `sv-tray autostart on|off|status` — the per-user login entry (and the app-menu entry);
 //!   `off` only affects the next login, `--quit` stops the tray that is running now
 //!
@@ -1335,17 +1335,21 @@ fn wall_clock(boot_at: u64) -> String {
 
 /// The three `--status` forms (TASKS r59): running, a remembered quit, or never run.
 fn status_line(running: bool, hidden: bool, quit: Option<(&str, &str)>) -> String {
+    // r199 C10: the token is per-user. Root and the desktop user see different answers;
+    // say so instead of implying the machine has no tray at all.
     if running {
-        return "running".to_owned();
+        return "running (this user's session)".to_owned();
     }
     // TASKS r146 S1: `--hide` and the last quit are independent facts; the old code returned
     // the quit as soon as one existed and dropped "hidden at next login".
     let quit = quit.map(|(source, at)| format!("quit: {source} at {at}"));
     match (hidden, quit) {
-        (true, Some(quit)) => format!("not running (hidden at next login; {quit})"),
-        (true, None) => "not running (hidden at next login)".to_owned(),
-        (false, Some(quit)) => format!("not running ({quit})"),
-        (false, None) => "not running (visible at next login)".to_owned(),
+        (true, Some(quit)) => {
+            format!("not running (this user; hidden at next login; {quit})")
+        }
+        (true, None) => "not running (this user; hidden at next login)".to_owned(),
+        (false, Some(quit)) => format!("not running (this user; {quit})"),
+        (false, None) => "not running (this user; visible at next login)".to_owned(),
     }
 }
 
@@ -2132,23 +2136,27 @@ mod invocation_tests {
     /// TASKS r59: `--status` has three not-running forms.
     #[test]
     fn status_has_three_forms() {
-        assert_eq!(status_line(true, false, None), "running");
+        assert_eq!(
+            status_line(true, false, None),
+            "running (this user's session)",
+            "r199 C10: the tray token is per-user, not machine-wide"
+        );
         assert_eq!(
             status_line(false, false, Some(("menu", "21:13"))),
-            "not running (quit: menu at 21:13)"
+            "not running (this user; quit: menu at 21:13)"
         );
         assert_eq!(
             status_line(false, true, None),
-            "not running (hidden at next login)"
+            "not running (this user; hidden at next login)"
         );
         // TASKS r146 S1: hidden AND a quit record are both shown.
         assert_eq!(
             status_line(false, true, Some(("ipc", "21:13"))),
-            "not running (hidden at next login; quit: ipc at 21:13)"
+            "not running (this user; hidden at next login; quit: ipc at 21:13)"
         );
         assert_eq!(
             status_line(false, false, None),
-            "not running (visible at next login)"
+            "not running (this user; visible at next login)"
         );
     }
 

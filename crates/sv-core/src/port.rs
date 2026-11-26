@@ -282,7 +282,8 @@ pub trait Host: Send + Sync {
     fn heartbeat(&self, boot_time: u64) -> Result<(), String>;
 
     /// Whether the machine is on battery. `None` = the supply state could not be read; the
-    /// caller treats that as AC (no battery cap) rather than guessing a cap.
+    /// caller treats that as BATTERY (fail-safe: 10 W cap, no vendor 0xFF, turbo deny).
+    /// r199 A5: the old comment claimed "AC"; that would skip the cap on an unreadable supply.
     fn on_battery(&self) -> Option<bool>;
 
     /// TASKS r84 T107: CPU busy % over the interval since the previous call (0-100), or `None`

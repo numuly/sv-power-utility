@@ -188,7 +188,7 @@ const EN: Text = Text {
     details: "Details",
     firmware_toggle: "Firmware control",
     firmware_inert_note: "fan and power already belong to the firmware; this switch does not \
-                         apply (use `sv mode` to change who owns the CPU policy)",
+                         apply (use `sv firmware` to change who owns the CPU policy)",
     not_applicable: "n/a",
     recommended: "recommended",
     hot_word: "hot",
@@ -196,7 +196,7 @@ const EN: Text = Text {
     cpu_label: "CPU",
     hottest_label: "Body",
     pl_vendor: "vendor (0xFF)",
-    pl_cleared: "firmware table (cleared)",
+    pl_cleared: "firmware eco table (~10 W, custom cap cleared)",
     fan_label: "Fan",
     manual_fan: "manual fan",
     colon: ": ",
@@ -280,7 +280,7 @@ const ZH: Text = Text {
     quit: "退出托盘",
     details: "详情",
     firmware_toggle: "由固件管理",
-    firmware_inert_note: "风扇/功耗已由固件管，这个开关不适用; 要改 CPU 策略归属仍可用 sv mode",
+    firmware_inert_note: "风扇/功耗已由固件管，这个开关不适用; 要改 CPU 策略归属仍可用 sv firmware",
     not_applicable: "不适用",
     recommended: "推荐",
     hot_word: "热",
@@ -319,7 +319,7 @@ const ZH: Text = Text {
     cpu_label: "CPU",
     hottest_label: "机身",
     pl_vendor: "vendor (0xFF)",
-    pl_cleared: "固件表(已释放)",
+    pl_cleared: "固件 eco 表(约 10 W, 自定义上限已释放)",
     fan_label: "风扇",
     manual_fan: "手动风扇",
     colon: ": ",
@@ -1233,7 +1233,7 @@ impl View {
         }
     }
 
-    /// `17/17 W`, `vendor (0xFF)`, `固件表(已释放)` or `-` (TASKS r66 T81).
+    /// `17/17 W`, `vendor (0xFF)`, `固件 eco 表(约 10 W, 自定义上限已释放)` or `-` (TASKS r66 T81).
     fn limit_value(&self, t: &Text) -> String {
         match (self.pl_mode.as_deref(), self.limits) {
             (Some("vendor"), _) => t.pl_vendor.to_owned(),
@@ -1951,16 +1951,71 @@ pub fn details_page_rows(view: &View, t: &Text) -> Vec<String> {
     rows
 }
 
+/// r199 C4: the ONE column width shared by the menu row and the details `[D]/[Q]` row.
+/// Both pages must compute `[Q]` at the same offset or it jumps sideways on `d`.
+fn menu_column_width(view: &View, t: &Text) -> usize {
+    let fw_label = t.menu_firmware_short;
+    let tray_label = t.tray_word_short;
+    let fw_inert = firmware_inert(view, t).is_some();
+    let fw_state = if fw_inert {
+        t.not_applicable
+    } else if view.control.source == PolicySource::Invalid {
+        t.invalid
+    } else if view.control.name() == Some("system") {
+        t.on_word
+    } else {
+        t.off_word
+    };
+    let tray_state = match view.tray_autostart {
+        Some(true) => t.on_word,
+        Some(false) => t.off_word,
+        None => "?",
+    };
+    let fw = |state: &str| format!("[F] {fw_label}{}({state})", t.paren_gap);
+    let tray = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
+    let turbo = |state: &str| format!("[R] {}{}({state})", t.turbo_label, t.paren_gap);
+    let action_max = |cells: &[String]| {
+        cells
+            .iter()
+            .map(|cell| display_width(cell))
+            .max()
+            .unwrap_or(0)
+    };
+    let col0 = action_max(&[fw(fw_state), fw(t.on_word), fw(t.off_word)]);
+    let col1 = action_max(&[
+        tray(tray_state),
+        tray(t.on_word),
+        tray(t.off_word),
+        tray("?"),
+    ]);
+    let col2 = action_max(&[
+        turbo(t.turbo_auto),
+        turbo(t.on_word),
+        turbo(t.off_word),
+        turbo(t.turbo_battery),
+        turbo("?"),
+    ]);
+    let tier_width =
+        |index: usize| display_width(&format!("[{}] {}", index + 1, t.tier_labels[index])) + 3;
+    [col0, col1, col2, 0]
+        .iter()
+        .enumerate()
+        .map(|(index, action)| tier_width(index).max(*action))
+        .max()
+        .unwrap_or(0)
+        + 2
+}
+
 /// The details page's key row: `[D] 返回` under `[1]`, `[Q] 退出` under `[2]` -- the same
-/// row shape as the menu page (TASKS r58).
+/// row shape and SAME column width as the menu page (r199 C4).
 #[must_use]
-pub fn details_menu_row(t: &Text) -> String {
-    let widths = tier_columns(t, 2);
+pub fn details_menu_row(view: &View, t: &Text) -> String {
+    let column = menu_column_width(view, t);
     let back = format!("[D] {}", t.back_word);
     let quit = format!("[Q] {}", t.quit_short);
     let mut row = String::from("  ");
     row.push_str(&back);
-    row.push_str(&" ".repeat(widths[0].saturating_sub(display_width(&back))));
+    row.push_str(&" ".repeat(column.saturating_sub(display_width(&back))));
     row.push_str(&quit);
     row.trim_end().to_owned()
 }
@@ -2110,43 +2165,10 @@ pub fn menu_lines_platform(
     // The 4+1 aligned layout: columns are as wide as the tier cell OR the widest action
     // cell that lands there, plus the two-cell gap. `[Q]` starts the second row's `[2]`.
     let build_aligned = || {
-        let (f, tr, r, d, q, fw_label, tray_label) = parts();
-        let fw = |state: &str| format!("[F] {fw_label}{}({state})", t.paren_gap);
-        let tray = |state: &str| format!("[T] {tray_label}{}({state})", t.paren_gap);
-        let turbo = |state: &str| format!("[R] {}{}({state})", t.turbo_label, t.paren_gap);
-        let action_max = |cells: &[String]| {
-            cells
-                .iter()
-                .map(|cell| display_width(cell))
-                .max()
-                .unwrap_or(0)
-        };
-        let col0 = if fw_inert {
-            action_max(&[fw(t.not_applicable)])
-        } else if view.control.source == PolicySource::Invalid {
-            action_max(&[fw(t.invalid)])
-        } else {
-            action_max(&[fw(t.on_word), fw(t.off_word)])
-        };
-        let col1 = action_max(&[tray(t.on_word), tray(t.off_word), tray("?")]);
-        let col2 = action_max(&[
-            turbo(t.turbo_auto),
-            turbo(t.on_word),
-            turbo(t.off_word),
-            turbo(t.turbo_battery),
-            turbo("?"),
-        ]);
-        let tier_width =
-            |index: usize| display_width(&cells[index].0) + display_width(cells[index].1);
-        // r192 S2: ONE column width for all four cells, so the marker column and every
-        // action start line up regardless of which state word is currently shown.
-        let column = [col0, col1, col2, 0]
-            .iter()
-            .enumerate()
-            .map(|(index, action)| tier_width(index).max(*action))
-            .max()
-            .unwrap_or(0)
-            + 2;
+        let (f, tr, r, d, q, _, _) = parts();
+        // r199 C4: the details `[D]/[Q]` row uses this very same width helper, so `[Q]`
+        // cannot jump sideways when the user flips between the two pages.
+        let column = menu_column_width(view, t);
         let widths = [column; 4];
         let mut starts = [2usize; 4];
         for index in 1..4 {

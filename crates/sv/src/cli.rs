@@ -266,7 +266,8 @@ pub const COMMANDS: &[Command] = &[
         args: "[--follow [--interval N]]",
         summary: "one glance: the tray's status line and the readings",
         notes: "The SAME words and layout as the tray, from the same presenter: the status \
-                sentence, then the four readings (power, CPU, hottest EC part, fan). This is the \
+                sentence, then the four readings (power, CPU, body/skin temperature, fan). \
+                This is the \
                 non-interactive form; a bare \
                 `sv` in a terminal prints this plus the menu. `--json` prints exactly \
                 {\"line\":..., \"details\":[...]} -- the tier and control are not duplicated, \
@@ -900,7 +901,7 @@ const JSON_SHAPES: &str = "    Default output is for people; --json is for machi
       {\"reply\":\"table\",\"entries\":{…}}      sv --json fan-profile list
       {\"reply\":\"shadow\",\"planned\":[…]}     sv --json fan-speed 0 (shadow)
       {\"pl1\":10,\"pl2\":10}                   sv --json pl
-      {\"pl1\":null,\"pl2\":null}               sv --json pl (no cap)
+      {\"pl1\":null,\"pl2\":null}               sv --json pl (null = no confirmed value)
       {\"fan\":\"auto:quiet\"}                  sv --json fan-profile
       {\"intent\":\"balanced\"}                 sv --json tier  (read form)
       {\"tier\":\"balanced\"}                   sv --json tier balanced (write)
@@ -1129,7 +1130,7 @@ fn full_help_all() -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("\nUSAGE\n");
-    out.push_str("  sv: runs the governor (same as `sv daemon`)\n");
+    out.push_str("  sv: terminal overview + menu; otherwise the governor\n");
     out.push_str("  sv <COMMAND> [ARGS]: talk to the executor or manage the service\n");
     out.push_str("  sv help <command>: detailed help for one command\n");
     out.push_str("  sv help --all: full manual\n\n");
@@ -1215,7 +1216,8 @@ pub fn format_pl(limits: Option<(u8, u8)>, pl_mode: Option<&str>, known: bool) -
         (Some((pl1, pl2)), _, _) => format!("{pl1}/{pl2} W"),
         // TASKS r38 S1: the firmware's own 0xFF policy is a regime, not "no cap".
         (None, Some("vendor"), _) => "vendor (0xFF)".to_owned(),
-        (None, Some("none"), _) => "eco 10 W (cleared)".to_owned(),
+        // r199 C7: `none` is the firmware ECO table (~10 W), NOT "no cap" / firmware default.
+        (None, Some("none"), _) => "firmware eco table (~10 W, custom cap cleared)".to_owned(),
         // TASKS S2 (F3): unknown is NOT "no cap". The EC may still hold the previous cap.
         (None, _, false) => "unknown (not confirmed)".to_owned(),
         (None, _, true) => "firmware default".to_owned(),
@@ -3025,7 +3027,7 @@ mod tests {
         assert!(!help.contains("tier balanced"), "{help}");
     }
 
-    /// The short page must fit an 80x40 terminal; the old one was 87 lines and 97 columns.
+    /// r199 C9: the r196 top layout is ~58 lines, so the bound is 60 (not "one 80x40 screen").
     #[test]
     fn the_short_help_stays_bounded() {
         let help = full_help();
@@ -3370,7 +3372,10 @@ mod tests {
         assert_eq!(format_pl(Some((10, 10)), Some("envelope"), true), "10/10 W");
         // TASKS r67 T89: the regime is part of the fact.
         assert_eq!(format_pl(None, Some("vendor"), true), "vendor (0xFF)");
-        assert_eq!(format_pl(None, Some("none"), true), "eco 10 W (cleared)");
+        assert_eq!(
+            format_pl(None, Some("none"), true),
+            "firmware eco table (~10 W, custom cap cleared)"
+        );
         // An old executor (no `pl_mode`) keeps the old wording.
         assert_eq!(format_pl(None, None, true), "firmware default");
         assert_eq!(format_pl(None, None, false), "unknown (not confirmed)");
@@ -4348,6 +4353,21 @@ mod tests {
         let err = help_for(Some("nope"), false).unwrap_err();
         assert_eq!(err.code(), EXIT_USAGE);
         assert!(err.to_string().contains("unknown command"));
+    }
+
+    /// r199 C1/C3/C7: the two help pages agree about bare `sv`, `overview` says body/skin
+    /// (not "hottest EC part"), and null PL values are no longer taught as "no cap".
+    #[test]
+    fn help_pages_agree_about_the_bare_command_and_terms() {
+        let short = help_for(None, false).expect("short help");
+        let long = help_for(None, true).expect("full help");
+        let bare = "sv: terminal overview + menu; otherwise the governor";
+        assert!(short.contains(bare), "{short}");
+        assert!(long.contains(bare), "the full manual must not lie: {long}");
+        let overview = help_for(Some("overview"), false).expect("overview help");
+        assert!(overview.contains("body/skin temperature"), "{overview}");
+        assert!(!overview.contains("hottest EC part"), "{overview}");
+        assert!(!long.contains("(no cap)"), "{long}");
     }
 
     /// r196 S1: plain help is ANSI-free with no decorative `·`; the banner is dim (not bold)

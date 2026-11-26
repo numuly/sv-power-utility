@@ -71,10 +71,11 @@ cargo build --release --offline --locked -p sv
 sv status                  # 人话摘要（10 行）：control/executor/fan claim/fan src/PL/power/
                            # cpu/ppd/tier/temps；ppd 是本地 busctl 读，失败=unknown（不沿用旧值）
 sv policy --kv             # 策略文件唯一读取入口（mode/tier/turbo/guard/AC/EPP/实际值）
-sv intent [auto|...]       # 默认 auto：AC 上 全核忙 10 s 进、任一核空 60 s 出；电池强制省电
-sv turbo [auto|on|off]     # 睿频策略；电池 / 非法文件 / `mode=sv` 的 auto 档下写入被拒绝
+sv tier [auto|...]         # 默认 auto：AC 上 全核忙 10 s 进、任一核空 60 s 出；电池强制省电
+sv turbo [auto|on|off]     # 睿频策略；自动档 / 非法文件 / 电源未知下写入被拒绝
                            # （拒绝理由见 `sv help turbo`；mode=system 的 AC 上 sv 仍管睿频）
-sv mode [sv|system]        # 控制方式；system 把风扇/PL/EPP 交还固件/PPD
+sv firmware [on|off]       # 控制方式；on 把风扇/PL/EPP 交还固件/PPD，off 回到闭环 sv
+                           # `sv intent` / `sv mode` 只是隐藏兼容别名，不是主入口
 sv --dry-run --once        # 影子跑一拍：只决策、不写 EC（`--once`/`--max-ticks N` 均隐含 --dry-run）
 sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、cool、mode/tier/turbo 归位
 sv restore                 # 真跑；不停服务、不改 autostart、不删配置
@@ -149,8 +150,9 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
   `LANGUAGE`（冒号列表，且 locale 不是 `C`/`POSIX` 时）→ `LC_ALL` → `LC_MESSAGES` → `LANG`；
   值会去掉 `.encoding`/`@modifier`、转小写；`zh*` → 中文，其余 → 英文。
   例：`LANG=en LANGUAGE=zh_CN:en sv-tray` 是中文界面，`LC_ALL=C` 是英文。
-- **命令行输出与 `sv help` 保持英文**：它们是给脚本/代理/日志看的，翻译会带来两份需要同步维护
-  的文案，漂移风险大于收益。
+- **命令输出与 `sv help` 保持英文**：它们是给脚本/代理/日志看的，翻译会带来两份需要同步维护
+  的文案，漂移风险大于收益。**例外**：`sv overview`、裸 `sv` 的交互菜单和托盘会跟随 locale
+  （中文环境下是中文）；脚本不要解析这些人类可读输出，要机器数据请用 `--json`/`--kv`。
 - 需要中文的信息时，用 `sv overview` 或托盘，**不要解析 `sv help`**。
 
 ## 上线 / 回滚

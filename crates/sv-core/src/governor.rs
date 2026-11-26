@@ -571,7 +571,8 @@ pub const PL_CONTINUOUS_CEILING_W: u8 = 17;
 pub struct FanDutyCfg {
     /// Quietest duty that still moves air (the idle floor).
     pub duty_min: u8,
-    /// The cap for the comfort controller (below 100 so the safety override is distinct).
+    /// The cap for the comfort controller. Default and shipped config both use 100 (r199 A5);
+    /// the safety override is distinct by its own write path, not by a lower `duty_max`.
     pub duty_max: u8,
     /// The skin target in °C.
     pub target_c: i32,

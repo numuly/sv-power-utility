@@ -117,7 +117,9 @@ Intel **DPTF（现 DTT）**的官方定位是 "keep systems **safe, quiet, and c
 
 ## 4. 三档 = 皮肤目标（用户旋钮）
 
-三档沿用**松下官方「電源モード」名**（见 `archive/UI-DESIGN.md §6.6`），但每档 = **一个皮肤目标**：
+三档**借鉴松下官方「電源モード」语义**（见 `archive/UI-DESIGN.md §6.6`，草案）；
+显示名已本土化为 `省电/平衡/性能`（`Power saver/Balanced/Performance`，代码 `present.rs`），
+不是官方原名。每档 = **一个皮肤目标**：
 
 | 档（官方名） | **skin 目标** | 硬安全线 | 建议包络 | 定位 |
 |---|---|---|---|---|

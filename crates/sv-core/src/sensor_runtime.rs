@@ -22,8 +22,10 @@ pub struct LoopState {
     /// edge and resets the memory so the next known read is treated as a first read.
     pub battery_prev: Option<bool>,
     /// r188 S2: an AC edge whose policy write failed is kept here and retried on later ticks
-    /// until it lands (a new edge overwrites it). `(tier, turbo)`.
-    pub ac_edge_pending: Option<(String, String)>,
+    /// until it lands (a new edge overwrites it). `(intent_name, tier, turbo)` -- the intent
+    /// name is captured so a user who picks a different manual tier during the failure is not
+    /// clobbered by the stale retry (r199 A1).
+    pub ac_edge_pending: Option<(String, String, String)>,
     /// Last time the pending-write failure was warned about (BOOTTIME seconds); a steady
     /// failure warns once, then at most every 60 s.
     pub ac_edge_warn_at: Option<u64>,

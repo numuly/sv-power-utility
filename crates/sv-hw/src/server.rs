@@ -1345,11 +1345,10 @@ pub fn ensure_single_writer(other_socket: &std::path::Path) -> Result<(), String
 
 /// Publish the control socket with the ownership a non-root client needs.
 ///
-/// The governor does **not** run as root: it runs as an unprivileged user in the
-/// `panafanpwr` group, which is exactly how it could reach the deployed Python
-/// executor's socket (`root:panafanpwr 0660`). A socket created `0600 root:root` — the
-/// obvious default, and what this executor did at first — is unreachable to it, and the
-/// failure looks like "daemon unreachable" rather than a permission problem.
+/// r199 A5: the old text described the RETIRED Python executor (`panafanpwr` group).
+/// Today the governor runs as `User=sv` in group `sv-ctl`; the unit's `Group=sv-ctl` makes
+/// the socket born in that group. A `0600 root:root` socket would be unreachable and look
+/// like "daemon unreachable" rather than a permission problem.
 ///
 /// # Errors
 /// Returns a message when the group is unknown or the change fails.
@@ -1361,10 +1360,9 @@ pub fn publish_socket(path: &std::path::Path, group: &str) -> Result<(), String>
     let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if meta.gid() != gid {
         // Only touch the owner when it is actually wrong. `chown` needs CAP_CHOWN, and this
-        // unit deliberately runs with an EMPTY CapabilityBoundingSet — so with `SetGid=` in
-        // the unit the socket is BORN in the right group and this branch never runs. It is
-        // kept for a manual run, and it is what failed first:
-        //   "chown /run/sv/control.sock to :panafanpwr: Operation not permitted".
+        // unit's CapabilityBoundingSet is CAP_SETUID/CAP_SETGID only (no CAP_CHOWN) — so with
+        // `Group=sv-ctl` in the unit the socket is BORN in the right group and this branch
+        // never runs. It is kept for a manual run, where the correct group is `sv-ctl`.
         std::os::unix::fs::chown(path, None, Some(gid))
             .map_err(|e| format!("chown {} to :{group}: {e}", path.display()))?;
     }

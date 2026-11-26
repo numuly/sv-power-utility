@@ -9,6 +9,7 @@
 //! journal and every file it used to touch arrive through [`crate::port`];
 //! `sv` wires the production adapters and `sv-sim` wires scripted fakes.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::Telemetry;
@@ -770,7 +771,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         // TASKS r141 S3: the source file is published AFTER the fan step (see
         // `publish_step`): at a load edge the pre-write claim is `auto:<curve>`, the fan step
         // turns the duty on, and only then can the record say `continuous duty=<n>`.
-        let _ = fan_source;
+        // r199 A6: the old `let _ = fan_source;` was a no-op; `fan_source` is used below.
         self.observed_claim = claim;
         let skin_sample = crate::SkinSample {
             skin1: telemetry.skin1,
@@ -1676,12 +1677,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     .pl
                     .as_ref()
                     .is_some_and(|pl| pl.mode.as_deref() == Some("vendor"))
-                    || ctx
-                        .telemetry
-                        .aml
-                        .as_ref()
-                        .and_then(|aml| aml.get("EPLE"))
-                        .is_some_and(|eple| eple == "0x0");
+                    // r199 A2: the same AML parser as `vendor_truth_of`, not a raw string
+                    // compare that would split on `0X0`/`0` and lie about ownership.
+                    || eple_is_zero(&ctx.telemetry.aml);
                 self.reassert_pl(limits, ctx.now, leaves_vendor);
             }
         }
@@ -2179,18 +2177,24 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             } else {
                 ("balanced", "on")
             };
-            self.loop_state.ac_edge_pending = Some((tier.to_owned(), turbo.to_owned()));
+            self.loop_state.ac_edge_pending = Some((
+                self.policy.intent.name().to_owned(),
+                tier.to_owned(),
+                turbo.to_owned(),
+            ));
             // r190 S3: a NEW edge gets its own first-failure warning, even if the previous
             // edge failed less than 60 s ago.
             self.loop_state.ac_edge_warn_at = None;
         }
-        let Some((tier, turbo)) = self.loop_state.ac_edge_pending.clone() else {
+        let Some((pending_intent, tier, turbo)) = self.loop_state.ac_edge_pending.clone() else {
             return;
         };
-        // If the user left the manual tier before the retry landed, the pending write would
-        // be wrong now; drop it instead of writing into an auto/system policy.
+        // The pending defaults belong to the tier the user had AT THE EDGE. If the user left
+        // manual mode OR picked a different manual tier while the write was failing, drop the
+        // stale defaults instead of overriding the new choice (r199 A1).
         if self.policy.mode != ControlMode::Sv
             || !matches!(self.policy.intent, crate::Intent::Manual(_))
+            || self.policy.intent.name() != pending_intent
         {
             self.loop_state.ac_edge_pending = None;
             self.loop_state.ac_edge_warn_at = None;
@@ -2226,6 +2230,16 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
         }
     }
+}
+
+/// r199 A2: the EC's `EPLE` register means "still in the firmware 0xFF policy" for every
+/// spelling the executor's AML parser accepts. `vendor_truth_of` and the curve-decision path
+/// MUST use this same helper instead of a raw `== "0x0"` compare.
+fn eple_is_zero(aml: &Option<BTreeMap<String, String>>) -> bool {
+    aml.as_ref()
+        .and_then(|map| map.get("EPLE"))
+        .and_then(|raw| crate::parse_aml_hex(raw))
+        == Some(0)
 }
 
 /// Assemble and run a production governor.
@@ -3108,6 +3122,57 @@ mod tests {
     /// Round 31 S4: the `mode=system` hand-back is ONE `clear-power-limits` sequence when both
     /// halves are owed; `set_fan_speed(0)` is only the fan-half fallback. The direct branches
     /// (only fan / only PL) are kept for partial retries and covered here.
+    /// r199 A1: a pending AC-edge default belongs to the tier chosen AT THE EDGE. If the
+    /// user picks a different manual tier while the write is failing, the stale retry must be
+    /// dropped instead of overwriting the new choice.
+    #[test]
+    fn a_new_manual_tier_during_a_failed_ac_edge_is_not_clobbered() {
+        let host = EdgeHost::new("sv", "performance", vec![]);
+        host.fail_next(1);
+        let seen = host.clone();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            TestHw::default(),
+            TestJournal,
+            host,
+            GovernorConfig::default(),
+        );
+        daemon.policy.mode = ControlMode::Sv;
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Performance);
+
+        // AC -> battery edge; the first write fails and the pending defaults stay queued.
+        daemon.loop_state.battery_prev = Some(false);
+        daemon.loop_state.battery_now = Some(true);
+        daemon.ac_edge_step(crate::BootTime(100));
+        assert!(daemon.loop_state.ac_edge_pending.is_some());
+
+        // User picks a different manual tier before the retry. The stale defaults must go,
+        // with no write at all -- the new tier and its turbo survive.
+        daemon.policy.intent = crate::Intent::Manual(crate::Spp::Balanced);
+        daemon.loop_state.battery_prev = Some(true);
+        daemon.loop_state.battery_now = Some(true);
+        daemon.ac_edge_step(crate::BootTime(105));
+        assert!(daemon.loop_state.ac_edge_pending.is_none());
+        assert!(
+            seen.writes().is_empty(),
+            "the new manual choice was not clobbered"
+        );
+        assert_eq!(daemon.policy.intent.name(), "balanced");
+    }
+
+    /// r199 A2: every spelling the AML parser accepts means "still in 0xFF".
+    #[test]
+    fn eple_spellings_agree_with_vendor_truth() {
+        for raw in ["0x0", "0X0", "0", "0x00"] {
+            let aml = Some(BTreeMap::from([("EPLE".to_owned(), raw.to_owned())]));
+            assert!(eple_is_zero(&aml), "{raw} must mean firmware 0xFF");
+        }
+        let aml = Some(BTreeMap::from([("EPLE".to_owned(), "0x1".to_owned())]));
+        assert!(!eple_is_zero(&aml));
+        assert!(!eple_is_zero(&None));
+    }
+
     #[test]
     fn the_hand_back_sends_one_sequence() {
         // Both owed, clear lands: one clear, no separate fan release.

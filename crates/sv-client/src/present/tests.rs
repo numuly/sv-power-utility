@@ -1839,6 +1839,28 @@ mod r66_claims {
         assert!(!page.contains("system"), "{page}");
     }
 
+    /// r199 C4: the `[D]/[Q]` row starts at the same column on the menu and details pages.
+    #[test]
+    fn the_details_and_menu_rows_share_the_q_column() {
+        let q_column = |row: &str| {
+            let at = row.find("[Q]").expect("[Q] in row");
+            display_width(&row[..at])
+        };
+        for lang in ["zh_CN.UTF-8", "en_US.UTF-8"] {
+            let t = text_for(lang);
+            let view = view_at(true);
+            let menu = menu_lines(&view, &t, Style::plain());
+            let details_keys = details_menu_row(&view, &t);
+            let q_menu = q_column(&menu[2]);
+            let q_details = q_column(&details_keys);
+            assert_eq!(
+                q_menu, q_details,
+                "{lang}: menu={:?} details={:?}",
+                menu[2], details_keys
+            );
+        }
+    }
+
     /// TASKS r102 T140: at 83 columns the tier and action rows share the same starts;
     /// `[F]/[D]` under `[1]`, `[T]` under `[2]`, `[R]` under `[3]`, `[Q]` under `[4]`.
     #[test]

@@ -1,6 +1,10 @@
 # SV Power Utility 界面层设计 — 托盘 GUI + agent 友好 CLI
 
-> 状态：**草案**（2026-10-08 建立）。作者：AI 助手（OpenCode）＋ 用户裁定。
+> 状态：**草案 / 历史**（2026-10-08 建立）。作者：AI 助手（OpenCode）＋ 用户裁定。
+> **时效横幅（r199 C8）**：本文多数接口（`--format`、`sv capabilities`、`sv waybar`、
+> `wait-for`、`power-mode`、`pl-target`、退出码 5）从未落地，当前 `sv help --all` 没有；
+> **只有 §6.4 的 degraded-path 语义仍适用**。现行命令以 `README.md` 与 `sv help` 为准，
+> 幽灵命令已留在历史表，不再当设计入口。
 > 范围：sv 的**用户界面层**（桌面托盘、独立窗口、CLI、以及给桌面组件/agent 的集成面）。
 > 非范围：热控制律、EC 逆向、执行层（见 `ROADMAP.md`、`CLOSED-LOOP.md`、`sv-spec.md`）。
 > 命名：**已拍板（2026-10-09，用户）= `sv`**（项目全称 **SV Power Utility**）。
