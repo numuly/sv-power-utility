@@ -1,0 +1,8 @@
+# sv v2 units — enabled by default so a fresh install just works.
+# systemctl preset applies this policy, keeping mechanism and policy separate.
+enable sv-hw.service
+enable sv.service
+enable sv-sentinel.timer
+enable sv-epp.timer
+enable sv-epp.path
+enable sv-soak.timer
