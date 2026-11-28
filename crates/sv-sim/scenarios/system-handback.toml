@@ -1,0 +1,43 @@
+# Round 31 S1 — the `mode=system` hand-back and the resume back into `sv`.
+#
+# The six round-30 scenarios were all `mode=sv`, so `HandbackState` (the biggest state moved in
+# the refactor) had no byte-level baseline. This scenario enters `system` at 60 s and returns
+# to `sv` at 180 s; the trace then covers the hand-back sequence, the dormant window and the
+# resume (fan re-arm, self-check, bootstrap reset, skin settle).
+#
+# The `mode_system`/`mode_sv` events are SIM-ONLY: they write the scripted world's mode field;
+# production still reads `/var/lib/sv/mode`.
+duration = 600
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = false
+
+[[events]]
+at = 60
+kind = "mode_system"
+
+[[events]]
+at = 180
+kind = "mode_sv"
+
+[[assert]]
+kind = "no_fatal"
+
+# The hand-back ran and left the safe curve in place.
+[[assert]]
+kind = "journal_contains"
+text = "mode=system: fan released, PL ok"
+
+[[assert]]
+at = 70
+kind = "ec_curve_is"
+text = "cool"
+
+# The return to `sv` re-arms the closed loop.
+[[assert]]
+kind = "journal_contains"
+text = "mode=sv: resuming the closed loop"

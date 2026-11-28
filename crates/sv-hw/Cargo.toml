@@ -1,0 +1,30 @@
+[package]
+name = "sv-hw"
+description = "sv v2 — the SV1 privileged EC executor (the single EC writer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "sv-hw"
+path = "src/main.rs"
+
+[features]
+default = []
+
+[dependencies]
+# This crate is where the SV1 privileged executor lives: it owns `0x79`/`0x77`/`0xCA`/`0xCB`,
+# is the single EC writer, and is what `sv` drives over `/run/sv/control.sock`. It replaced the
+# Python `panafanpwrd` (retired).
+sv-core = { workspace = true }
+sv-ipc = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# `nix` for the privilege drop (setgid/setuid). A SAFE wrapper on purpose: this crate is
+# `#![forbid(unsafe_code)]`, and the drop is the one place that needs a syscall.
+nix = { version = "0.31", default-features = false, features = ["user", "fs", "poll", "socket"] }
+
+[lints]
+workspace = true

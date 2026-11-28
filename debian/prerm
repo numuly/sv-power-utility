@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+# Stop the whole stack before files are replaced/removed. Without this, the old
+# processes keep running against deleted binaries (sv doctor reports "deploy").
+if [ "$1" = remove ] || [ "$1" = deconfigure ] || [ "$1" = upgrade ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop sv.service sv-sentinel.timer sv-epp.path sv-epp.timer \
+                     sv-soak.timer sv-hw.service >/dev/null 2>&1 || true
+    fi
+fi
+#DEBHELPER#
+exit 0

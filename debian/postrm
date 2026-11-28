@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ "$1" = "purge" ]; then
+    systemctl disable sv-hw.service sv.service sv-sentinel.timer \
+                    sv-epp.timer sv-epp.path sv-soak.timer >/dev/null 2>&1 || true
+fi
+#DEBHELPER#
+exit 0

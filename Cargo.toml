@@ -1,0 +1,59 @@
+# sv v2 workspace.
+#
+# Members:
+#   sv-core   pure domain model + control law + ports + engine + config schema (no I/O)
+#   sv-ipc    serde types for the IPC contracts (typed protocol + observability shapes)
+#   sv-client the shared client layer: paths, policy writer, typed rpc, Snapshot
+#   sv-sim    plant model + scenarios + evidence replay (depends on sv-core only)
+#   sv        the unprivileged governor daemon + thin CLI
+#   sv-hw     the privileged EC executor: the single writer of 0x79/0x77/0xCA/0xCB
+#   sv-tray   the ksni status-notifier tray menu (the whole UI)
+#
+# `sv` speaks the typed protocol to `sv-hw` over /run/sv/control.sock. `sv-hw` is the
+# deployed, authoritative EC executor; the Python `panafanpwrd` it replaced is retired.
+[workspace]
+resolver = "2"
+members = [
+    "crates/sv-core",
+    "crates/sv-ipc",
+    "crates/sv",
+    "crates/sv-hw",
+    "crates/sv-tray",
+    "crates/sv-sim",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2024"
+# MSRV (minimum supported compiler); distinct from the rustup reproducibility
+# pin in rust-toolchain.toml (1.100.0). Highest new dependency requires 1.89.
+rust-version = "1.89"
+license = "MIT"
+authors = ["sv v2"]
+
+[workspace.dependencies]
+sv-core = { path = "crates/sv-core" }
+sv-client = { path = "crates/sv-client" }
+sv-ipc = { path = "crates/sv-ipc" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.20"
+anyhow = "1.0.104"
+tracing = "0.1.44"
+rustix = { version = "1.1.6", features = ["termios"] }
+
+# §7.2 quality pass: harden the lints on production paths (the gate runs `-D warnings`, so a
+# finding is a failure). Tests opt out per-crate via `#![cfg_attr(test, allow(...))]` and per
+# integration test via `#![allow(...)]`; a panic/mask on a real path is the bug this catches.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+redundant_clone = "warn"
+manual_let_else = "warn"
+
+# `sv` (governor) release profile — small and panic=abort (DESIGN.md §4.10).
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+strip = "symbols"

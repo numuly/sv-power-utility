@@ -1,0 +1,8 @@
+# r176 S3 — system accounts for the packaged stack. No numeric uid/gid: systemd allocates.
+# The sv user's primary group is declared explicitly as sv-ctl (see the -:sv-ctl below);
+# sv.service also sets Group=sv-ctl, so the declaration and the unit agree.
+g sv-ctl - - -
+u sv -:sv-ctl "sv service user" /var/lib/sv /usr/sbin/nologin
+# /etc/sv-hw.conf has 'run_as = sv-hw': the executor drops to this user after opening the EC
+# mailbox and publishing the control socket (verified on this machine: Uid/Gid sv-hw, CapEff 0).
+u sv-hw - "sv-hw executor user" /var/lib/sv /usr/sbin/nologin

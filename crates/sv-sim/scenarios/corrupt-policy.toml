@@ -1,0 +1,40 @@
+# S2 (round 22) — every policy file is corrupt at startup: the mode is garbage, the tier is
+# garbage, and the manual-fan marker exists but is empty. The governor must fall back to
+# `system` / `balanced`, keep the fan (heat-safe), warn exactly once per file, and never FATAL.
+duration = 300
+ambient_c = 25
+[init]
+ac = true
+mode = "s v"
+tier = "turbo"
+fan_continuous = true
+
+[[events]]
+at = 0
+kind = "manual_corrupt"
+
+[[assert]]
+kind = "no_fatal"
+
+[[assert]]
+kind = "journal_count"
+text = "mode file invalid"
+min = 1
+max = 1
+[[assert]]
+kind = "journal_count"
+text = "intent file invalid"
+min = 1
+max = 1
+[[assert]]
+kind = "journal_count"
+text = "manual-fan marker invalid"
+min = 1
+max = 1
+
+[[assert]]
+kind = "journal_contains"
+text = "driving system mode"
+[[assert]]
+kind = "journal_contains"
+text = "using balanced"

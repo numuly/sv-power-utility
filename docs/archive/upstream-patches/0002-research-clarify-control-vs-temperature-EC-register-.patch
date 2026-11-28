@@ -1,0 +1,84 @@
+From 5bfe8f6877210b585f39b7a2ab10032f432bcd2b Mon Sep 17 00:00:00 2001
+From: numuly <137970054+numuly@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 16:55:23 +0800
+Subject: [PATCH 2/3] research: clarify control vs temperature EC register
+ reads
+
+EC88(0xC0, ...) indexes a separate command space; the only 0xB5-bank read
+path writes 0 first. So *control* registers (0x77/0x79/0xCA/0xCB) remain
+write-only in practice. Clarify in DESIGN.md and the CF-SV1S14KS README
+that *temperature* registers are readable via EC50(reg), and correct the
+_FST description to the package [Status, PEN1, 0xFFFFFFFF].
+---
+ DESIGN.md                              | 15 +++++++++++----
+ research/CFSV1-2/CF-SV1S14KS/README.md | 14 ++++++++++----
+ 2 files changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/DESIGN.md b/DESIGN.md
+index cd73c52..f67b9ec 100644
+--- a/DESIGN.md
++++ b/DESIGN.md
+@@ -191,10 +191,17 @@ setup — tracked at <https://todo.sr.ht/~szern/panafanpwr/10>.
+ 
+ ## Not reading EC state
+ 
+-EC registers on the CF-SV1 are write-only in practice — reads via `EC88(0xC0,
+-...)` do not reflect written values, and `0x79` returns `0xFFFFFFFF` outright.
+-The daemon therefore tracks state in memory rather than reading it back from
+-hardware. This is a hardware constraint, not a design choice.
++EC **control** registers on the CF-SV1 are write-only in practice — reads via
++`EC88(0xC0, ...)` index a separate command space and do not reflect written
++values, the only `0xB5`-bank read path (`EC88(0xB5, reg, 0, 0)`) writes 0 first,
++and `0x79` returns `0xFFFFFFFF` outright. The daemon therefore tracks control
++state in memory rather than reading it back from hardware. This is a hardware
++constraint, not a design choice.
++
++Note (CF-SV1RDLVS / BIOS V2.00L23): the EC *temperature* registers are the
++exception — `EC50(reg)` (i.e. `EC44(reg, 0, 0) & 0xFFFF`) reads them safely and
++matches the `SEN1..SEN7` thermal zones. See `research/CFSV1-2/CF-SV1RDLVS/`.
++This does not provide a control-register readback.
+ 
+ ---
+ 
+diff --git a/research/CFSV1-2/CF-SV1S14KS/README.md b/research/CFSV1-2/CF-SV1S14KS/README.md
+index fc2cc2e..99a80b2 100644
+--- a/research/CFSV1-2/CF-SV1S14KS/README.md
++++ b/research/CFSV1-2/CF-SV1S14KS/README.md
+@@ -34,7 +34,7 @@ correspondence to Panasonic's Windows utility has been confirmed.
+ | `SEPL` | `\_SB.PC00.LPCB.EC0.SEPL` | `0x00` no limit, `0x01` DPTF | writes to EC regs `0xCA`/`0xCB` |
+ | Fan profile | `\_SB.PC00.LPCB.EC0.EC88 0xB5 0x79 <byte> 0x00` | `0x00` cool (firmware perf path), `0x02` S0i3, `0x05` quiet (firmware eco path) | write-only |
+ | Fan speed override | `\_SB.PC00.LPCB.EC0.TFN1._FSL` | `0`–`100` | `0` releases to fan profile; step size 2 per `_FIF` |
+-| Fan status | `\_SB.PC00.LPCB.EC0.TFN1._FST` | — | Speed always `0xFFFFFFFF` |
++| Fan status | `\_SB.PC00.LPCB.EC0.TFN1._FST` | — | package `[Status, PEN1, 0xFFFFFFFF]`; index 1 holds the setpoint (`PEN1`), index 2 is always `0xFFFFFFFF` (no RPM) |
+ 
+ ---
+ 
+@@ -200,7 +200,10 @@ Source: SSDT2 (`EC88`, `REFM`); thermal benchmarks (see below).
+ 
+ ## EC Register Map
+ 
+-All written via `EC88(0xB5, <reg>, <val>, 0x00)`. All are write-only in practice.
++All written via `EC88(0xB5, <reg>, <val>, 0x00)`. The **control** registers
++below are write-only in practice (no non-destructive readback). The EC
++**temperature** registers (`0x60`–`0xA5`) are readable via `EC50(reg)` —
++see `research/CFSV1-2/CF-SV1RDLVS/`.
+ 
+ | Register | Purpose | Known values |
+ |----------|---------|--------------|
+@@ -335,8 +338,11 @@ The direct-write overwrite case was verified by:
+ 
+ ## Caveats
+ 
+-- EC register reads via `EC88(0xC0, ...)` do not reflect written values — all
+-  registers are effectively write-only from userspace.
++- EC **control** register reads via `EC88(0xC0, ...)` do not reflect written
++  values (that command indexes a separate space); the only `0xB5`-bank read
++  path writes 0 first. Control registers are effectively write-only from
++  userspace. The EC **temperature** registers are readable via `EC50(reg)` —
++  see `research/CFSV1-2/CF-SV1RDLVS/`.
+ - `SEFM` / `SEPL` behaviour has only been tested on one unit (CF-SV1S14KS).
+   Other SKUs in the CF-SV1 line may share this platform but this has not been
+   verified.
+-- 
+2.53.0
+

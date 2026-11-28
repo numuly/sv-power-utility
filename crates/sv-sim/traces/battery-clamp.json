@@ -1,0 +1,2438 @@
+{
+  "applies": [
+    "quiet",
+    "quiet"
+  ],
+  "clear_curves": [],
+  "fan_calls": [
+    0,
+    30,
+    25,
+    20,
+    15,
+    10,
+    5,
+    0,
+    5,
+    10,
+    13,
+    15,
+    18,
+    20,
+    23,
+    25,
+    27,
+    29,
+    31,
+    33,
+    35,
+    36,
+    38,
+    40,
+    41,
+    42,
+    44,
+    45,
+    46,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76
+  ],
+  "fan_source": "continuous",
+  "heartbeat_writes": 180,
+  "journal": [
+    {
+      "at": 0,
+      "text": "start: desired=cool low=40 gate=42C hyst=3C interval=5s bootstrap=[45, 180] pl=? (AC read pending)"
+    },
+    {
+      "at": 0,
+      "text": "intent: performance"
+    },
+    {
+      "at": 0,
+      "text": "mode: sv"
+    },
+    {
+      "at": 0,
+      "text": "effective tier: power-saver (base performance -- on battery; the OS lever is forced to the power-saver personality)"
+    },
+    {
+      "at": 0,
+      "text": "durable curve pinned: CEFM=0 (ok=true)"
+    },
+    {
+      "at": 0,
+      "text": "skin-first: skin=Some(31)C die=36C trusted=true: cool -> quiet"
+    },
+    {
+      "at": 0,
+      "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
+    },
+    {
+      "at": 0,
+      "text": "fan duty: 0% -> 0% (skin=Some(31.0) die=36 trusted=true)"
+    },
+    {
+      "at": 0,
+      "text": "temp=36C pl=10/10W (tier changed)"
+    },
+    {
+      "at": 60,
+      "text": "temp=46C bootstrap@45s: forcing desired=quiet"
+    },
+    {
+      "at": 60,
+      "text": "temp=46C pl=10/10W (with curve write)"
+    },
+    {
+      "at": 65,
+      "text": "fan gate: idle -> load (power=10.0W skin=30.1C die=52C)"
+    },
+    {
+      "at": 65,
+      "text": "idle->load kick: duty 0% -> 30% (skin=Some(30.113937))"
+    },
+    {
+      "at": 65,
+      "text": "_FSL acquired: sv now owns the fan (duty 0% -> 30%)"
+    },
+    {
+      "at": 65,
+      "text": "fan duty: 0% -> 30% (skin=Some(30.113937) die=52 trusted=true)"
+    },
+    {
+      "at": 70,
+      "text": "fan duty: 30% -> 25% (skin=Some(30.576828) die=55 trusted=true)"
+    },
+    {
+      "at": 75,
+      "text": "fan duty: 25% -> 20% (skin=Some(31.057177) die=56 trusted=true)"
+    },
+    {
+      "at": 80,
+      "text": "fan duty: 20% -> 15% (skin=Some(31.554356) die=57 trusted=true)"
+    },
+    {
+      "at": 85,
+      "text": "fan duty: 15% -> 10% (skin=Some(32.067764) die=58 trusted=true)"
+    },
+    {
+      "at": 90,
+      "text": "fan duty: 10% -> 5% (skin=Some(32.596817) die=58 trusted=true)"
+    },
+    {
+      "at": 95,
+      "text": "_FSL released: the EC curve owns the fan again (duty -> 0%)"
+    },
+    {
+      "at": 95,
+      "text": "fan duty: 5% -> 0% (skin=Some(33.14096) die=59 trusted=true)"
+    },
+    {
+      "at": 120,
+      "text": "temp=56C reconcile: cur=unknown -> desired=quiet"
+    },
+    {
+      "at": 120,
+      "text": "temp=56C pl=10/10W (with curve write)"
+    },
+    {
+      "at": 130,
+      "text": "_FSL acquired: sv now owns the fan (duty 0% -> 5%)"
+    },
+    {
+      "at": 130,
+      "text": "fan duty: 0% -> 5% (skin=Some(35.156277) die=56 trusted=true)"
+    },
+    {
+      "at": 135,
+      "text": "load edge: trust settle restarted (power step / fan re-acquired; skin=Some(36) die=58C)"
+    },
+    {
+      "at": 135,
+      "text": "fan duty: 5% -> 10% (skin=Some(35.60869) die=58 trusted=true)"
+    },
+    {
+      "at": 140,
+      "text": "fan duty: 10% -> 13% (skin=Some(36.01084) die=58 trusted=true)"
+    },
+    {
+      "at": 145,
+      "text": "fan duty: 13% -> 15% (skin=Some(36.378155) die=58 trusted=true)"
+    },
+    {
+      "at": 150,
+      "text": "fan duty: 15% -> 18% (skin=Some(36.71869) die=58 trusted=true)"
+    },
+    {
+      "at": 155,
+      "text": "fan duty: 18% -> 20% (skin=Some(37.026585) die=58 trusted=true)"
+    },
+    {
+      "at": 160,
+      "text": "fan duty: 20% -> 23% (skin=Some(37.30983) die=58 trusted=true)"
+    },
+    {
+      "at": 165,
+      "text": "fan duty: 23% -> 25% (skin=Some(37.5625) die=57 trusted=true)"
+    },
+    {
+      "at": 170,
+      "text": "fan duty: 25% -> 27% (skin=Some(37.792492) die=57 trusted=true)"
+    },
+    {
+      "at": 175,
+      "text": "fan duty: 27% -> 29% (skin=Some(38.00062) die=57 trusted=true)"
+    },
+    {
+      "at": 180,
+      "text": "temp=57C bootstrap@180s deferred: the continuous fan owns the fan (duty 29%)"
+    },
+    {
+      "at": 180,
+      "text": "fan duty: 29% -> 31% (skin=Some(38.187675) die=57 trusted=true)"
+    },
+    {
+      "at": 180,
+      "text": "temp=57C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 185,
+      "text": "fan duty: 31% -> 33% (skin=Some(38.35441) die=57 trusted=true)"
+    },
+    {
+      "at": 190,
+      "text": "fan duty: 33% -> 35% (skin=Some(38.501545) die=56 trusted=true)"
+    },
+    {
+      "at": 195,
+      "text": "fan duty: 35% -> 36% (skin=Some(38.62979) die=56 trusted=true)"
+    },
+    {
+      "at": 200,
+      "text": "fan duty: 36% -> 38% (skin=Some(38.74663) die=56 trusted=true)"
+    },
+    {
+      "at": 205,
+      "text": "fan duty: 38% -> 40% (skin=Some(38.84567) die=56 trusted=true)"
+    },
+    {
+      "at": 210,
+      "text": "fan duty: 40% -> 41% (skin=Some(38.927536) die=56 trusted=true)"
+    },
+    {
+      "at": 215,
+      "text": "fan duty: 41% -> 42% (skin=Some(38.999657) die=56 trusted=true)"
+    },
+    {
+      "at": 220,
+      "text": "fan duty: 42% -> 44% (skin=Some(39.062386) die=55 trusted=true)"
+    },
+    {
+      "at": 225,
+      "text": "fan duty: 44% -> 45% (skin=Some(39.10925) die=55 trusted=true)"
+    },
+    {
+      "at": 230,
+      "text": "fan duty: 45% -> 46% (skin=Some(39.147625) die=55 trusted=true)"
+    },
+    {
+      "at": 235,
+      "text": "fan duty: 46% -> 48% (skin=Some(39.177814) die=55 trusted=true)"
+    },
+    {
+      "at": 240,
+      "text": "fan duty: 48% -> 49% (skin=Some(39.193302) die=55 trusted=true)"
+    },
+    {
+      "at": 240,
+      "text": "temp=55C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 245,
+      "text": "fan duty: 49% -> 50% (skin=Some(39.201427) die=55 trusted=true)"
+    },
+    {
+      "at": 250,
+      "text": "fan duty: 50% -> 51% (skin=Some(39.20245) die=55 trusted=true)"
+    },
+    {
+      "at": 255,
+      "text": "fan duty: 51% -> 52% (skin=Some(39.19663) die=55 trusted=true)"
+    },
+    {
+      "at": 260,
+      "text": "fan duty: 52% -> 53% (skin=Some(39.184208) die=55 trusted=true)"
+    },
+    {
+      "at": 265,
+      "text": "fan duty: 53% -> 54% (skin=Some(39.16542) die=54 trusted=true)"
+    },
+    {
+      "at": 270,
+      "text": "fan duty: 54% -> 55% (skin=Some(39.140495) die=54 trusted=true)"
+    },
+    {
+      "at": 280,
+      "text": "fan duty: 55% -> 56% (skin=Some(39.079926) die=54 trusted=true)"
+    },
+    {
+      "at": 285,
+      "text": "fan duty: 56% -> 57% (skin=Some(39.04445) die=54 trusted=true)"
+    },
+    {
+      "at": 290,
+      "text": "fan duty: 57% -> 58% (skin=Some(39.003433) die=54 trusted=true)"
+    },
+    {
+      "at": 295,
+      "text": "fan duty: 58% -> 59% (skin=Some(38.957077) die=54 trusted=true)"
+    },
+    {
+      "at": 300,
+      "text": "temp=54C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 305,
+      "text": "fan duty: 59% -> 60% (skin=Some(38.85592) die=54 trusted=true)"
+    },
+    {
+      "at": 315,
+      "text": "fan duty: 60% -> 61% (skin=Some(38.748505) die=54 trusted=true)"
+    },
+    {
+      "at": 320,
+      "text": "fan duty: 61% -> 62% (skin=Some(38.69086) die=54 trusted=true)"
+    },
+    {
+      "at": 330,
+      "text": "fan duty: 62% -> 63% (skin=Some(38.568317) die=54 trusted=true)"
+    },
+    {
+      "at": 340,
+      "text": "fan duty: 63% -> 64% (skin=Some(38.441025) die=53 trusted=true)"
+    },
+    {
+      "at": 350,
+      "text": "fan duty: 64% -> 65% (skin=Some(38.30932) die=53 trusted=true)"
+    },
+    {
+      "at": 360,
+      "text": "fan duty: 65% -> 66% (skin=Some(38.173508) die=53 trusted=true)"
+    },
+    {
+      "at": 360,
+      "text": "temp=53C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 375,
+      "text": "fan duty: 66% -> 67% (skin=Some(37.967804) die=53 trusted=true)"
+    },
+    {
+      "at": 390,
+      "text": "fan duty: 67% -> 68% (skin=Some(37.763725) die=53 trusted=true)"
+    },
+    {
+      "at": 405,
+      "text": "fan duty: 68% -> 69% (skin=Some(37.561108) die=53 trusted=true)"
+    },
+    {
+      "at": 420,
+      "text": "fan duty: 69% -> 70% (skin=Some(37.359802) die=53 trusted=true)"
+    },
+    {
+      "at": 420,
+      "text": "temp=53C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 440,
+      "text": "fan duty: 70% -> 71% (skin=Some(37.097675) die=53 trusted=true)"
+    },
+    {
+      "at": 465,
+      "text": "fan duty: 71% -> 72% (skin=Some(36.787815) die=53 trusted=true)"
+    },
+    {
+      "at": 480,
+      "text": "temp=53C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 495,
+      "text": "fan duty: 72% -> 73% (skin=Some(36.446056) die=53 trusted=true)"
+    },
+    {
+      "at": 530,
+      "text": "fan duty: 73% -> 74% (skin=Some(36.088478) die=52 trusted=true)"
+    },
+    {
+      "at": 540,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 580,
+      "text": "fan duty: 74% -> 75% (skin=Some(35.65474) die=52 trusted=true)"
+    },
+    {
+      "at": 600,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 645,
+      "text": "fan duty: 75% -> 76% (skin=Some(35.210953) die=52 trusted=true)"
+    },
+    {
+      "at": 660,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 720,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 780,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 840,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    }
+  ],
+  "pl_writes": [
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10
+  ],
+  "samples": [
+    {
+      "at": 0,
+      "claim": "auto:cool",
+      "die_c": 36.0,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 15,
+      "skin1_c": 31.0,
+      "skin2_c": 29.5
+    },
+    {
+      "at": 5,
+      "claim": "override:0",
+      "die_c": 31.641528746877093,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.805755940985247,
+      "skin2_c": 29.315432305548715
+    },
+    {
+      "at": 10,
+      "claim": "override:0",
+      "die_c": 30.038136777916442,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.61847327578277,
+      "skin2_c": 29.13747921960909
+    },
+    {
+      "at": 15,
+      "claim": "override:0",
+      "die_c": 29.44828183639642,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.43790251926517,
+      "skin2_c": 28.965903685279635
+    },
+    {
+      "at": 20,
+      "claim": "override:0",
+      "die_c": 29.23128633013782,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.26380312744966,
+      "skin2_c": 28.800477141395895
+    },
+    {
+      "at": 25,
+      "claim": "override:0",
+      "die_c": 29.151458144558692,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.09594317706187,
+      "skin2_c": 28.640979218056945
+    },
+    {
+      "at": 30,
+      "claim": "override:0",
+      "die_c": 29.122090996258112,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.934099056583552,
+      "skin2_c": 28.48719744306371
+    },
+    {
+      "at": 35,
+      "claim": "override:0",
+      "die_c": 29.111287426152497,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.77805516837265,
+      "skin2_c": 28.338926958878073
+    },
+    {
+      "at": 40,
+      "claim": "override:0",
+      "die_c": 29.107313014819386,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.627603641458894,
+      "skin2_c": 28.1959702497257
+    },
+    {
+      "at": 45,
+      "claim": "override:0",
+      "die_c": 29.105850910599177,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.48254405463235,
+      "skin2_c": 28.058136878479075
+    },
+    {
+      "at": 50,
+      "claim": "override:0",
+      "die_c": 29.10531303251571,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.342683169456024,
+      "skin2_c": 27.925243232970207
+    },
+    {
+      "at": 55,
+      "claim": "override:0",
+      "die_c": 29.105115158226948,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.207834672846868,
+      "skin2_c": 27.797112281395083
+    },
+    {
+      "at": 60,
+      "claim": "override:0",
+      "die_c": 46.17229745271523,
+      "duty": 0,
+      "ec_curve": "cool",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 29.66915231887181,
+      "skin2_c": 28.254155210291984
+    },
+    {
+      "at": 65,
+      "claim": "auto:quiet",
+      "die_c": 52.450962937582716,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.11393708444306,
+      "skin2_c": 28.694818457703107
+    },
+    {
+      "at": 70,
+      "claim": "override:30",
+      "die_c": 55.067333358490046,
+      "duty": 30,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 30.576827949241526,
+      "skin2_c": 29.15373551290542
+    },
+    {
+      "at": 75,
+      "claim": "override:25",
+      "die_c": 56.33642071786277,
+      "duty": 25,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 31.05717601987112,
+      "skin2_c": 29.630252188866113
+    },
+    {
+      "at": 80,
+      "claim": "override:20",
+      "die_c": 57.1098703374584,
+      "duty": 20,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 31.55435565822858,
+      "skin2_c": 30.123737743560604
+    },
+    {
+      "at": 85,
+      "claim": "override:15",
+      "die_c": 57.70098502232136,
+      "duty": 15,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 32.06776364807127,
+      "skin2_c": 30.63358403974126
+    },
+    {
+      "at": 90,
+      "claim": "override:10",
+      "die_c": 58.22502243328883,
+      "duty": 10,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 32.59681839145389,
+      "skin2_c": 31.159204734818644
+    },
+    {
+      "at": 95,
+      "claim": "override:5",
+      "die_c": 58.72438349422032,
+      "duty": 5,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 33.140959133963506,
+      "skin2_c": 31.700034499776105
+    },
+    {
+      "at": 100,
+      "claim": "override:0",
+      "die_c": 57.06861733606747,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 33.4613199423616,
+      "skin2_c": 32.017202990717806
+    },
+    {
+      "at": 105,
+      "claim": "override:0",
+      "die_c": 56.45949500709561,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 33.770199536041524,
+      "skin2_c": 32.32300467445063
+    },
+    {
+      "at": 110,
+      "claim": "override:0",
+      "die_c": 56.235411425108396,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.0680093832227,
+      "skin2_c": 32.61784691901338
+    },
+    {
+      "at": 115,
+      "claim": "override:0",
+      "die_c": 56.15297568219125,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.355146205767156,
+      "skin2_c": 32.90212249303132
+    },
+    {
+      "at": 120,
+      "claim": "override:0",
+      "die_c": 56.12264926715433,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.63199250766518,
+      "skin2_c": 33.176210088935605
+    },
+    {
+      "at": 125,
+      "claim": "auto:quiet",
+      "die_c": 56.11149280253782,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.89891708458094,
+      "skin2_c": 33.440474827431395
+    },
+    {
+      "at": 130,
+      "claim": "auto:quiet",
+      "die_c": 56.10738856856925,
+      "duty": 0,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.15627551513675,
+      "skin2_c": 33.695268743886615
+    },
+    {
+      "at": 135,
+      "claim": "override:5",
+      "die_c": 57.94534953146156,
+      "duty": 5,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.6086894420415,
+      "skin2_c": 34.145210064740276
+    },
+    {
+      "at": 140,
+      "claim": "override:10",
+      "die_c": 58.31491911235346,
+      "duty": 10,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.010843115518064,
+      "skin2_c": 34.54497974637898
+    },
+    {
+      "at": 145,
+      "claim": "override:13",
+      "die_c": 58.266929080626824,
+      "duty": 13,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.37815636915658,
+      "skin2_c": 34.909994446602376
+    },
+    {
+      "at": 150,
+      "claim": "override:15",
+      "die_c": 58.12664314616069,
+      "duty": 15,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.71868712099763,
+      "skin2_c": 35.24830902147576
+    },
+    {
+      "at": 155,
+      "claim": "override:18",
+      "die_c": 57.89108775236596,
+      "duty": 18,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.02658591913105,
+      "skin2_c": 35.55407106684995
+    },
+    {
+      "at": 160,
+      "claim": "override:20",
+      "die_c": 57.6818003773191,
+      "duty": 20,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.30983153373296,
+      "skin2_c": 35.83525650646551
+    },
+    {
+      "at": 165,
+      "claim": "override:23",
+      "die_c": 57.42086077212351,
+      "duty": 23,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.56249820156055,
+      "skin2_c": 36.08593683265577
+    },
+    {
+      "at": 170,
+      "claim": "override:25",
+      "die_c": 57.20223506757192,
+      "duty": 25,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.792491116332386,
+      "skin2_c": 36.31401459307112
+    },
+    {
+      "at": 175,
+      "claim": "override:27",
+      "die_c": 56.99917577714303,
+      "duty": 27,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.000622868791396,
+      "skin2_c": 36.520299827217166
+    },
+    {
+      "at": 180,
+      "claim": "override:29",
+      "die_c": 56.801843050442635,
+      "duty": 29,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.187676927738764,
+      "skin2_c": 36.70557354408997
+    },
+    {
+      "at": 185,
+      "claim": "override:31",
+      "die_c": 56.60661700880652,
+      "duty": 31,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.35440868371736,
+      "skin2_c": 36.870588762582756
+    },
+    {
+      "at": 190,
+      "claim": "override:33",
+      "die_c": 56.41216597329458,
+      "duty": 33,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.50154645529125,
+      "skin2_c": 37.016071514606004
+    },
+    {
+      "at": 195,
+      "claim": "override:35",
+      "die_c": 56.21800004660249,
+      "duty": 35,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.62979245926172,
+      "skin2_c": 37.14272181225744
+    },
+    {
+      "at": 200,
+      "claim": "override:36",
+      "die_c": 56.085254699790106,
+      "duty": 36,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.7466330396941,
+      "skin2_c": 37.258023873911824
+    },
+    {
+      "at": 205,
+      "claim": "override:38",
+      "die_c": 55.91378902737391,
+      "duty": 38,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.845667654992454,
+      "skin2_c": 37.35557510846397
+    },
+    {
+      "at": 210,
+      "claim": "override:40",
+      "die_c": 55.728078943212616,
+      "duty": 40,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.92753444223101,
+      "skin2_c": 37.436011676929965
+    },
+    {
+      "at": 215,
+      "claim": "override:41",
+      "die_c": 55.598444327025085,
+      "duty": 41,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.999657962262084,
+      "skin2_c": 37.50675623492274
+    },
+    {
+      "at": 220,
+      "claim": "override:42",
+      "die_c": 55.48943872265917,
+      "duty": 42,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.06238739806916,
+      "skin2_c": 37.56815612846708
+    },
+    {
+      "at": 225,
+      "claim": "override:44",
+      "die_c": 55.32670641342774,
+      "duty": 44,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.109250124899035,
+      "skin2_c": 37.613736961684715
+    },
+    {
+      "at": 230,
+      "claim": "override:45",
+      "die_c": 55.20552484824078,
+      "duty": 45,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.14762407359445,
+      "skin2_c": 37.65087495776761
+    },
+    {
+      "at": 235,
+      "claim": "override:46",
+      "die_c": 55.09962894755314,
+      "duty": 46,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.17781346827366,
+      "skin2_c": 37.67987269438269
+    },
+    {
+      "at": 240,
+      "claim": "override:48",
+      "die_c": 54.938040634373095,
+      "duty": 48,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.193302336571456,
+      "skin2_c": 37.69421261171954
+    },
+    {
+      "at": 245,
+      "claim": "override:49",
+      "die_c": 54.81727992181421,
+      "duty": 49,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.20142681522709,
+      "skin2_c": 37.70122931596373
+    },
+    {
+      "at": 250,
+      "claim": "override:50",
+      "die_c": 54.711538844156216,
+      "duty": 50,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.20245083208857,
+      "skin2_c": 37.70118525926214
+    },
+    {
+      "at": 255,
+      "claim": "override:51",
+      "die_c": 54.61132318139215,
+      "duty": 51,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.19662885625551,
+      "skin2_c": 37.69433348789999
+    },
+    {
+      "at": 260,
+      "claim": "override:52",
+      "die_c": 54.51314020517152,
+      "duty": 52,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.18420623706534,
+      "skin2_c": 37.680917979391715
+    },
+    {
+      "at": 265,
+      "claim": "override:53",
+      "die_c": 54.41570501254055,
+      "duty": 53,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.16541953093095,
+      "skin2_c": 37.661173967491116
+    },
+    {
+      "at": 270,
+      "claim": "override:54",
+      "die_c": 54.31854491411867,
+      "duty": 54,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.14049681646487,
+      "skin2_c": 37.63532825555362
+    },
+    {
+      "at": 275,
+      "claim": "override:55",
+      "die_c": 54.22148601720069,
+      "duty": 55,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.10965799831,
+      "skin2_c": 37.60359951866816
+    },
+    {
+      "at": 280,
+      "claim": "override:55",
+      "die_c": 54.18578004444179,
+      "duty": 55,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.07992439366318,
+      "skin2_c": 37.57300788854286
+    },
+    {
+      "at": 285,
+      "claim": "override:56",
+      "die_c": 54.11132885693039,
+      "duty": 56,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.04444709987298,
+      "skin2_c": 37.536703319523575
+    },
+    {
+      "at": 290,
+      "claim": "override:57",
+      "die_c": 54.022624101467784,
+      "duty": 57,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 39.00343196149531,
+      "skin2_c": 37.49489055412685
+    },
+    {
+      "at": 295,
+      "claim": "override:58",
+      "die_c": 53.928675751392575,
+      "duty": 58,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.95707744594913,
+      "skin2_c": 37.44776699722763
+    },
+    {
+      "at": 300,
+      "claim": "override:59",
+      "die_c": 53.83279839066156,
+      "duty": 59,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.90557490790121,
+      "skin2_c": 37.39552297902851
+    },
+    {
+      "at": 305,
+      "claim": "override:59",
+      "die_c": 53.79752708077484,
+      "duty": 59,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.85591813775735,
+      "skin2_c": 37.34515130218626
+    },
+    {
+      "at": 310,
+      "claim": "override:60",
+      "die_c": 53.72323579679796,
+      "duty": 60,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.80123169259089,
+      "skin2_c": 37.28977557142453
+    },
+    {
+      "at": 315,
+      "claim": "override:60",
+      "die_c": 53.695905560764636,
+      "duty": 60,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.748505121424834,
+      "skin2_c": 37.23638441754731
+    },
+    {
+      "at": 320,
+      "claim": "override:61",
+      "die_c": 53.62453563459924,
+      "duty": 61,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.690858891954065,
+      "skin2_c": 37.17809742293795
+    },
+    {
+      "at": 325,
+      "claim": "override:62",
+      "die_c": 53.536964411838696,
+      "duty": 62,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.628469316798146,
+      "skin2_c": 37.11509004663263
+    },
+    {
+      "at": 330,
+      "claim": "override:62",
+      "die_c": 53.504748759346846,
+      "duty": 62,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.5683156833984,
+      "skin2_c": 37.05434075308034
+    },
+    {
+      "at": 335,
+      "claim": "override:63",
+      "die_c": 53.431581588904805,
+      "duty": 63,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.50350856562657,
+      "skin2_c": 36.988959322655184
+    },
+    {
+      "at": 340,
+      "claim": "override:63",
+      "die_c": 53.404664891130494,
+      "duty": 63,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.44102403043943,
+      "skin2_c": 36.92592105725401
+    },
+    {
+      "at": 345,
+      "claim": "override:64",
+      "die_c": 53.33344709718873,
+      "duty": 64,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.37396954664115,
+      "skin2_c": 36.85833268803954
+    },
+    {
+      "at": 350,
+      "claim": "override:64",
+      "die_c": 53.30724753495197,
+      "duty": 64,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.30931818740156,
+      "skin2_c": 36.79316657697607
+    },
+    {
+      "at": 355,
+      "claim": "override:65",
+      "die_c": 53.236293560431,
+      "duty": 65,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.24017453503036,
+      "skin2_c": 36.72352662065621
+    },
+    {
+      "at": 360,
+      "claim": "override:65",
+      "die_c": 53.21019105193533,
+      "duty": 65,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.17350887965026,
+      "skin2_c": 36.656382448060555
+    },
+    {
+      "at": 365,
+      "claim": "override:66",
+      "die_c": 53.139272781490405,
+      "duty": 66,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.102423120263715,
+      "skin2_c": 36.58483532074375
+    },
+    {
+      "at": 370,
+      "claim": "override:66",
+      "die_c": 53.11318340779028,
+      "duty": 66,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 38.0338849598516,
+      "skin2_c": 36.51585232708393
+    },
+    {
+      "at": 375,
+      "claim": "override:66",
+      "die_c": 53.103585663572964,
+      "duty": 66,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.967803096575246,
+      "skin2_c": 36.44934157266608
+    },
+    {
+      "at": 380,
+      "claim": "override:67",
+      "die_c": 53.038739156587425,
+      "duty": 67,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.89728020712496,
+      "skin2_c": 36.37840516284111
+    },
+    {
+      "at": 385,
+      "claim": "override:67",
+      "die_c": 53.01488345983566,
+      "duty": 67,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.829284744298334,
+      "skin2_c": 36.310010999543145
+    },
+    {
+      "at": 390,
+      "claim": "override:67",
+      "die_c": 53.00610743944587,
+      "duty": 67,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.76372612920124,
+      "skin2_c": 36.2440679727566
+    },
+    {
+      "at": 395,
+      "claim": "override:68",
+      "die_c": 52.94156322776279,
+      "duty": 68,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.693707735559315,
+      "skin2_c": 36.17367894412023
+    },
+    {
+      "at": 400,
+      "claim": "override:68",
+      "die_c": 52.91781873923797,
+      "duty": 68,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.626198688224896,
+      "skin2_c": 36.10581254475184
+    },
+    {
+      "at": 405,
+      "claim": "override:68",
+      "die_c": 52.90908363006856,
+      "duty": 68,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.561109056273224,
+      "skin2_c": 36.04037836768678
+    },
+    {
+      "at": 410,
+      "claim": "override:69",
+      "die_c": 52.84455446878238,
+      "duty": 69,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.49154283817713,
+      "skin2_c": 35.9704799524185
+    },
+    {
+      "at": 415,
+      "claim": "override:69",
+      "die_c": 52.82081551698915,
+      "duty": 69,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.42446976114623,
+      "skin2_c": 35.90308658362632
+    },
+    {
+      "at": 420,
+      "claim": "override:69",
+      "die_c": 52.812082444669464,
+      "duty": 69,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.35980047502549,
+      "skin2_c": 35.83810848448448
+    },
+    {
+      "at": 425,
+      "claim": "override:70",
+      "die_c": 52.74755403269842,
+      "duty": 70,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.29063953824365,
+      "skin2_c": 35.76864980204219
+    },
+    {
+      "at": 430,
+      "claim": "override:70",
+      "die_c": 52.72381535656283,
+      "duty": 70,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.2239572178983,
+      "skin2_c": 35.70168040676068
+    },
+    {
+      "at": 435,
+      "claim": "override:70",
+      "die_c": 52.71508238565192,
+      "duty": 70,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.159664684373695,
+      "skin2_c": 35.637111086602644
+    },
+    {
+      "at": 440,
+      "claim": "override:70",
+      "die_c": 52.71186970519344,
+      "duty": 70,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.09767629156425,
+      "skin2_c": 35.57485582674633
+    },
+    {
+      "at": 445,
+      "claim": "override:71",
+      "die_c": 52.64937213189535,
+      "duty": 71,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 37.03110016920098,
+      "skin2_c": 35.508022401420774
+    },
+    {
+      "at": 450,
+      "claim": "override:71",
+      "die_c": 52.62638055955588,
+      "duty": 71,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.96691002769404,
+      "skin2_c": 35.443584178274754
+    },
+    {
+      "at": 455,
+      "claim": "override:71",
+      "die_c": 52.61792243277198,
+      "duty": 71,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.90502035733748,
+      "skin2_c": 35.38145531712497
+    },
+    {
+      "at": 460,
+      "claim": "override:71",
+      "die_c": 52.61481086181736,
+      "duty": 71,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.84534871295529,
+      "skin2_c": 35.32155305416184
+    },
+    {
+      "at": 465,
+      "claim": "override:71",
+      "die_c": 52.61366617883341,
+      "duty": 71,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.78781560407364,
+      "skin2_c": 35.26379759169726
+    },
+    {
+      "at": 470,
+      "claim": "override:72",
+      "die_c": 52.551929379290584,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.72553509544736,
+      "skin2_c": 35.20130269828187
+    },
+    {
+      "at": 475,
+      "claim": "override:72",
+      "die_c": 52.529217679975055,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.66548661980873,
+      "skin2_c": 35.14104752105923
+    },
+    {
+      "at": 480,
+      "claim": "override:72",
+      "die_c": 52.52086251272281,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.60759018469514,
+      "skin2_c": 35.08295179221304
+    },
+    {
+      "at": 485,
+      "claim": "override:72",
+      "die_c": 52.51778881846315,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.55176866444482,
+      "skin2_c": 35.02693812059609
+    },
+    {
+      "at": 490,
+      "claim": "override:72",
+      "die_c": 52.51665806953658,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.49794769745535,
+      "skin2_c": 34.97293188863509
+    },
+    {
+      "at": 495,
+      "claim": "override:72",
+      "die_c": 52.51624209025337,
+      "duty": 72,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.44605558712421,
+      "skin2_c": 34.92086115293021
+    },
+    {
+      "at": 500,
+      "claim": "override:73",
+      "die_c": 52.45477336582075,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.38921391275778,
+      "skin2_c": 34.86384725483536
+    },
+    {
+      "at": 505,
+      "claim": "override:73",
+      "die_c": 52.43216028582696,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.334409352330496,
+      "skin2_c": 34.80887664290034
+    },
+    {
+      "at": 510,
+      "claim": "override:73",
+      "die_c": 52.42384139859568,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.281568898964075,
+      "skin2_c": 34.75587608904442
+    },
+    {
+      "at": 515,
+      "claim": "override:73",
+      "die_c": 52.42078105100986,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.23062216222903,
+      "skin2_c": 34.70477498956323
+    },
+    {
+      "at": 520,
+      "claim": "override:73",
+      "die_c": 52.4196552120502,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.18150127437535,
+      "skin2_c": 34.65550527107527
+    },
+    {
+      "at": 525,
+      "claim": "override:73",
+      "die_c": 52.41924103904287,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.13414079992372,
+      "skin2_c": 34.60800129983927
+    },
+    {
+      "at": 530,
+      "claim": "override:73",
+      "die_c": 52.419088673308394,
+      "duty": 73,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.08847764849688,
+      "skin2_c": 34.562199794321394
+    },
+    {
+      "at": 535,
+      "claim": "override:74",
+      "die_c": 52.35771692688077,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 36.03764169719324,
+      "skin2_c": 34.51123044731421
+    },
+    {
+      "at": 540,
+      "claim": "override:74",
+      "die_c": 52.33513952310126,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.98862762439976,
+      "skin2_c": 34.46208775950408
+    },
+    {
+      "at": 545,
+      "claim": "override:74",
+      "die_c": 52.32683376041575,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.94137013692884,
+      "skin2_c": 34.414706266371276
+    },
+    {
+      "at": 550,
+      "claim": "override:74",
+      "die_c": 52.323778241080504,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.895806281595405,
+      "skin2_c": 34.369022849538894
+    },
+    {
+      "at": 555,
+      "claim": "override:74",
+      "die_c": 52.322654178334965,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.85187536135502,
+      "skin2_c": 34.324976652690864
+    },
+    {
+      "at": 560,
+      "claim": "override:74",
+      "die_c": 52.32224065876029,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.80951885444743,
+      "skin2_c": 34.28250900050334
+    },
+    {
+      "at": 565,
+      "claim": "override:74",
+      "die_c": 52.32208853341025,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.76868033643789,
+      "skin2_c": 34.24156332048145
+    },
+    {
+      "at": 570,
+      "claim": "override:74",
+      "die_c": 52.32203256962149,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.72930540505239,
+      "skin2_c": 34.202085067597295
+    },
+    {
+      "at": 575,
+      "claim": "override:74",
+      "die_c": 52.32201198169415,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.691341607706704,
+      "skin2_c": 34.164021651628836
+    },
+    {
+      "at": 580,
+      "claim": "override:74",
+      "die_c": 52.32200440781895,
+      "duty": 74,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.654738371632604,
+      "skin2_c": 34.12732236710275
+    },
+    {
+      "at": 585,
+      "claim": "override:75",
+      "die_c": 52.2606859273396,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.61263764292664,
+      "skin2_c": 34.08512903216642
+    },
+    {
+      "at": 590,
+      "claim": "override:75",
+      "die_c": 52.23812811900738,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.57204573644049,
+      "skin2_c": 34.044447838307846
+    },
+    {
+      "at": 595,
+      "claim": "override:75",
+      "die_c": 52.22982956508407,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.53290857841909,
+      "skin2_c": 34.005224592829464
+    },
+    {
+      "at": 600,
+      "claim": "override:75",
+      "die_c": 52.22677669770423,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.495174033023595,
+      "skin2_c": 33.9674070452126
+    },
+    {
+      "at": 605,
+      "claim": "override:75",
+      "die_c": 52.22565361055857,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.45879183287952,
+      "skin2_c": 33.930944817512916
+    },
+    {
+      "at": 610,
+      "claim": "override:75",
+      "die_c": 52.22524044988703,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.42371351211402,
+      "skin2_c": 33.895789337250335
+    },
+    {
+      "at": 615,
+      "claim": "override:75",
+      "die_c": 52.22508845657007,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.38989234179297,
+      "skin2_c": 33.86189377270414
+    },
+    {
+      "at": 620,
+      "claim": "override:75",
+      "die_c": 52.22503254135356,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.35728326767188,
+      "skin2_c": 33.82921297052696
+    },
+    {
+      "at": 625,
+      "claim": "override:75",
+      "die_c": 52.22501197129497,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.32584285017773,
+      "skin2_c": 33.79770339559457
+    },
+    {
+      "at": 630,
+      "claim": "override:75",
+      "die_c": 52.2250044039933,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.29552920654173,
+      "skin2_c": 33.76732307301138
+    },
+    {
+      "at": 635,
+      "claim": "override:75",
+      "die_c": 52.2250016201386,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.266301955005986,
+      "skin2_c": 33.738031532194384
+    },
+    {
+      "at": 640,
+      "claim": "override:75",
+      "die_c": 52.22500059601568,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.23812216102968,
+      "skin2_c": 33.70978975296098
+    },
+    {
+      "at": 645,
+      "claim": "override:75",
+      "die_c": 52.225000219261915,
+      "duty": 75,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.21095228542314,
+      "skin2_c": 33.682560113548995
+    },
+    {
+      "at": 650,
+      "claim": "override:76",
+      "die_c": 52.16368438645558,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.17794684075903,
+      "skin2_c": 33.64949704691784
+    },
+    {
+      "at": 655,
+      "claim": "override:76",
+      "die_c": 52.14112755214782,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.14612425800287,
+      "skin2_c": 33.61761890727301
+    },
+    {
+      "at": 660,
+      "claim": "override:76",
+      "die_c": 52.132829356548086,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.11544214529153,
+      "skin2_c": 33.586883228742295
+    },
+    {
+      "at": 665,
+      "claim": "override:76",
+      "die_c": 52.129776620988125,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.085859630017865,
+      "skin2_c": 33.55724906736183
+    },
+    {
+      "at": 670,
+      "claim": "override:76",
+      "die_c": 52.128653582336284,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.05733730438306,
+      "skin2_c": 33.5286769465334
+    },
+    {
+      "at": 675,
+      "claim": "override:76",
+      "die_c": 52.12824043950463,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.02983717290026,
+      "skin2_c": 33.501128804436405
+    },
+    {
+      "at": 680,
+      "claim": "override:76",
+      "die_c": 52.128088452750596,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 35.003322601779566,
+      "skin2_c": 33.47456794332451
+    },
+    {
+      "at": 685,
+      "claim": "override:76",
+      "die_c": 52.12803253994846,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.977758270127055,
+      "skin2_c": 33.44895898063942
+    },
+    {
+      "at": 690,
+      "claim": "override:76",
+      "die_c": 52.128011970778054,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.95311012289265,
+      "skin2_c": 33.424267801876674
+    },
+    {
+      "at": 695,
+      "claim": "override:76",
+      "die_c": 52.12800440380314,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.92934532550438,
+      "skin2_c": 33.400461515140634
+    },
+    {
+      "at": 700,
+      "claim": "override:76",
+      "die_c": 52.12800162006864,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.90643222012835,
+      "skin2_c": 33.37750840732815
+    },
+    {
+      "at": 705,
+      "claim": "override:76",
+      "die_c": 52.128000595989946,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.88434028349639,
+      "skin2_c": 33.35537790188255
+    },
+    {
+      "at": 710,
+      "claim": "override:76",
+      "die_c": 52.12800021925245,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.86304008624504,
+      "skin2_c": 33.334040518061634
+    },
+    {
+      "at": 715,
+      "claim": "override:76",
+      "die_c": 52.12800008065847,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.84250325371176,
+      "skin2_c": 33.31346783166547
+    },
+    {
+      "at": 720,
+      "claim": "override:76",
+      "die_c": 52.12800002967259,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.82270242813615,
+      "skin2_c": 33.293632437171595
+    },
+    {
+      "at": 725,
+      "claim": "override:76",
+      "die_c": 52.12800001091593,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.80361123221582,
+      "skin2_c": 33.27450791122729
+    },
+    {
+      "at": 730,
+      "claim": "override:76",
+      "die_c": 52.128000004015746,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.78520423396837,
+      "skin2_c": 33.25606877745017
+    },
+    {
+      "at": 735,
+      "claim": "override:76",
+      "die_c": 52.12800000147731,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.76745691285263,
+      "skin2_c": 33.23829047249031
+    },
+    {
+      "at": 740,
+      "claim": "override:76",
+      "die_c": 52.12800000054347,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.75034562710408,
+      "skin2_c": 33.22114931330865
+    },
+    {
+      "at": 745,
+      "claim": "override:76",
+      "die_c": 52.12800000019993,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.73384758224091,
+      "skin2_c": 33.204622465628034
+    },
+    {
+      "at": 750,
+      "claim": "override:76",
+      "die_c": 52.12800000007355,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.71794080069878,
+      "skin2_c": 33.18868791351498
+    },
+    {
+      "at": 755,
+      "claim": "override:76",
+      "die_c": 52.12800000002706,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.702604092553806,
+      "skin2_c": 33.173324430051565
+    },
+    {
+      "at": 760,
+      "claim": "override:76",
+      "die_c": 52.128000000009955,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.68781702729481,
+      "skin2_c": 33.15851154905836
+    },
+    {
+      "at": 765,
+      "claim": "override:76",
+      "die_c": 52.12800000000366,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.67355990660719,
+      "skin2_c": 33.1442295378308
+    },
+    {
+      "at": 770,
+      "claim": "override:76",
+      "die_c": 52.12800000000134,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.65981373813215,
+      "skin2_c": 33.13045937085265
+    },
+    {
+      "at": 775,
+      "claim": "override:76",
+      "die_c": 52.1280000000005,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.64656021016643,
+      "skin2_c": 33.11718270445145
+    },
+    {
+      "at": 780,
+      "claim": "override:76",
+      "die_c": 52.128000000000185,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.633781667268664,
+      "skin2_c": 33.10438185236243
+    },
+    {
+      "at": 785,
+      "claim": "override:76",
+      "die_c": 52.12800000000007,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.62146108674004,
+      "skin2_c": 33.092039762167985
+    },
+    {
+      "at": 790,
+      "claim": "override:76",
+      "die_c": 52.12800000000003,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.609582055947826,
+      "skin2_c": 33.08013999258168
+    },
+    {
+      "at": 795,
+      "claim": "override:76",
+      "die_c": 52.12800000000001,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.598128750461555,
+      "skin2_c": 33.06866669154625
+    },
+    {
+      "at": 800,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.587085912972846,
+      "skin2_c": 33.05760457511662
+    },
+    {
+      "at": 805,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.57643883297064,
+      "skin2_c": 33.046938907099644
+    },
+    {
+      "at": 810,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.56617332714487,
+      "skin2_c": 33.03665547942357
+    },
+    {
+      "at": 815,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.55627572049243,
+      "skin2_c": 33.026740593211045
+    },
+    {
+      "at": 820,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.54673282810027,
+      "skin2_c": 33.01718104053036
+    },
+    {
+      "at": 825,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.53753193758135,
+      "skin2_c": 33.00796408680079
+    },
+    {
+      "at": 830,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.528660792140094,
+      "skin2_c": 32.999077453828455
+    },
+    {
+      "at": 835,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.52010757424471,
+      "skin2_c": 32.990509303450125
+    },
+    {
+      "at": 840,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.51186088988469,
+      "skin2_c": 32.98224822176326
+    },
+    {
+      "at": 845,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.50390975339247,
+      "skin2_c": 32.97428320392117
+    },
+    {
+      "at": 850,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.496243572809114,
+      "skin2_c": 32.966603639473135
+    },
+    {
+      "at": 855,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.4888521357744,
+      "skin2_c": 32.959199298229876
+    },
+    {
+      "at": 860,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.48172559592263,
+      "skin2_c": 32.95206031663558
+    },
+    {
+      "at": 865,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.474854459765986,
+      "skin2_c": 32.94517718462839
+    },
+    {
+      "at": 870,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.46822957404792,
+      "skin2_c": 32.938540732971724
+    },
+    {
+      "at": 875,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.46184211354985,
+      "skin2_c": 32.93214212103964
+    },
+    {
+      "at": 880,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.455683569334795,
+      "skin2_c": 32.925972825039985
+    },
+    {
+      "at": 885,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.44974573741235,
+      "skin2_c": 32.92002462665956
+    },
+    {
+      "at": 890,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.4440207078099,
+      "skin2_c": 32.91428960211626
+    },
+    {
+      "at": 895,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.43850085403548,
+      "skin2_c": 32.90876011160356
+    },
+    {
+      "at": 900,
+      "claim": "override:76",
+      "die_c": 52.128,
+      "duty": 76,
+      "ec_curve": "quiet",
+      "mode": "sv",
+      "pl_w": 10,
+      "skin1_c": 34.43317882291832,
+      "skin2_c": 32.90342878911328
+    }
+  ],
+  "scenario": "battery-clamp"
+}

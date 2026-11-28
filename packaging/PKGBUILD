@@ -1,0 +1,123 @@
+# Arch local package for SV v2 (Panasonic CF-SV1, CFSV1* only).
+# Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
+pkgname=(sv)
+pkgver=2.1.0
+pkgrel=2
+pkgdesc='Temperature-driven fan and power governor for the Panasonic CF-SV1'
+arch=('x86_64')
+url='https://github.com/numuly/sv-power-utility'
+license=('MIT')
+makedepends=('cargo' 'rust' 'sudo')
+depends=('systemd' 'python' 'bash' 'acpi_call-dkms' 'dkms')
+optdepends=('power-profiles-daemon: show the active PPD profile in sv status')
+install=sv.install
+source=("sv-$pkgver.tar.gz" 'vendor.tar.gz' '50-sv.preset' 'sv.env' 'sv-acpi_call.conf')
+sha256sums=('7f8fff96111874d8acb6a562169b982dc1fafe09b65ce02bd6c365069f51a916'
+            '9a64795cce0c7ec22453584f8c636f765379d1c0a2898e996ebf02a66ae3703e'
+            '83f5b03fc1ae830a8e4fabf7b100936abe80d6f81ac3b15d29b0179f20769a49'
+            '3f4b183db2db39c09701e6d1e43da2643dbe3a435ef01eba9607896eec7d6850'
+            '59f2e0e96790ca630f918771fa44460c0dad0ddeb1970594e6388de851160fec')
+# Keep binaries byte-for-byte as built so the generated manifest matches them.
+options=('!strip')
+
+prepare() {
+  cd "$srcdir/sv-$pkgver"
+  mkdir -p .cargo
+  printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' \
+    '[source.vendored-sources]' 'directory = "../vendor"' \
+    '[net]' 'offline = true' > .cargo/config.toml
+
+  # Relocate every runtime path listed in packaging/README.md. The checkout keeps
+  # the single-node /usr/local defaults; only this build tree is rewritten.
+  sed -i \
+    -e 's|/usr/local/lib/sv/manifest.sha256|/usr/share/sv/manifest.sha256|g' \
+    -e 's|/usr/local/bin|/usr/bin|g' \
+    -e 's|/usr/local/lib/sv|/usr/lib/sv|g' \
+    -e 's|/usr/local/share/doc/sv|/usr/share/doc/sv|g' \
+    -e 's|/root/sv1/ec/evidence|/var/lib/sv/evidence|g' \
+    systemd/*.service systemd/*.timer systemd/*.path \
+    systemd/sv.service.d/*.conf systemd/sv-sentinel.service.d/*.conf \
+    scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
+    scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py \
+    crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
+  sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/lib/sv")|' \
+    scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
+}
+
+build() {
+  cd "$srcdir/sv-$pkgver"
+  cargo build --frozen --release --all-features --workspace
+}
+
+check() {
+  cd "$srcdir/sv-$pkgver"
+  # The socket test requires root or the sv service account as its peer. makepkg refuses to
+  # run as root, so re-exec just the test suite with sudo; the build itself stays unprivileged.
+  if [ "$(id -u)" -eq 0 ]; then
+    LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 \
+      cargo test --frozen --workspace --all-features -- --test-threads=1
+  else
+    sudo -E env LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 \
+      cargo test --frozen --workspace --all-features -- --test-threads=1
+  fi
+}
+
+package_sv() {
+  cd "$srcdir/sv-$pkgver"
+  depends=('systemd' 'python' 'bash' 'acpi_call-dkms' 'dkms')
+  backup=('etc/sv.conf' 'etc/sv-hw.conf' 'etc/sv-profiles.conf' 'etc/default/sv')
+
+  install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/lib/sv"
+  install -m 0755 target/release/sv "$pkgdir/usr/bin/sv"
+  install -m 0755 target/release/sv-hw "$pkgdir/usr/bin/sv-hw"
+  install -m 0755 target/release/sv-tray "$pkgdir/usr/bin/sv-tray"
+  install -m 0755 scripts/soak-sample.py "$pkgdir/usr/bin/sv-soak-sample"
+  install -m 0755 scripts/soak-verdict.py "$pkgdir/usr/bin/sv-soak-verdict"
+  install -m 0755 scripts/soak-drive.py "$pkgdir/usr/bin/sv-soak-drive"
+  install -m 0644 scripts/soak_common.py "$pkgdir/usr/lib/sv/soak_common.py"
+  install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/lib/sv/sv-epp.sh"
+  install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/lib/sv/sv-acpi-guard.sh"
+  install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/lib/sv/sv-sentinel.sh"
+  install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/lib/sv/sv-paths.sh"
+
+  install -d -m 0755 "$pkgdir/usr/lib/systemd/system/sv.service.d" \
+    "$pkgdir/usr/lib/systemd/system/sv-sentinel.service.d"
+  install -m 0644 systemd/*.service systemd/*.timer systemd/*.path \
+    "$pkgdir/usr/lib/systemd/system/"
+  install -m 0644 systemd/sv.service.d/*.conf "$pkgdir/usr/lib/systemd/system/sv.service.d/"
+  install -m 0644 systemd/sv-sentinel.service.d/*.conf \
+    "$pkgdir/usr/lib/systemd/system/sv-sentinel.service.d/"
+  install -d -m 0755 "$pkgdir/usr/lib/sysusers.d" "$pkgdir/usr/lib/tmpfiles.d" \
+    "$pkgdir/usr/lib/udev/rules.d"
+  install -m 0644 packaging/sv.sysusers "$pkgdir/usr/lib/sysusers.d/sv.conf"
+  install -m 0644 systemd/sv-sentinel.tmpfiles.conf \
+    "$pkgdir/usr/lib/tmpfiles.d/sv-sentinel.conf"
+  install -m 0644 systemd/64-sv-epp-power.rules \
+    "$pkgdir/usr/lib/udev/rules.d/64-sv-epp-power.rules"
+
+  install -d -m 0755 "$pkgdir/etc"
+  install -m 0644 systemd/sv.conf.example "$pkgdir/etc/sv.conf"
+  # r184 S4: example stays the sim baseline; installed config enables the measured 0xFF path.
+  sed -i -e 's/^# vendor_perf = .*/vendor_perf = true/' \
+    -e 's/^# vendor_vr_fallback_c = .*/vendor_vr_fallback_c = 55/' \
+    "$pkgdir/etc/sv.conf"
+  install -m 0644 systemd/sv-hw.conf.example "$pkgdir/etc/sv-hw.conf"
+  install -m 0644 systemd/sv-profiles.conf.example "$pkgdir/etc/sv-profiles.conf"
+
+  install -d -m 0755 "$pkgdir/usr/share/sv" "$pkgdir/var/lib/sv/evidence"
+  install -d -m 2775 "$pkgdir/var/lib/sv"
+  ( cd target/release && sha256sum sv sv-hw sv-tray ) \
+    > "$pkgdir/usr/share/sv/manifest.sha256"
+
+  install -d -m 0755 "$pkgdir/usr/share/man/man1" "$pkgdir/usr/share/doc/sv"
+  install -m 0644 docs/man/sv.1 "$pkgdir/usr/share/man/man1/sv.1"
+  install -m 0644 README.md DESIGN.md REPRODUCIBLE.md DEPLOYMENT.md \
+    docs/FINDINGS.md docs/GATES.md docs/GLOSSARY.md docs/OWNERSHIP.md \
+    docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md \
+    "$pkgdir/usr/share/doc/sv/"
+  install -Dm644 50-sv.preset "$pkgdir/usr/lib/systemd/system-preset/50-sv.preset"
+  install -Dm644 sv.env "$pkgdir/etc/default/sv"
+  install -Dm644 sv-acpi_call.conf "$pkgdir/etc/modules-load.d/sv-acpi_call.conf"
+  # Enablement and closed-loop arming live in sv.install: Arch does not run
+  # presets by default. /etc/default/sv is the explicit reversible switch.
+}

@@ -1,0 +1,30 @@
+# Three-profile safety baseline, read by `sv-hw` via
+#   --profile-config /etc/sv-profiles.conf
+#
+# Every system power profile MUST pin a `fan_profile`. Otherwise a REFM/SEFM
+# switch can overwrite EC 0x79 with the firmware default until the next
+# re-assert. Keep the baseline at `cool`: if sv dies, the machine must not run
+# hotter than cool.
+#
+# deploy.sh installs this template only when the file is absent. The full
+# upstream `panafanpwrd.conf` dialect is also accepted here (unknown keys are
+# warned about, never silently dropped).
+#
+# Platform support is CFSV1* only; a config selects a fan_profile NAME, it does not define
+# the hardware contract and cannot add a model. See docs/PLATFORMS.md.
+#
+# TASKS r145 S2 / r146 S3.1: the model id is SELECTED by the detected DMI
+# `product_name` (CFSV1*), never merged: only `[platform.<detected-id>.profile.*]`
+# is used. A known id with NO matching section is a START FAILURE (lists the ids
+# present); `--force-platform` with no id ignores all `[platform.*]` sections with
+# a warning. `[daemon] platform_id_override = <id>` in sv-hw.conf picks another id
+# for a drill (it does not bypass the platform check).
+
+[platform.CFSV1-2.profile.performance]
+fan_profile = cool
+
+[platform.CFSV1-2.profile.balanced]
+fan_profile = cool
+
+[platform.CFSV1-2.profile.power-saver]
+fan_profile = cool

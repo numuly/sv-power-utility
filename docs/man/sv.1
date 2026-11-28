@@ -1,0 +1,107 @@
+.\" sv(1) — the SV1 thermal/power governor and its CLI (TASKS r66 T80).
+.\"
+.\" Deliberately small: the design history lives in DESIGN.md, the operator's rules in
+.\" README.md / AGENTS.md. This page only answers "what is this, what can I type, what does the
+.\" exit code mean, and what may I NOT assume".
+.TH SV 1 "2026-11-14" "sv 2.0.0" "User Commands"
+.SH NAME
+sv \- thermal/power governor and control CLI for the Panasonic CF-SV1
+.SH SYNOPSIS
+.B sv
+[\fB\-\-config\fR \fIPATH\fR] [\fB\-\-json\fR] [\fB\-\-dry\-run\fR] \fICOMMAND\fR [\fIARG\fR...]
+.br
+.B sv
+[\fB\-\-config\fR \fIPATH\fR] \fBhelp\fR [\fICOMMAND\fR | \fB\-\-all\fR]
+.SH DESCRIPTION
+.B sv
+is two processes:
+.TP
+.B sv
+the unprivileged governor (systemd unit \fBsv.service\fR, user \fBsv\fR). It reads
+temperatures, the user's tier and the control mode, decides a fan curve and a power limit,
+and asks the executor to apply them. It also provides this CLI.
+.TP
+.B sv-hw
+the privileged executor (systemd unit \fBsv-hw.service\fR). It is the writer of the EC
+registers (fan \fB0x77\fR/\fB0x79\fR, power limits \fB0xCA\fR/\fB0xCB\fR), drops
+privileges after opening the mailbox, and serves \fI/run/sv/control.sock\fR.
+The ONE exception is the thermal sentinel (\fBsv-sentinel.timer\fR): after it has
+CONFIRMED the executor is stopped, it may write the EC directly to release the fan
+and pin the cool curve. No CLI, tray or script is allowed to do that.
+.PP
+The CLI sends typed requests over that socket, and reads/writes the policy files. It does not
+touch the EC itself.
+.SH COMMANDS
+Every command is documented in full by \fBsv help \fICOMMAND\fR; \fBsv help \-\-all\fR lists
+them with their arguments. The main groups:
+.TP
+Read-only
+\fBstatus\fR, \fBsensors\fR, \fBoverview\fR, \fBpl\fR, \fBfan\-profile\fR, \fBpolicy\fR,
+\fBdoctor\fR, \fBprobe\fR.
+.TP
+Policy
+\fBtier\fR (\fBauto\fR|power\-saver|balanced|performance), \fBfirmware\fR (on=system|off=sv),
+\fBturbo\fR (\fBauto\fR|on|off).  \fBintent\fR and \fBmode\fR are hidden compatibility aliases.
+.TP
+Writes (root or the \fBsv\fR service account)
+\fBpl\fR, \fBfan\-speed\fR, \fBfan\-profile\fR, \fBrestore\fR, \fBoff\fR, \fBon\fR,
+\fBautostart\fR.
+.PP
+\fB\-\-dry\-run\fR prints what would be sent and sends nothing.
+.SH EXIT STATUS
+.TP
+.B 0
+success
+.TP
+.B 1
+error (a step failed; the reason is printed)
+.TP
+.B 2
+usage error, including an out-of-range value (\fBsv pl 99\fR) -- the CLI refuses it before
+anything is sent
+.TP
+.B 3
+executor unreachable (is \fBsv-hw.service\fR running? did it lose the accessor lock?)
+.TP
+.B 4
+refused by the executor: a write from a peer that is neither root nor the \fBsv\fR account,
+a partial/unknown request, or a request refused while the executor is shadowing (the reason
+is printed)
+.SH FILES
+.TP
+.I /etc/sv.conf
+governor configuration; \fB\-\-config\fR overrides it. Its \fIintent_file\fR and
+\fImode_file\fR keys choose the policy files below.
+.TP
+.I /var/lib/sv/tier ", " /var/lib/sv/mode
+user intent and control mode (defaults; see \fIintent_file\fR/\fImode_file\fR).
+.TP
+.I /run/sv/control.sock
+the executor's socket (\fBroot:sv\-ctl\fR, mode 0660).
+.TP
+.I /run/sv-sentinel/
+heartbeat, published fan source/auto tier, and the OS-lever record the sentinel and
+\fBsv\-epp\fR use.
+.TP
+.I /etc/sv-hw.conf
+executor configuration (socket, \fBrun_as\fR, mode).
+.SH PERMISSIONS
+Reads are open to any user that can reach the socket. \fBEvery EC write\fR is accepted only
+from root or the \fBsv\fR service account; membership in \fBsv\-ctl\fR grants \fBreads only\fR.
+Policy files are ordinary files: writing \fItier\fR/\fImode\fR follows their permissions, which
+is why \fBsv restore\fR (a five\-line plan, six actions) says which half needs root.
+.SH SAFETY NOTES
+.IP \(bu 2
+EC register \fB0x79\fR is write-only. No command can verify what the EC actually holds;
+\fBstatus\fR's fan field is the last command's claim, not a read-back.
+.IP \(bu 2
+An EC read is a write to \fI/proc/acpi/call\fR, so exactly one process may access the mailbox
+at a time (live or shadow). A second \fBsv\-hw\fR exits with status 3.
+.IP \(bu 2
+The fail-safe direction is always cooler: if a component fails, the machine must not end up
+hotter than the \fBcool\fR baseline.
+.IP \(bu 2
+An unknown AC/power state is treated as "on battery" for control purposes (10 W cap,
+power-saver, no firmware performance policy), never as AC.
+.SH SEE ALSO
+\fBsv help\fR, \fBsv doctor\fR, /usr/local/share/doc/sv/DESIGN.md, /usr/local/share/doc/sv/README.md

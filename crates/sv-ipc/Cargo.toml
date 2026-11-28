@@ -1,0 +1,17 @@
+[package]
+name = "sv-ipc"
+description = "sv v2 — IPC contracts (the typed executor protocol + the observability shapes)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sv-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

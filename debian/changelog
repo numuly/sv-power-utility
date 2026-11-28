@@ -1,0 +1,18 @@
+sv (2.1.0-3) unstable; urgency=medium
+
+  * Proper source build with dpkg-buildpackage: vendored offline cargo build,
+    dh_shlibdeps computes real glibc dependencies for the host (no weak-symbol
+    warning on glibc 2.38, no --force-depends needed).
+  * Newbie-friendly install: add human users to sv-ctl with Debian's adduser,
+    enable units via a systemd preset, and arm the closed loop on CFSV1*.
+  * Explicit reversible switch in /etc/default/sv (a conffile).
+  * Add prerm/postrm so remove and upgrade stop the stack cleanly.
+
+ -- sv v2 <sv@example.invalid>  Sat, 28 Nov 2026 11:10:00 +0800
+
+sv (2.1.0-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu package for the Panasonic CF-SV1 governor.
+  * Offline-vendored build; no preset enables the closed loop automatically.
+
+ -- sv v2 <sv@example.invalid>  Tue, 24 Nov 2026 14:00:00 +0800

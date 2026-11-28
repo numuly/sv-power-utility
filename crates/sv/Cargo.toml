@@ -1,0 +1,30 @@
+[package]
+name = "sv"
+description = "sv v2 — temperature-driven fan quiet/cool governor (unprivileged)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "sv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sv"
+path = "src/main.rs"
+
+[dependencies]
+sv-core = { workspace = true }
+sv-client = { workspace = true }
+sv-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rustix = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+# TASKS S4 (round 26) — an external writer releases `_FSL` behind the governor's back.
+# The continuous loop must notice (the claim moved while its duty still says it owns the fan)
+# and re-acquire within a tick; without the fix it idles until the duty happens to change.
+duration = 600
+ambient_c = 25
+[init]
+ac = true
+mode = "sv"
+tier = "balanced"
+fan_continuous = true
+
+[[events]]
+at = 60
+kind = "load"
+watts = 20
+
+[[events]]
+at = 300
+kind = "external_release"
+
+[[assert]]
+kind = "no_fatal"
+
+[[assert]]
+kind = "journal_contains"
+text = "claim no longer matches our duty"
+
+# The fan is running again after the release (a real re-acquire, not a bookkeeping change).
+[[assert]]
+at = 310
+kind = "duty_between"
+min = 1
+max = 100

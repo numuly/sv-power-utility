@@ -1,0 +1,13 @@
+# Run the sentinel every 20s while the system is up (DESIGN.md §11.3(a)).
+[Unit]
+Description=SV thermal sentinel timer
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=20
+AccuracySec=5
+Persistent=false
+Unit=sv-sentinel.service
+
+[Install]
+WantedBy=timers.target

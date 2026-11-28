@@ -1,0 +1,14 @@
+[Unit]
+Description=SV EPP/turbo applier timer
+
+[Timer]
+OnBootSec=20s
+# TASKS r143 S1: the governor wakes every 5 s, reads `no_turbo`/EPP and publishes
+# `lever`/`lever-dirty`, so the applier runs ON DEMAND (path triggers). This timer is only
+# the backstop for a stopped/stuck governor: 5 min, not 5 s. The 5 s correction promise is
+# unchanged -- it now rides the governor's tick instead of a 5 s root process.
+OnUnitActiveSec=300s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

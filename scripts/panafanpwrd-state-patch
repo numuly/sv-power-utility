@@ -1,0 +1,181 @@
+#!/bin/sh
+# panafanpwrd-state-patch — add a read-only `state` command to /usr/local/bin/panafanpwrd.
+#
+# Why: sv needs EC telemetry (EC50 temperatures + AML state variables) for the
+# closed-loop roadmap (docs/ROADMAP.md Stage A3/A4). Only the privileged executor
+# may touch /proc/acpi/call, and the EC must keep exactly ONE serialized accessor
+# (DESIGN.md §1.2-7) — so telemetry is added HERE rather than as a second helper
+# process that would race the executor inside /proc/acpi/call.
+#
+# The added command is strictly read-only:
+#   * only the temperature bank registers (0x66/0x60/0x61/0x70/0xA1) are read via
+#     EC50. The control registers (0x77/0x79/0xCA/0xCB) must NEVER be listed:
+#     their only read path writes 0 first.
+#   * no EC writes, no daemon-state mutation, no new async points (the read runs
+#     as one synchronous, non-awaiting batch so serialization is preserved).
+#
+# Semantics: no-op if already patched (sentinel PANAFANPWRD_STATE_CMD). Exits
+# non-zero and changes NOTHING unless every anchor matches exactly once (upstream
+# refactor => re-derive the patch). The rewrite is atomic and is compile-checked
+# before it replaces the target. The pre-patch file is saved once beside it.
+#
+# Usage: sudo ./panafanpwrd-state-patch [--check|--revert]
+#   --check    report patched / not patched, change nothing
+#   --revert   restore the saved pre-patch copy
+#
+# PANAFANPWRD_STATE_PATCH_TARGET overrides the target path (used to test the
+# patch on a throwaway copy before touching the live daemon).
+set -eu
+
+TARGET=${PANAFANPWRD_STATE_PATCH_TARGET:-/usr/local/bin/panafanpwrd}
+BACKUP=${PANAFANPWRD_STATE_PATCH_BACKUP:-$(dirname "$TARGET")/.panafanpwrd.pre-state-patch}
+SENTINEL=PANAFANPWRD_STATE_CMD
+
+[ -f "$TARGET" ] || { echo "state-patch: $TARGET not found" >&2; exit 1; }
+
+case "${1:-}" in
+  --check)
+    if grep -q "$SENTINEL" "$TARGET"; then
+      echo "state-patch: already patched"
+    else
+      echo "state-patch: NOT patched"
+      exit 1
+    fi
+    exit 0
+    ;;
+  --revert)
+    [ -f "$BACKUP" ] || { echo "state-patch: no backup at $BACKUP" >&2; exit 1; }
+    install -m 755 "$BACKUP" "$TARGET"
+    echo "state-patch: reverted $TARGET from $BACKUP"
+    exit 0
+    ;;
+  ""|-h|--help) ;;
+  *) echo "usage: $0 [--check|--revert]" >&2; exit 2 ;;
+esac
+
+if grep -q "$SENTINEL" "$TARGET"; then
+  exit 0
+fi
+
+python3 - "$TARGET" "$BACKUP" <<'PY'
+import os
+import py_compile
+import sys
+import tempfile
+
+target, backup = sys.argv[1], sys.argv[2]
+with open(target, encoding="utf-8") as fh:
+    src = fh.read()
+if "PANAFANPWRD_STATE_CMD" in src:
+    sys.exit(0)
+
+A_ENUM = '    RESET = "reset"\n    RESUME = "resume"\n    STATUS = "status"\n'
+B_ENUM = (
+    '    RESET = "reset"\n'
+    '    RESUME = "resume"\n'
+    '    STATUS = "status"\n'
+    '    STATE = "state"  # read-only EC telemetry; PANAFANPWRD_STATE_CMD\n'
+)
+
+A_ACPI = (
+    '    def _acpi_call(self, method_name: str, *args: str) -> None:\n'
+    '        self.acpi.call(f"{self._ec_path}.{method_name}", *args)\n'
+)
+B_ACPI = A_ACPI + r"""
+    # --- Read-only telemetry (sv Stage A3; PANAFANPWRD_STATE_CMD) ----------
+    #
+    # EC50(reg) writes 0 to `reg` before reading. That is safe ONLY for the
+    # temperature bank, so this table must never gain a control register
+    # (0x77/0x79/0xCA/0xCB): for those, the only read path is destructive.
+    # Everything here is read-only and never mutates daemon state.
+    _temperature_registers: ClassVar[Mapping[str, str]] = {
+        "memory": "0x66",
+        "skin1": "0x60",
+        "skin2": "0x61",
+        "vr": "0x70",
+        "charger1": "0xA1",
+    }
+
+    def read_temperature_c(self, register: str) -> float | None:
+        raw = self.acpi.call(f"{self._ec_path}.EC50", register)
+        try:
+            value = int(raw, 0) & 0xFFFF
+        except ValueError:
+            return None
+        # Same validity window the EC50 AML method itself applies.
+        if value == 0xFFFF or value >= 0x1088:
+            return None
+        if value < 0x0AAC:
+            value = 0x0B10
+        return round(value / 10 - 273.15, 2)
+
+    def read_state(self) -> dict[str, object]:
+        # Read-only EC telemetry: temperatures (EC50), EC0 AML state variables,
+        # and the platform-scope power/S0ix flags. Synchronous on purpose — one
+        # call batch with no await, preserving the executor's serialization.
+        temperatures: dict[str, float | None] = {
+            name: self.read_temperature_c(register)
+            for name, register in self._temperature_registers.items()
+        }
+        aml = {
+            name: self.acpi.call(f"{self._ec_path}.{name}")
+            for name in ("CEFM", "EPLE", "PEN1", "PEN2")
+        }
+        platform: dict[str, str] = {}
+        for absolute in ("\\PWRS", "\\S0IX"):
+            key = absolute.lstrip("\\")
+            try:
+                platform[key] = self.acpi.call(absolute)
+            except AcpiError:
+                platform[key] = "unavailable"
+        return {
+            "temperatures_c": temperatures,
+            "aml": aml,
+            "platform": platform,
+        }
+"""
+
+A_CASE = '            case "fan-profiles":\n'
+B_CASE = (
+    '            case "state":\n'
+    '                return Response(\n'
+    '                    ok=True,\n'
+    '                    item="state",\n'
+    '                    value=self.platform.read_state(),\n'
+    '                    note="read-only EC telemetry; control registers are not readable",\n'
+    '                )\n'
+) + A_CASE
+
+for name, anchor in (("CommandName", A_ENUM), ("_acpi_call", A_ACPI), ("dispatch", A_CASE)):
+    count = src.count(anchor)
+    if count != 1:
+        sys.stderr.write(
+            f"state-patch: anchor {name} matched {count} times (want exactly 1); "
+            "upstream may have refactored — re-derive the patch, nothing changed\n"
+        )
+        sys.exit(2)
+
+patched = src.replace(A_ENUM, B_ENUM).replace(A_ACPI, B_ACPI).replace(A_CASE, B_CASE)
+
+if not os.path.exists(backup):
+    with open(backup, "w", encoding="utf-8") as fh:
+        fh.write(src)
+    os.chmod(backup, 0o644)
+
+directory = os.path.dirname(target)
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=".panafanpwrd.state.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(patched)
+    py_compile.compile(tmp, doraise=True)   # fail before clobbering
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+
+sys.stderr.write(f"state-patch: patched {target} (backup: {backup})\n")
+PY

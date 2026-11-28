@@ -1,0 +1,31 @@
+[Unit]
+Description=SV v2 — temperature-driven fan quiet/cool governor (CF-SV1)
+Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
+# NO dependency on a specific executor. This used to be
+# `After=panafanpwrd-ppd.service` + `Wants=panafanpwrd-ppd.service`, which was harmless
+# while the Python executor was the only one — but after the takeover it meant every
+# `systemctl restart sv.service` RESURRECTED the Python executor beside sv-hw, i.e.
+# two writers on a write-then-read mailbox (DESIGN §1.2-7). The governor needs *an*
+# executor, not a particular one: it retries until one appears ("daemon unreachable;
+# will keep retrying"), and each executor unit is enabled on its own via
+# WantedBy=multi-user.target. See ROADMAP §15.5.
+
+[Service]
+Type=simple
+# Round 29 S1: bounded stop for the governor. `ExecStopPost` still runs; 15 s is enough for
+# the process to exit and leaves the sentinel's 30 s stop budget room.
+TimeoutStopSec=15
+# `--heartbeat` touches /run/sv-sentinel/heartbeat every tick; the thermal
+# sentinel treats a stale file as "hung but alive" (§11.3(a)). /run is writable
+# despite ProtectSystem=strict (it is exempt, like /proc).
+ExecStart=/usr/local/bin/sv --config /etc/sv.conf --heartbeat /run/sv-sentinel/heartbeat
+# fail-safe: stopping/crashing pulls the firmware curve back to the cool
+# baseline. The leading '-' means a failure here does not block the stop; a
+# failure is expected when the executor is already down.
+ExecStopPost=-/usr/local/bin/sv fan-profile cool
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

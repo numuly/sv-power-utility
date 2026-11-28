@@ -1,0 +1,37 @@
+# §4.4 #1 — an external writer (REFM/SEPM) moves the EC curve; the claim stays stale. The
+# governor must re-assert the curve it wants once per move and must not enter a write loop.
+#
+# TASKS r139 S3: 28 C ambient, so the skin is ABOVE the 42 C skin-first line and the desired
+# curve really is cool. At 25 C the skin settles at ~41.2 C (just under the line), the desired
+# is quiet, and `applied_after cool` only passed because a later cool existed at ~365 s.
+duration = 900
+ambient_c = 28
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = false
+
+[[events]]
+at = 30
+kind = "load"
+watts = 25
+
+[[events]]
+at = 300
+kind = "firmware_move"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "firmware policy moved"
+[[assert]]
+at = 301
+kind = "applied_after"
+text = "cool"
+within = 10
+[[assert]]
+kind = "applied_count_between"
+min = 1
+max = 8

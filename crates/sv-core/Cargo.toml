@@ -1,0 +1,17 @@
+[package]
+name = "sv-core"
+description = "sv v2 — pure domain model and governor state machine (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+# `status_fingerprint` serializes the reduced status to a stable string. `serde_json` was
+# already a dev-dependency; the engine needs it on the production path too.
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

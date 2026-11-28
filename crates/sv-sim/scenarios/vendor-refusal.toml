@@ -1,0 +1,56 @@
+# TASKS r141 S4 — a REFUSED 0xFF entry: bounded retries, staged fan kept.
+#
+# The executor can refuse `apply-system-power-profile` (0xFF) while clear/set still work.
+# `ec_refuse` (global) cannot model that. Before r138 S2 the governor re-ran `clear + enter`
+# every tick and the clear (which releases `_FSL`) made the next `reconcile_claim` drop the
+# duty the staging gate had just established.
+#
+# `busy_pct = 100` opens the staging gate (the sim has no CPU sampler); the 28 C ambient keeps
+# the machine above the skin-first line so the performance profile really wants 0xFF.
+duration = 900
+ambient_c = 22
+[init]
+ac = true
+mode = "sv"
+tier = "performance"
+fan_continuous = true
+busy_pct = 100
+vendor_perf = true
+
+[[events]]
+at = 0
+kind = "load"
+watts = 16
+
+# Refuse the entry for the whole run: every attempt must fail (and stay bounded).
+[[events]]
+at = 1
+kind = "vendor_refuse"
+seconds = 1200
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "vendor perf: staging"
+[[assert]]
+kind = "journal_contains"
+text = "staying staged"
+# No successful entry, a handful of bounded refusals, and no per-tick clear storm.
+[[assert]]
+kind = "vendor_calls_between"
+min = 0
+max = 0
+[[assert]]
+kind = "vendor_refusals_between"
+min = 1
+max = 6
+[[assert]]
+kind = "clear_calls_between"
+min = 1
+max = 10
+# The staging gate raises the fan to its floor; the refused entry must not drop it.
+[[assert]]
+kind = "duty_at_least"
+at = 30
+min = 90

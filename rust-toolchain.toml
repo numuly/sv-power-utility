@@ -1,0 +1,14 @@
+# Pinned toolchain for reproducible builds (DESIGN.md §11.3(c)).
+#
+# NOTE: this machine has NO rustup — rustc/cargo 1.100.0 come from the Fedora 45
+# packages (rustc-1.100.0-1.fc45). `rust-toolchain.toml` is therefore inert here; it
+# only takes effect under rustup, where `channel` is the pin. The effective pin on
+# this machine is the installed rustc version plus Cargo.lock, enforced by
+# `--locked` in every build/test invocation. Lint tooling (rustfmt/clippy) is
+# installed from the matching RPM packages — see REPRODUCIBLE.md.
+#
+# This channel is the REPRODUCIBILITY pin, not the MSRV: `rust-version = 1.89` in
+# Cargo.toml is the minimum supported compiler and stays separate (r167 S2).
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"

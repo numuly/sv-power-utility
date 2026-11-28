@@ -1,0 +1,71 @@
+# 热/功率门控分层
+
+> **这不是一个框架，是一张契约。** 十个层各管一件事，传感器、时间常数、执行器与失效方向都不同；
+> 它们**故意不合并**。本文只固定两件事：**值/顺序不能漂移**，以及**哪些层必须保持独立**。
+> 可执行版本：`scripts/check-gate-lines.sh`（`run-all-tests.sh` 里跑，注入错误顺序会失败）。
+
+为什么不能合并：
+
+- **失效方向不同**：风扇门控失效是「多吹」；PL 包络失效是「更凉」；turbo 门控失效是「关睿频」；
+  哨兵失效是「停治理器 + 强冷」。
+- **传感器不同**：皮肤、VR、die（coretemp/TCPU）、包功率、CPU 占用、心跳时间戳，各自的噪声、
+  采样率和滞后都不同。
+- **时间是属性**：滞回、连续次数、dwell 是各层自己的防抖，不是可复用的“策略引擎”。
+
+**独立性是安全属性**：热哨兵（`sentinel/sv-sentinel.sh`）与 soak 判读（`soak-verdict.py`）
+**不调用**治理器的判定函数。r118 T194 的“假 PASS”正是因为验证器复用了被验证逻辑；两者都保持
+独立的最小实现。
+
+## 一、温度/皮肤/VR 阶梯
+
+| 层 | 输入 | 线值 | 动作 | 失效方向 | 代码 |
+|---|---|---|---|---|---|
+| turbo guard（die） | die, VR, skin, power state | allow 78 / deny 85 °C | 放行/禁睿频 | 禁（更凉） | `turbo_guard.rs` |
+| PL envelope（die） | die, VR（每 20/60 s） | room 85 ≤ pressure 88，hard 92 | +1 / −1 / −3 W | 更凉 | `pl.rs` + `governor.rs::pl_envelope_step` |
+| 热哨兵（die/TCPU） | 最热温度读数 | ceiling 90 °C × 3 次 | stop 治理器 + 强冷 + 释放 | 更凉 | `sentinel/sv-sentinel.sh` |
+| 曲线 + vendor trip + 皮肤后挡板（die） | die | hard/reflex 92 °C | 曲线钉 cool；trip 到 eco | 更凉 | `governor.rs`、`pl.rs` |
+| 皮肤（曲线 gate） | skin1/2（信任后） | gate 42，滞回 3（release 39） | quiet→cool | 更凉 | `governor.rs::gate_step` |
+| 皮肤（硬线/后挡板/turbo deny） | skin | 43 °C | cool + PL 有界下压（−3 W，`SKIN_BACKSTOP_STEP_W`）；turbo deny | 更凉 | `governor.rs` |
+| turbo guard（skin） | skin | allow 40 / deny 43 | 放行/禁睿频 | 禁（更凉） | `turbo_guard.rs` |
+| VR（turbo guard） | VR | allow 48 / deny 52 | 放行/禁睿频 | 禁（更凉） | `turbo_guard.rs` |
+| VR（vendor 软线/包络） | VR | soft 48（风扇加压）< pressure 50（−1 W）< hard 52（−3 W） | 见上 | 更凉 | `governor.rs`、`pl.rs` |
+| VR（vendor trip） | VR | 55 °C（`vendor_vr_fallback_c`） | 退出 0xFF + eco | 更凉 | `pl.rs::vendor_step` |
+
+**同一物理线的别名（有意）**
+
+- `DIE_HARD_C` (92) 是主值，`DIE_REFLEX_C` 是它的别名：PL/vendor trip 断电、曲线钉 cool，
+  是同一根线的两个用途。
+- `SKIN_HARD_LINE_C` (43) 是主值，`SKIN_BACKSTOP_C` 与 `TURBO_GUARD_SKIN_DENY_C` 是它。
+- `VENDOR_VR_SOFT_C` (48) 与 `TURBO_GUARD_VR_ALLOW_C` 同值（风扇加压线 = 允许睿频的上界）；
+  `VR_HARD_C` (52) 与 `TURBO_GUARD_VR_DENY_C` 同值。
+- `DIE_ROOM_C` (85) 与 turbo deny 同值是**有意的**：PL 在 85 以下才准升 cap，而 turbo 在
+  85 以上关 boost——两条线夹住同一段功率，不是一个常量复制错误。
+
+## 二、功率/时间阶梯
+
+| 层 | 值 | 说明 | 代码 |
+|---|---|---|---|
+| 风扇 idle/load 门控 | idle 7 W / dwell 30 s；load 10 W / dwell 5 s；skin > idle target + 2 也算 load；开机宽限 `BOOT_GRACE_S=60` 内 idle/load dwell 均为 5 s（`BOOT_GRACE_IDLE_DWELL_S`），60 s 后恢复 idle 30 s / load 5 s | 功率读数缺失时**保持**，绝不因此释放 | `fan.rs::gate_step` |
+| auto 档位 | 入口：`busy_cores == ncpu` 持续 10 s；出口：任一核空 60 s（升档驻留 5 s / 降档 60 s） | 平均忙闲与功率只作显示/PL 封顶；与风扇门控独立 | `policy_state.rs` |
+| staging（进 0xFF） | 入口 busy ≥ 50 % × 2 拍（判定时**新采一次**，不是 tick 平均）；duty ≥ 90 % × 5 拍 + VR ≤ 48；超时 90 s；冷却 300 s | 早进 0xFF 会让 VR 冲到 58 ℃（r38/r39） | `pl.rs`、`engine.rs` |
+| PL 包络 | 天花板 10/17/20 W；floor 3 W；升 1 W（20 s 快速档 / 60 s 常规） | 电池 10 W 同时是 eco 上限 | `pl.rs`、`governor.rs` |
+| 执行器重试 | `RETRY_BACKOFF_S` = 60 s | 拒绝写不会被每拍重试 | `lib.rs`、`pl.rs` |
+| 哨兵 | grace 90 s < stale 150 s；cooldown 300 s；executor cooldown 60 s | grace < stale 保证长睡眠一定被 grace 接住 | `sentinel/sv-sentinel.sh` |
+| 曲线 bootstrap/心跳 | 45/180 s；cool 300 s / quiet 1800 s | 事件只是提前触发，主机制是心跳 | `curve.rs`、`config.rs` |
+
+`GovernorConfig::default()` 的 `fan_idle_power_w = 5` 与 shipped 配置（`sv.conf.example`）
+的 `7.0` **不同，且是有意的**：生产用 shipped 文件，单元测试/sim 用默认值。契约脚本只读
+shipped 文件；不要把两套值混在一条断言里。
+
+## 三、皮肤信任与判读
+
+| 层 | 值 | 说明 | 代码 |
+|---|---|---|---|
+| 皮肤信任投票 | HI margin 2 ℃；VR margin 3 ℃ / still 15 s / tol 6 ℃；die margin 2 ℃；settle 120 s | 读数不可信时曲线走 die 包络，风扇用原始值 | `skin_trust.rs` |
+| soak 判读 | 每行自己的红线：skin gate 42 / die reflex 92；风扇线 = 行内 target + deadband | **独立实现**，不 import 治理器；旧行没有行内配置就 `NOT EXERCISED` | `scripts/soak-verdict.py` |
+
+## 四、契约测试能证明什么
+
+`scripts/check-gate-lines.sh` 只解析常量/配置/哨兵默认值并断言顺序与共享，**不改任何值**。
+它能挡住“把某条线改到别的层上面”的漂移，挡不住“层内逻辑写错”——那是各层自己的单测和真机
+证据。`--self-test` 把 die hard 线改成 80（低于哨兵 90）并要求失败。

@@ -1,0 +1,53 @@
+# Round 33 S3/S5: `intent=auto` upgrades on sustained AC load and downgrades when it goes away.
+duration = 600
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "auto"
+fan_continuous = false
+pl_per_tier = true
+# TASKS r151/r154: the auto tier follows per-core busy; idle until the load event below.
+busy_pct = 10
+busy_cores = 2
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+[[events]]
+at = 60
+kind = "busy"
+watts = 100
+[[events]]
+at = 60
+kind = "cores"
+watts = 8
+[[events]]
+at = 300
+kind = "busy"
+watts = 10
+[[events]]
+at = 300
+kind = "cores"
+watts = 2
+[[events]]
+at = 300
+kind = "load"
+watts = 0
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "auto: performance (load"
+[[assert]]
+kind = "journal_contains"
+text = "auto: balanced (load"
+# TASKS r35 S2: balanced 17 / performance 20 caps.
+[[assert]]
+at = 120
+kind = "pl_between"
+min = 15
+max = 20

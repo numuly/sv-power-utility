@@ -1,0 +1,22 @@
+From e8bbc2782ac0a79ec09779881f53ee7de611f48b Mon Sep 17 00:00:00 2001
+From: numuly <137970054+numuly@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 16:55:23 +0800
+Subject: [PATCH 0/3] *** SUBJECT HERE ***
+
+*** BLURB HERE ***
+
+numuly (3):
+  research: add read-only probe subcommands (sensors/read/limits)
+  research: clarify control vs temperature EC register reads
+  research: add CF-SV1RDLVS notes (read path + measured power limits)
+
+ DESIGN.md                              |  15 +++-
+ research/CFSV1-2/CF-SV1RDLVS/README.md | 113 +++++++++++++++++++++++++
+ research/CFSV1-2/CF-SV1S14KS/README.md |  14 ++-
+ research/CFSV1-2/CF-SV1S14KS/probe.sh  |  98 ++++++++++++++++++---
+ 4 files changed, 220 insertions(+), 20 deletions(-)
+ create mode 100644 research/CFSV1-2/CF-SV1RDLVS/README.md
+
+-- 
+2.53.0
+

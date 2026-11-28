@@ -1,0 +1,200 @@
+# sv governor tunables (DESIGN.md §4.6).
+#
+# The shipped sv.service points the governor at THIS file with `--config`, so its
+# tunables are decoupled from the executor's. The three-profile safety baseline
+# (`fan_profile = cool`) lives in /etc/sv-profiles.conf, which `sv-hw` reads.
+#
+# The /etc/sv-profiles.conf safety baseline (all three profiles pinning
+# fan_profile = cool) lives in the executor's file and is NOT duplicated here.
+
+[governor]
+
+# Temperature thresholds (whole °C). `low` is the ONLY one still live: it selects the
+# re-assert period while the curve is cool. `high`, `reset_band` and `quiet_hold` were retired
+# with the cold timer (2026-10-12): they are still parsed for compatibility but have NO effect,
+# and the governor logs a warning at startup when it sees one.
+# It must be in 1..=60 C (TASKS S3): a typo here silently swaps the 300 s and 1800 s
+# heartbeats, so it is a startup error rather than a surprise.
+low = 40
+
+# Sampling period.
+interval = 5
+
+# A tick gap larger than this means suspend/resume: reset the cold timer and
+# force one re-assert.
+gap_reset = 30
+
+# Asymmetric heartbeat (erratum B2: the heartbeat is the main mechanism; events
+# only bring it forward). Tight when the danger direction is hot, loose otherwise.
+reassert_cool = 300
+reassert_quiet = 1800
+
+# Cold-boot compensation points (seconds after the EC lifecycle began; erratum
+# B6 binds them to the executor's lifecycle, not this process's).
+bootstrap_at = 45, 180
+
+# How often a custom power limit is re-sent, in seconds (its own heartbeat: a power-mode
+# switch and a wake both clobber 0xCA/0xCB, and a short s2idle cycle trips neither detector).
+# pl_reassert = 60
+
+# Die reflex line in °C: at/above it the curve is pinned to `cool` whatever the skin says.
+# die_reflex_c = 92
+
+# Control socket (the sv-hw executor).
+socket = /run/sv/control.sock
+
+# User-tier intent file (TASKS T3): the tray writes it, the governor reads it each tick and
+# turns the tier into its own curve/limit decision. The tray never writes the executor.
+# intent_file = /var/lib/sv/tier
+
+# Policy mode file (`sv|system`). Missing is the normal default (`system`).
+# mode_file = /var/lib/sv/mode
+
+# Skin red line in °C (TASKS T8 / SKIN-THERMAL §12.1-2, revived 2026-11-05): at or above this
+# VALIDATED skin temperature the curve is pinned to `cool`. This is the hot branch the
+# curve-only configuration otherwise lacks -- `quiet` measured 12.9 C hotter than `cool` at
+# 20 W, putting the skin at 48.2 C, past the 43 C hard line. 42 sits 1 C under that line and
+# well above the idle skin (28.6-32.5 C), so it never churns the fan at idle. With the
+# continuous fan the loop also owns the hot side; this is the fail-safe for the default and
+# rollback configs. `skin_gate_c =` (empty) disables the red line.
+skin_gate_c = 42
+
+# Once the red line pins `cool`, release back to `quiet` only at/below
+# `skin_gate_c - skin_gate_hyst_c` (42 - 3 = 39 C). This is the "enter quickly, leave slowly"
+# band that stops a skin hovering near the line from flapping the two-state curve. 0 = no band.
+skin_gate_hyst_c = 3
+
+# RETIRED (2026-10-12, closeout-4): `skin_band_c` and the `ambient_*` bias belonged to the old
+# 1-bit quiet/cool hysteresis. They are still parsed so an existing /etc/sv.conf loads, but
+# NOTHING reads them -- the governor warns at startup.
+
+# Per-tier power envelope (SKIN-THERMAL §12.1-4): the tier's envelope (eco 10 / balanced 17 /
+# perf 20 W) is the CEILING for a VR/die-targeted PL loop. VR >= 52 or die >= 92 steps it down
+# by 3 W (graded, NOT straight to the 3 W floor); VR >= 50 or die >= 88 steps it down by 1 W;
+# it climbs back one watt at a time (60 s cadence) while VR <= 47 and die <= 85. This is the
+# VR constraint's only actuator (the fan barely moves VR). The skin backstop only presses the
+# cap DOWN (skin >= 43) -- there is no lift path.
+# Mutually exclusive with pl_watts. ENABLED here because this is what production runs
+# (TASKS C4: a fresh machine must not get a different control law than the one measured).
+pl_per_tier = true
+
+# Continuous fan (SKIN-THERMAL §12 Stage 2): drive the fan with 0x77 (_FSL) instead of the
+# 2-curve 0x79, so the skin can settle on fan_target_c and the fan is proportional. duty 0 is a
+# RELEASE back to the curve (the idle/release state). ENABLED here because production runs it;
+# _FSL!=0 takes the fan from the EC's policy and the EC HOLDS _FSL if the writer dies (measured),
+# so the sentinel and ExecStopPost must release it -- they do, via `fan-profile cool`.
+fan_continuous = true
+# The shipped target (v2.0.4). Active (not commented) so a fresh /etc/sv.conf carries it; it
+# matters only when the continuous fan is on, which the shipped /etc/sv.conf enables.
+# A SINGLE global value: the tiers' skin targets (36/38/40) do NOT drive it.
+fan_target_c = 34
+# TASKS r35 S2 (owner 2026-11-11): 28 °C. The S0' six-arm split showed the continuous fan at
+# 32 °C sits exactly on the VR hard line (~52 °C) at 17 W, so the envelope cut the cap to 7-15 W;
+# 28 °C held VR ~45 °C with the cap steady at 15 (PL moves 16 -> 2). Noise is unobservable on
+# this machine -- this is the price the owner chose for the clock.
+fan_target_c_performance = 28
+# TASKS r35 S2 (owner 2026-11-11): 28 °C, aligned with the performance target. At 32 °C the
+# balanced envelope sat on the VR hard line and sawtoothed (7-15 W, 16 moves in 4 min); the
+# stronger fan is what lets the 17 W cap hold. NOTE the price, measured on this machine: at 28 °C
+# the fan no longer releases at idle (the idle skin sits ~30-31 C, above the target), so it keeps
+# a low duty; the sim's load-step baseline says the same (duty 17 at 1450 s). Accepted by owner.
+# battery/power-saver keep fan_target_c (34).
+fan_target_c_balanced = 28
+# TASKS r36 S1 — idle gate (the AC load targets above are 28 C, which is BELOW this machine's
+# idle skin ~30 C, so the cold-side bleed could never run and the fan never handed back). While
+# the package draws < fan_idle_power_w for fan_idle_dwell_s AND the skin is at/below
+# fan_target_idle_c - fan_deadband_c, the target becomes fan_target_idle_c and the bleed walks
+# the duty to 0 (release `_FSL`, EC quiet). At >= fan_load_power_w for fan_load_dwell_s, or a
+# skin above fan_target_idle_c + 2, the tier's 28 C target comes back, and the tick that leaves
+# Idle kicks the duty to fan_load_kick_pct once.
+fan_target_idle_c = 34
+fan_idle_power_w = 7.0
+fan_load_power_w = 10.0
+# Measured on this machine (r36): a 10 s load dwell plus the 5 s tick put the re-acquire at
+# ~21 s, and a 60 s idle dwell plus the 80 s bleed (5 %/tick from 80 %) put the release at
+# ~137 s -- both past the round's own bounds (<=10 s / <=2 min). 5 s / 30 s meet them while
+# still ignoring a single-tick power blip. The idle power threshold is 7 W, not 5: measured
+# after a load, this machine hovers at 5-7 W for ~1 min (background work), so a 5 W gate held
+# the fan for a further minute and the release took ~3 min instead of <=2.
+fan_idle_dwell_s = 30
+fan_load_dwell_s = 5
+fan_load_kick_pct = 30
+
+# fan_die_target_c = 88   # the fast term (die is the load-following constraint)
+# fan_die_scale = 5
+# skin_trust = true       # the vote that decides whether the skin reading may drive the loop
+# Kp = 6 duty-%/C is the production value (1/|b|); Kp 4 is the older, softer loop.
+fan_kp_pct_c = 6        # duty-% per degree C of skin error (~1/|b|, b = -0.190 C per duty-%)
+fan_ki_centi_pct_c = 20 # integral gain (hotfix v2.0.1), hundredths of a duty-% per C per 5 s tick.
+                        # 0 = pure P (which holds a ~3 C steady-state error high of the target).
+                        # A negative value is a startup error.
+# Cold-side release bleed (v2.0.6): hundredths of a duty-% bled off per tick while the skin is
+# BELOW fan_target_c, so an already-cool skin walks the duty to 0 and releases the fan (duty 0 =
+# release back to the 0x79 curve). Without it the dead band HOLDS on BOTH sides and the running fan
+# cools the skin into the band, so the duty froze (measured: target 34, 14-20 % held for 600 s).
+# It steps ceil(value/100) duty-% per tick and is its OWN rate -- NOT clamped by fan_rate_pct.
+# 500 = 5 duty-%/tick, so a release from any duty finishes in <= 20 ticks (<= 100 s).
+# A release (duty 0) requires fan_duty_min = 0; with a higher floor the bleed stops at that floor.
+# 0 = the old both-sides HOLD (the exact rollback).
+fan_release_bleed_centi_pct = 500
+# fan_rate_pct = 5       # max slew, duty-% per tick
+# fan_duty_min = 0       # 0 = release to the curve at/below target
+# fan_duty_max = 100
+# fan_deadband_c = 1     # hold the duty while |error| <= this (stops target chatter)
+
+# Custom power limits (ROADMAP Stage A4). OFF unless set: with it unset the
+# governor never touches EC 0xCA/0xCB. A value sets BOTH PL1 and PL2 (the shape
+# the safe envelope was measured in) and must be 3-20 W; anything outside that is
+# a startup error, not a clamped surprise. The executor re-validates and refuses
+# independently, and the limits are re-sent on every curve write (they are
+# clobbered by a power-mode switch and by wake -- measured, ROADMAP §7).
+# Undo: `sv pl --clear` (releases `_FSL` and re-applies the firmware power profile).
+# `sv pl --reset` is NOT the undo: it re-applies the CURRENT tier's cap, it does not drop one.
+# pl_watts = 6
+
+# TASKS r38 S1: allow the PERFORMANCE tier (AC only, effective tier = performance) to use the
+# firmware's own 0xFF policy (SEPL(0)) instead of a tier envelope. That is the only way past the
+# executor's 20 W SetPowerLimits cap (the vendor's own perf draws 27.9 W / 3.4 GHz). The VR hard
+# line for performance is 55; a VR >= 55 trip cuts to eco (SEPL(1) ~10 W + fan release) and the
+# PL loop re-asserts the tier cap from there, not a 15/15 W "fallback". balanced/eco are
+# unchanged (17/17, 10/10). Risk: the fan runs 100 % and there is no thermal margin beyond the
+# skin/die lines.
+#
+# This file keeps `false` on purpose: it is sv-sim's characterization baseline. The machine's
+# /etc/sv.conf is `true` since 2026-11-14 (r74): the owner approved the restore after one
+# <=8 min, n=1 real-hardware run -- evidence in ec/evidence/r74-vendor-20261114.md (36-39 W
+# under load, VR peak 49.4 C, skin peak 29.6 C, die peak 85 C). That is ONE short run, not a
+# stability claim. Requires `pl_per_tier = true`: leaving vendor with no tier envelope would
+# have nothing to re-assert. Revert = set false + restart.
+# vendor_perf = false
+
+# TASKS r84 T107: staging for the 0xFF path only starts when BOTH hold: the CPU has been busy
+# at/above `vendor_min_busy_pct` for two consecutive ticks, AND the fan can still get in
+# position (>= 90 % x5, VR <= 48). Busy % is measured from /proc/stat between ticks.
+#   0-100, default 50; 0 = the old behaviour (stage on the first tick, no occupancy gate).
+# A light load (video/office: 1-2 busy cores, 14-26 %) never kicks the fan to 100 % and leaves
+# PL at the tier envelope. If staging cannot reach 0xFF within 90 seconds it gives up, stays at
+# the 17/20 envelope for 5 minutes and then may try once more -- it never forces 0xFF.
+# Package power CANNOT be the gate: the performance envelope applies 17/20 W, so a 2-thread and
+# an 8-thread load both sit at ~16-19 W (r83 measured it; a 20 W gate blocked 0xFF entirely).
+# vendor_min_busy_pct = 50
+
+# TASKS r39.1: the VR line that trips the vendor eco fallback (SEPL 1 -> ~10 W + release),
+# 55 in production. A DRILL may lower it (52) to exercise the cut without a real overheat;
+# it is not a tuning knob -- raising it weakens the fallback.
+# vendor_vr_fallback_c = 55
+
+# pl_step_interval = 20    # seconds between the envelope loop's moves (the plant's tau is 2-8 s)
+#
+# NOTE: max_step_w must stay small relative to deadband_c. One watt moves this
+# plant by ~2 C near the operating point, so a 2 W step (4 C) against a 1 C
+# dead-band limit-cycles (measured, docs/CLOSED-LOOP.md §3.1).
+
+# Liveness beacon for the thermal sentinel: touched every tick. A stale file
+# lets the sentinel detect a hung-but-alive governor (DESIGN.md §11.3(a)).
+# The shipped sv.service passes this on the command line; set it here too if
+# you run the governor by hand and want sentinel coverage.
+# heartbeat = /run/sv-sentinel/heartbeat
+
+# Shadow mode: decide but never write (also settable with --dry-run).
+dry_run = false

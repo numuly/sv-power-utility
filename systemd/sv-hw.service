@@ -1,0 +1,133 @@
+# sv-hw — the SV1 privileged EC executor (M4). It IS the authoritative EC writer
+# (the takeover has run; the Python executor is retired and removed).
+#
+# Type=simple, NOT notify: the binary does not speak sd_notify, and claiming a readiness
+# it cannot signal would make systemd's view of this service a fiction. There is also no
+# WatchdogSec for the same reason — liveness and heat are the *sentinel's* job
+# (independent of this process, DESIGN.md §11.3(a)), not a ping nobody sends.
+[Unit]
+Description=Panasonic EC executor (sv-hw, privileged, minimal)
+# r199 A4: the binary no longer links zbus/tokio, so dbus.socket is not a dependency.
+# Keeping Requires= let a dbus stop take down the ONLY EC writer (normal stops are not
+# retried by Restart=on-failure). PPD is read on the unprivileged side by sv-client.
+# The acpi_call module must be loaded BEFORE this unit: it hard-binds /proc/acpi/call
+# (ReadWritePaths below), and systemd aborts the whole start with 226/NAMESPACE when that
+# path is absent -- a bare namespace failure that says nothing about the real cause.
+# 2026-11-04: the F44->F45 upgrade deleted the dkms source via the package's %postun, the
+# module was never built, and this unit restart-looped 4291 times. sv-acpi-guard repairs
+# that (and is a one-stat no-op when the module is already loaded).
+Wants=sv-acpi-guard.service
+After=sv-acpi-guard.service
+
+# Restart hygiene (2026-11-04). Without a start limit, a unit that can NEVER start
+# (missing /proc/acpi/call) restart-loops forever and never reaches `failed`: sv-hw did
+# exactly that 4291 times in six hours while every monitor read `activating` as healthy.
+# 3 tries in 60 s rides out a one-off failure (RestartSec=5) and still lands in `failed`
+# fast. sv-sentinel then retries on its own 60 s cooldown, calling reset-failed first --
+# a bare `start` is rejected with "start request repeated too quickly" after a
+# start-limit hit (measured 2026-11-05).
+StartLimitIntervalSec=60
+StartLimitBurst=3
+# Do NOT add After=power-profiles-daemon.service here. PPD is ordered AFTER
+# multi-user.target, while this unit is BEFORE multi-user.target (it is
+# WantedBy=multi-user.target). That is a boot ordering cycle: systemd deletes
+# this unit's start job and the executor silently never runs (measured
+# 2026-10-27). The PPD observer's first-call timeout is self-healing; live with
+# it rather than adding ordering. See sv-sentinel: it restarts a dead executor.
+
+[Service]
+Type=simple
+# Round 29 S1: an explicit, short stop budget. The sentinel's direct fallback waits up to
+# 30 s for this unit; a hung executor must not keep `_FSL` for the 90 s default. Past 10 s
+# systemd SIGKILLs it, and the sentinel's next poll sees it inactive.
+TimeoutStopSec=10
+# NO `ExecStartPre=modprobe acpi_call` here (removed 2026-11-06). `ProtectKernelModules=yes`
+# below hides the module tree from this unit, so that fallback could only ever fail: it
+# logged `modprobe: FATAL: Module acpi_call not found` at every start (39 times since
+# 2026-11-02) while the module was loaded all along -- reproduced with
+# `systemd-run -p ProtectKernelModules=yes modprobe -n acpi_call` (exit 1) vs the same
+# command without the property (exit 0). sv-acpi-guard (Wants/After above) is the loader,
+# and it is the only unit allowed to call modprobe. If the guard cannot repair the module,
+# the binary's own `/proc/acpi/call not found` message is the clear failure.
+# --live          : it writes (this is the point of the unit)
+# --config        : the file carrying `run_as`; WITHOUT it sv-hw stays root (Uid 0),
+#                   which throws away the fd-first de-privileging (DESIGN §13.4)
+# --profile-config: the three-profile safety map; explicit so swapping in an older
+#                   binary cannot silently fall back to the retired panafanpwrd path.
+# --governor-config is NOT passed: the default /etc/sv.conf is the one sv.service uses above.
+# If the governor's config moves, pass it to BOTH units -- sv-hw takes only the mode/tier
+# PATHS from it, to fill the DISPLAY-only `effective_tier` status field (TASKS r66 T75); no
+# control decision is made from that field, and a stale display never changes a write.
+# No `--ppd`: TASKS S6 moved the power-profiles-daemon observation OUT of the privileged
+# EC writer (PPD is display-only), so this unit passes no such flag and the binary no
+# longer links zbus/tokio. The unprivileged side reads PPD with `busctl`.
+ExecStart=/usr/local/bin/sv-hw --live --config /etc/sv-hw.conf --profile-config /etc/sv-profiles.conf --socket /run/sv/control.sock
+# NO `ExecStopPost` here (removed 2026-11-12, TASKS r41 S5; wording fixed in r41.1 S12).
+# Two reasons: the hook runs AFTER this process exits and BEFORE a new instance binds, so there
+# is no listener to carry the write; and a direct-write hook would race the sentinel and the
+# restart path for the mailbox (one EC writer, AGENTS §1.2-7). The real cases are covered:
+#   * executor-only stop -> the sentinel's normal branch RESTARTS sv-hw (60 s cooldown). Direct
+#                          `_FSL 0` + cool only happens on a later heat TRIP, after it confirms
+#                          the unit is inactive; a failed direct write stays pending and is
+#                          retried on later ticks.
+#   * governor stop      -> sv.service's ExecStopPost, while `sv` is still up to send it.
+Restart=on-failure
+RestartSec=5
+
+# The socket lives in a service-owned runtime directory so ProtectSystem=strict can stay
+# on: under strict, /run is read-only, and RuntimeDirectory is the sanctioned way to get
+# a writable path. (The socket is created 0660 root:sv-ctl by the executor; the governor
+# runs as user sv in group sv-ctl, and the CLI/sentinel run as root.)
+RuntimeDirectory=sv
+RuntimeDirectoryMode=0750
+
+# TASKS r147 S1: the platform record (`/run/sv-platform/platform`, 0644) is written BEFORE
+# privileges drop, so the governor / sv-epp / CLI / tray all read the executor's decision.
+# It gets its OWN root-owned directory: /run/sv-sentinel is `sv:sv-ctl 0755` (T114 T168
+# deliberately not group-writable), and this unit has no CAP_DAC_OVERRIDE -- root would get
+# EACCES there. The runtime probe in scripts/check-sandbox-write.sh replays this sandbox.
+
+# Minimal sandbox (verify with `systemd-analyze security`).
+User=root
+# Group= is what lets the control socket be born in the right group WITHOUT a capability:
+# the socket inherits this process's gid, and the governor (user sv, group sv-ctl)
+# needs group access to reach it. Granting CAP_CHOWN instead would widen the TCB for a
+# one-time chown — and an empty CapabilityBoundingSet is worth keeping.
+Group=sv-ctl
+ProtectSystem=strict
+# An EC READ is a WRITE to this mailbox: the command is written to /proc/acpi/call and the
+# result read back. ProtectKernelTunables=yes (NOT ProtectSystem: /proc is exempt from strict)
+# makes /proc read-only, so the mailbox needs a hole -- without it every read (temperatures,
+# `state`) fails with EROFS while register writes appear to succeed, which is how this was
+# found on the machine.
+#
+# The `-` prefix is load-bearing (measured 2026-11-04/05): a ReadWritePaths entry WITHOUT it
+# makes systemd bind-mount the path while setting up the namespace, so when acpi_call is not
+# loaded the unit dies with `Failed to set up mount namespacing: /proc/acpi/call`
+# (226/NAMESPACE) BEFORE ExecStart ever runs -- an opaque restart loop that says nothing about
+# the real cause. With `-`, a missing mailbox is ignored and the binary itself reports
+# "/proc/acpi/call not found -- is the acpi_call module loaded?".
+# TASKS r147 S1: the platform record is written here before the privilege drop. The `-`
+# prefix has the same load-bearing reason as the mailbox entry (a missing path must not kill
+# the start); measured by scripts/check-sandbox-write.sh.
+ReadWritePaths=-/proc/acpi/call -/run/sv-platform
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# Ambient is what puts them in the EFFECTIVE set; the bounding set alone is only a ceiling.
+# Leaving this empty (as the draft unit had it) gave CapBnd=0xc0 but CapEff=0x40 -- setgid
+# worked, setuid got EPERM. Both are cleared by the kernel when setuid lands on a non-root
+# uid, so the serving process still ends with no capabilities at all (verified via CapEff).
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

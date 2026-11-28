@@ -1,0 +1,41 @@
+# Round 33 S3/S5: a manual tier selected while `auto` was active wins immediately.
+duration = 300
+ambient_c = 25
+
+[init]
+ac = true
+mode = "sv"
+tier = "auto"
+fan_continuous = false
+pl_per_tier = true
+busy_pct = 10
+busy_cores = 2
+
+[[events]]
+at = 60
+kind = "load"
+watts = 25
+[[events]]
+at = 60
+kind = "busy"
+watts = 100
+[[events]]
+at = 60
+kind = "cores"
+watts = 8
+[[events]]
+at = 90
+kind = "tier_balanced"
+
+[[assert]]
+kind = "no_fatal"
+[[assert]]
+kind = "journal_contains"
+text = "intent: balanced"
+# TASKS r35 S2: balanced's cap is 17 W now, and the VR envelope may step it down one watt, so
+# the assertion allows 15-17 instead of the old exact 15.
+[[assert]]
+at = 200
+kind = "pl_between"
+min = 15
+max = 17

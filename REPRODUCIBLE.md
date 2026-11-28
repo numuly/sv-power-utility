@@ -1,0 +1,102 @@
+# Reproducible builds（DESIGN.md §11.3(c)）
+
+让 `sv` 二进制像源码一样可审：任何人用固定工具链离线重建，应得到逐位相同的
+sha256。
+
+## 固定项
+
+| 项 | 落点 |
+|---|---|
+| rustc 版本 | `rust-toolchain.toml`（rustup pin 1.100.0；本机无 rustup，实际 rustc 1.100.0），CI/脚本用 `--locked` |
+| 依赖图 | `Cargo.lock`（已提交）；`--offline --locked` 保证不拉网络 |
+| 依赖源码 | `cargo vendor`（可选）；本机即离线 registry |
+| 路径无关 | `--remap-path-prefix=$PWD=/sv`（顶层 cargo 参数；`repro-build.sh` 已设） |
+| 时间无关 | `SOURCE_DATE_EPOCH=0`（`repro-build.sh` 已设） |
+| strip | `[profile.release] strip = "symbols"` |
+| panic | `panic = "abort"`（崩溃即由 systemd 接手，§4.10） |
+
+## 工具链与 lint（`scripts/run-all-tests.sh` 的硬门禁）
+
+2026-11-21 现状：Fedora 45，rustc 1.100.0（发行版包 `rustc-1.100.0-1.fc45`，**无 rustup**），
+lint 工具是配套 RPM：
+
+```sh
+sudo dnf install -y rustfmt clippy   # 与发行版 rustc 配套
+```
+
+（rustup 用户由 `rust-toolchain.toml` 的 channel 1.100.0 复现；该文件在本机是惰性的。MSRV 是 Cargo.toml 的 `rust-version = 1.89`，与复现 pin 是两个概念。）
+
+装好后 `run-all-tests.sh` 会真正执行并作为**硬门禁**（任一失败即整体失败）：
+
+```sh
+cargo clippy --offline --locked --all-features --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+未安装时脚本会打印 `clippy: NOT INSTALLED, SKIPPED`，且结尾明确写
+`ALL GATES PASSED (lint: clippy=skipped, ...)`——**不会**在未执行时谎报 lint 通过。
+
+## 用法
+
+```sh
+scripts/repro-build.sh          # 构建两次并比较，输出 REPRODUCIBLE: <sha256>
+scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
+```
+
+构件落在**独立目标目录** `target/repro/`（可用 `CARGO_TARGET_DIR` 覆盖），不会改写
+`target/release/`。这一点很重要：`sv doctor` 的 `deploy` 项就是拿
+`target/release/` 和安装物比对；把带 `--remap-path-prefix` 的复现构建写进去，会让它
+误报 `deployed != built`（2026-11-17 实测：repro `85511ab7…` vs deploy `64e44820…`）。
+
+**repro 哈希 ≠ deploy 哈希**，两者不要直接比较。要看“部署 == 构建”，用普通
+`cargo build --release --offline --locked --all-features`（或 `deploy.sh --build`）
+产出 `target/release/` 后再跑 `sv doctor`。
+
+首次构建约 1–2 分钟；第二次（仅清 `sv` crate）更快。
+
+## 校验“部署 == 构建”（`sv doctor` 的 `deploy` 项）
+
+- **本机 / 有 checkout**：`sv doctor` 默认用**编译这个二进制时的 checkout** 的
+  `target/release/` 比对；checkout 换了位置时用
+  `SV_BUILD_DIR=<checkout> sudo sv doctor --all`（指向含 `target/` 的仓库根）。
+- **打包/无 checkout（非 root 也能用）**：`deploy.sh` 安装时会写
+  `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本），
+  `sv doctor` 用它真比对。没有 manifest 又读不到 checkout 时，`deploy` 是 **warn**
+  （“cannot verify the deployed set”），不是 `ok`。
+- 两处参考（checkout 与 manifest）不一致时：若安装的二进制仍等于 checkout → **warn**
+  （manifest 是旧的，重跑 `deploy.sh`）；若安装的二进制不等于 checkout → **fail**。
+
+## 托盘依赖暴露（zbus / ksni）
+
+供应链审计（`scripts/audit.sh`）当前只有 **3 条 unmaintained**，全部在托盘的
+`ksni -> zbus` 链上，**没有 CVE / vulnerability / unsound / yanked**：
+
+| advisory | crate | 说明 |
+|---|---|---|
+| `RUSTSEC-2026-0371` | `zbus_names` | unmaintained；ksni 的 D-Bus 依赖 |
+| `RUSTSEC-2026-0370` | `zvariant` | unmaintained；同上 |
+| `RUSTSEC-2026-0372` | `zvariant_derive` | unmaintained；同上 |
+
+- 现状：`zbus 5.19.0` + `ksni 0.3.7`；crates.io 目前 16 个 ksni 版本（全部已发布版本）
+  全部声明 `zbus = "^5"`，没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在本机源码缓存，
+  不能离线 `--locked` 构建。
+- **不跑托盘就没有这条链**：`sv`/`sv-hw`/`sv-epp`/sentinel 不依赖 zbus；即使托盘不上，
+  治理器照常工作。
+- **升级条件**：ksni 发布支持 zbus 6 的版本 **并且** 本机能离线源码构建（`--offline
+  --locked`）。在那之前只记录、不升级；不为了“清掉 unmaintained”去改 `Cargo.lock` 或
+  引入无法离线复现的依赖。
+- **新的 unmaintained 处置**：不是自动豁免。先复核影响（是否在托盘/是否有替代版本）：
+  能升就升；不能升就把 **ID + crate + 原因** 加进 `scripts/audit.sh` 的
+  `KNOWN_UNMAINTAINED`，再跑 `--self-test`。没进名单的新条目会让审计**非零退出**，
+  不会被静默放过。
+- `scripts/audit.sh --self-test` 用内联假 JSON 钉死这条规则：已知 3 条通过；第 4 条
+  unmaintained 失败；vulnerability 失败；osv 同样。
+
+## 局限（诚实声明）
+
+- **工具链与依赖仍是信任基**：`rustc`、`zbus`/`serde` 等 crate 内部可能含
+  `unsafe`；本仓库生产构建 forbid unsafe（测试构建有 60 处受控 unsafe，依据见
+  `ec/evidence/r169-unsafe-audit-20261121.md`），但复现构建可以证明“这个二进制
+  是这个源码 + 这些固定依赖构建的”，**不能**证明 rustc 本身无问题。
+- 对照 CPython：现状 Python 栈同样信任带 `unsafe` 的 C 解释器与 C 扩展，
+  此处接近平局（DESIGN.md §11.3(c)）。

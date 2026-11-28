@@ -1,0 +1,193 @@
+From df9437e720bc64a87d6c2518110d841fb29f5c7e Mon Sep 17 00:00:00 2001
+From: numuly <137970054+numuly@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 16:55:23 +0800
+Subject: [PATCH 1/3] research: add read-only probe subcommands
+ (sensors/read/limits)
+
+Add 'sensors' (EC50 temperature sensors), 'read <reg>' and 'limits'
+(DPTF power-limit table) subcommands to probe.sh, and detect the TFN1
+cooling device by type instead of assuming cooling_device0.
+
+Also correct the 'state' note: EC *control* registers (0x77/0x79/0xCA/0xCB)
+have no non-destructive readback, but EC *temperature* registers are
+readable via EC50(reg).
+---
+ research/CFSV1-2/CF-SV1S14KS/probe.sh | 98 +++++++++++++++++++++++----
+ 1 file changed, 86 insertions(+), 12 deletions(-)
+
+diff --git a/research/CFSV1-2/CF-SV1S14KS/probe.sh b/research/CFSV1-2/CF-SV1S14KS/probe.sh
+index 1b7f3d3..a3751cb 100755
+--- a/research/CFSV1-2/CF-SV1S14KS/probe.sh
++++ b/research/CFSV1-2/CF-SV1S14KS/probe.sh
+@@ -1,10 +1,14 @@
+ #!/bin/bash
+-# Probe ACPI methods on CF-SV1S14KS via acpi_call.
++# Probe ACPI methods on CF-SV1 via acpi_call.
+ # Requires: acpi_call kernel module loaded (modprobe acpi_call)
+ # Run as root.
+ #
+ # Usage:
+ #   ./probe.sh status          -- read fan FSL setpoint and _FST
++#   ./probe.sh state           -- read AML state variables (CEFM/EPLE/PEN1/PEN2 + \S0IX/\PWRS)
++#   ./probe.sh sensors         -- read EC temperature sensors (EC50), deci-Kelvin
++#   ./probe.sh read <reg>      -- read EC50(reg) for one register (e.g. 0x66)
++#   ./probe.sh limits          -- read the DPTF power-limit table (IETM.P1xx)
+ #   ./probe.sh fsl <0-100>     -- set _FSL percent
+ #   ./probe.sh sefm <0|1>      -- call SEFM (0=perf, 1=eco)
+ #   ./probe.sh sepl <0|1>      -- call SEPL (0=no limit, 1=DPTF)
+@@ -15,7 +19,20 @@ set -eu
+ 
+ ACPI=/proc/acpi/call
+ EC='\\_SB.PC00.LPCB.EC0'
+-COOLING=/sys/class/thermal/cooling_device0/cur_state  # type=TFN1, step=2
++
++# TFN1 cooling device (type=TFN1, step=2). The thermal_zone/cooling index varies
++# by model and BIOS, so locate it by type rather than assuming cooling_device0.
++find_cooling() {
++    local c
++    for c in /sys/class/thermal/cooling_device*; do
++        if [ "$(cat "$c/type" 2>/dev/null)" = "TFN1" ]; then
++            echo "$c/cur_state"
++            return 0
++        fi
++    done
++    return 1
++}
++COOLING=$(find_cooling || echo "")
+ 
+ if [ ! -e "$ACPI" ]; then
+     echo "error: $ACPI not found — load acpi_call module: modprobe acpi_call"
+@@ -28,6 +45,20 @@ call() {
+     echo
+ }
+ 
++# Decode a raw EC50() value (deci-Kelvin) into °C.
++deci_k() {
++    local v
++    if v=$(( $1 )) 2>/dev/null; then
++        if [ "$v" -eq 65535 ]; then
++            echo "(invalid / sensor absent)"
++        else
++            awk -v v="$v" 'BEGIN{printf "%.2f C", v/10 - 273.15}'
++        fi
++    else
++        echo "(unreadable)"
++    fi
++}
++
+ fsl() {
+     call "${EC}.TFN1._FSL $1"
+ }
+@@ -38,10 +69,14 @@ profile() {
+ 
+ case "${1:-}" in
+     status)
+-        fsl_raw=$(cat "$COOLING")
+-        fsl_pct=$(( fsl_raw * 2 ))
+-        echo "FSL setpoint (sysfs): ${fsl_pct}%  (cur_state=${fsl_raw})"
+-        echo "_FST: $(call "${EC}.TFN1._FST")  (Speed field is always 0xFFFFFFFF on this hardware)"
++        if [ -n "$COOLING" ]; then
++            fsl_raw=$(cat "$COOLING")
++            fsl_pct=$(( fsl_raw * 2 ))
++            echo "FSL setpoint (sysfs): ${fsl_pct}%  (cur_state=${fsl_raw})"
++        else
++            echo "FSL setpoint: TFN1 cooling device not found"
++        fi
++        echo "_FST: $(call "${EC}.TFN1._FST")  (package [Status, PEN1, 0xFFFFFFFF]; index 1 = setpoint, index 2 = 0xFFFFFFFF)"
+         ;;
+     state)
+         cat <<'WARN'
+@@ -49,7 +84,10 @@ NOTE: these are AML namespace variables, NOT EC register reads.
+ They reflect the most recent SEFM/SEPL/SEFD call only.
+ Direct EC88 writes (e.g. setting fan profile via EC88(0xB5, 0x79, ...))
+ do NOT update these — the EC hardware and the AML state can drift apart.
+-EC registers themselves remain write-only on this hardware.
++
++EC *control* registers (0x77/0x79/0xCA/0xCB) have no non-destructive readback
++(the only read path, EC88(0xB5, reg, 0, 0), writes 0 first). The EC
++*temperature* sensors ARE readable — see `probe.sh sensors`.
+ 
+ WARN
+         echo "AML state (\\_SB.PC00.LPCB.EC0 scope):"
+@@ -58,10 +96,40 @@ WARN
+         printf '  %-6s = %s\n' "PEN1" "$(call "${EC}.PEN1")  (last SEFD(_,1) value, used by REFD for fan 1)"
+         printf '  %-6s = %s\n' "PEN2" "$(call "${EC}.PEN2")  (last SEFD(_,2) value, used by REFD for fan 2)"
+         echo
+-        echo "System context (root scope):"
++        echo "System context (root scope, NOT under EC0):"
+         printf '  %-6s = %s\n' "S0IX" "$(call '\\S0IX')  (modern standby state: 0=active, 1=S0i1, 3=S0i3)"
+         printf '  %-6s = %s\n' "PWRS" "$(call '\\PWRS')  (power source: 0=battery, 1=AC)"
+         ;;
++    sensors)
++        echo "EC temperature sensors via EC50(reg) — deci-Kelvin (C = v/10 - 273.15)"
++        echo "Mapping confirmed on CF-SV1RDLVS/BIOS V2.00L23 against thermal zones SEN1..SEN7."
++        echo
++        for pair in "SEN1:0x66" "SEN2:0x60" "SEN3:0x61" "SEN4:0x70" "SEN5:0x9D" "SEN6:0xA1" "SEN7:0xA0"; do
++            name=${pair%%:*}
++            reg=${pair##*:}
++            raw=$(call "${EC}.EC50 ${reg}")
++            printf '  %-5s EC50(%s) = %-10s %s\n' "$name" "$reg" "$raw" "$(deci_k "$raw")"
++        done
++        ;;
++    read)
++        [ -n "${2:-}" ] || { echo "usage: probe.sh read <reg>  (e.g. 0x66)"; exit 1; }
++        raw=$(call "${EC}.EC50 $2")
++        echo "EC50($2) = $raw  $(deci_k "$raw")"
++        ;;
++    limits)
++        echo "DPTF power-limit table (\\_SB.IETM.Pxxx); unit 1 W; CTOK(x) = x*10 + 2732"
++        echo "Values below are model/BIOS specific (here: CF-SV1RDLVS / V2.00L23)."
++        echo
++        printf '  %-6s %-6s %-6s %s\n' "field" "value" "W?" "meaning"
++        printf '  %-6s %-6s %-6s %s\n' "P140" "$(call '\\_SB.IETM.P140')" "" "PL1, active + eco (EPLE=1)"
++        printf '  %-6s %-6s %-6s %s\n' "P141" "$(call '\\_SB.IETM.P141')" "" "PL1, derated when EC34() > CTOK(P145)"
++        printf '  %-6s %-6s %-6s %s\n' "P143" "$(call '\\_SB.IETM.P143')" "" "PL2, active + eco"
++        printf '  %-6s %-6s %-6s %s\n' "P145" "$(call '\\_SB.IETM.P145')" "" "derate threshold (degC, via CTOK)"
++        printf '  %-6s %-6s %-6s %s\n' "P152" "$(call '\\_SB.IETM.P152')" "" "PL1, S0i1 on battery"
++        printf '  %-6s %-6s %-6s %s\n' "P154" "$(call '\\_SB.IETM.P154')" "" "PL2, S0i1 on battery"
++        printf '  %-6s %-6s %-6s %s\n' "P164" "$(call '\\_SB.IETM.P164')" "" "PL1, S0i3"
++        printf '  %-6s %-6s %-6s %s\n' "P166" "$(call '\\_SB.IETM.P166')" "" "PL2, S0i3"
++        ;;
+     fsl)
+         [ -n "${2:-}" ] || { echo "usage: probe.sh fsl <0-100>"; exit 1; }
+         echo "calling _FSL $2..."
+@@ -97,8 +165,10 @@ WARN
+             profile "0x${byte}" > /dev/null
+             printf "written — waiting 60s for thermal equilibrium...\n"
+             sleep 60
+-            fsl_pct=$(( $(cat "$COOLING") * 2 ))
+-            echo "  FSL setpoint now: ${fsl_pct}%"
++            if [ -n "$COOLING" ]; then
++                fsl_pct=$(( $(cat "$COOLING") * 2 ))
++                echo "  FSL setpoint now: ${fsl_pct}%"
++            fi
+         done
+         echo "Sweep complete."
+         ;;
+@@ -107,10 +177,13 @@ WARN
+ usage: probe.sh <command>
+ 
+   status                   show current FSL setpoint and _FST
+-  state                    read AML state variables (CEFM, EPLE, PEN1, PEN2, S0IX, PWRS)
++  state                    read AML state variables (CEFM, EPLE, PEN1, PEN2, \\S0IX, \\PWRS)
++  sensors                  read EC temperature sensors (EC50, deci-Kelvin)
++  read <reg>               read EC50(reg) for one register (e.g. 0x66)
++  limits                   read the DPTF power-limit table (IETM.P1xx)
+   fsl <0-100>              set _FSL direct fan percent (0 = release to auto curve)
+   sefm <0|1>               call SEFM (0=perf, 1=eco); clears FSL override first
+-  sepl <0|1>               call SEPL (0=no power limit, 1=DPTF limits)
++  sepl <0|1>               call SEPL (0=no limit, 1=DPTF limits)
+   profile <hex>            write fan profile byte to EC reg 0x79
+   scgr <hex>               write P-state limit to EC reg 0x6F (0x00 = max performance)
+   sweep-profiles           step through 0x00-0x20 with 60s pause; apply load first
+@@ -118,6 +191,7 @@ usage: probe.sh <command>
+ EC path: $EC
+ Fan device: TFN1 (_HID INTC1044, _FSL step size 2)
+ Fan profile register: EC reg 0x79 via EC88(0xB5, ...)
++Read path: EC50(reg) for temperature sensors (see 'sensors' command)
+ EOF
+         ;;
+     *)
+-- 
+2.53.0
+
