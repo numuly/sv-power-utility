@@ -1,12 +1,15 @@
 Name:           sv
 Version:        2.1.0
-Release:        1%{?dist}
+Release:        3%{?dist}
 Summary:        Temperature-driven fan and power governor for Panasonic CF-SV1
 License:        MIT
 URL:            https://github.com/mint/sv
 Source0:        %{name}-%{version}.tar.gz
 Source1:        vendor.tar.gz
 Source2:        sv.sysusers
+Source3:        50-sv.preset
+Source4:        sv.env
+Source5:        sv-acpi_call.conf
 
 ExclusiveArch:  x86_64
 
@@ -54,8 +57,9 @@ SV v2 is a temperature-driven fan and power governor for the Panasonic CF-SV1.
 It has an unprivileged governor and a single-writer EC executor.
 Only CFSV1* hardware is supported.
 
-Installation does not enable the closed loop. The owner must enable the units
-and run sv mode sv after reviewing the machine.
+On supported CFSV1* hardware a fresh install enables the closed loop so the
+governor works out of the box. Set AUTO_ENABLE_CLOSED_LOOP=no in
+/etc/sysconfig/sv to keep the firmware in control instead.
 
 # r184 S3: the tray ships in the main package (no subpackage). It is not enabled here.
 
@@ -133,6 +137,9 @@ install -D -m 0644 systemd/sv-hw.conf.example %{buildroot}%{_sysconfdir}/sv-hw.c
 install -D -m 0644 systemd/sv-profiles.conf.example %{buildroot}%{_sysconfdir}/sv-profiles.conf
 install -D -m 0644 systemd/64-sv-epp-power.rules %{buildroot}%{_udevrulesdir}/64-sv-epp-power.rules
 install -D -m 0644 systemd/sv-sentinel.tmpfiles.conf %{buildroot}%{_tmpfilesdir}/sv-sentinel.conf
+install -D -m 0644 %{SOURCE3} %{buildroot}%{_presetdir}/50-sv.preset
+install -D -m 0644 %{SOURCE4} %{buildroot}%{_sysconfdir}/sysconfig/sv
+install -D -m 0644 %{SOURCE5} %{buildroot}%{_sysconfdir}/modules-load.d/sv-acpi_call.conf
 
 install -d -m 0755 %{buildroot}%{_datadir}/sv
 ( cd %{buildroot}%{_bindir} && sha256sum sv sv-hw sv-tray ) \
@@ -160,6 +167,42 @@ export LC_ALL=zh_CN.utf8
 %post
 %systemd_post sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
 systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
+# Out-of-box setup on a fresh install. %systemd_post already enabled our units
+# through 50-sv.preset (which wins over Fedora's 99-default disable-all).
+if [ "$1" -eq 1 ] && [ -d /run/systemd/system ]; then
+    AUTO_ENABLE_CLOSED_LOOP=yes
+    [ -f %{_sysconfdir}/sysconfig/sv ] && . %{_sysconfdir}/sysconfig/sv
+    product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+    case "$product" in
+        CFSV1*)
+            for u in $(awk -F: '$3>=1000 && $3<65534 && $7 !~ /(nologin|false)$/ {print $1}' /etc/passwd); do
+                case "$u" in sv|sv-hw) continue ;; esac
+                if ! id -nG "$u" 2>/dev/null | grep -qw sv-ctl; then
+                    usermod -aG sv-ctl "$u" 2>/dev/null || true
+                    echo "sv: added $u to sv-ctl (re-login for current sessions)"
+                fi
+            done
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = "yes" ] && [ ! -e /var/lib/sv/mode ]; then
+                printf 'sv\n' > /var/lib/sv/mode 2>/dev/null || true
+                chown sv:sv-ctl /var/lib/sv/mode 2>/dev/null || true
+                chmod 0664 /var/lib/sv/mode 2>/dev/null || true
+                echo "sv: CFSV1* detected -> closed loop enabled (switch: %{_sysconfdir}/sysconfig/sv)"
+            fi
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = "yes" ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                systemctl restart sv-hw.service >/dev/null 2>&1 || true
+                systemctl restart sv.service >/dev/null 2>&1 || true
+                # Let the governor write the OS lever before the one-shot applier.
+                sleep 2
+                systemctl restart sv-epp.service >/dev/null 2>&1 || true
+                systemctl start sv-sentinel.timer sv-epp.timer sv-epp.path sv-soak.timer >/dev/null 2>&1 || true
+            fi
+            ;;
+        *)
+            echo "sv: unsupported hardware ($product); closed loop left dormant."
+            ;;
+    esac
+fi
 
 %preun
 %systemd_preun sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
@@ -196,6 +239,9 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/sv-profiles.conf
 %{_udevrulesdir}/64-sv-epp-power.rules
 %{_tmpfilesdir}/sv-sentinel.conf
+%{_presetdir}/50-sv.preset
+%config(noreplace) %{_sysconfdir}/sysconfig/sv
+%{_sysconfdir}/modules-load.d/sv-acpi_call.conf
 %{_datadir}/sv/manifest.sha256
 %attr(2775,sv,sv-ctl) %dir /var/lib/sv
 %dir /var/lib/sv/evidence
@@ -205,5 +251,11 @@ systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
 %{_mandir}/man1/sv.1*
 
 %changelog
+* Sat Nov 28 2026 sv v2 <sv@example.invalid> - 2.1.0-3
+- Out-of-box install: preset enables the unit stack, fresh CFSV1* installs arm
+  the closed loop, human users join sv-ctl, and an explicit switch in
+  /etc/sysconfig/sv makes the behavior reversible.
+- Ship a dedicated modules-load.d snippet for acpi_call.
+
 * Mon Nov 23 2026 sv v2 <sv@example.invalid> - 2.1.0-1
 - Initial offline-vendored Fedora package for CF-SV1; no automatic enablement.

@@ -2,15 +2,21 @@
 # Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
 pkgname=(sv)
 pkgver=2.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Temperature-driven fan and power governor for the Panasonic CF-SV1'
 arch=('x86_64')
 url='https://github.com/mint/sv'
 license=('MIT')
 makedepends=('cargo' 'rust' 'sudo')
 depends=('systemd' 'python' 'bash' 'acpi_call-dkms' 'dkms')
-source=("sv-$pkgver.tar.gz" 'vendor.tar.gz')
-sha256sums=('SKIP' 'SKIP')
+optdepends=('power-profiles-daemon: show the active PPD profile in sv status')
+install=sv.install
+source=("sv-$pkgver.tar.gz" 'vendor.tar.gz' '50-sv.preset' 'sv.env' 'sv-acpi_call.conf')
+sha256sums=('7f8fff96111874d8acb6a562169b982dc1fafe09b65ce02bd6c365069f51a916'
+            '9a64795cce0c7ec22453584f8c636f765379d1c0a2898e996ebf02a66ae3703e'
+            '83f5b03fc1ae830a8e4fabf7b100936abe80d6f81ac3b15d29b0179f20769a49'
+            '3f4b183db2db39c09701e6d1e43da2643dbe3a435ef01eba9607896eec7d6850'
+            '59f2e0e96790ca630f918771fa44460c0dad0ddeb1970594e6388de851160fec')
 # Keep binaries byte-for-byte as built so the generated manifest matches them.
 options=('!strip')
 
@@ -26,7 +32,7 @@ prepare() {
   sed -i \
     -e 's|/usr/local/lib/sv/manifest.sha256|/usr/share/sv/manifest.sha256|g' \
     -e 's|/usr/local/bin|/usr/bin|g' \
-    -e 's|/usr/local/lib/sv|/usr/libexec/sv|g' \
+    -e 's|/usr/local/lib/sv|/usr/lib/sv|g' \
     -e 's|/usr/local/share/doc/sv|/usr/share/doc/sv|g' \
     -e 's|/root/sv1/ec/evidence|/var/lib/sv/evidence|g' \
     systemd/*.service systemd/*.timer systemd/*.path \
@@ -34,7 +40,7 @@ prepare() {
     scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
     scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py \
     crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
-  sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/libexec/sv")|' \
+  sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/lib/sv")|' \
     scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
 }
 
@@ -59,20 +65,20 @@ check() {
 package_sv() {
   cd "$srcdir/sv-$pkgver"
   depends=('systemd' 'python' 'bash' 'acpi_call-dkms' 'dkms')
-  backup=('etc/sv.conf' 'etc/sv-hw.conf' 'etc/sv-profiles.conf')
+  backup=('etc/sv.conf' 'etc/sv-hw.conf' 'etc/sv-profiles.conf' 'etc/default/sv')
 
-  install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/libexec/sv"
+  install -d -m 0755 "$pkgdir/usr/bin" "$pkgdir/usr/lib/sv"
   install -m 0755 target/release/sv "$pkgdir/usr/bin/sv"
   install -m 0755 target/release/sv-hw "$pkgdir/usr/bin/sv-hw"
   install -m 0755 target/release/sv-tray "$pkgdir/usr/bin/sv-tray"
   install -m 0755 scripts/soak-sample.py "$pkgdir/usr/bin/sv-soak-sample"
   install -m 0755 scripts/soak-verdict.py "$pkgdir/usr/bin/sv-soak-verdict"
   install -m 0755 scripts/soak-drive.py "$pkgdir/usr/bin/sv-soak-drive"
-  install -m 0644 scripts/soak_common.py "$pkgdir/usr/libexec/sv/soak_common.py"
-  install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/libexec/sv/sv-epp.sh"
-  install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/libexec/sv/sv-acpi-guard.sh"
-  install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/libexec/sv/sv-sentinel.sh"
-  install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/libexec/sv/sv-paths.sh"
+  install -m 0644 scripts/soak_common.py "$pkgdir/usr/lib/sv/soak_common.py"
+  install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/lib/sv/sv-epp.sh"
+  install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/lib/sv/sv-acpi-guard.sh"
+  install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/lib/sv/sv-sentinel.sh"
+  install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/lib/sv/sv-paths.sh"
 
   install -d -m 0755 "$pkgdir/usr/lib/systemd/system/sv.service.d" \
     "$pkgdir/usr/lib/systemd/system/sv-sentinel.service.d"
@@ -109,12 +115,9 @@ package_sv() {
     docs/FINDINGS.md docs/GATES.md docs/GLOSSARY.md docs/OWNERSHIP.md \
     docs/PLATFORMS.md docs/ROADMAP.md docs/SKIN-THERMAL.md docs/sv-spec.md \
     "$pkgdir/usr/share/doc/sv/"
-  # No preset and no *.wants symlinks: the owner must enable + `sv mode sv` explicitly.
-}
-
-post_install() {
-  # sysusers.d is shipped by the package; ensure the accounts exist before chown.
-  systemd-sysusers /usr/lib/sysusers.d/sv.conf >/dev/null 2>&1 || :
-  chown sv:sv-ctl /var/lib/sv
-  chmod 2775 /var/lib/sv
+  install -Dm644 50-sv.preset "$pkgdir/usr/lib/systemd/system-preset/50-sv.preset"
+  install -Dm644 sv.env "$pkgdir/etc/default/sv"
+  install -Dm644 sv-acpi_call.conf "$pkgdir/etc/modules-load.d/sv-acpi_call.conf"
+  # Enablement and closed-loop arming live in sv.install: Arch does not run
+  # presets by default. /etc/default/sv is the explicit reversible switch.
 }

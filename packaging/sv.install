@@ -1,0 +1,84 @@
+# Arch install scriptlet for sv. makepkg detects .install automatically;
+# do not list it in the PKGBUILD source array. No trailing exit statement.
+
+_sv_units=(sv-hw.service sv.service sv-sentinel.timer sv-epp.timer sv-epp.path sv-soak.timer)
+
+_sv_add_users() {
+    # Read-only socket access; EC writes still require root.
+    for u in $(awk -F: '$3>=1000 && $3<65534 && $7 !~ /(nologin|false)$/ {print $1}' /etc/passwd); do
+        case "$u" in sv|sv-hw) continue ;; esac
+        if ! id -nG "$u" 2>/dev/null | grep -qw sv-ctl; then
+            gpasswd -a "$u" sv-ctl >/dev/null 2>&1 || true
+            echo "sv: added $u to sv-ctl (re-login for current sessions)"
+        fi
+    done
+}
+
+_sv_arm() {
+    AUTO_ENABLE_CLOSED_LOOP=yes
+    if [ -f /etc/default/sv ]; then
+        . /etc/default/sv
+    fi
+    product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+    case "$product" in
+        CFSV1*)
+            _sv_add_users
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = yes ] && [ ! -e /var/lib/sv/mode ]; then
+                printf 'sv\n' > /var/lib/sv/mode 2>/dev/null || true
+                chown sv:sv-ctl /var/lib/sv/mode 2>/dev/null || true
+                chmod 0664 /var/lib/sv/mode 2>/dev/null || true
+                echo "sv: CFSV1* detected -> closed loop enabled (switch: /etc/default/sv)"
+            fi
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = yes ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                systemctl enable "${_sv_units[@]}" >/dev/null 2>&1 || true
+                if [ "$(cat /var/lib/sv/mode 2>/dev/null || true)" = sv ]; then
+                    systemctl restart sv-hw.service >/dev/null 2>&1 || true
+                    systemctl restart sv.service >/dev/null 2>&1 || true
+                    # Let the governor write the OS lever before the one-shot
+                    # applier reads it (otherwise applied=delegated).
+                    sleep 2
+                    systemctl restart sv-epp.service >/dev/null 2>&1 || true
+                    systemctl start sv-sentinel.timer sv-epp.timer sv-epp.path \
+                                   sv-soak.timer >/dev/null 2>&1 || true
+                fi
+            fi
+            ;;
+        *)
+            echo "sv: unsupported hardware ($product); closed loop left dormant."
+            ;;
+    esac
+}
+
+post_install() {
+    systemd-sysusers /usr/lib/sysusers.d/sv.conf >/dev/null 2>&1 || :
+    chown sv:sv-ctl /var/lib/sv 2>/dev/null || :
+    chmod 2775 /var/lib/sv 2>/dev/null || :
+    _sv_arm
+}
+
+post_upgrade() {
+    systemd-sysusers /usr/lib/sysusers.d/sv.conf >/dev/null 2>&1 || :
+    chown sv:sv-ctl /var/lib/sv 2>/dev/null || :
+    chmod 2775 /var/lib/sv 2>/dev/null || :
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$(cat /var/lib/sv/mode 2>/dev/null || true)" = sv ]; then
+        systemctl restart sv-hw.service >/dev/null 2>&1 || true
+        systemctl restart sv.service >/dev/null 2>&1 || true
+        sleep 2
+        systemctl restart sv-epp.service >/dev/null 2>&1 || true
+    fi
+    echo "sv: upgraded; run 'sv doctor' to verify."
+}
+
+pre_remove() {
+    # Stop before files are removed so no process keeps a deleted binary alive.
+    systemctl stop sv.service sv-sentinel.timer sv-epp.path sv-epp.timer \
+                 sv-soak.timer sv-hw.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+    systemctl disable sv-hw.service sv.service sv-sentinel.timer \
+                    sv-epp.timer sv-epp.path sv-soak.timer >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}
