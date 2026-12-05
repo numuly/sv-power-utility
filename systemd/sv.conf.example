@@ -34,9 +34,12 @@ reassert_quiet = 1800
 # Cold-boot compensation points (seconds after the EC lifecycle began; erratum
 # B6 binds them to the executor's lifecycle, not this process's).
 # r213 A-lite: fallback, not the main boot path (the first tick writes).
-# 45 is always kept (early invisible-external-writer guard); once 45 lands,
-# later points (180) are marked done. A failed/manual/deferred/dry-run 45
-# keeps 180. reset_bootstrap() restores both.
+# With the DEFAULT list, 45 is kept (early invisible-external-writer guard);
+# once 45 lands, later points (180) are marked done. A failed/manual/deferred/
+# dry-run 45 keeps 180. reset_bootstrap() restores both.
+# Changing this list (or `bootstrap_at =` = empty) changes that guarantee:
+# empty explicitly disables cold-boot compensation; validate() does not
+# require 45.
 bootstrap_at = 45, 180
 
 # How often a custom power limit is re-sent, in seconds (its own heartbeat: a power-mode

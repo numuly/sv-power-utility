@@ -51,7 +51,7 @@
 | PL 包络 | 天花板 10/17/20 W；floor 3 W；升 1 W（20 s 快速档 / 60 s 常规） | 电池 10 W 同时是 eco 上限 | `pl.rs`、`governor.rs` |
 | 执行器重试 | `RETRY_BACKOFF_S` = 60 s | 拒绝写不会被每拍重试 | `lib.rs`、`pl.rs` |
 | 哨兵 | grace 90 s < stale 150 s；cooldown 300 s；executor cooldown 60 s | grace < stale 保证长睡眠一定被 grace 接住 | `sentinel/sv-sentinel.sh` |
-| 曲线 bootstrap/心跳 | **45 s 永远保留**；45 s 成功后才跳过后续点（180，r213 A-lite）；首拍没写/失败/manual/own-duty 时 45/180 仍按兜底；cool 300 s / quiet 1800 s | 事件只是提前触发，主机制是心跳；45 是不可见外部写者的早期兜底 | `curve.rs`、`config.rs` |
+| 曲线 bootstrap/心跳 | **默认 `bootstrap_at=45/180` 时 45 保留**；45 成功后才跳过后续点（180，r213 A-lite）；首拍没写/失败/manual/own-duty 时 45/180 仍按兜底；改列表/清空即改变该保证（空 = 显式禁用冷启动补偿）；cool 300 s / quiet 1800 s | 事件只是提前触发，主机制是心跳；45 是不可见外部写者的早期兜底 | `curve.rs`、`config.rs` |
 
 `GovernorConfig::default()` 的 `fan_idle_power_w = 5` 与 shipped 配置（`sv.conf.example`）
 的 `7.0` **不同，且是有意的**：生产用 shipped 文件，单元测试/sim 用默认值。契约脚本只读

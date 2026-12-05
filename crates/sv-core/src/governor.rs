@@ -29,10 +29,12 @@ pub struct Params {
     /// Cold-boot compensation points, seconds after the EC lifecycle began.
     ///
     /// r213 A-lite: this is the FALLBACK, not the main boot path (the first tick writes).
-    /// The earliest point (45 s) is always kept as the guard against an invisible early
-    /// external writer; a point that LANDS marks every later point done (so 180 is skipped
-    /// after a successful 45). A failed/manual/deferred/dry-run point keeps the later ones;
-    /// `Bootstrap::reset` restores them all.
+    /// With the default list the earliest point (45 s) is kept as the guard against an
+    /// invisible early external writer; a point that LANDS marks every later point done (so
+    /// 180 is skipped after a successful 45). A failed/manual/deferred/dry-run point keeps the
+    /// later ones; `Bootstrap::reset` restores them all. Changing the list (or an explicit
+    /// empty value, which disables cold-boot compensation) changes that guarantee; validation
+    /// only enforces ascending points <= 3600 s, not the presence of 45.
     pub bootstrap_at: Vec<u64>,
     /// How often to re-send custom power limits, in seconds (Stage A4).
     ///

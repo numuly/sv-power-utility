@@ -7,9 +7,10 @@
 > 是**现行值**，权威在 `GLOSSARY.md §1.2` 与代码；别被上面的“历史”横幅带偏。
 
 > **2026-12-06 第 r213 轮（A-lite，bootstrap 兜底）**：`bootstrap_at=45/180` 现在是 **fallback**，
-> 正常开机第一拍即写；**45 s 永远保留**（+11 s 不可见外部写者的早期兜底），**45 s 成功后跳过 180**，
+> 正常开机第一拍即写；**默认列表下 45 s 保留**（+11 s 不可见外部写者的早期兜底），**45 s 成功后跳过 180**，
 > 正常开机曲线写 3 → 2 次。首拍没写/失败/manual/own-duty/dry-run 时仍按 45/180 兜底；
-> `reset_bootstrap`（EC 重连）恢复两者。权威：`docs/OWNERSHIP.md §2.3`、`docs/GATES.md`、
+> `reset_bootstrap`（EC 重连）恢复两者。**口径边界**：改 `bootstrap_at` 列表或显式清空即改变该保证
+> （空 = 禁用冷启动补偿；`validate` 不强制含 45）。权威：`docs/OWNERSHIP.md §2.3`、`docs/GATES.md`、
 > `crates/sv-core/src/curve.rs`。
 
 
