@@ -1,6 +1,8 @@
 {
   "applies": [
     "quiet",
+    "quiet",
+    "quiet",
     "quiet"
   ],
   "clear_curves": [],
@@ -32,6 +34,10 @@
     },
     {
       "at": 0,
+      "text": "temp=36C reconcile: cur=cool -> desired=quiet"
+    },
+    {
+      "at": 0,
       "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
     },
     {
@@ -47,7 +53,11 @@
       "text": "durable curve pinned: CEFM=0 (ok=true)"
     },
     {
-      "at": 60,
+      "at": 5,
+      "text": "temp=32C periodic re-assert: forcing desired=quiet"
+    },
+    {
+      "at": 45,
       "text": "temp=29C bootstrap@45s: forcing desired=quiet"
     },
     {
@@ -73,7 +83,7 @@
       "claim": "override:0",
       "die_c": 31.641528746877093,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.805755940985247,
@@ -81,10 +91,10 @@
     },
     {
       "at": 10,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 30.038136777916442,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.61847327578277,
@@ -92,10 +102,10 @@
     },
     {
       "at": 15,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.44828183639642,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.43790251926517,
@@ -103,10 +113,10 @@
     },
     {
       "at": 20,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.23128633013782,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.26380312744966,
@@ -114,10 +124,10 @@
     },
     {
       "at": 25,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.151458144558692,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.09594317706187,
@@ -125,10 +135,10 @@
     },
     {
       "at": 30,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.122090996258112,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.934099056583552,
@@ -136,10 +146,10 @@
     },
     {
       "at": 35,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.111287426152497,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.77805516837265,
@@ -147,10 +157,10 @@
     },
     {
       "at": 40,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.107313014819386,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.627603641458894,
@@ -158,10 +168,10 @@
     },
     {
       "at": 45,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.105850910599177,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.48254405463235,
@@ -169,10 +179,10 @@
     },
     {
       "at": 50,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.10531303251571,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.342683169456024,
@@ -180,10 +190,10 @@
     },
     {
       "at": 55,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.105115158226948,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.207834672846868,
@@ -191,10 +201,10 @@
     },
     {
       "at": 60,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.105042364344175,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 29.077818928882248,

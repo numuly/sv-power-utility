@@ -195,10 +195,14 @@ pub struct CurveController {
     pub gov: Governor,
     /// When the curve was last successfully (re-)asserted.
     last_reassert: crate::BootTime,
-    /// When a reconcile/re-assert was last ATTEMPTED, for the retry backoff (it is also
-    /// updated on success; [`Self::note_resume`] exists so a resume is not swallowed by a
-    /// write that landed before the sleep).
-    last_reconcile_attempt: crate::BootTime,
+    /// When a curve write (reconcile/re-assert/bootstrap release) last **FAILED**, for the
+    /// retry backoff. `None` = no failed attempt since start (or since the last resume).
+    ///
+    /// r211 B: a SUCCESSFUL write never arms this. The field used to be "last attempt",
+    /// armed on success too, so the first boot tick and the 45 s bootstrap were pushed to
+    /// 60 s (and `start - 60` saturated to 0 when the governor started within 60 s of boot).
+    /// The backoff exists only to stop a *failing* write from hammering the loop.
+    last_failed_attempt: Option<crate::BootTime>,
     /// The bootstrap point whose N1 deferral was already journalled.
     last_deferred_boot: Option<u64>,
     /// Whether the protocol self-check has run for the current fingerprint.
@@ -214,8 +218,7 @@ impl CurveController {
         Self {
             gov,
             last_reassert: start,
-            // Start one backoff in the past, so the first Apply is attempted immediately.
-            last_reconcile_attempt: crate::BootTime(start.0.saturating_sub(crate::RETRY_BACKOFF_S)),
+            last_failed_attempt: None,
             last_deferred_boot: None,
             checked: false,
             last_fp: None,
@@ -228,11 +231,22 @@ impl CurveController {
         self.gov.ledger.desired
     }
 
-    /// r209 S1: a suspend is a NEW event, not a retry of a write that happened to land just
-    /// before the sleep. Drop the retry backoff so the first post-wake re-assert is attempted
-    /// on that tick; a FAILED re-assert re-arms the normal 60 s backoff on the next tick.
-    pub fn note_resume(&mut self, now: crate::BootTime) {
-        self.last_reconcile_attempt = crate::BootTime(now.0.saturating_sub(crate::RETRY_BACKOFF_S));
+    /// r209 S1 / r211 B: a suspend is a NEW event, not a retry of a failed write. Clear the
+    /// failed-attempt backoff so the first post-wake re-assert is attempted on that tick,
+    /// even when the governor started less than `RETRY_BACKOFF_S` after boot (the old
+    /// `now - 60` saturated to 0 there). A FAILED re-assert re-arms it on the next tick.
+    pub fn note_resume(&mut self) {
+        self.last_failed_attempt = None;
+    }
+
+    /// Whether a write may be attempted at `now`.
+    ///
+    /// Only a FAILED write arms the backoff; a success leaves it untouched (`None` or the
+    /// old failure time). This is the r211 B semantic: the loop, the boot reconcile and a
+    /// resume are never rate-limited by a write that already worked.
+    fn retry_allowed(&self, now: crate::BootTime) -> bool {
+        self.last_failed_attempt
+            .is_none_or(|at| now.saturating_since(at) >= crate::RETRY_BACKOFF_S)
     }
 
     pub fn set_desired(&mut self, curve: Curve) {
@@ -327,8 +341,7 @@ impl CurveController {
         // condition), the point releases our own duty NOW and then applies the desired curve;
         // on a hot machine the old deferral still applies (releasing there would starve a
         // real load).
-        let backoff_ok =
-            input.now.saturating_since(self.last_reconcile_attempt) >= crate::RETRY_BACKOFF_S;
+        let backoff_ok = self.retry_allowed(input.now);
         if let Some(at) = self.due_bootstrap(input.now)
             && input.own_duty
             && input.boot_cool
@@ -347,9 +360,9 @@ impl CurveController {
                 }
                 outcome.ok
             };
-            self.last_reconcile_attempt = input.now;
             if !released {
                 // Nothing was proven: bound the retry exactly like a failed reconcile.
+                self.last_failed_attempt = Some(input.now);
                 journal.warn(&format!(
                     "bootstrap@{at}s: releasing the continuous fan failed; will retry"
                 ));
@@ -398,6 +411,7 @@ impl CurveController {
                 self.gov.ledger.bootstrap.mark_done(at);
                 self.last_reassert = input.now;
             } else {
+                self.last_failed_attempt = Some(input.now);
                 journal.event(&format!(
                     "bootstrap@{at}s apply failed; will retry next loop"
                 ));
@@ -479,11 +493,10 @@ impl CurveController {
             }
             Verdict::Noop => false,
             Verdict::Apply(desired) => {
-                // TASKS S3: a failed reconcile is retried on a BACKOFF, not on the loop.
-                if now.saturating_since(self.last_reconcile_attempt) < crate::RETRY_BACKOFF_S {
+                // r211 B: only a FAILED write is retried on a BACKOFF, never the loop.
+                if !self.retry_allowed(now) {
                     return false;
                 }
-                self.last_reconcile_attempt = now;
                 match disposition {
                     BootstrapDisposition::Attempt(at) => {
                         journal.event(&format!(
@@ -495,6 +508,7 @@ impl CurveController {
                             self.gov.ledger.bootstrap.mark_done(at);
                             true
                         } else {
+                            self.last_failed_attempt = Some(now);
                             journal.event(&format!(
                                 "bootstrap@{at}s apply failed; will retry next loop"
                             ));
@@ -508,6 +522,7 @@ impl CurveController {
                         let outcome =
                             Self::apply(desired, WriteCause::Reconcile, hw, journal, dry_run);
                         if !outcome.ok {
+                            self.last_failed_attempt = Some(now);
                             journal.event("apply_profile failed (daemon not ready?)");
                         }
                         outcome.ok
@@ -515,10 +530,9 @@ impl CurveController {
                 }
             }
             Verdict::Reassert(desired) => {
-                if now.saturating_since(self.last_reconcile_attempt) < crate::RETRY_BACKOFF_S {
+                if !self.retry_allowed(now) {
                     return false;
                 }
-                self.last_reconcile_attempt = now;
                 let why = if resume {
                     "resume"
                 } else {
@@ -532,6 +546,7 @@ impl CurveController {
                 journal.event(&format!("temp={t}C {why}: forcing desired={desired}"));
                 let outcome = Self::apply(desired, cause, hw, journal, dry_run);
                 if !outcome.ok {
+                    self.last_failed_attempt = Some(now);
                     journal.event(&format!("{why}: apply failed; will retry next loop"));
                 }
                 outcome.ok

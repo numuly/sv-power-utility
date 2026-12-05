@@ -311,7 +311,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                     // A write that landed before the sleep must not swallow this event: it is
                     // a resume, not a retry (measured 2026-12-05: a bootstrap write 32 s
                     // before the 22 s sleep delayed the re-assert by a full backoff).
-                    self.curve.note_resume(now);
+                    self.curve.note_resume();
                 }
             }
             self.loop_state.last_tick = Some(now);
@@ -2846,6 +2846,11 @@ mod tests {
         /// r209 S1: how many curve writes were attempted, so a resume re-assert is asserted
         /// as a write and not just as a journal line.
         apply_calls: AtomicUsize,
+        /// r211 B: make a successful `apply_profile` move the reported claim to
+        /// `auto:<curve>`, like the executor does. Default false keeps every existing test's
+        /// static claim; a multi-tick boot/backoff test needs it or it would reconcile every
+        /// tick against a claim that never follows the write.
+        apply_updates_claim: AtomicBool,
         /// Whether `pin_durable_curve` succeeds.
         pin_ok: AtomicBool,
         /// TASKS r138 S3: how many pins were attempted (first known tick, drift, retry).
@@ -2898,10 +2903,26 @@ mod tests {
         fn ec_writer_present(&self) -> bool {
             !self.inner.ec_missing.load(Ordering::SeqCst)
         }
-        fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
+        fn apply_profile(&self, curve: Curve) -> ApplyOutcome {
             self.inner.apply_calls.fetch_add(1, Ordering::SeqCst);
+            let ok = self.inner.apply_ok.load(Ordering::SeqCst);
+            if ok && self.inner.apply_updates_claim.load(Ordering::SeqCst) {
+                let claim = format!("auto:{}", curve.name());
+                *self.inner.claim.lock().expect("claim lock") = Some(claim.clone());
+                // The next tick must see the claim the write left behind, or a multi-tick
+                // test would reconcile against a stale snapshot every tick.
+                if let Some(telemetry) = self
+                    .inner
+                    .telemetry
+                    .lock()
+                    .expect("telemetry lock")
+                    .as_mut()
+                {
+                    telemetry.status.fan = claim;
+                }
+            }
             ApplyOutcome {
-                ok: self.inner.apply_ok.load(Ordering::SeqCst),
+                ok,
                 warnings: Vec::new(),
             }
         }
@@ -7140,10 +7161,10 @@ mod tests {
     /// `reassert_quiet` heartbeat (measured 12 m 35 s on 2026-12-04). BOOTTIME moved while
     /// MONOTONIC did not: the tick must set `pending_resume` and land one curve write.
     ///
-    /// Tick 1 is deliberately a real reconcile (claim cool -> desired quiet): it arms the
-    /// 60 s retry backoff, exactly like the bootstrap write 32 s before the measured suspend.
-    /// The resume must still be re-asserted on the FIRST post-wake tick, so the backoff has
-    /// to be dropped for a resume (a failed write re-arms it).
+    /// Tick 1 is deliberately a real reconcile (claim cool -> desired quiet), so the resume
+    /// happens right after a LANDED write. Since r211 B a successful write no longer arms the
+    /// retry backoff, so this test now pins the stronger property: a resume right after a
+    /// success still re-asserts on the first post-wake tick.
     #[test]
     fn a_short_suspend_reasserts_below_gap_reset() {
         // new() reads boot 100; tick 1 at 100/10 s; tick 2 at 122 s BOOTTIME but still 10 s
@@ -7229,5 +7250,228 @@ mod tests {
             0,
             "no resume, so no extra curve write (the claim already equals the desire)"
         );
+    }
+
+    /// r211 B: BOOTTIME/MONOTONIC scripts for `ticks` ticks starting at `start` (5 s apart).
+    /// The first boot value belongs to `Daemon::new`; MONOTONIC is only read per tick.
+    fn steady_script(start: u64, ticks: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut boot = vec![start];
+        let mut mono = Vec::with_capacity(ticks);
+        for i in 0..ticks as u64 {
+            boot.push(start + 5 * i);
+            mono.push(5 * i);
+        }
+        (boot, mono)
+    }
+
+    /// A healthy 30 C body whose FAN CLAIM is `claim`.
+    fn telemetry_with_claim(claim: &str) -> crate::Telemetry {
+        let mut telemetry = quiet_telemetry();
+        telemetry.status.fan = claim.to_owned();
+        telemetry
+    }
+
+    /// One daemon starting at BOOTTIME 3 (a real boot: `sv` comes up at ~3 s), with a claim
+    /// that follows each successful write the way the executor's does.
+    fn boot_run(ticks: usize) -> (usize, RecordingJournal) {
+        let (boot, mono) = steady_script(3, ticks);
+        let hw = TestHw::default();
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        hw.inner.apply_updates_claim.store(true, Ordering::SeqCst);
+        *hw.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+        *hw.inner.telemetry.lock().expect("telemetry lock") =
+            Some(telemetry_with_claim("auto:cool"));
+        let journal = RecordingJournal::default();
+        let host = EdgeHost::new("sv", "balanced", vec![Some(false)]);
+        let mut daemon = Daemon::new(
+            ScriptedClock::new(&boot, &mono),
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host,
+            GovernorConfig {
+                max_ticks: Some(ticks as u64),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("boot script runs");
+        (hw.inner.apply_calls.load(Ordering::SeqCst), journal)
+    }
+
+    /// r211 B: `CurveController::new` used `start - 60`, which saturates to 0 when the
+    /// governor starts within 60 s of boot; the first Apply was then blocked (`3 < 60`) and
+    /// the machine stayed cool for ~60 s. The backoff must start at `None`.
+    #[test]
+    fn the_first_boot_tick_writes_even_at_uptime_three() {
+        let (calls, journal) = boot_run(1);
+        assert_eq!(
+            calls, 1,
+            "the first tick must write, not wait for a 60 s window"
+        );
+        assert!(
+            journal.has("temp=30C reconcile: cur=cool -> desired=quiet"),
+            "the first tick must reconcile cool -> quiet: {:?}",
+            journal.0.lock().expect("journal lock")
+        );
+    }
+
+    /// r211 B: with the first tick no longer arming a backoff, `bootstrap@45s` (origin = the
+    /// governor start, 3 s) must land on the tick at BOOTTIME 48, not be pushed to ~61 s.
+    /// Two runs pin the boundary: 9 ticks end at 43 (not due), the 10th at 48 is due.
+    #[test]
+    fn the_bootstrap_after_a_successful_first_tick_fires_at_45s() {
+        let (calls_before, journal_before) = boot_run(9); // ticks at 3..=43
+        assert_eq!(calls_before, 1, "only the first reconcile before 45 s");
+        assert!(
+            !journal_before.has("bootstrap@45s"),
+            "45 s is not due at BOOTTIME 43: {:?}",
+            journal_before.0.lock().expect("journal lock")
+        );
+
+        let (calls_due, journal_due) = boot_run(10); // tick 10 is BOOTTIME 48 (elapsed 45)
+        assert_eq!(
+            calls_due, 2,
+            "first reconcile + the 45 s bootstrap, no 60 s backoff"
+        );
+        assert!(
+            journal_due.has("bootstrap@45s: forcing desired=quiet"),
+            "bootstrap@45s must land at BOOTTIME 48: {:?}",
+            journal_due.0.lock().expect("journal lock")
+        );
+    }
+
+    fn controller_input<'a>(
+        value: &'a crate::StatusView,
+        desired: Curve,
+        now: u64,
+    ) -> crate::curve::CurveInput<'a> {
+        crate::curve::CurveInput {
+            t: 30,
+            value,
+            desired,
+            own_duty: false,
+            fan_duty: 0,
+            boot_cool: true,
+            resume: false,
+            external: false,
+            now: crate::BootTime(now),
+            dry_run: false,
+        }
+    }
+
+    /// r211 B: a SUCCESSFUL write must not arm the retry backoff. The desired changes again
+    /// 10 s later; the write must land now, not after 60 s.
+    #[test]
+    fn a_successful_write_does_not_arm_the_retry_backoff() {
+        let mut hw = TestHw::default();
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        let mut journal = RecordingJournal::default();
+        let mut curve = crate::curve::CurveController::new(
+            crate::Governor::new(crate::BootTime(100), Curve::Quiet, crate::Params::default()),
+            crate::BootTime(100),
+        );
+        let cool = crate::StatusView::new("auto:cool".to_owned(), BTreeMap::new());
+        let quiet = crate::StatusView::new("auto:quiet".to_owned(), BTreeMap::new());
+        // t=100: cool vs desired quiet -> one successful write.
+        assert!(
+            curve
+                .plan_and_apply(
+                    controller_input(&cool, Curve::Quiet, 100),
+                    &mut hw,
+                    &mut journal
+                )
+                .expect("first tick")
+                .applied
+        );
+        // t=110: the desired changed back to cool; 10 s < RETRY_BACKOFF_S.
+        assert!(
+            curve
+                .plan_and_apply(
+                    controller_input(&quiet, Curve::Cool, 110),
+                    &mut hw,
+                    &mut journal
+                )
+                .expect("second tick")
+                .applied,
+            "a successful write must not rate-limit the next one"
+        );
+        assert_eq!(hw.inner.apply_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// r211 B: a FAILED write still arms the backoff (no write storm). 5 s later is
+    /// suppressed; the retry lands at >= RETRY_BACKOFF_S (60 s).
+    #[test]
+    fn a_failed_write_still_arms_the_retry_backoff() {
+        let mut hw = TestHw::default(); // apply_ok defaults to false: every attempt fails
+        let mut journal = RecordingJournal::default();
+        let mut curve = crate::curve::CurveController::new(
+            crate::Governor::new(crate::BootTime(100), Curve::Quiet, crate::Params::default()),
+            crate::BootTime(100),
+        );
+        let cool = crate::StatusView::new("auto:cool".to_owned(), BTreeMap::new());
+        let input = |now: u64| controller_input(&cool, Curve::Quiet, now);
+
+        assert!(
+            !curve
+                .plan_and_apply(input(100), &mut hw, &mut journal)
+                .expect("failed attempt")
+                .applied
+        );
+        assert!(
+            !curve
+                .plan_and_apply(input(105), &mut hw, &mut journal)
+                .expect("suppressed retry")
+                .applied
+        );
+        assert_eq!(
+            hw.inner.apply_calls.load(Ordering::SeqCst),
+            1,
+            "5 s after a failure must not retry"
+        );
+        assert!(
+            !curve
+                .plan_and_apply(input(160), &mut hw, &mut journal)
+                .expect("60 s retry")
+                .applied
+        );
+        assert_eq!(
+            hw.inner.apply_calls.load(Ordering::SeqCst),
+            2,
+            "the retry must land once the 60 s backoff expires"
+        );
+        assert!(journal.has("apply_profile failed"));
+    }
+
+    /// r211 B: the old `note_resume` used `now - 60`, which saturates when the governor
+    /// started within 60 s of boot. A 22 s s2idle at uptime 3..28 must still be re-asserted
+    /// on the wake tick.
+    #[test]
+    fn a_short_suspend_in_the_first_minute_reasserts() {
+        let clock = ScriptedClock::new(&[3, 3, 28], &[0, 0]);
+        let hw = TestHw::default();
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        *hw.inner.claim.lock().expect("claim lock") = Some("auto:quiet".to_owned());
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(quiet_telemetry());
+        let journal = RecordingJournal::default();
+        let host = EdgeHost::new("sv", "balanced", vec![Some(false)]);
+        let mut daemon = Daemon::new(
+            clock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host,
+            GovernorConfig {
+                max_ticks: Some(2),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("the early-boot suspend script runs");
+
+        assert!(
+            journal.has("resume: forcing desired=quiet"),
+            "the resume at uptime 28 must re-assert: {:?}",
+            journal.0.lock().expect("journal lock")
+        );
+        assert_eq!(hw.inner.apply_calls.load(Ordering::SeqCst), 1);
     }
 }

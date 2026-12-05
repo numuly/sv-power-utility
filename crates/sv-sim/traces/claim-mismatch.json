@@ -3,6 +3,7 @@
     "quiet",
     "quiet",
     "quiet",
+    "quiet",
     "cool",
     "cool"
   ],
@@ -37,6 +38,10 @@
     },
     {
       "at": 0,
+      "text": "temp=36C reconcile: cur=cool -> desired=quiet"
+    },
+    {
+      "at": 0,
       "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
     },
     {
@@ -44,7 +49,7 @@
       "text": "fan gate: idle -> load (power=15.0W skin=31.0C die=58C)"
     },
     {
-      "at": 60,
+      "at": 45,
       "text": "temp=62C bootstrap@45s: forcing desired=quiet"
     },
     {
@@ -68,11 +73,11 @@
       "text": "skin-first: skin=Some(42)C die=62C trusted=true: quiet -> cool"
     },
     {
-      "at": 360,
+      "at": 335,
       "text": "temp=62C reconcile: cur=quiet -> desired=cool"
     },
     {
-      "at": 660,
+      "at": 635,
       "text": "temp=62C periodic re-assert: forcing desired=cool"
     }
   ],
@@ -91,10 +96,10 @@
     },
     {
       "at": 5,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 31.641528746877093,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.805755940985247,
@@ -102,10 +107,10 @@
     },
     {
       "at": 10,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 30.038136777916442,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.61847327578277,
@@ -113,10 +118,10 @@
     },
     {
       "at": 15,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.44828183639642,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.43790251926517,
@@ -124,10 +129,10 @@
     },
     {
       "at": 20,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.23128633013782,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.26380312744966,
@@ -135,10 +140,10 @@
     },
     {
       "at": 25,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 29.151458144558692,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.09594317706187,
@@ -146,10 +151,10 @@
     },
     {
       "at": 30,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 49.982069437600515,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.552311237027183,
@@ -157,10 +162,10 @@
     },
     {
       "at": 35,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 57.64522307934428,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 30.992323801720847,
@@ -168,10 +173,10 @@
     },
     {
       "at": 40,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 60.46433975867988,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 31.416567025716432,
@@ -179,10 +184,10 @@
     },
     {
       "at": 45,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 61.50143482727095,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 31.8256060567529,
@@ -190,10 +195,10 @@
     },
     {
       "at": 50,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 61.88296078154589,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 32.21998578858568,
@@ -201,10 +206,10 @@
     },
     {
       "at": 55,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.02331633639696,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 32.60023158685677,
@@ -212,10 +217,10 @@
     },
     {
       "at": 60,
-      "claim": "auto:cool",
+      "claim": "auto:quiet",
       "die_c": 62.07495025948088,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 32.96684998895084,
@@ -828,10 +833,10 @@
     },
     {
       "at": 340,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.55236594770625,
@@ -839,10 +844,10 @@
     },
     {
       "at": 345,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.59815429166437,
@@ -850,10 +855,10 @@
     },
     {
       "at": 350,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.64230165521917,
@@ -861,10 +866,10 @@
     },
     {
       "at": 355,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.68486684846185,
@@ -872,10 +877,10 @@
     },
     {
       "at": 360,
-      "claim": "auto:quiet",
+      "claim": "auto:cool",
       "die_c": 62.105,
       "duty": 0,
-      "ec_curve": "quiet",
+      "ec_curve": "cool",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 41.72590657382479,

@@ -1,6 +1,8 @@
 {
   "applies": [
     "quiet",
+    "quiet",
+    "quiet",
     "quiet"
   ],
   "clear_curves": [],
@@ -93,6 +95,10 @@
     },
     {
       "at": 0,
+      "text": "temp=36C reconcile: cur=cool -> desired=quiet"
+    },
+    {
+      "at": 0,
       "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
     },
     {
@@ -101,15 +107,23 @@
     },
     {
       "at": 0,
-      "text": "temp=36C pl=10/10W (tier changed)"
+      "text": "temp=36C pl=10/10W (with curve write)"
     },
     {
-      "at": 60,
-      "text": "temp=46C bootstrap@45s: forcing desired=quiet"
+      "at": 5,
+      "text": "temp=32C reconcile: cur=unknown -> desired=quiet"
     },
     {
-      "at": 60,
-      "text": "temp=46C pl=10/10W (with curve write)"
+      "at": 5,
+      "text": "temp=32C pl=10/10W (with curve write)"
+    },
+    {
+      "at": 45,
+      "text": "temp=29C bootstrap@45s: forcing desired=quiet"
+    },
+    {
+      "at": 45,
+      "text": "temp=29C pl=10/10W (with curve write)"
     },
     {
       "at": 65,
@@ -156,12 +170,12 @@
       "text": "fan duty: 5% -> 0% (skin=Some(33.14096) die=59 trusted=true)"
     },
     {
-      "at": 120,
-      "text": "temp=56C reconcile: cur=unknown -> desired=quiet"
+      "at": 100,
+      "text": "temp=57C reconcile: cur=unknown -> desired=quiet"
     },
     {
-      "at": 120,
-      "text": "temp=56C pl=10/10W (with curve write)"
+      "at": 100,
+      "text": "temp=57C pl=10/10W (with curve write)"
     },
     {
       "at": 130,
@@ -200,6 +214,10 @@
       "text": "fan duty: 20% -> 23% (skin=Some(37.30983) die=58 trusted=true)"
     },
     {
+      "at": 160,
+      "text": "temp=58C pl=10/10W (heartbeat)"
+    },
+    {
       "at": 165,
       "text": "fan duty: 23% -> 25% (skin=Some(37.5625) die=57 trusted=true)"
     },
@@ -218,10 +236,6 @@
     {
       "at": 180,
       "text": "fan duty: 29% -> 31% (skin=Some(38.187675) die=57 trusted=true)"
-    },
-    {
-      "at": 180,
-      "text": "temp=57C pl=10/10W (heartbeat)"
     },
     {
       "at": 185,
@@ -256,6 +270,10 @@
       "text": "fan duty: 42% -> 44% (skin=Some(39.062386) die=55 trusted=true)"
     },
     {
+      "at": 220,
+      "text": "temp=55C pl=10/10W (heartbeat)"
+    },
+    {
       "at": 225,
       "text": "fan duty: 44% -> 45% (skin=Some(39.10925) die=55 trusted=true)"
     },
@@ -270,10 +288,6 @@
     {
       "at": 240,
       "text": "fan duty: 48% -> 49% (skin=Some(39.193302) die=55 trusted=true)"
-    },
-    {
-      "at": 240,
-      "text": "temp=55C pl=10/10W (heartbeat)"
     },
     {
       "at": 245,
@@ -304,6 +318,10 @@
       "text": "fan duty: 55% -> 56% (skin=Some(39.079926) die=54 trusted=true)"
     },
     {
+      "at": 280,
+      "text": "temp=54C pl=10/10W (heartbeat)"
+    },
+    {
       "at": 285,
       "text": "fan duty: 56% -> 57% (skin=Some(39.04445) die=54 trusted=true)"
     },
@@ -314,10 +332,6 @@
     {
       "at": 295,
       "text": "fan duty: 58% -> 59% (skin=Some(38.957077) die=54 trusted=true)"
-    },
-    {
-      "at": 300,
-      "text": "temp=54C pl=10/10W (heartbeat)"
     },
     {
       "at": 305,
@@ -340,16 +354,16 @@
       "text": "fan duty: 63% -> 64% (skin=Some(38.441025) die=53 trusted=true)"
     },
     {
+      "at": 340,
+      "text": "temp=53C pl=10/10W (heartbeat)"
+    },
+    {
       "at": 350,
       "text": "fan duty: 64% -> 65% (skin=Some(38.30932) die=53 trusted=true)"
     },
     {
       "at": 360,
       "text": "fan duty: 65% -> 66% (skin=Some(38.173508) die=53 trusted=true)"
-    },
-    {
-      "at": 360,
-      "text": "temp=53C pl=10/10W (heartbeat)"
     },
     {
       "at": 375,
@@ -360,6 +374,10 @@
       "text": "fan duty: 67% -> 68% (skin=Some(37.763725) die=53 trusted=true)"
     },
     {
+      "at": 400,
+      "text": "temp=53C pl=10/10W (heartbeat)"
+    },
+    {
       "at": 405,
       "text": "fan duty: 68% -> 69% (skin=Some(37.561108) die=53 trusted=true)"
     },
@@ -368,39 +386,39 @@
       "text": "fan duty: 69% -> 70% (skin=Some(37.359802) die=53 trusted=true)"
     },
     {
-      "at": 420,
-      "text": "temp=53C pl=10/10W (heartbeat)"
-    },
-    {
       "at": 440,
       "text": "fan duty: 70% -> 71% (skin=Some(37.097675) die=53 trusted=true)"
+    },
+    {
+      "at": 460,
+      "text": "temp=53C pl=10/10W (heartbeat)"
     },
     {
       "at": 465,
       "text": "fan duty: 71% -> 72% (skin=Some(36.787815) die=53 trusted=true)"
     },
     {
-      "at": 480,
-      "text": "temp=53C pl=10/10W (heartbeat)"
-    },
-    {
       "at": 495,
       "text": "fan duty: 72% -> 73% (skin=Some(36.446056) die=53 trusted=true)"
+    },
+    {
+      "at": 520,
+      "text": "temp=52C pl=10/10W (heartbeat)"
     },
     {
       "at": 530,
       "text": "fan duty: 73% -> 74% (skin=Some(36.088478) die=52 trusted=true)"
     },
     {
-      "at": 540,
-      "text": "temp=52C pl=10/10W (heartbeat)"
-    },
-    {
       "at": 580,
       "text": "fan duty: 74% -> 75% (skin=Some(35.65474) die=52 trusted=true)"
     },
     {
-      "at": 600,
+      "at": 580,
+      "text": "temp=52C pl=10/10W (heartbeat)"
+    },
+    {
+      "at": 640,
       "text": "temp=52C pl=10/10W (heartbeat)"
     },
     {
@@ -408,23 +426,25 @@
       "text": "fan duty: 75% -> 76% (skin=Some(35.210953) die=52 trusted=true)"
     },
     {
-      "at": 660,
+      "at": 700,
       "text": "temp=52C pl=10/10W (heartbeat)"
     },
     {
-      "at": 720,
+      "at": 760,
       "text": "temp=52C pl=10/10W (heartbeat)"
     },
     {
-      "at": 780,
+      "at": 820,
       "text": "temp=52C pl=10/10W (heartbeat)"
     },
     {
-      "at": 840,
+      "at": 880,
       "text": "temp=52C pl=10/10W (heartbeat)"
     }
   ],
   "pl_writes": [
+    10,
+    10,
     10,
     10,
     10,
@@ -458,7 +478,7 @@
       "claim": "override:0",
       "die_c": 31.641528746877093,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 30.805755940985247,
@@ -466,10 +486,10 @@
     },
     {
       "at": 10,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 30.038136777916442,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 30.61847327578277,
@@ -477,10 +497,10 @@
     },
     {
       "at": 15,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.44828183639642,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 30.43790251926517,
@@ -488,10 +508,10 @@
     },
     {
       "at": 20,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.23128633013782,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 30.26380312744966,
@@ -499,10 +519,10 @@
     },
     {
       "at": 25,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.151458144558692,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 30.09594317706187,
@@ -510,10 +530,10 @@
     },
     {
       "at": 30,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.122090996258112,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.934099056583552,
@@ -521,10 +541,10 @@
     },
     {
       "at": 35,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.111287426152497,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.77805516837265,
@@ -532,10 +552,10 @@
     },
     {
       "at": 40,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.107313014819386,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.627603641458894,
@@ -543,10 +563,10 @@
     },
     {
       "at": 45,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.105850910599177,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.48254405463235,
@@ -554,10 +574,10 @@
     },
     {
       "at": 50,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.10531303251571,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.342683169456024,
@@ -565,10 +585,10 @@
     },
     {
       "at": 55,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 29.105115158226948,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.207834672846868,
@@ -576,10 +596,10 @@
     },
     {
       "at": 60,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 46.17229745271523,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 10,
       "skin1_c": 29.66915231887181,
@@ -675,7 +695,7 @@
     },
     {
       "at": 105,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 56.45949500709561,
       "duty": 0,
       "ec_curve": "quiet",
@@ -686,7 +706,7 @@
     },
     {
       "at": 110,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 56.235411425108396,
       "duty": 0,
       "ec_curve": "quiet",
@@ -697,7 +717,7 @@
     },
     {
       "at": 115,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 56.15297568219125,
       "duty": 0,
       "ec_curve": "quiet",
@@ -708,7 +728,7 @@
     },
     {
       "at": 120,
-      "claim": "override:0",
+      "claim": "auto:quiet",
       "die_c": 56.12264926715433,
       "duty": 0,
       "ec_curve": "quiet",

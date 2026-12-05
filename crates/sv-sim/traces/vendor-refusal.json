@@ -1,5 +1,8 @@
 {
-  "applies": [],
+  "applies": [
+    "quiet",
+    "quiet"
+  ],
   "clear_curves": [
     "cool",
     null,
@@ -118,11 +121,19 @@
     },
     {
       "at": 0,
+      "text": "temp=36C reconcile: cur=cool -> desired=quiet"
+    },
+    {
+      "at": 0,
       "text": "fan gate: initial idle on the first valid tick (power=0.0W skin=31.0C die=36C; boot grace)"
     },
     {
       "at": 0,
       "text": "fan duty: 0% -> 0% (skin=Some(31.0) die=36 trusted=true)"
+    },
+    {
+      "at": 5,
+      "text": "temp=51C reconcile: cur=unknown -> desired=quiet"
     },
     {
       "at": 5,
@@ -539,7 +550,7 @@
       "claim": "override:0",
       "die_c": 50.605145511733824,
       "duty": 0,
-      "ec_curve": "cool",
+      "ec_curve": "quiet",
       "mode": "sv",
       "pl_w": 15,
       "skin1_c": 31.316452959612594,

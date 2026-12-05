@@ -78,6 +78,11 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
   60 s 重试退避限制（若这次写失败，下一次仍按退避重试）；执行器 claim 随写入更新，
   `sv status`/soak 不再继续报旧曲线；**保证窗口 = 唤醒后 ≤1 tick（5 s）**。`gap_reset` 只作为
   没有单调时钟的 Host/模拟器上的兜底（长时间停顿仍按旧规则重断言）。
+- **重试退避（r211 B）**：60 s 退避只由**失败**的曲线写触发（`last_failed_attempt: Option<BootTime>`，
+  `None` = 自启动/上次 resume 以来从未失败）。**成功写不进退避，也不清零失败历史**——因为成功
+  根本不进入退避；`resume` 只清掉上次失败的退避，不再用会饱和的 `now-60`。因此开机第一拍就
+  reconcile、`bootstrap@45s` 在 45 s ±1 tick 落地，而不是被拖到 60 s。这是退避语义修复，
+  不是控制策略变化（`bootstrap_at`/`gap_reset`/`reassert_*`/`fan_duty_min`/tick 均未动）。
 
 ### 2.5 第二写者登记
 
