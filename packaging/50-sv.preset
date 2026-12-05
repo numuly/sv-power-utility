@@ -1,0 +1,10 @@
+# sv v2 — enable the governor stack by default.
+# The "50-" prefix sorts before Fedora's 99-default.preset (disable *), so
+# these enable lines win while administrators can still override with an
+# earlier file in /etc/systemd/system-preset/.
+enable sv-hw.service
+enable sv.service
+enable sv-sentinel.timer
+enable sv-epp.timer
+enable sv-epp.path
+enable sv-soak.timer

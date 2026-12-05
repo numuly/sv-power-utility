@@ -16,4 +16,63 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] \
     fi
 fi
 
+# --- sv out-of-box setup (2.1.0-3) ---
+# Explicit, reversible operator switch (Debian /etc/default pattern).
+AUTO_ENABLE_CLOSED_LOOP=yes
+if [ -f /etc/default/sv ]; then
+    . /etc/default/sv
+fi
+
+if [ "$1" = "configure" ]; then
+    # Read-only socket access for human users, using Debian's adduser tool.
+    if getent group sv-ctl >/dev/null 2>&1; then
+        for u in $(awk -F: '$3>=1000 && $3<65534 && $7 !~ /(nologin|false)$/ {print $1}' /etc/passwd); do
+            case "$u" in sv|sv-hw) continue ;; esac
+            if ! id -nG "$u" 2>/dev/null | grep -qw sv-ctl; then
+                if command -v adduser >/dev/null 2>&1; then
+                    adduser "$u" sv-ctl >/dev/null 2>&1 || true
+                else
+                    usermod -aG sv-ctl "$u" 2>/dev/null || true
+                fi
+                echo "sv: added $u to sv-ctl; re-login (or newgrp sv-ctl) for current sessions"
+            fi
+        done
+    fi
+
+    # Only the supported platform is armed automatically.
+    product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+    case "$product" in
+        CFSV1*)
+            # Fresh install only: never clobber an operator's existing choice.
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = "yes" ] && [ ! -e /var/lib/sv/mode ]; then
+                printf 'sv\n' > /var/lib/sv/mode 2>/dev/null || true
+                chown sv:sv-ctl /var/lib/sv/mode 2>/dev/null || true
+                chmod 0664 /var/lib/sv/mode 2>/dev/null || true
+                echo "sv: CFSV1* detected -> closed loop enabled (switch: /etc/default/sv)"
+            fi
+            if [ "$AUTO_ENABLE_CLOSED_LOOP" = "yes" ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                # Mechanism (preset) separated from policy (the preset file).
+                systemctl preset sv-hw.service sv.service sv-sentinel.timer \
+                                 sv-epp.timer sv-epp.path sv-soak.timer >/dev/null 2>&1 || true
+                if [ "$(cat /var/lib/sv/mode 2>/dev/null || true)" = "sv" ]; then
+                    # restart (not just start) so a fresh binary is always the
+                    # one running, even if an older process somehow survived.
+                    systemctl restart sv-hw.service >/dev/null 2>&1 || true
+                    systemctl restart sv.service >/dev/null 2>&1 || true
+                    # The governor writes the OS lever on its first tick; let it
+                    # land before the one-shot applier reads it.
+                    sleep 2
+                    systemctl restart sv-epp.service >/dev/null 2>&1 || true
+                    systemctl start sv-sentinel.timer sv-epp.timer sv-epp.path \
+                                   sv-soak.timer >/dev/null 2>&1 || true
+                fi
+            fi
+            ;;
+        *)
+            echo "sv: unsupported hardware ($product); closed loop left dormant."
+            ;;
+    esac
+fi
+
 exit 0

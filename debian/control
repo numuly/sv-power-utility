@@ -2,7 +2,7 @@ Source: sv
 Section: utils
 Priority: optional
 Maintainer: sv v2 <sv@example.invalid>
-Build-Depends: debhelper-compat (= 13), dh-sequence-cargo, cargo, rustc,
+Build-Depends: debhelper-compat (= 13), cargo (>= 1.89), rustc (>= 1.89),
  pkg-config, systemd, build-essential, ca-certificates
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
@@ -14,7 +14,8 @@ Description: temperature-driven fan and power governor for CF-SV1
  SV v2 is the unprivileged governor and the single-writer EC executor for the
  Panasonic Let's Note CF-SV1. Only CFSV1* hardware is supported.
  .
- Installation does not enable the closed loop. The owner must enable the units
- and run sv mode sv after reviewing the machine.
+ On supported CFSV1* hardware a fresh install enables the closed loop so the
+ governor works out of the box. Set AUTO_ENABLE_CLOSED_LOOP=no in
+ /etc/default/sv to keep the firmware in control instead.
 
 

@@ -1,0 +1,10 @@
+# sv v2 — closed-loop control switch
+#
+# yes (default): on supported CFSV1* hardware, installing sv enables the
+#                systemd units and lets sv take over fan / power limits.
+# no:            install the files but leave the governor dormant; the
+#                firmware keeps controlling fan / power until you run
+#                `sudo sv firmware off`.
+#
+# This file is a conffile; your choice survives package upgrades.
+AUTO_ENABLE_CLOSED_LOOP=yes

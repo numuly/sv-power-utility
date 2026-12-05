@@ -17,3 +17,4 @@ sentinel/sv-sentinel.sh usr/libexec/sv
 scripts/sv-paths.sh usr/libexec/sv
 scripts/soak_common.py usr/libexec/sv
 docs/man/sv.1 usr/share/man/man1
+debian/50-sv.preset usr/lib/systemd/system-preset
