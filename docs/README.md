@@ -20,6 +20,7 @@
 | `GATES.md` | 当前 | 门禁与验收判据（`scripts/run-all-tests.sh` 跑什么、最后一行意味着什么） |
 | `man/sv.1` | 当前 | hand-written man page（`deploy.sh` 安装；选项以 `sv help` 的实际输出为准） |
 | `archive/` | 历史 | 已冻结的历史文档：HISTORY、BENCHMARK、TASKS、UI-DESIGN、REVIEW 等 |
+| `archive/legacy-scripts/` | 历史 | 退役的 Python 执行器补丁与 `stack-ab.py`（r212 从 `scripts/` 归档；不进包） |
 | `archive/upstream-patches/` | 历史 | 上游 `panasonic-laptop` platform_profile 补丁系列（2026-10） |
 
 代码结构（2026-11-09 重构后）：`sv-core` 的运行时状态在

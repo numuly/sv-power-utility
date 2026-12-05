@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """r176 S1/S2: one reader per language for the packaging path overrides.
 
-Read-only: imports the four soak scripts (module level only, no main()), checks that their
+Read-only: imports the three soak scripts (module level only, no main()), checks that their
 EVID follows SV_EVIDENCE_DIR, and checks the documented precedence. No machine state is touched.
 """
 from __future__ import annotations
 
 import importlib.util
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -46,18 +45,9 @@ try:
         os.environ["SV_SOAK_SV_BIN"] = "/tmp/fake-sv"
         assert soak_common.sv_bin() == "/tmp/fake-sv"
 
-        for name in ("soak-sample.py", "soak-verdict.py", "soak-drive.py", "stack-ab.py"):
+        for name in ("soak-sample.py", "soak-verdict.py", "soak-drive.py"):
             module = load(name)
             assert module.EVID == root, f"{name}: {module.EVID} != {root}"
-
-    # stack-ab.py gained an explicit --jsonl; the CLI wins over the environment.
-    out = subprocess.run(
-        [sys.executable, str(ROOT / "stack-ab.py"), "--help"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert "--jsonl" in out, "stack-ab.py must accept an explicit --jsonl"
 finally:
     for key, value in saved.items():
         if value is None:

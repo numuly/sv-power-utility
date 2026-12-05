@@ -402,9 +402,10 @@ install -m 0644 "$ROOT/systemd/sv-soak.timer" /etc/systemd/system/sv-soak.timer
 #     nothing is installed here, and no 24h window is armed.
 
 # 5) Executor patches: RETIRED (A8). The `panafanpwrd-{state,pl}-patch` scripts patched the
-#    Python executor; `sv-hw` serves `state`/`set-power-limits` natively, so installing or
-#    running them was Python-era residue (and running the pl-patch unconditionally used to
-#    abort the whole deploy under `set -e`). Drop any deployed copy.
+#    Python executor; `sv-hw` serves `state`/`set-power-limits` natively. Their SOURCES are
+#    archived under `docs/archive/legacy-scripts/` (r212); the removal below stays because a
+#    machine that ran an old deploy still has the installed copies. Running the pl-patch
+#    unconditionally used to abort the whole deploy under `set -e`.
 # TASKS r118 T203: every destructive command goes through `remove()`, so `--dry-run` really is
 # inert (these two bare `rm -f` calls deleted for real while the run said "dry-run").
 remove /usr/local/bin/panafanpwrd-state-patch /usr/local/bin/panafanpwrd-pl-patch

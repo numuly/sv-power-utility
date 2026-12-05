@@ -84,7 +84,7 @@ sed -i \
   crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
 # The installed helpers import soak_common from the package libexecdir, not from /usr/bin.
 sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "%{_libexecdir}/sv")|' \
-  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
+  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py
 
 # These two are libraries that are sourced/imported, not programs. Drop their shebangs so
 # rpmlint does not treat a 0644 helper as a broken executable.

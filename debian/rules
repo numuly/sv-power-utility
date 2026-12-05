@@ -26,10 +26,10 @@ override_dh_auto_configure:
 	  systemd/*.service systemd/*.timer systemd/*.path \
 	  systemd/sv.service.d/*.conf systemd/sv-sentinel.service.d/*.conf \
 	  scripts/sv-paths.sh scripts/soak_common.py scripts/check-sandbox-write.sh \
-	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py \
+	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py \
 	  crates/sv-client/src/paths.rs crates/sv/src/doctor.rs crates/sv-tray/src/main.rs
 	sed -i 's|sys.path.insert(0, str(Path(__file__).resolve().parent))|sys.path.insert(0, "/usr/libexec/sv")|' \
-	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py scripts/stack-ab.py
+	  scripts/soak-sample.py scripts/soak-verdict.py scripts/soak-drive.py
 
 override_dh_auto_build:
 	cargo build --offline --locked --release --workspace

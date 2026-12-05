@@ -390,7 +390,7 @@
 - 部署 `sv/sv-hw/sv-tray` sha256 **== `target/release`**；`sv-hw` `CapEff=0`、`NRestarts=0`；`sv status` = `live`；soak 窗 **inert**（无开放窗）。
 - **门禁在冻结提交上复跑 = `ALL GATES PASSED`（`GATE_RC=0`）**。
 - §7.1 针对性检查**现场证据**（journal）：重启（`bootstrap@45s: forcing desired=quiet`）、`rtcwake` 挂起恢复（`gap 98s > 30s (suspend/resume?)`，单 boot、心跳未冻 0）、8 线程带载（`pl_skin_backstop` **仅 `skin=42` 触发**，`skin<43`、`die<92`）。
-- **已知残留（接受）**：`ec/scripts/stack-ab.py` 仍引用已删的 `panafanpwrd-*`（退役 A/B 对比工具，冻结后不再运行）；室温偏高时待机 `cur_state≈6`（皮肤 >38℃ 的比例闭环，皮肤回落即释放，**非缺陷**）。
+- **已知残留（r212 处理）**：`stack-ab.py` 已归档（退役 A/B 对比工具，冻结后不再运行，也不再进包）；室温偏高时待机 `cur_state≈6`（皮肤 >38℃ 的比例闭环，皮肤回落即释放，**非缺陷**）。
 - 本次复验**无改动**：以上为记录，非新提交。
 
 ### 回归修复轮 v2.0.3（2026-10-14）

@@ -14,11 +14,11 @@
 | `SV_DOCDIR` | `/usr/local/share/doc/sv` | Rust `paths::docdir()`；shell `scripts/sv-paths.sh` |
 | `SV_TRAY_INSTALLED_BIN` | `$SV_BINDIR/sv-tray` | Rust `paths::installed_tray_bin()` → 托盘写入用户 unit / 桌面入口 |
 | `SV_DEPLOY_MANIFEST` | `/usr/local/lib/sv/manifest.sha256` | Rust `paths::deploy_manifest()` → `sv doctor` |
-| `SV_EVIDENCE_DIR` | `/root/sv1/ec/evidence` | Python `soak_common.evidence_dir()` → 四个 soak 脚本 |
+| `SV_EVIDENCE_DIR` | `/root/sv1/ec/evidence` | Python `soak_common.evidence_dir()` → 三个 soak 脚本 |
 
 优先级（高 → 低）：
 
-1. 命令行显式值：四个 Python 脚本的 `--jsonl`（`stack-ab.py` 本轮补上）。
+1. 命令行显式值：三个 soak 脚本的 `--jsonl`。
 2. 旧的 drill 专用变量：`SV_BIN` / `SV_HW_BIN` / `SV_TRAY_BIN` / `SV_SOAK_SV_BIN`
    仍优先于 `SV_BINDIR`，现有演练不变。
 3. 本表的新环境变量。
@@ -43,7 +43,7 @@ sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environm
   `/usr/local/lib/sv/*`、`/usr/local/share/doc/sv`。打包通常不装这两个脚本；若复用要全量 sed。
 - `scripts/sv-paths.sh`: 上面三个 shell 默认值；包里 sed 这一处即可，不必改两个 helper。
 - `scripts/soak_common.py`: `DEFAULT_EVIDENCE_DIR` 与 `sv_bin()` 里的 `/usr/local/bin` 默认值。
-- `scripts/soak-sample.py`、`soak-verdict.py`、`soak-drive.py`、`stack-ab.py`: 已统一走
+- `scripts/soak-sample.py`、`soak-verdict.py`、`soak-drive.py`: 已统一走
   `soak_common`，自身不再写死证据目录；`sv-soak.service` 的字面路径除外。
 - `scripts/check-sandbox-write.sh`: 本机沙箱探针仍在 `/root/sv1/ec/evidence/.sandbox-probe-soak`；
   打包后若无 `/root` 需同步替换，否则该只读校验会误报。
