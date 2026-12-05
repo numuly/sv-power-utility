@@ -27,6 +27,12 @@ pub struct Params {
     /// Heartbeat period otherwise (safe direction).
     pub reassert_quiet: u64,
     /// Cold-boot compensation points, seconds after the EC lifecycle began.
+    ///
+    /// r213 A-lite: this is the FALLBACK, not the main boot path (the first tick writes).
+    /// The earliest point (45 s) is always kept as the guard against an invisible early
+    /// external writer; a point that LANDS marks every later point done (so 180 is skipped
+    /// after a successful 45). A failed/manual/deferred/dry-run point keeps the later ones;
+    /// `Bootstrap::reset` restores them all.
     pub bootstrap_at: Vec<u64>,
     /// How often to re-send custom power limits, in seconds (Stage A4).
     ///
@@ -288,6 +294,16 @@ impl Bootstrap {
     /// Mark a point complete so it never fires again.
     pub fn mark_done(&mut self, at: u64) {
         self.done.insert(at);
+    }
+
+    /// r213 A-lite: after a bootstrap point actually LANDED, the later configured points are
+    /// redundant — the machine has just proven it can drive the curve, and 45 s already covers
+    /// the invisible early external writer. Mark every point strictly greater than `at` done;
+    /// `at` itself is the caller's success to mark. [`Self::reset`] restores all of them.
+    pub fn mark_later_done(&mut self, at: u64, points: &[u64]) {
+        for point in points.iter().copied().filter(|point| *point > at) {
+            self.done.insert(point);
+        }
     }
 }
 

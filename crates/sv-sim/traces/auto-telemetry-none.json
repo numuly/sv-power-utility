@@ -71,7 +71,7 @@
     },
     {
       "at": 180,
-      "text": "temp=65C bootstrap@180s: forcing desired=cool"
+      "text": "temp=65C reconcile: cur=quiet -> desired=cool"
     },
     {
       "at": 180,

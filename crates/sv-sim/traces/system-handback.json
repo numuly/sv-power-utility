@@ -3,7 +3,6 @@
     "quiet",
     "quiet",
     "quiet",
-    "quiet",
     "quiet"
   ],
   "clear_curves": [
@@ -68,10 +67,6 @@
     {
       "at": 225,
       "text": "temp=29C bootstrap@45s: forcing desired=quiet"
-    },
-    {
-      "at": 360,
-      "text": "temp=29C bootstrap@180s: forcing desired=quiet"
     }
   ],
   "pl_writes": [],
