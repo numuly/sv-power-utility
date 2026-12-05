@@ -196,7 +196,7 @@ echo "== sentinel no-acpi drill (isolated, 3 cases)"
 
 # §4.5: the acpi_call repair path. Isolated (stubbed rpm/dkms/modprobe, every path in a temp
 # dir); a missing/stale cache must fail loudly, not silently disable the self-heal.
-echo "== acpi_call guard drill (isolated, 4 cases)"
+echo "== acpi_call guard drill (isolated, 6 cases)"
 "$ROOT/scripts/sv-acpi-guard-drill.sh"
 
 # 4) Legacy Python oracle suites (§7.1 #5). Parameterized and REQUIRED: the old code

@@ -241,8 +241,10 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
   `/proc/acpi/call not found -- is the acpi_call module loaded?`（单元的
   `ReadWritePaths=-/proc/acpi/call` 带 `-`，systemd 不会在启动命名空间时失败成 `226/NAMESPACE`）。
   2026-11-04 的 F44→F45 升级把 dkms 源码删了，`sv-hw` 因此重启 4291 次且无人发现；
-  现在由 `sv-acpi-guard.service`（排在 `sv-hw` 之前，模块已在则跳过）用本地缓存的
-  `acpi_call-dkms` 包重建并加载，哨兵也会在 crash loop 时点名「acpi_call 没加载」。
+  现在由 `sv-acpi-guard.service`（排在 `sv-hw` 之前，模块已在则跳过）修复并加载：
+  **Fedora** 用本地缓存的 `acpi_call-dkms` RPM 重建；**Debian** 由 dkms 的 kernel hook
+  重建（guard 同时认 `/usr/src/acpi_call-*` 和 `/usr/src/acpi-call-*`），哨兵也会在
+  crash loop 时点名「acpi_call 没加载」。
 
 ## 设计要点的运行时状态（避免高估）
 
@@ -254,7 +256,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 | `HwStatus` / `LastWriteWire` | **已删除**（M4 观测形状，当前无人消费；M4 落地时再加） |
 | `Ledger.last_write_ok` / `LastWrite` / `record_write` | **已删除**（只写不读；B4 的"不把写入当事实"已由结构保证：`Observed` 才是唯一状态） |
 | `sv-hw` | 已部署的唯一 EC 写者 |
-| `sv-acpi-guard.service` | **已部署**：`/proc/acpi/call` 缺失时用 `/var/lib/sv/packages/acpi_call-dkms.rpm` 重建模块（2026-11-04 升级事故的自愈；缓存刷新见 `DEPLOYMENT.md`） |
+| `sv-acpi-guard.service` | **已部署**：`/proc/acpi/call` 缺失时修复并加载。Fedora 用 `/var/lib/sv/packages/acpi_call-dkms.rpm` 重建（缓存刷新见 `DEPLOYMENT.md`）；Debian 由 dkms 的 kernel hook 重建，guard 只做 `modprobe` + loader conf。 |
 
 ## 与 DESIGN.md 的偏差（均记录在案）
 

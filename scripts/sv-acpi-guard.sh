@@ -13,6 +13,10 @@
 # systemd's mount-namespace step (ReadWritePaths=/proc/acpi/call -> 226/NAMESPACE),
 # restart-looping 4291 times over six hours.
 #
+# Debian's package is acpi-call-dkms: its dkms kernel hook rebuilds the module and the
+# source tree is /usr/src/acpi-call-<ver> (Fedora uses acpi_call-<ver>). The repair path
+# accepts both spellings; the cached RPM is a Fedora-only fallback.
+#
 # This script repairs that failure locally, with no network: the package copy is kept
 # at $CACHED_RPM (12 KiB), so the source can be restored, rebuilt and loaded even when
 # the upgrade deleted it. It is ordered Before=sv-hw.service and is a no-op when the
@@ -27,6 +31,7 @@ set -uo pipefail
 
 MODULE=acpi_call
 PKG="${MODULE}-dkms"
+PKG_HINT="${MODULE//_/-}-dkms"   # Debian's package name (acpi-call-dkms)
 CACHED_RPM="${SV_ACPI_CACHED_RPM:-/var/lib/sv/packages/acpi_call-dkms.rpm}"
 PROC="${SV_ACPI_PROC:-/proc/acpi/call}"
 CONF="${SV_ACPI_CONF:-/etc/modules-load.d/${MODULE}.conf}"
@@ -56,8 +61,35 @@ fi
 # hard-coded 1.2.2 path would build the wrong module against an rpm database that says
 # otherwise. The cached package is only used when it carries the same version.
 INSTALLED_VER=$(rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || true)
-[ -n "$INSTALLED_VER" ] || INSTALLED_VER="${SV_ACPI_VERSION:-1.2.2}"
-SRC="${SV_ACPI_SRC:-/usr/src/${MODULE}-${INSTALLED_VER}}"
+DKMS_NAME="$MODULE"              # Fedora's DKMS name (acpi_call)
+DKMS_VER=""
+# Debian's package is acpi-call-dkms and has no rpm: ask dkms for the registered
+# name/version so the source-dir search stays version-agnostic.
+if [ -z "$INSTALLED_VER" ] && command -v dkms >/dev/null 2>&1; then
+  DKMS_NAME="${MODULE//_/-}"     # Debian's DKMS name (acpi-call)
+  DKMS_STATUS=$(dkms status 2>/dev/null \
+    | sed -n 's#^\(acpi[_-]call\)/\([^,]*\),.*#\1 \2#p' | head -1)
+  if [ -n "$DKMS_STATUS" ]; then
+    DKMS_NAME="${DKMS_STATUS%% *}"
+    DKMS_VER="${DKMS_STATUS#* }"
+  fi
+fi
+[ -n "$INSTALLED_VER" ] || INSTALLED_VER="${DKMS_VER:-${SV_ACPI_VERSION:-1.2.2}}"
+[ -n "$DKMS_VER" ] || DKMS_VER="$INSTALLED_VER"
+
+# dkms source layouts differ: Fedora's COPR ships acpi_call-<ver>, Debian's
+# acpi-call-dkms ships acpi-call-<ver>. Accept both; the drill can override the path.
+SRC_ROOT="${SV_ACPI_SRC_ROOT:-/usr/src}"
+if [ -n "${SV_ACPI_SRC:-}" ]; then
+  SRC="$SV_ACPI_SRC"
+else
+  SRC=""
+  for candidate in \
+    "$SRC_ROOT/${MODULE}-${INSTALLED_VER}" \
+    "$SRC_ROOT/${DKMS_NAME}-${INSTALLED_VER}"; do
+    if [ -d "$candidate" ]; then SRC="$candidate"; break; fi
+  done
+fi
 
 log "WARN: $PROC is missing -- the $MODULE module is not loaded"
 
@@ -73,9 +105,9 @@ if [ ! -d "$SRC" ]; then
     rpm2cpio "$CACHED_RPM" | cpio -idm -D "$EXTRACT_ROOT" >/dev/null 2>&1 \
       || log "ERROR: could not extract $CACHED_RPM"
   elif [ -n "$CACHED_VER" ]; then
-    log "ERROR: $SRC is missing and the cache holds $CACHED_VER (installed: $INSTALLED_VER) -- refresh $CACHED_RPM or reinstall $PKG"
+    log "ERROR: $SRC is missing and the cache holds $CACHED_VER (installed: $INSTALLED_VER) -- refresh $CACHED_RPM or reinstall $PKG_HINT"
   else
-    log "ERROR: $SRC is missing and no cached package at $CACHED_RPM (reinstall $PKG)"
+    log "ERROR: $SRC is missing and no cached package at $CACHED_RPM (reinstall $PKG_HINT)"
   fi
 fi
 
@@ -84,8 +116,8 @@ fi
 if [ -d "$SRC" ]; then
   if ! DKMS_OUT=$(dkms autoinstall -k "$(uname -r)" 2>&1); then
     log "ERROR: dkms autoinstall failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
-    DKMS_OUT=$(dkms install "$MODULE/$INSTALLED_VER" -k "$(uname -r)" 2>&1) \
-      || log "ERROR: dkms install $MODULE/$INSTALLED_VER failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
+    DKMS_OUT=$(dkms install "$DKMS_NAME/$DKMS_VER" -k "$(uname -r)" 2>&1) \
+      || log "ERROR: dkms install $DKMS_NAME/$DKMS_VER failed: $(printf '%s\n' "$DKMS_OUT" | tail -n 1)"
   fi
 fi
 
@@ -94,7 +126,7 @@ if ! MODPROBE_OUT=$(modprobe "$MODULE" 2>&1); then
 fi
 
 if [ ! -e "$PROC" ]; then
-  log "ERROR: $PROC is still missing -- the EC executor will fail; reinstall $MODULE-dkms"
+  log "ERROR: $PROC is still missing -- the EC executor will fail; reinstall $PKG_HINT"
   exit 1
 fi
 

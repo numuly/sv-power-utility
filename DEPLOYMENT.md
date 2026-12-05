@@ -96,7 +96,7 @@ sudo sv firmware off # 切到闭环控制（哨兵随之武装）
 `ExecStart` 是否真的启动 `python`；缺任何一个就**直接拒绝、什么都不改**。默认 `--v2` 则检查
 release 的文件/哈希与单元 `ExecStart=/usr/local/bin/sv`。
 
-**升级 `acpi_call-dkms` 后必须刷新修复缓存。** `sv-acpi-guard` 只能从
+**Fedora：升级 `acpi_call-dkms` 后必须刷新修复缓存。** `sv-acpi-guard` 只能从
 `/var/lib/sv/packages/acpi_call-dkms.rpm` 恢复被升级脚本删掉的 dkms 源码；这个文件
 不由任何包管理器维护。`deploy.sh` 结束时现在会检查它是否存在、版本是否与已安装包一致，
 缺失或过期会打 `WARN`：
@@ -106,8 +106,13 @@ sudo dnf download --destdir /tmp acpi_call-dkms
 sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-dkms.rpm
 ```
 
-不做这一步，平时运行没问题；但下次升级再把 `/usr/src/acpi_call-*` 删掉时，自愈单元
-只能报错，不能重建。
+**Debian：不需要这个缓存。** 包名是 `acpi-call-dkms`，内核安装时
+`/etc/kernel/postinst.d/dkms` 会自动重建；guard 只负责 `modprobe` 和补
+`/etc/modules-load.d/acpi_call.conf`，源码目录两种拼写都认
+（`/usr/src/acpi_call-*` 与 `/usr/src/acpi-call-*`）。
+
+不做 Fedora 的缓存刷新，平时运行没问题；但下次升级再把 `/usr/src/acpi_call-*` 删掉时，
+自愈单元只能报错，不能重建。
 
 ## Phase 4 — 清理
 
