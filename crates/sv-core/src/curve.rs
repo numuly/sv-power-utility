@@ -195,7 +195,9 @@ pub struct CurveController {
     pub gov: Governor,
     /// When the curve was last successfully (re-)asserted.
     last_reassert: crate::BootTime,
-    /// When a FAILED reconcile was last attempted, for the retry backoff.
+    /// When a reconcile/re-assert was last ATTEMPTED, for the retry backoff (it is also
+    /// updated on success; [`Self::note_resume`] exists so a resume is not swallowed by a
+    /// write that landed before the sleep).
     last_reconcile_attempt: crate::BootTime,
     /// The bootstrap point whose N1 deferral was already journalled.
     last_deferred_boot: Option<u64>,
@@ -224,6 +226,13 @@ impl CurveController {
     #[must_use]
     pub fn desired(&self) -> Curve {
         self.gov.ledger.desired
+    }
+
+    /// r209 S1: a suspend is a NEW event, not a retry of a write that happened to land just
+    /// before the sleep. Drop the retry backoff so the first post-wake re-assert is attempted
+    /// on that tick; a FAILED re-assert re-arms the normal 60 s backoff on the next tick.
+    pub fn note_resume(&mut self, now: crate::BootTime) {
+        self.last_reconcile_attempt = crate::BootTime(now.0.saturating_sub(crate::RETRY_BACKOFF_S));
     }
 
     pub fn set_desired(&mut self, curve: Curve) {

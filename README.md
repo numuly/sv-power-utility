@@ -133,9 +133,9 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
 治理器/`sv-epp`/CLI 读同一份记录，见 `docs/PLATFORMS.md`。`--force-platform` 只用于演练。）
 
 **PL 为什么有独立心跳**：`0xCA/0xCB` 是直写（绕过 `SEPL`），会被 `REPL` 冲掉——而冲掉它的
-不止唤醒：`panafanpwrd-resume.service` 在**每次**唤醒都会重应用功率档（与睡眠长短无关），
-短 s2idle 周期又不会触发 30s 的 resume-gap 检测。所以除"跟着曲线写"之外，PL 还有自己的
-心跳（`pl_reassert`，默认 60s；只写 PL、不动曲线）。
+不止唤醒：PPD / 模式切换也会重写。唤醒（含短 s2idle，r209 S1 起由 BOOTTIME 与 MONOTONIC
+的差值检出）会触发一次曲线重断言，但持续风扇持扇（`override:<n>`）时曲线写会让位，PL 不能
+指望它。所以除"跟着曲线写"之外，PL 还有自己的心跳（`pl_reassert`，默认 60s；只写 PL、不动曲线）。
 
 ### 闭环功耗治理
 

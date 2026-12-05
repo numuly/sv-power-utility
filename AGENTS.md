@@ -89,6 +89,8 @@ hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步�
 - **心跳重写不可删**：事件只是提前触发，主机制是心跳。
 - `claim == desired` 只抑制本轮立即写，绝不抑制心跳；`Unknown` 一律触发写。
 - 计时用 `CLOCK_BOOTTIME`（现读 `/proc/uptime`），**不要**换 `std::Instant`（挂起不走）。
+  `Instant`（`CLOCK_MONOTONIC`）只作为**对照**用来识别短于 `gap_reset` 的挂起（r209 S1），
+  不是时间基、不参与心跳/soak 窗口。
 
 - **`sv-ctl` 不是写权限**（round 31）：组成员能连 socket 读状态，但只有 root 和 `sv`
   服务账号（uid 970）能发 EC 写请求；`sv-hw` 在 `plan()/run()` 之前拒绝其他 peer 并回

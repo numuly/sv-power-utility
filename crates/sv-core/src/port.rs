@@ -56,6 +56,17 @@ pub trait Clock: Send + Sync {
     /// Seconds since boot, including suspended time (`CLOCK_BOOTTIME`).
     fn boot_time(&self) -> BootTime;
 
+    /// Seconds on a clock that **stops while the machine is suspended**
+    /// (`CLOCK_MONOTONIC`), or `None` when the adapter cannot provide one.
+    ///
+    /// This is not the loop's time base (that is [`boot_time`](Self::boot_time)); it exists
+    /// only so the engine can tell a *slow tick* from a *suspend shorter than `gap_reset`*:
+    /// BOOTTIME advances across a 22 s s2idle cycle while MONOTONIC does not. Defaulted to
+    /// `None` so every mock/sim keeps the historical BOOTTIME-only behaviour.
+    fn monotonic_time(&self) -> Option<u64> {
+        None
+    }
+
     /// Sleep for `d`. Test clocks may instead advance a fake timeline.
     fn sleep(&self, d: Duration);
 

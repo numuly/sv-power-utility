@@ -28,6 +28,43 @@ pub use crate::error::DaemonError;
 /// a new step must update one number, not four prose lines.
 pub const STEPS: usize = 16;
 
+/// How many seconds of BOOTTIME advance may outrun MONOTONIC before it counts as a suspend.
+///
+/// Both readings are whole seconds with independent truncation, so a normal 5 s tick can
+/// differ by 1 s. Three leaves margin and hides at most a sleep shorter than one tick, while
+/// still catching the 22 s s2idle cycle that motivated this (r209 S1: it is below
+/// `gap_reset = 30`).
+const RESUME_MONOTONIC_BIAS_S: u64 = 3;
+
+/// Why a tick gap must be treated as a resume.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResumeGap {
+    /// The BOOTTIME gap alone crossed `gap_reset` (or no monotonic clock is available).
+    Long,
+    /// BOOTTIME advanced while MONOTONIC did not: a suspend SHORTER than `gap_reset`.
+    Suspended { boot: u64, mono: u64 },
+}
+
+/// Decide whether this tick follows a suspend.
+///
+/// `gap` is the BOOTTIME delta (includes suspend), `mono_gap` the MONOTONIC delta (`None`
+/// when the host cannot provide one) and `gap_reset` the operator fallback threshold.
+///
+/// A long gap is always a resume (historical behaviour, and the only signal on hosts or
+/// tests without a monotonic clock). A shorter gap is a resume only when the two clocks
+/// disagree by more than [`RESUME_MONOTONIC_BIAS_S`]; a slow tick advances both equally.
+fn resume_trigger(gap: u64, mono_gap: Option<u64>, gap_reset: u64) -> Option<ResumeGap> {
+    if gap > gap_reset {
+        return Some(ResumeGap::Long);
+    }
+    match mono_gap {
+        Some(mono) if gap > mono.saturating_add(RESUME_MONOTONIC_BIAS_S) => {
+            Some(ResumeGap::Suspended { boot: gap, mono })
+        }
+        _ => None,
+    }
+}
+
 /// Everything one tick's later steps need, filled in step by step (round 30 S7).
 ///
 /// It carries the aligned telemetry and the derived skin values, so the curve, PL and fan
@@ -241,21 +278,44 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             }
 
             let now = self.clock.boot_time();
+            let mono = self.clock.monotonic_time();
             if let Some(last) = self.loop_state.last_tick {
                 let gap = now.saturating_since(last);
-                if gap > self.curve.params().gap_reset {
-                    self.journal.event(&format!(
-                        "gap {gap}s > {}s (suspend/resume?), resetting the skin settle window",
-                        self.curve.params().gap_reset
-                    ));
+                let mono_gap = self
+                    .loop_state
+                    .last_monotonic
+                    .zip(mono)
+                    .map(|(prev, cur)| cur.saturating_sub(prev));
+                if let Some(trigger) = resume_trigger(gap, mono_gap, self.curve.params().gap_reset)
+                {
+                    match trigger {
+                        ResumeGap::Long => self.journal.event(&format!(
+                            "gap {gap}s > {}s (suspend/resume?), resetting the skin settle window",
+                            self.curve.params().gap_reset
+                        )),
+                        // r209 S1: a 22 s s2idle cycle is below `gap_reset = 30`, so the old
+                        // BOOTTIME-only check stayed silent and quiet was only re-applied on the
+                        // next `reassert_quiet` heartbeat (measured 12 m 35 s). BOOTTIME moved,
+                        // MONOTONIC did not: that is proof of a suspend, not of a slow tick.
+                        ResumeGap::Suspended { boot, mono } => self.journal.event(&format!(
+                            "resume: BOOTTIME +{boot}s, MONOTONIC +{mono}s \
+                             (suspend shorter than gap_reset={}s), forcing a re-assert",
+                            self.curve.params().gap_reset
+                        )),
+                    }
                     // A resume moves every sensor at once: restart the skin settle window so the
                     // transient is not judged as a sensor fault (SKIN-THERMAL §9.4-3).
                     self.sensor.note_gap(now);
                     // WAK->REFM may have overwritten 0x79 while we slept.
                     self.loop_state.pending_resume = true;
+                    // A write that landed before the sleep must not swallow this event: it is
+                    // a resume, not a retry (measured 2026-12-05: a bootstrap write 32 s
+                    // before the 22 s sleep delayed the re-assert by a full backoff).
+                    self.curve.note_resume(now);
                 }
             }
             self.loop_state.last_tick = Some(now);
+            self.loop_state.last_monotonic = mono;
             // Round 26 S13: one AC read per tick, shared by the battery cap, the PL envelope
             // and the effective-tier journal (it used to be re-read 2-3 times).
             self.loop_state.battery_now = self.host.on_battery();
@@ -2783,6 +2843,9 @@ mod tests {
         /// Whether `apply_profile` (the curve write) succeeds. Default false keeps every
         /// existing test's behaviour; a test that needs the bootstrap to be marked done sets it.
         apply_ok: AtomicBool,
+        /// r209 S1: how many curve writes were attempted, so a resume re-assert is asserted
+        /// as a write and not just as a journal line.
+        apply_calls: AtomicUsize,
         /// Whether `pin_durable_curve` succeeds.
         pin_ok: AtomicBool,
         /// TASKS r138 S3: how many pins were attempted (first known tick, drift, retry).
@@ -2836,6 +2899,7 @@ mod tests {
             !self.inner.ec_missing.load(Ordering::SeqCst)
         }
         fn apply_profile(&self, _curve: Curve) -> ApplyOutcome {
+            self.inner.apply_calls.fetch_add(1, Ordering::SeqCst);
             ApplyOutcome {
                 ok: self.inner.apply_ok.load(Ordering::SeqCst),
                 warnings: Vec::new(),
@@ -6997,5 +7061,173 @@ mod tests {
         let (allow, reason) = host.last().expect("the guard was published");
         assert!(!allow, "{reason}");
         assert_eq!(reason, "executor unreachable");
+    }
+
+    /// r209 S1: a clock scripted with independent BOOTTIME/MONOTONIC values.
+    ///
+    /// The engine reads BOOTTIME once per tick and MONOTONIC once per tick; the values after
+    /// the script are exhausted repeat the last one.
+    struct ScriptedClock {
+        boot: Vec<u64>,
+        mono: Vec<u64>,
+        boot_i: AtomicUsize,
+        mono_i: AtomicUsize,
+    }
+
+    impl ScriptedClock {
+        fn new(boot: &[u64], mono: &[u64]) -> Self {
+            Self {
+                boot: boot.to_vec(),
+                mono: mono.to_vec(),
+                boot_i: AtomicUsize::new(0),
+                mono_i: AtomicUsize::new(0),
+            }
+        }
+
+        fn next(values: &[u64], index: &AtomicUsize) -> u64 {
+            let i = index.fetch_add(1, Ordering::SeqCst);
+            values
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| *values.last().expect("script must not be empty"))
+        }
+    }
+
+    impl Clock for ScriptedClock {
+        fn boot_time(&self) -> crate::BootTime {
+            crate::BootTime(Self::next(&self.boot, &self.boot_i))
+        }
+        fn monotonic_time(&self) -> Option<u64> {
+            Some(Self::next(&self.mono, &self.mono_i))
+        }
+        fn sleep(&self, _d: Duration) {}
+    }
+
+    /// Telemetry that makes the curve step see a healthy, quiet machine (skin 30 / die 30),
+    /// so a test can assert on the RESUME write and not on an unrelated reconcile.
+    fn quiet_telemetry() -> crate::Telemetry {
+        let mut telemetry = reconnect_telemetry_claim("auto:quiet", None, Some("0x0"), Some(40));
+        telemetry.skin1 = Some(30);
+        telemetry.skin2 = Some(30);
+        telemetry.skin_raw_c = Some(30.0);
+        telemetry
+    }
+
+    /// r209 S1: the detector itself. A long gap stays a resume; a short one is one only when
+    /// BOOTTIME outran MONOTONIC by more than the truncation margin; a slow tick is not.
+    #[test]
+    fn resume_trigger_tells_a_suspend_from_a_slow_tick() {
+        // 5 s tick, `gap_reset = 30`: nothing.
+        assert_eq!(resume_trigger(5, Some(5), 30), None);
+        // 1 s of independent truncation jitter is not a suspend.
+        assert_eq!(resume_trigger(6, Some(4), 30), None);
+        // 22 s s2idle with BOOTTIME +22 and MONOTONIC frozen: the r209 case.
+        assert_eq!(
+            resume_trigger(22, Some(0), 30),
+            Some(ResumeGap::Suspended { boot: 22, mono: 0 })
+        );
+        // A 2 s disagreement is below the bias.
+        assert_eq!(resume_trigger(22, Some(19), 30), None);
+        // No monotonic clock: only the historical long-gap rule, never a guess.
+        assert_eq!(resume_trigger(31, None, 30), Some(ResumeGap::Long));
+        assert_eq!(resume_trigger(22, None, 30), None);
+        // A long gap is a resume even when both clocks advanced together (a stalled loop).
+        assert_eq!(resume_trigger(31, Some(31), 30), Some(ResumeGap::Long));
+    }
+
+    /// r209 S1: a 22 s s2idle cycle is SHORTER than `gap_reset = 30`, so the old
+    /// BOOTTIME-only detector stayed silent and quiet was not re-applied until the
+    /// `reassert_quiet` heartbeat (measured 12 m 35 s on 2026-12-04). BOOTTIME moved while
+    /// MONOTONIC did not: the tick must set `pending_resume` and land one curve write.
+    ///
+    /// Tick 1 is deliberately a real reconcile (claim cool -> desired quiet): it arms the
+    /// 60 s retry backoff, exactly like the bootstrap write 32 s before the measured suspend.
+    /// The resume must still be re-asserted on the FIRST post-wake tick, so the backoff has
+    /// to be dropped for a resume (a failed write re-arms it).
+    #[test]
+    fn a_short_suspend_reasserts_below_gap_reset() {
+        // new() reads boot 100; tick 1 at 100/10 s; tick 2 at 122 s BOOTTIME but still 10 s
+        // MONOTONIC (the machine slept 22 s).
+        let clock = ScriptedClock::new(&[100, 100, 122], &[10, 10]);
+        let hw = TestHw::default();
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        *hw.inner.claim.lock().expect("claim lock") = Some("auto:cool".to_owned());
+        let mut telemetry = quiet_telemetry();
+        telemetry.status.fan = "auto:cool".to_owned();
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(telemetry);
+        let journal = RecordingJournal::default();
+        let host = EdgeHost::new("sv", "balanced", vec![Some(false)]);
+        let mut daemon = Daemon::new(
+            clock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host,
+            GovernorConfig {
+                max_ticks: Some(2),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("the two-tick suspend script runs");
+
+        assert!(
+            journal
+                .has("resume: BOOTTIME +22s, MONOTONIC +0s (suspend shorter than gap_reset=30s)"),
+            "the wake must be named in the journal: {:?}",
+            journal.0.lock().expect("journal lock")
+        );
+        assert!(
+            journal.has("resume: forcing desired=quiet"),
+            "the resume must re-assert the desired curve on the first post-wake tick"
+        );
+        assert_eq!(
+            hw.inner.apply_calls.load(Ordering::SeqCst),
+            2,
+            "tick 1 reconciled (1 write); the resume must add exactly one more, not wait out \
+             the 60 s retry backoff"
+        );
+        assert!(
+            !daemon.loop_state.pending_resume,
+            "a landed write clears the flag"
+        );
+    }
+
+    /// r209 S1 acceptance 3: normal ticks advance BOOTTIME and MONOTONIC together, so they
+    /// must not look like a resume and must not add curve writes.
+    #[test]
+    fn normal_ticks_do_not_trigger_a_resume() {
+        let clock = ScriptedClock::new(
+            &[100, 100, 105, 110, 115, 120, 125],
+            &[7, 12, 17, 22, 27, 32],
+        );
+        let hw = TestHw::default();
+        hw.inner.apply_ok.store(true, Ordering::SeqCst);
+        *hw.inner.claim.lock().expect("claim lock") = Some("auto:quiet".to_owned());
+        *hw.inner.telemetry.lock().expect("telemetry lock") = Some(quiet_telemetry());
+        let journal = RecordingJournal::default();
+        let host = EdgeHost::new("sv", "balanced", vec![Some(false)]);
+        let mut daemon = Daemon::new(
+            clock,
+            TestTemps,
+            hw.clone(),
+            journal.clone(),
+            host,
+            GovernorConfig {
+                max_ticks: Some(6),
+                ..GovernorConfig::default()
+            },
+        );
+        daemon.run().expect("the six-tick steady script runs");
+
+        assert!(
+            !journal.has("resume:"),
+            "steady ticks must not journal a resume: {:?}",
+            journal.0.lock().expect("journal lock")
+        );
+        assert_eq!(
+            hw.inner.apply_calls.load(Ordering::SeqCst),
+            0,
+            "no resume, so no extra curve write (the claim already equals the desire)"
+        );
     }
 }

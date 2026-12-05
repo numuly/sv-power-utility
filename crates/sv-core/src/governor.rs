@@ -16,6 +16,11 @@ pub struct Params {
     /// Seconds between samples.
     pub interval: u64,
     /// A tick gap larger than this means suspend/resume (reset timer + reassert).
+    ///
+    /// Fallback threshold only: a suspend SHORTER than this (e.g. a 22 s s2idle cycle) is
+    /// caught by comparing `CLOCK_BOOTTIME` with `CLOCK_MONOTONIC` (r209 S1), so this value
+    /// does not have to shrink towards the tick interval, and shrinking it is not a fix for a
+    /// short suspend.
     pub gap_reset: u64,
     /// Heartbeat period when `desired == Cool` and it is warm (danger direction).
     pub reassert_cool: u64,

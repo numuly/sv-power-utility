@@ -21,7 +21,9 @@ low = 40
 interval = 5
 
 # A tick gap larger than this means suspend/resume: reset the cold timer and
-# force one re-assert.
+# force one re-assert. This is the fallback only: a SHORTER s2idle cycle is
+# detected by the BOOTTIME vs MONOTONIC difference, so do not lower this to the
+# tick interval to make short suspends work.
 gap_reset = 30
 
 # Asymmetric heartbeat (erratum B2: the heartbeat is the main mechanism; events

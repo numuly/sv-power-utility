@@ -4,14 +4,19 @@
 //! resume-gap detector silently stops working. On Linux that is
 //! `CLOCK_BOOTTIME`.
 //!
-//! We deliberately do **not** use `std::time::Instant` (it maps to
-//! `CLOCK_MONOTONIC`, which freezes during suspend) and we do **not** reach for
-//! `libc` (that would require `unsafe`). Instead we read `/proc/uptime`, whose
-//! first field is `ktime_get_boottime` — i.e. exactly `CLOCK_BOOTTIME`, and is
-//! available through safe `std::fs`.
+//! We deliberately do **not** use `std::time::Instant` as that time base (it
+//! maps to `CLOCK_MONOTONIC`, which freezes during suspend) and we do **not**
+//! reach for `libc` (that would require `unsafe`). Instead we read
+//! `/proc/uptime`, whose first field is `ktime_get_boottime` — i.e. exactly
+//! `CLOCK_BOOTTIME`, and is available through safe `std::fs`.
+//!
+//! `Instant` is still used for the *opposite* purpose (r209 S1): the governor
+//! also exposes it as a `CLOCK_MONOTONIC` reference. BOOTTIME advancing while
+//! that clock does not is how a suspend shorter than `gap_reset` (e.g. a 22 s
+//! s2idle cycle) is recognised; the value itself is never used as a timer.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sv_core::BootTime;
 
 // The engine-side `Clock` port moved to `sv-core::port` (round-20 P1); re-exported so the
@@ -31,14 +36,17 @@ fn read_uptime_secs() -> Option<u64> {
     Some(secs as u64)
 }
 
-/// The real clock, backed by `/proc/uptime`.
+/// The real clock, backed by `/proc/uptime`, plus a monotonic reference used only to detect
+/// a suspend shorter than `gap_reset` (r209 S1).
 ///
-/// Holds the last good reading so a transient read failure keeps the previous value instead
-/// of collapsing to `0` (which would freeze the heartbeat/soak windows, §7.1 #16).
+/// Holds the last good uptime reading so a transient read failure keeps the previous value
+/// instead of collapsing to `0` (which would freeze the heartbeat/soak windows, §7.1 #16).
 #[derive(Debug)]
 pub struct SystemClock {
     last: AtomicU64,
     read: fn() -> Option<u64>,
+    /// `CLOCK_MONOTONIC` epoch of this process; `elapsed()` freezes during suspend.
+    mono: Instant,
 }
 
 impl Default for SystemClock {
@@ -49,10 +57,11 @@ impl Default for SystemClock {
 
 impl SystemClock {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             last: AtomicU64::new(0),
             read: read_uptime_secs,
+            mono: Instant::now(),
         }
     }
 
@@ -63,6 +72,7 @@ impl SystemClock {
         Self {
             last: AtomicU64::new(0),
             read,
+            mono: Instant::now(),
         }
     }
 }
@@ -78,6 +88,10 @@ impl Clock for SystemClock {
             // frozen/zero value could stall the heartbeat window.
             None => BootTime(self.last.load(Ordering::Relaxed)),
         }
+    }
+
+    fn monotonic_time(&self) -> Option<u64> {
+        Some(self.mono.elapsed().as_secs())
     }
 
     fn sleep(&self, d: Duration) {
@@ -97,6 +111,15 @@ mod tests {
     }
 
     #[test]
+    fn system_clock_exposes_a_monotonic_reference() {
+        // r209 S1: the monotonic value is a second, suspend-free reading. It must exist and
+        // be small (seconds since construction), never look like BOOTTIME.
+        let clock = SystemClock::new();
+        let mono = clock.monotonic_time().expect("monotonic clock available");
+        assert!(mono < 5, "the process just started, mono={mono}");
+    }
+
+    #[test]
     fn boot_time_keeps_the_last_good_value_when_the_read_fails() {
         // §7.1 #16: a failed read must not collapse the clock to 0 (it would freeze the
         // heartbeat/soak windows). Prime a good value, then fail the reader.
@@ -105,6 +128,7 @@ mod tests {
         let failing = SystemClock {
             last: clock.last,
             read: || None,
+            mono: clock.mono,
         };
         assert_eq!(
             failing.boot_time(),

@@ -62,6 +62,7 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 - **不改变**：稳态仍用 sv 直写 `0x79` 表达 `quiet`（挥发性叠加）——只是在任何重推导后**先回到安全的 cool，再重贴**。
 - **不改变**：档位不驱动风扇（`SKIN-THERMAL §5.4`）——tier 仍只影响 PL 包络与 EPP；durable 曲线恒 cool。
 - **注意**：`mode_for()` 的 `MODE_ECO={sefm:1}` 是固件"eco→quiet"映射；**稳态路径不写 `SEFM(1)`**（钉 `CEFM=0` 只把现有事实显式化）。例外是协议请求 `reset`/`resume`/`apply-system-power-profile` 这些 legacy 镜像（`sv pl --reset` 仍可触发它；`resume` 没有 CLI 入口），它们按当前档位重放（`mode_for`），会写 `SEFM(1)`；释放/交还路径（`pl --clear`、`sv restore`、`mode=system`）不在此列，恒留 `SEFM(0)` + 有界 eco PL。
+- **短挂起（r209 S1）**：短于 `gap_reset` 的 s2idle 周期（本机实测 22 s vs 30 s）不再被漏掉——唤醒后当拍重贴 desired 曲线（`cause=resume`），机制与保证窗口见 §2.4 末条。
 
 ### 2.4 PL = 串行化（+ 漂移检测）
 
@@ -69,6 +70,14 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 - **保留**：`pl_reassert` 心跳（≤60 s）+ resume 重断言（≤1 tick）。
 - **新增**：读 `EPLE`/`CEFM`（`state_actions` 已读）与上次值比对；**漂移即当拍重断言** PL（+ 曲线）→ 把外部写者的掩蔽窗从 ≤60 s 压到 **≤1 tick（5 s）**。
 - **阈值/去抖**：由 `7.3`（对抗写者实测）标定，避免与写者拉锯抖动。
+- **短挂起检测（r209 S1）**：resume 不再只看 `gap > gap_reset`。`sv` 的 `Clock` 每拍同时读
+  `CLOCK_BOOTTIME`（`/proc/uptime`，含挂起）与 `CLOCK_MONOTONIC`（`Instant`，挂起时停走）；
+  BOOTTIME 增量比 MONOTONIC 增量多 **>3 s**（给两边独立整秒截断留 1 s 余量；因此只会漏掉短于
+  一个 tick 的睡眠）即判定发生了一次挂起，**即使它短于 `gap_reset`**。判定后重置皮肤 settle 窗口并置 `pending_resume`，当拍以
+  `Verdict::Reassert` 重贴 desired 曲线（`cause=resume`）——resume 是**事件不是重试**，不受
+  60 s 重试退避限制（若这次写失败，下一次仍按退避重试）；执行器 claim 随写入更新，
+  `sv status`/soak 不再继续报旧曲线；**保证窗口 = 唤醒后 ≤1 tick（5 s）**。`gap_reset` 只作为
+  没有单调时钟的 Host/模拟器上的兜底（长时间停顿仍按旧规则重断言）。
 
 ### 2.5 第二写者登记
 

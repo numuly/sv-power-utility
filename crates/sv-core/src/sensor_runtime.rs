@@ -12,6 +12,10 @@ use crate::{BootTime, FanSource, SkinSample, SkinTrust};
 pub struct LoopState {
     /// When the loop last evaluated (`None` = not yet).
     pub last_tick: Option<BootTime>,
+    /// The previous tick's `CLOCK_MONOTONIC` seconds (`None` = the host has no monotonic
+    /// clock, or this is the first tick). BOOTTIME advancing while this does not is a
+    /// suspend shorter than `gap_reset` (r209 S1).
+    pub last_monotonic: Option<u64>,
     /// The executor was unreachable last tick (the "unreachable" line is journalled once).
     pub daemon_down: bool,
     /// The AC state read ONCE per tick, shared by the PL envelope, the battery cap and the
