@@ -292,6 +292,18 @@ pub trait Host: Send + Sync {
     /// TASKS S6), but a missing beacon never stops the loop.
     fn heartbeat(&self, boot_time: u64) -> Result<(), String>;
 
+    /// TASKS r214 S3: record the last **successful** custom-PL re-assert (BOOTTIME + boot id)
+    /// in a low-frequency file, so soak/doctor can prove the 60 s heartbeat happened even
+    /// though the journal filter drops the routine `pl=... (heartbeat)` line.
+    ///
+    /// Defaulted to a no-op so mocks/sim do not need a filesystem.
+    ///
+    /// # Errors
+    /// The record could not be written (the caller journals a warning; the loop continues).
+    fn write_pl_heartbeat(&self, _boot_time: u64) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether the machine is on battery. `None` = the supply state could not be read; the
     /// caller treats that as BATTERY (fail-safe: 10 W cap, no vendor 0xFF, turbo deny).
     /// r199 A5: the old comment claimed "AC"; that would skip the cap on an unreadable supply.

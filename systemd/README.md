@@ -64,9 +64,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sv-sentinel.timer
 |---|---|---|
 | `/run/sv-sentinel/fan-source` | 谁在驱动风扇 + duty | `0644 sv:sv-ctl` |
 | `/run/sv-sentinel/fan-gate` | idle/load gate、生效目标、duty（r164 S4） | `0644 sv:sv-ctl` |
+| `/run/sv-sentinel/pl-heartbeat` | 最后一次**成功** PL 重断言的 `boottime` + `boot_id`（r214 S3；journal 过滤 `(heartbeat)` 行，soak/doctor 读它） | `0644 sv:sv-ctl` |
 
-两者都由 `scripts/check-runtime-perms.sh` 校验；后者是 `sv status --json` 的 `fan_gate`/
-`fan_target_c`/`fan_duty` 来源。
+以上文件都由治理器原子写，带 `boottime`/`boot_id`，不建 tmpfiles 空文件；目录本身由
+tmpfiles 保证 0755 `sv:sv-ctl`（组只读）。`fan-gate` 由 `scripts/check-runtime-perms.sh`
+校验，且是 `sv status --json` 的 `fan_gate`/`fan_target_c`/`fan_duty` 来源；
+`pl-heartbeat` 与 `fan-source` 同目录、遵循同一 0644 `sv:sv-ctl` 契约。
 
 **挂起安全**：BOOTTIME 包含挂起时间，故哨兵还记录自己上次运行的 BOOTTIME；若两次运行
 间隔 > `SV_SENTINEL_GRACE_SECS`（默认 90s，**须 < `SV_SENTINEL_STALE_SECS`**），

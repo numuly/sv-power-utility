@@ -1018,10 +1018,7 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
                 // reading, `skin_control` is the die-derived ESTIMATE (~49 C at die 74), and
                 // tripping the eco fallback on that estimate is a false trip (v5 measured
                 // exactly that).
-                skin: match (ctx.telemetry.skin1, ctx.telemetry.skin2) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                },
+                skin: crate::skin_trust::hottest(ctx.telemetry.skin1, ctx.telemetry.skin2),
                 power_w: ctx.telemetry.power_watts,
                 vr_fallback_c: self.config.vendor_vr_fallback_c,
                 now: ctx.now,
@@ -1942,6 +1939,15 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             &mut self.journal,
             self.config.dry_run,
         );
+        if ok {
+            // TASKS r214 S3: a landed re-assert is recorded in a low-frequency file; the
+            // journal filter drops the routine `pl=... (heartbeat)` line, so soak/doctor
+            // need this to prove the heartbeat is alive. Best-effort.
+            if let Err(err) = self.host.write_pl_heartbeat(now.0) {
+                self.journal
+                    .warn(&format!("pl-heartbeat record not written: {err}"));
+            }
+        }
         if ok && leaves_vendor {
             // TASKS r138 S3: leaving 0xFF writes `SEFM(0)` + `SEPL(1)` -> pair `(0x0, 0x1)`.
             self.curve.firmware.note_own_pair(Some("0x0"), Some("0x1"));
