@@ -327,11 +327,11 @@ pub struct SkinSample {
     pub idle_released: bool,
 }
 
-/// The hottest of two optional readings; `None` only when both are absent. This is the home of
-/// the max-of-two-sensors rule for the ROUNDED curve vote ([`SkinSample::skin_max`]) and the raw
-/// fan input (`Telemetry::skin_raw_c`). r199 A6: the turbo guard and the engine keep tiny local
-/// max copies because they consume raw `Option<i32>` from different sources and must not take a
-/// dependency on the skin-trust module; keep the tie/`None` behaviour in sync with this helper.
+/// The hottest of two optional readings; `None` only when both are absent. This is the ONE
+/// home of the max-of-two-sensors rule inside `sv-core`: the rounded curve vote
+/// ([`SkinSample::skin_max`]), the raw fan input (`Telemetry::skin_raw_c`), the turbo guard and
+/// the vendor step all call it. `sv-sim` keeps its own copy because it is a different crate.
+/// Keep the tie/`None` behaviour here (a tie returns `a`).
 #[must_use]
 pub fn hottest<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {

@@ -128,12 +128,7 @@ impl TurboGuardState {
 
     /// Evaluate one tick. Pure: no clock, no file.
     pub fn step(&mut self, input: TurboGuardInput) -> TurboGuardOutcome {
-        let skin = match (input.skin1, input.skin2) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let skin = crate::skin_trust::hottest(input.skin1, input.skin2);
         let denied = |reason: String, recover_since: Option<u64>| TurboGuardOutcome {
             allow: false,
             reason,
