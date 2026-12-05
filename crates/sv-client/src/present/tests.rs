@@ -183,7 +183,7 @@ fn the_details_rows_are_five_and_in_user_words() {
         auto_reason: Some("idle".to_owned()),
         ..view_at(true)
     };
-    let details = rows(&view);
+    let details = details_rows(&view, &t);
     assert_eq!(details.len(), 5, "{details:?}");
     assert_eq!(details[0], view.status_text(&t), "the sentence comes first");
     // TASKS r173 S2: the tray is proportional text, so no column padding and no band hint.
@@ -226,7 +226,7 @@ fn the_details_rows_are_five_and_in_user_words() {
         ..view_at(true)
     };
     assert_eq!(
-        rows(&dead),
+        details_rows(&dead, &t),
         vec![
             t.executor_silent().to_owned(),
             format!("{}{}", cell(t.power_label), "-"),

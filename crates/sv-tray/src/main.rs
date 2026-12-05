@@ -3317,16 +3317,15 @@ mod menu_refresh_tests {
         );
 
         // An abnormal policy file keeps the same five rows: the `状态:` row says why.
-        let invalid = tray_with(
-            View {
-                tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
-                ..view_at(true)
-            },
-            Path::new("/tmp/x"),
-        );
-        let rows = details_labels(&invalid);
+        let invalid = View {
+            tier: sv_core::classify_tier(sv_core::PolicyRead::Value("turbo".to_owned())),
+            ..view_at(true)
+        };
+        let expected = invalid.status_text(&text());
+        let tray = tray_with(invalid, Path::new("/tmp/x"));
+        let rows = details_labels(&tray);
         assert_eq!(rows.len(), 5, "{rows:?}");
-        assert!(rows[0].contains("档位文件无效"), "{rows:?}");
+        assert_eq!(rows[0], expected, "{rows:?}");
     }
 
     /// r43.4 T12: the MENU labels are half-width too (the presenter's own strings are

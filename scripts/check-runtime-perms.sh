@@ -21,7 +21,10 @@ GUARD="$DIR/turbo-guard"
 GATE="$DIR/fan-gate"
 # TASKS r118 T203: overridable so the negative self-test can use a user that does not exist:
 #   SV_PERMS_USER=no-such-user scripts/check-runtime-perms.sh   # must FAIL, not pass
-USER="${SV_PERMS_USER:-fedora}"
+# The desktop user is the first regular account. "fedora" was the old workstation's login
+# name, so the default made this check pass only on that one host.
+USER="${SV_PERMS_USER:-$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}')}"
+USER="${USER:-nobody}"
 
 [ "$(id -u)" -eq 0 ] || { echo "FAIL: must run as root" >&2; exit 1; }
 [ -d "$DIR" ] || { echo "FAIL: $DIR does not exist (run systemd-tmpfiles --create)" >&2; exit 1; }

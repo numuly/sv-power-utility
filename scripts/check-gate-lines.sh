@@ -216,7 +216,7 @@ check_root() { # <root>
   # later. Parsed from the one row that describes the skin hard line.
   local doc_step
   doc_step=$(grep -m1 '皮肤（硬线/后挡板/turbo deny）' "$TREE/docs/GATES.md" 2>/dev/null \
-    | sed -nE 's/.*下压（[-−]([0-9]+) *W.*/\1/p')
+    | sed -nE 's/.*下压（(−|-)([0-9]+) *W.*/\2/p')
   if [ -z "$doc_step" ]; then
     echo "FAIL  docs/GATES.md skin row is missing its '下压（−N W…' clause" >&2
     FAILS=$((FAILS + 1))

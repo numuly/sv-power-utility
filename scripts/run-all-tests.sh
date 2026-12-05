@@ -94,12 +94,17 @@ printf 'Battery\n' > "$HOSTILE/fakebat/BAT0/type"
 printf 'Discharging\n' > "$HOSTILE/fakebat/BAT0/status"
 chmod 700 "$HOSTILE/run"
 REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+# Under rustup the throwaway HOME below would also move RUSTUP_HOME, so the pinned
+# toolchain would be re-downloaded into it (and static.rust-lang.org is not reachable
+# on every box). Keep the real toolchain, like CARGO_HOME.
+REAL_RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 (cd "$ROOT" && \
   SV_ACPI_CALL="$HOSTILE/missing" \
   SV_POWER_SUPPLY_DIR="$HOSTILE/fakebat" \
   HOME="$HOSTILE/home" XDG_RUNTIME_DIR="$HOSTILE/run" \
   XDG_CONFIG_HOME="$HOSTILE/config" XDG_STATE_HOME="$HOSTILE/state" \
   CARGO_HOME="$REAL_CARGO_HOME" \
+  RUSTUP_HOME="$REAL_RUSTUP_HOME" \
   cargo test --offline --locked --all-features -- --test-threads=1)
 rm -rf "$HOSTILE"
 echo "HOSTILE ENV PASSED"

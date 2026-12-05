@@ -1019,9 +1019,10 @@ mod tests {
     fn the_details_page_shows_control_power_and_epp() {
         let (config, dir) = temp_config();
         let server = serve_status(&config.socket);
-        let text = drive(&config, "d\nq\n");
-        for needle in ["控制", "电源", "EPP"] {
-            assert!(text.contains(needle), "{needle} missing in {text}");
+        let out = drive(&config, "d\nq\n");
+        let t = present::text();
+        for needle in [t.control_label, t.power_source_label, t.epp_label] {
+            assert!(out.contains(needle), "{needle} missing in {out}");
         }
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1091,9 +1092,15 @@ mod tests {
             )),
             "the off note: {out}"
         );
-        // The first screen says 关 (not installed), the redraw after `t` says 开.
-        assert!(out.contains(&format!("[T] {}({})", text.tray_word_short, text.off_word)));
-        assert!(out.contains(&format!("[T] {}({})", text.tray_word_short, text.on_word)));
+        // The first screen says off (not installed), the redraw after `t` says on.
+        assert!(out.contains(&format!(
+            "[T] {}{}({})",
+            text.tray_word_short, text.paren_gap, text.off_word
+        )));
+        assert!(out.contains(&format!(
+            "[T] {}{}({})",
+            text.tray_word_short, text.paren_gap, text.on_word
+        )));
         assert!(
             !config.intent_file.exists(),
             "the toggle must not write a tier file"
@@ -1543,14 +1550,21 @@ boot_id={boot}
         // SAFETY: serialized by crate::test_env::lock(), and by --test-threads=1 (tests do not race the same env). This does NOT claim libtest's management threads or external C libraries never touch the environment; Linux/glibc tested clean, residual risk recorded in ec/evidence/r169-unsafe-audit-20261121.md.
         unsafe { std::env::remove_var("FAKE_TRAY_FAIL") };
         assert!(out.contains("boom"), "the reason is shown: {out}");
-        assert!(
-            out.matches(&format!("[T] {}({})", text.tray_word_short, text.off_word))
-                .count()
-                >= 2,
-            "the row still says 关 after the failure: {out}"
+        let off_row = format!(
+            "[T] {}{}({})",
+            text.tray_word_short, text.paren_gap, text.off_word
+        );
+        let on_row = format!(
+            "[T] {}{}({})",
+            text.tray_word_short, text.paren_gap, text.on_word
         );
         assert!(
-            !out.contains(&format!("[T] {}({})", text.tray_word_short, text.on_word)),
+            out.matches(&off_row).count() >= 2,
+            "the row still says {} after the failure: {out}",
+            text.off_word
+        );
+        assert!(
+            !out.contains(&on_row),
             "a failed toggle must not pretend it is on: {out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2125,11 +2139,19 @@ q
             ..View::default()
         };
         let page = menu_page(&view, &text, Style::plain(), None, DEFAULT_COLS).join("\n");
-        // r186 S2: the shorter "机身" label also narrows the aligned value column.
-        assert!(page.contains("功率: 12.3 W"), "{page}");
-        assert!(page.contains("CPU:  33 °C"), "{page}");
-        assert!(page.contains("机身: 32 °C"), "{page}");
-        assert!(!page.contains("机身最热"), "{page}");
+        // r186 S2: the shorter body label also narrows the aligned value column.
+        let row = |label: &str, value: &str| {
+            page.lines().any(|line| {
+                line.trim_start().starts_with(&format!("{label}:")) && line.contains(value)
+            })
+        };
+        assert!(row(text.power_label, "12.3 W"), "{page}");
+        assert!(row(text.cpu_label, "33 °C"), "{page}");
+        assert!(row(text.hottest_label, "32 °C"), "{page}");
+        assert!(
+            !page.contains(&format!("{}最热", text.hottest_label)),
+            "{page}"
+        );
         assert!(!page.contains("最高部件"), "{page}");
         let details = details_page(&view, &text, Style::plain(), DEFAULT_COLS).join("\n");
         assert!(details.contains("12.3 W"), "{details}");
