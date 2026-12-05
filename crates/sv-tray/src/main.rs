@@ -3022,7 +3022,7 @@ mod menu_refresh_tests {
     }
 
     /// r184 S1: a manual tier's turbo is a plain on/off radio, selected by the value actually
-    /// in force, and a click writes that value without invoking the legacy three-state helper.
+    /// in force, and a click writes that value directly (there is no three-state cycle).
     #[test]
     fn the_manual_turbo_checkmark_toggles_the_choice() {
         let dir = std::env::temp_dir().join(format!(

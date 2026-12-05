@@ -658,16 +658,6 @@ impl Turbo {
             _ => None,
         }
     }
-
-    /// Legacy three-state helper. No production caller since r184/r187: manual tiers offer
-    /// only on/off and the auto tier is managed by sv. Kept for serialization/legacy readers.
-    pub const fn next(self) -> Self {
-        match self {
-            Turbo::Auto => Turbo::On,
-            Turbo::On => Turbo::Off,
-            Turbo::Off => Turbo::Auto,
-        }
-    }
 }
 
 /// The user's turbo override with its provenance (TASKS r114 T169).
