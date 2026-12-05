@@ -86,6 +86,10 @@ sv doctor [--all|--json]   # 14 项只读自检；默认只报异常；非 root 
 
 机器可读：成功时 `--json` 是原 envelope；**失败时 stdout 恰好一个**
 `{"ok":false,"error":"…"}`。`sv sensors` 两种模式都是原始 JSON。
+`sv status --json` 的 PPD 字段有两条契约：`ppd`/`ppd_error` 是**执行器遗留字段**，v2 里恒为
+`null`（执行器不再观测 PPD，只保留 wire 形状）；当前真值看 `ppd_local`/`ppd_local_error`
+（非特权侧 `busctl` 读，失败时 profile 为 null 并带 error），`ppd_source` 给出
+`local|error|unknown`。**按字面读 `ppd` 的脚本会永远拿到 null。**
 EC 写命令（`pl`/`fan-speed`/`fan-profile`/`restore` 的 EC 半）只接受 root 或 `sv` 服务账号；
 `sv-ctl` 组只有读权限。
 

@@ -293,12 +293,13 @@ pub enum Reply {
     Status {
         mode: String,
         authoritative: bool,
-        /// The system profile the PPD observer last read (DESIGN §13.4).
-        ///
-        /// `None` means PPD is not enabled in this build/run -- not "no profile".
+        /// **Legacy wire field: constant `None` in v2.** The executor no longer observes
+        /// PPD (TASKS S6/F2); the field stays in the shape for wire compatibility. The
+        /// current value is the unprivileged client's `ppd_local` (a `busctl` read; its
+        /// failure is reported separately as `ppd_local_error`).
         ppd: Option<String>,
-        /// Why the last PPD read failed, if it did. Kept separate from `ppd` so a
-        /// broken bus cannot masquerade as "PPD absent".
+        /// Why the last PPD read failed. **Constant `None` in v2** for the same reason as
+        /// [`Self::ppd`]; read the client's `ppd_local_error` instead.
         ppd_error: Option<String>,
         /// The executor's **claim** about the EC's fan state, in the exact vocabulary the
         /// governor parses (`observe::parse_observed`): `auto:<curve>`, `override:<n>`, or
