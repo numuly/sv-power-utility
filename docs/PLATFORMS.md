@@ -83,6 +83,6 @@ pid=...
 ```
 sv status / sv --json status   # platform {id,supported,forced,source}
 sv overview                    # 异常时多一行 platform 说明
-sv doctor                      # platform 检查（14 项之一）
+sv doctor                      # platform 检查（15 项之一）
 sv-hw --check-platform         # 只读探测（不打开 ACPI；sv-epp.sh 的 fallback）
 ```

@@ -294,8 +294,8 @@ pub trait Host: Send + Sync {
 
     /// TASKS r214 S3: record the last **successful** custom-PL re-assert (BOOTTIME + boot id)
     /// in a low-frequency file, so a human/script can prove the 60 s heartbeat happened even
-    /// though the journal filter drops the routine `pl=... (heartbeat)` line (soak/doctor do
-    /// not consume it yet).
+    /// though the journal filter drops the routine `pl=... (heartbeat)` line (doctor reads it
+    /// in r217 S1; soak does not).
     ///
     /// Defaulted to a no-op so mocks/sim do not need a filesystem.
     ///

@@ -81,7 +81,7 @@ sv --dry-run restore       # 5 行计划（6 个动作）：风扇+PL 交还、c
 sv restore                 # 真跑；不停服务、不改 autostart、不删配置
 sv off / sv on             # 停/起整套（off 不改 turbo；autostart 不动）
 sv autostart status        # 六个系统单元 + 托盘 user unit 的 enablement
-sv doctor [--all|--json]   # 14 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
+sv doctor [--all|--json]   # 15 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
 ```
 
 机器可读：成功时 `--json` 是原 envelope；**失败时 stdout 恰好一个**

@@ -1941,8 +1941,8 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         );
         if ok {
             // TASKS r214 S3: a landed re-assert is recorded in a low-frequency file; the
-            // journal filter drops the routine `pl=... (heartbeat)` line; this file lets a
-            // human/script prove the heartbeat is alive (soak/doctor do not consume it yet).
+            // journal filter drops the routine `pl=... (heartbeat)` line; doctor reads it
+            // (r217 S1) and a human/script can check it (soak does not consume it yet).
             // Best-effort.
             if let Err(err) = self.host.write_pl_heartbeat(now.0) {
                 self.journal

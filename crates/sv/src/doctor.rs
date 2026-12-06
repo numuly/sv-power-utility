@@ -252,6 +252,20 @@ pub struct Snapshot {
     /// TASKS r147 S1: the platform decision every writer consumes (executor record -> DMI ->
     /// unknown). Read through the SAME module as the governor and the tray.
     pub platform: sv_core::platform::PlatformRead,
+    /// r217 S1: `/run/sv-sentinel/pl-heartbeat` (next to `fan-source`). Read-only.
+    pub pl_heartbeat_path: PathBuf,
+    /// The `boottime` value in that file; `None` when the file is missing/unreadable.
+    pub pl_heartbeat_boottime: Option<u64>,
+    /// The `boot_id` value in that file.
+    pub pl_heartbeat_boot_id: Option<String>,
+    /// `now - boottime` (negative = a record from the future); `None` when unreadable.
+    pub pl_heartbeat_age: Option<i64>,
+    /// The current kernel boot id; `None` when `/proc/sys/kernel/random/boot_id` is unreadable.
+    pub current_boot_id: Option<String>,
+    /// `config.params.pl_reassert` (the PL heartbeat period), seconds.
+    pub pl_reassert_s: u64,
+    /// `config.pl_per_tier || config.pl_watts.is_some()` — the engine's `pl_authority`.
+    pub pl_authority: bool,
 }
 
 /// TASKS r144 S1: the three values the `epp` check must show side by side.
@@ -296,6 +310,12 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         system: policy.control == sv_core::ControlMode::System,
     });
     let executor_ppd_flag = live_executor_asks_for_ppd();
+    // r217 S1: the PL heartbeat record is next to fan-source and is written only after a
+    // landed re-assert (r214 S3). Read it here so the check is pure.
+    let pl_heartbeat_path = config.fan_source_file.with_file_name("pl-heartbeat");
+    let now = sv_client::state::uptime_seconds();
+    let (pl_heartbeat_boottime, pl_heartbeat_boot_id, pl_heartbeat_age) =
+        probe_pl_heartbeat(&pl_heartbeat_path, now);
     Snapshot {
         status,
         units: probe_units(),
@@ -333,6 +353,13 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         lever,
         acpi_writer_present: sv_client::acpi::writer_present(),
         platform: sv_client::platform::read(),
+        pl_heartbeat_path,
+        pl_heartbeat_boottime,
+        pl_heartbeat_boot_id,
+        pl_heartbeat_age,
+        current_boot_id: sv_client::state::boot_id(),
+        pl_reassert_s: config.params.pl_reassert,
+        pl_authority: config.pl_per_tier || config.pl_watts.is_some(),
     }
 }
 
@@ -346,6 +373,7 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_socket(snap),
         check_limits(snap),
         check_heartbeat(snap),
+        check_pl_heartbeat(snap),
         check_policy(snap),
         check_epp(snap),
         check_privileges(snap),
@@ -919,6 +947,112 @@ fn check_heartbeat(snap: &Snapshot) -> Check {
             format!("{age} s old (warn {HEARTBEAT_WARN_SECS} s, fail {HEARTBEAT_STALE_SECS} s)"),
         ),
     }
+}
+
+/// r217 S1: the PL re-assert record (`/run/sv-sentinel/pl-heartbeat`, r214 S3). The journal
+/// filter drops the routine `pl=... (heartbeat)` line, so this file is the low-frequency
+/// proof. Applicable only when the engine would actually write it: sv mode, an active
+/// governor, a live/authoritative status with a known non-vendor PL, and PL authority.
+fn check_pl_heartbeat(snap: &Snapshot) -> Check {
+    let status = match &snap.status {
+        Some(Reply::Status {
+            mode,
+            authoritative,
+            limits_known,
+            pl_mode,
+            ..
+        }) => Some((
+            mode.as_str(),
+            *authoritative,
+            *limits_known,
+            pl_mode.as_deref(),
+        )),
+        _ => None,
+    };
+    let live = status.is_some_and(|(mode, authoritative, limits_known, pl_mode)| {
+        mode == "live" && authoritative && limits_known && pl_mode != Some("vendor")
+    });
+    if !(snap.control.effective() == sv_core::ControlMode::Sv
+        && is_active(snap, "sv.service")
+        && snap.pl_authority
+        && live)
+    {
+        let why = if !snap.pl_authority {
+            "PL control is off (pl_per_tier=false and no pl_watts)".to_owned()
+        } else if snap.control.effective() != sv_core::ControlMode::Sv {
+            "policy mode is not sv".to_owned()
+        } else if !is_active(snap, "sv.service") {
+            "sv.service is not active".to_owned()
+        } else {
+            "the status is not a live/authoritative snapshot with a known, non-vendor PL".to_owned()
+        };
+        return ok("pl-heartbeat", format!("not applicable ({why})"));
+    }
+    let Some(boottime) = snap.pl_heartbeat_boottime else {
+        return fail(
+            "pl-heartbeat",
+            format!(
+                "{} is missing or unreadable; a landed PL re-assert writes it",
+                snap.pl_heartbeat_path.display()
+            ),
+        );
+    };
+    let warn_at = 2 * snap.pl_reassert_s as i64;
+    let fail_at = 4 * snap.pl_reassert_s as i64;
+    if let Some(current) = &snap.current_boot_id
+        && snap.pl_heartbeat_boot_id.as_deref() != Some(current.as_str())
+    {
+        return fail(
+            "pl-heartbeat",
+            format!(
+                "record boot_id={:?} != current {current}; the record is from another boot",
+                snap.pl_heartbeat_boot_id
+            ),
+        );
+    }
+    let Some(age) = snap.pl_heartbeat_age else {
+        return warn(
+            "pl-heartbeat",
+            format!("record boottime={boottime} but the current BOOTTIME is unreadable"),
+        );
+    };
+    if age < 0 {
+        return fail(
+            "pl-heartbeat",
+            format!("record boottime={boottime} is {}s in the future", -age),
+        );
+    }
+    if age > fail_at {
+        return fail(
+            "pl-heartbeat",
+            format!(
+                "{age}s old (> {fail_at}s = 4 x pl_reassert {}s) at boottime={boottime}",
+                snap.pl_reassert_s
+            ),
+        );
+    }
+    if snap.current_boot_id.is_none() {
+        return warn(
+            "pl-heartbeat",
+            format!(
+                "{age}s old; current boot_id unreadable, age-only check (warn {warn_at}s, \
+                 fail {fail_at}s)"
+            ),
+        );
+    }
+    if age > warn_at {
+        return warn(
+            "pl-heartbeat",
+            format!(
+                "{age}s old (> {warn_at}s = 2 x pl_reassert {}s; fail {fail_at}s)",
+                snap.pl_reassert_s
+            ),
+        );
+    }
+    ok(
+        "pl-heartbeat",
+        format!("{age}s old (warn {warn_at}s, fail {fail_at}s)"),
+    )
 }
 
 fn check_policy(snap: &Snapshot) -> Check {
@@ -1526,6 +1660,32 @@ fn boot_seconds() -> Option<u64> {
     Some(seconds as u64)
 }
 
+/// r217 S1: parse `boottime=`/`boot_id=` from `/run/sv-sentinel/pl-heartbeat`.
+///
+/// Returns `(boottime, boot_id, age)`. A missing or unparseable file yields `(None, _, _)`;
+/// the check treats that as a failure. `age` is signed so a record from the future is visible.
+fn probe_pl_heartbeat(path: &Path, now: Option<u64>) -> (Option<u64>, Option<String>, Option<i64>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None, None);
+    };
+    let mut boottime = None;
+    let mut boot_id = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("boottime=") {
+            boottime = value.trim().parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("boot_id=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                boot_id = Some(value.to_owned());
+            }
+        }
+    }
+    let age = now
+        .zip(boottime)
+        .map(|(now, boot)| now as i64 - boot as i64);
+    (boottime, boot_id, age)
+}
+
 /// Where one `--version` probe landed. Missing (nothing to execute) is a failure; a binary
 /// that ran but did not answer recognisably is only a warning.
 enum VersionProbe {
@@ -1682,6 +1842,27 @@ mod tests {
         serde_json::from_str(&raw).expect("a status reply")
     }
 
+    /// r217 S1: a live/authoritative status with the PL regime the heartbeat check needs.
+    fn status_with_pl(limits_known: bool, pl_mode: Option<&str>) -> Reply {
+        let raw = serde_json::json!({
+            "reply": "status",
+            "mode": "live",
+            "authoritative": true,
+            "ppd": "balanced",
+            "ppd_error": null,
+            "fan": "auto:quiet",
+            "profile_config": {},
+            "limits": null,
+            "limits_known": limits_known,
+            "pl_mode": pl_mode,
+            "power_mode": null,
+            "power_watts": null,
+            "effective_tier": "power-saver",
+        })
+        .to_string();
+        serde_json::from_str(&raw).expect("a status reply")
+    }
+
     /// TASKS r176 S3: the deploy check follows SV_DEPLOY_MANIFEST, and the hash check follows
     /// SV_BINDIR, while the defaults still describe this machine.
     #[test]
@@ -1822,6 +2003,13 @@ mod tests {
             lever: None,
             acpi_writer_present: true,
             platform: sv_core::platform::PlatformRead::assumed(),
+            pl_heartbeat_path: PathBuf::from("/run/sv-sentinel/pl-heartbeat"),
+            pl_heartbeat_boottime: Some(120),
+            pl_heartbeat_boot_id: Some("boot-a".to_owned()),
+            pl_heartbeat_age: Some(2),
+            current_boot_id: Some("boot-a".to_owned()),
+            pl_reassert_s: 60,
+            pl_authority: true,
         }
     }
 
@@ -1901,10 +2089,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 14);
+        assert_eq!(checks.len(), 15);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (14, 0, 0));
-        assert!(render(&checks, true).ends_with("14 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (15, 0, 0));
+        assert!(render(&checks, true).ends_with("15 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -1912,7 +2100,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 14);
+        assert_eq!(checks.len(), 15);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -1929,7 +2117,7 @@ mod tests {
         snap.acpi_writer_present = false;
         snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 14);
+        assert_eq!(checks.len(), 15);
         assert_eq!(level(&snap, "executor"), Level::Warn);
         assert_eq!(level(&snap, "writer"), Level::Ok);
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -2020,6 +2208,70 @@ mod tests {
         assert_eq!(level(&snap, "heartbeat"), Level::Warn);
         snap.heartbeat_age = Some(200);
         assert_eq!(level(&snap, "heartbeat"), Level::Fail);
+    }
+
+    /// r217 S1: the PL heartbeat record is judged by boot identity and age (2x/4x pl_reassert).
+    #[test]
+    fn the_pl_heartbeat_line_covers_fresh_missing_boot_future_and_old() {
+        let snap = healthy();
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Ok);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "pl-heartbeat")
+            .expect("pl-heartbeat");
+        assert!(check.detail.contains("2s old"), "{}", check.detail);
+
+        // Missing/unreadable record -> fail.
+        let mut snap = healthy();
+        snap.pl_heartbeat_boottime = None;
+        snap.pl_heartbeat_boot_id = None;
+        snap.pl_heartbeat_age = None;
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Fail);
+
+        // A record from another boot -> fail.
+        let mut snap = healthy();
+        snap.pl_heartbeat_boot_id = Some("boot-b".to_owned());
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Fail);
+
+        // A record from the future -> fail.
+        let mut snap = healthy();
+        snap.pl_heartbeat_age = Some(-5);
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Fail);
+
+        // > 2x pl_reassert -> warn; > 4x -> fail.
+        let mut snap = healthy();
+        snap.pl_heartbeat_age = Some(121);
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Warn);
+        let mut snap = healthy();
+        snap.pl_heartbeat_age = Some(241);
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Fail);
+
+        // The current boot id is unreadable: degrade to warn with an age-only check.
+        let mut snap = healthy();
+        snap.current_boot_id = None;
+        assert_eq!(level(&snap, "pl-heartbeat"), Level::Warn);
+    }
+
+    /// r217 S1: no PL authority / an unknown or vendor PL regime means the engine would NOT
+    /// write the file, so the check must say "not applicable" instead of failing.
+    #[test]
+    fn the_pl_heartbeat_line_is_not_applicable_without_a_live_pl_regime() {
+        for snap in {
+            let mut no_authority = healthy();
+            no_authority.pl_authority = false;
+            let mut unknown_limits = healthy();
+            unknown_limits.status = Some(status_with_pl(false, None));
+            let mut vendor = healthy();
+            vendor.status = Some(status_with_pl(true, Some("vendor")));
+            [no_authority, unknown_limits, vendor]
+        } {
+            let check = diagnose(&snap)
+                .into_iter()
+                .find(|check| check.name == "pl-heartbeat")
+                .expect("pl-heartbeat");
+            assert_eq!(check.level, Level::Ok, "{}", check.detail);
+            assert!(check.detail.contains("not applicable"), "{}", check.detail);
+        }
     }
 
     #[test]
@@ -2114,7 +2366,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 14);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 15);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -2270,23 +2522,23 @@ mod tests {
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "14 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "15 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
         // Round 33.2: the units detail now also names the EPP path trigger, so the --all
         // view wraps it to one more line.
-        assert_eq!(render(&checks, true).lines().count(), 16);
+        assert_eq!(render(&checks, true).lines().count(), 17);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (12, 1, 1));
+        assert_eq!(counts(&checks), (13, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("12 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("13 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
@@ -2469,7 +2721,7 @@ mod tests {
         // The default (problems-only) view stays empty apart from the summary.
         let out = render(&diagnose(&snap), false);
         assert!(!out.lines().any(|line| line.starts_with("warn ")), "{out}");
-        assert!(out.contains("14 ok · 0 warn · 0 fail"), "{out}");
+        assert!(out.contains("15 ok · 0 warn · 0 fail"), "{out}");
     }
 
     /// Round 29 S2: the detail must describe the actual live count, including zero.
