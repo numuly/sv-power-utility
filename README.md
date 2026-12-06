@@ -41,8 +41,7 @@ sv/
 ## 构建
 
 离线、锁定依赖。三个数字分开说：**编译契约** = `Cargo.toml` 的 `rust-version = 1.89`；
-**rustup 复现 pin** = `rust-toolchain.toml` 的 1.100.0；**实际版本**看 `rustc --version`
-（本机 1.100.0）。产物是 `target/release/sv`（治理器 + CLI 二合一，无解释器）：
+**rustup 复现 pin** = `rust-toolchain.toml` 的 1.100.0；**实际版本**看 `rustc --version`（repo pin 1.100.0，默认工具链可能更高）。产物是 `target/release/sv`（治理器 + CLI 二合一，无解释器）：
 
 ```sh
 cargo build --release --offline --locked -p sv
@@ -145,7 +144,7 @@ sudo scripts/rollback.sh --check           # 只预检（文件/哈希/单元 Ex
 ```
 
 `deploy.sh` 部署前把当前完整 v2 集备份到 `/root/sv-v2-backup/releases/<UTC>/`（保留最近 3 代）。
-Python 治理器已退役：`--python` 只在有已验证 `sv.py` 快照时可用（本机没有，会拒绝且零改动）。
+Python 治理器已退役：`--python` 只在有已验证 `sv.py` 快照时可用（未保留快照时会拒绝且零改动）。
 细节见 `DEPLOYMENT.md`。
 
 ## 测试

@@ -8,7 +8,7 @@ Rust 语法和通用最佳实践不在这里——编译器和 clippy 管那些�
 温度驱动的风扇 quiet/cool 治理器，跑在 Panasonic CF-SV1 上。非特权治理器 `sv` 通过强类型 IPC
 （`/run/sv/control.sock`）驱动特权执行层 `sv-hw`，`sv-hw` 是**唯一的 EC 写者**。M1–M4 已上线，
 Python `panafanpwrd` 已退役；回滚默认是**上一版 v2 release**（`rollback.sh --v2`），
-`--python` 只在有已验证 `sv.py` 快照时可用（本机没有，会拒绝且零改动）。
+`--python` 只在有已验证 `sv.py` 快照时可用（开发机没有，会拒绝且零改动）。
 
 **这是真机上的硬件控制器**：写错寄存器会让机器过热或风扇失控。默认假设你的改动会跑到真机上。
 
@@ -42,7 +42,7 @@ sudo scripts/run-all-tests.sh
 - 缺 Python oracle 时门禁硬 FAIL：`run-all-tests.sh` 会先探测 `$ROOT/../sv-legacy/legacy/nagi`、
   `/root/sv-legacy/legacy/nagi`、`/root/sv-backup`；都没有就按提示 clone `mint/sv-legacy`
   并把 `PY_ORACLE_DIR` 指向 `legacy/nagi`。**不要新建目录或套件去凑**。
-- 工具链锁在 `rust-toolchain.toml`（channel 1.100.0，rustup 的复现 pin）。本机是 Debian 13，
+- 工具链锁在 `rust-toolchain.toml`（channel 1.100.0，rustup 的复现 pin）。当前开发机是 Debian 13，
   用 rustup（`cargo`/`rustc`/`clippy`/`rustfmt` 均为 1.100.0；不带 override 的默认工具链是
   1.100.1）。`rust-toolchain.toml` 在非 rustup 环境是惰性的，换机器前先 `rustc --version`。
 - 复现构建 / 校验和：`scripts/repro-build.sh`。
@@ -116,7 +116,7 @@ hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步�
 - lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
 - edition 2024。三个数字分开说，别再混成“MSRV”：**编译契约 = `Cargo.toml` 的
   `rust-version = 1.89`**；**rustup 复现 pin = `rust-toolchain.toml` 的 1.100.0**；
-  **本机 rustup 实际 = 1.100.0（不带 override 的默认工具链 1.100.1）**。MSRV 与复现 pin
+  **当前开发机 rustup 实际 = 1.100.0（不带 override 的默认工具链 1.100.1）**。MSRV 与复现 pin
   是两个概念，不要混，也不要顺手升。
 
 ## 真机部署（危险区）

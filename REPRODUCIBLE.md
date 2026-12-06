@@ -7,9 +7,9 @@ sha256。
 
 | 项 | 落点 |
 |---|---|
-| rustc 版本 | `rust-toolchain.toml`（rustup pin 1.100.0；本机 rustup 实际 1.100.0），CI/脚本用 `--locked` |
+| rustc 版本 | `rust-toolchain.toml`（rustup pin 1.100.0；构建机 rustup 实际 1.100.0），CI/脚本用 `--locked` |
 | 依赖图 | `Cargo.lock`（已提交）；`--offline --locked` 保证不拉网络 |
-| 依赖源码 | `cargo vendor`（可选）；本机即离线 registry |
+| 依赖源码 | `cargo vendor`（可选）；构建机使用离线 registry |
 | 路径无关 | `--remap-path-prefix=$PWD=/sv`（顶层 cargo 参数；`repro-build.sh` 已设） |
 | 时间无关 | `SOURCE_DATE_EPOCH=0`（`repro-build.sh` 已设） |
 | strip | `[profile.release] strip = "symbols"` |
@@ -56,7 +56,7 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 
 ## 校验“部署 == 构建”（`sv doctor` 的 `deploy` 项）
 
-- **本机 / 有 checkout**：`sv doctor` 默认用**编译这个二进制时的 checkout** 的
+- **构建机 / 有 checkout**：`sv doctor` 默认用**编译这个二进制时的 checkout** 的
   `target/release/` 比对；checkout 换了位置时用
   `SV_BUILD_DIR=<checkout> sudo sv doctor --all`（指向含 `target/` 的仓库根）。
 - **打包/无 checkout（非 root 也能用）**：`deploy.sh` 安装时会写
@@ -78,11 +78,11 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 | `RUSTSEC-2026-0372` | `zvariant_derive` | unmaintained；同上 |
 
 - 现状：`zbus 5.19.0` + `ksni 0.3.7`；crates.io 目前 16 个 ksni 版本（全部已发布版本）
-  全部声明 `zbus = "^5"`，没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在本机源码缓存，
+  全部声明 `zbus = "^5"`，没有支持 zbus 6 的版本。`zbus 6` 只在索引、不在构建机的源码缓存，
   不能离线 `--locked` 构建。
 - **不跑托盘就没有这条链**：`sv`/`sv-hw`/`sv-epp`/sentinel 不依赖 zbus；即使托盘不上，
   治理器照常工作。
-- **升级条件**：ksni 发布支持 zbus 6 的版本 **并且** 本机能离线源码构建（`--offline
+- **升级条件**：ksni 发布支持 zbus 6 的版本 **并且** 构建机能离线源码构建（`--offline
   --locked`）。在那之前只记录、不升级；不为了“清掉 unmaintained”去改 `Cargo.lock` 或
   引入无法离线复现的依赖。
 - **新的 unmaintained 处置**：不是自动豁免。先复核影响（是否在托盘/是否有替代版本）：

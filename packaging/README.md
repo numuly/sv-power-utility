@@ -4,7 +4,7 @@
 只读预检脚本的安装说明，以及路径覆盖入口、账号声明和“打包时必须替换的字面路径”清单。
 DEB 的 `debian/` 在仓库根目录。
 
-本机（源树）默认行为保持不变：仍是 `/usr/local/bin`、`/usr/local/lib/sv`、
+源树默认行为保持不变：仍是 `/usr/local/bin`、`/usr/local/lib/sv`、
 `/usr/local/share/doc/sv`、`/root/sv1/ec/evidence`、`/usr/local/lib/sv/manifest.sha256`；
 包构建时由 `debian/rules` / `sv.spec` / `PKGBUILD` 的 sed 改成 `/usr/bin`、`/usr/libexec/sv`
 （DEB）或 `/usr/lib/sv`（Arch）。
@@ -37,7 +37,7 @@ DEB 的 `debian/` 在仓库根目录。
 2. 旧的 drill 专用变量：`SV_BIN` / `SV_HW_BIN` / `SV_TRAY_BIN` / `SV_SOAK_SV_BIN`
    仍优先于 `SV_BINDIR`，现有演练不变。
 3. 本表的新环境变量。
-4. 本机默认路径。
+4. 源树默认路径。
 
 注意：systemd 服务**不继承**调用者 shell 的环境变量。spec/deb 仍要把单元里的字面路径
 sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environment=` 传入上面的
@@ -60,7 +60,7 @@ sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environm
 - `scripts/soak_common.py`: `DEFAULT_EVIDENCE_DIR` 与 `sv_bin()` 里的 `/usr/local/bin` 默认值。
 - `scripts/soak-sample.py`、`soak-verdict.py`、`soak-drive.py`: 已统一走
   `soak_common`，自身不再写死证据目录；`sv-soak.service` 的字面路径除外。
-- `scripts/check-sandbox-write.sh`: 本机沙箱探针仍在 `/root/sv1/ec/evidence/.sandbox-probe-soak`；
+- `scripts/check-sandbox-write.sh`: 源树沙箱探针仍在 `/root/sv1/ec/evidence/.sandbox-probe-soak`；
   打包后若无 `/root` 需同步替换，否则该只读校验会误报。
 - `crates/sv/src/doctor.rs`: 注释与单测里的 `/usr/local/bin/...` 只是历史说明/夹具，无需替换；
   唯一仍影响运行的是 `is_live_executor` 的 `/usr/local/bin/panafanpwrd`（旧 Python 执行器检测），
@@ -86,15 +86,15 @@ apt/dnf/pacman/dkms/modprobe。`sv doctor` 的 `executor` 一项附带同一段�
 ## 账号声明（sv.sysusers）
 `packaging/sv.sysusers` 声明组 `sv-ctl`、用户 `sv` 和用户 `sv-hw`，全部动态分配 uid/gid，
 不写数字。`sv` 行用 `-:sv-ctl` **显式指定主组**为已声明的 `sv-ctl`（UID 动态分配）：
-这样不会隐式创建同名 `sv` 组，与本机 `id sv`（gid=sv-ctl）一致；`sv.service` 里的
+这样不会隐式创建同名 `sv` 组，与部署机 `id sv`（gid=sv-ctl，2026-12-06）一致；`sv.service` 里的
 `Group=sv-ctl` 仍保留，两者一致而不是靠单元兜底。`sv-hw` 行保持动态 uid/gid、主组 sv-hw，
 不是多余的：`/etc/sv-hw.conf` 的 `run_as = sv-hw` 让执行器打开 EC 后降权到该用户；
-本机实测进程 Uid/Gid 均为 sv-hw、CapEff 0。
+部署机实测（2026-12-06）进程 Uid/Gid 均为 sv-hw、CapEff 0。
 
 - RPM：`Source1: sv.sysusers`，`%pre` 里 `%sysusers_create_package sv %{SOURCE1}`。
 - DEB：把文件装成 `debian/sv.sysusers`（systemd-sysusers 会读取），或在 `postinst` 调
   `systemd-sysusers /usr/lib/sysusers.d/sv.conf`。
-- 本机自检：`systemd-sysusers --dry-run packaging/sv.sysusers` 应只报“Would write …”，无冲突。
+- 源树自检：`systemd-sysusers --dry-run packaging/sv.sysusers` 应只报“Would write …”，无冲突。
 
 ## 包结构与默认配置（r184）
 
