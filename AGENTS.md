@@ -42,9 +42,9 @@ sudo scripts/run-all-tests.sh
 - 缺 Python oracle 时门禁硬 FAIL：`run-all-tests.sh` 会先探测 `$ROOT/../sv-legacy/legacy/nagi`、
   `/root/sv-legacy/legacy/nagi`、`/root/sv-backup`；都没有就按提示 clone `mint/sv-legacy`
   并把 `PY_ORACLE_DIR` 指向 `legacy/nagi`。**不要新建目录或套件去凑**。
-- 工具链锁在 `rust-toolchain.toml`（channel 1.100.0，rustup 用户的复现 pin）。本机是 Fedora 45，
-  rustc 来自发行版包（`rustc 1.100.0`，Fedora 1.100.0-1.fc45）而非 rustup，所以该文件在本机
-  是惰性的；clippy/rustfmt 是配套 RPM 包。换机器前先确认版本。
+- 工具链锁在 `rust-toolchain.toml`（channel 1.100.0，rustup 的复现 pin）。本机是 Debian 13，
+  用 rustup（`cargo`/`rustc`/`clippy`/`rustfmt` 均为 1.100.0；不带 override 的默认工具链是
+  1.100.1）。`rust-toolchain.toml` 在非 rustup 环境是惰性的，换机器前先 `rustc --version`。
 - 复现构建 / 校验和：`scripts/repro-build.sh`。
 
 快速回路（改完一处不必每次跑全量）：
