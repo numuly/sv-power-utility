@@ -4,17 +4,18 @@
 
 非特权治理器 `sv` 通过强类型 IPC（`/run/sv/control.sock`）驱动特权执行层 `sv-hw`；
 `sv-hw` 是**唯一的 EC 写者**（唯一例外：热哨兵在**确认执行器已停止**后直写释放，见
-「安全 / fail-safe」）。上游 Python `panafanpwrd` 已退役；M1–M4 均已上线。
+「安全 / fail-safe」）。上游 Python `panafanpwrd` 已退役。
 
-> **现状（2026-12-06，SV 2.1.1）**：真机常态运行；代码在 Gitea（`mint/sv`）与
-> GitHub（`numuly/sv-power-utility`），DEB / RPM / Arch 三包均已发布。
->
-> **平台支持只有 `CFSV1*`**（CF-SV1 系列）：AML 路径、命令字节、寄存器和温度表都是
-> CF-SV1 常量，配置只选风扇档名，不能新增机型；完整说明见 `docs/PLATFORMS.md`。
->
-> **Secure Boot**：首次安装需要一次性 MOK 登记；缺模块/headers/MOK 时只读预检会打印
-> 确切命令。**与上游 Python 执行器（`panafanpwrd`）的关系**：借鉴其 EC 接口认知、独立
-> 实现——不依赖、不反哺。
+## 平台与前提
+
+- **只支持 `CFSV1*`**（CF-SV1 系列）：AML 路径、命令字节、寄存器和温度表都是 CF-SV1
+  常量，配置只选风扇档名，不能新增机型；完整说明见 `docs/PLATFORMS.md`。
+- **Secure Boot**：开启时首次安装需要一次性 MOK 登记；缺模块/headers/MOK 时只读预检
+  会打印确切命令。
+- **与上游 Python 执行器（`panafanpwrd`）的关系**：借鉴其 EC 接口认知、独立实现——
+  不依赖、不反哺。
+- **发行包**：DEB / RPM / Arch 与 `SHA256SUMS` 见 Gitea `mint/sv` 或 GitHub
+  `numuly/sv-power-utility` 的 Releases 页面。
 
 ## 仓库结构
 
@@ -112,20 +113,21 @@ sv-tray autostart on|off|status   # 每用户的 systemd unit + 应用菜单项�
 ## 安装（三平台）
 
 ```sh
-# Debian（本机优先验证）
-sudo apt install ./sv_2.1.1-1_amd64.deb
+# Debian
+sudo apt install ./sv_*.deb
 
 # Fedora
 sudo dnf copr enable rhea/acpi_call
-sudo dnf install ./sv-2.1.1-1.fc45.x86_64.rpm
+sudo dnf install ./sv-*.rpm
 
 # Arch
-sudo pacman -U sv-2.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U sv-*.pkg.tar.zst
 ```
 
 依赖差异：Debian/Arch 由包依赖自动拉 `acpi_call`（`acpi-call-dkms` / `acpi_call-dkms`）；
 Fedora 是 **`Recommends`** + 先启用上面的 COPR。Debian 的 `Recommends` 还带
-`linux-headers-amd64` 与 `mokutil`。三个包安装/升级后都会跑只读预检
+`linux-headers-amd64` 与 `mokutil`；Arch 需要匹配当前内核的 headers（如 `linux-headers`
+或对应 flavour），预检会点名。三个包安装/升级后都会跑只读预检
 `sv-acpi-preflight`：缺模块/headers/MOK 时打印确切命令，但**不会**自动
 `apt`/`dnf`/`pacman`/`dkms`/`modprobe`，也不会让包管理器失败。Secure Boot 开时 MOK 是一次性
 交互（`sudo dkms generate_mok && sudo mokutil --import /var/lib/dkms/mok.pub`，重启后登记）。
@@ -193,7 +195,7 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 ## 设计偏差
 
 `DESIGN.md` 是设计史（含已删除类型）。当前实现与设计的 8 条偏差已迁入
-`DESIGN.md` 的「实现偏差（代码现状）」一节；冲突时以代码为准。
+`DESIGN.md` 的「实现偏差（r220 迁入，代码现状为准）」一节；冲突时以代码为准。
 
 ---
 

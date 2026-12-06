@@ -137,7 +137,7 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 
 | 平台 | 资产 | 构建环境 |
 |---|---|---|
-| Debian | `sv_2.1.1-1_amd64.deb` | 本机 Debian 13，`dpkg-buildpackage -b` |
+| Debian | `sv_2.1.1-1_amd64.deb` | 本机 Debian 13，`dpkg-buildpackage -b -uc -us -d` |
 | Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | Fedora 45 宏 + 完整 `rpmbuild -ba`（离线 vendored） |
 | Arch | `sv-2.1.1-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`（源码 tarball 自引用，校验和 `SKIP`） |
 
