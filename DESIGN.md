@@ -830,6 +830,33 @@ WatchdogSec=30
 
 ---
 
+## 实现偏差（r220 迁入，代码现状为准）
+
+> 这一节不改变上面的设计史：它是 2026-12-06 从 `README.md` 首页迁入的“当前实现与本文的
+> 偏差”清单，内容按当时代码原样保留。与代码冲突时仍以代码为准。
+
+1. **`proptest`/`Kani` 用确定性随机游走替代**（离线依赖约束），见 `README.md`「测试」。
+2. **治理器不用 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
+   `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。执行器 `sv-hw` 用
+   `nix` 的安全封装做 setuid/setgid（`libc` 是它的依赖），不是治理器。
+3. **本地 tracing 订阅器自实现**（不引 `tracing-subscriber`，它不在离线 registry）。
+4. **M4 已落地**：`sv-hw` 是部署中的唯一 EC 写者；强类型 `Request`/`FanSpeed`
+   无条件编译（`m4` feature 门控已移除）。
+5. 配置默认独立 `/etc/sv.conf`（§12-D3 备选）；执行器从 `/etc/sv-profiles.conf`
+   读三档映射（沿用上游 `panafanpwrd.conf` 格式，2026-10-27 改名），`--config` 可切回共享文件。
+6. **`parse_observed` 故意比 Python `profile_of` 更严格**：畸形 override 后缀
+   （`override:0x10` / `override:1e2` / `override:+5` / `override:abc`）Python 归
+   `manual`（让位），Rust 归 `Unknown`（接管）。真实 daemon 只发十进制
+   `override:0..=100`，因此该分叉当前不可达；但方向是 **fail-safe＝更凉**——
+   Python 的宽容会让治理器把控制权让给一个并不存在的“手动速度”，Rust 则强制对账。
+   此行为由 `sv-ipc` 的单测锁定（`observe::tests::override_is_manual_only_for_a_positive_number`），
+   防止未来被“对齐”回去。
+7. **删除了设计列出但无人消费的字段/类型**（见 `README.md`「运行时状态」）：
+   `Ledger.last_write_ok` 系、`HwStatus`/`LastWriteWire`。设计把它们列为 M4/审计预留，
+   但当前运行时无人读取；按“无冗余”原则删除，M4 需要时再加回。
+8. **复现构建用 `--remap-path-prefix`**（不是设计 §11.3(c) 写的 `-C
+   remap-path-prefix`——本机 rustc 拒绝后者，见 `repro-build.sh`）。
+
 ## 修订记录（AI）
 
 > 本文件由 AI 助手（OpenCode · DeepSeek V4.1 Flash）于 2026-10-06 修订。
