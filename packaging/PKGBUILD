@@ -77,6 +77,7 @@ package_sv() {
   install -m 0644 scripts/soak_common.py "$pkgdir/usr/lib/sv/soak_common.py"
   install -m 0755 scripts/sv-epp.sh "$pkgdir/usr/lib/sv/sv-epp.sh"
   install -m 0755 scripts/sv-acpi-guard.sh "$pkgdir/usr/lib/sv/sv-acpi-guard.sh"
+  install -m 0755 scripts/sv-acpi-preflight.sh "$pkgdir/usr/lib/sv/sv-acpi-preflight.sh"
   install -m 0755 sentinel/sv-sentinel.sh "$pkgdir/usr/lib/sv/sv-sentinel.sh"
   install -m 0644 scripts/sv-paths.sh "$pkgdir/usr/lib/sv/sv-paths.sh"
 

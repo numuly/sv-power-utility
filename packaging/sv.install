@@ -55,6 +55,9 @@ post_install() {
     chown sv:sv-ctl /var/lib/sv 2>/dev/null || :
     chmod 2775 /var/lib/sv 2>/dev/null || :
     _sv_arm
+    # r219 S3: read-only acpi_call readiness hint (module / headers / MOK). Diagnostic
+    # only: it never installs or builds, and always exits 0.
+    [ -x /usr/lib/sv/sv-acpi-preflight.sh ] && /usr/lib/sv/sv-acpi-preflight.sh || :
 }
 
 post_upgrade() {
@@ -68,6 +71,8 @@ post_upgrade() {
         sleep 2
         systemctl restart sv-epp.service >/dev/null 2>&1 || true
     fi
+    # r219 S3: same read-only hint after an upgrade (a new kernel may lack the module).
+    [ -x /usr/lib/sv/sv-acpi-preflight.sh ] && /usr/lib/sv/sv-acpi-preflight.sh || :
     echo "sv: upgraded; run 'sv doctor' to verify."
 }
 
