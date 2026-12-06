@@ -1,5 +1,7 @@
 # M4 实施计划（ARCHIVED — 见 `ROADMAP §12`）— Rust 特权执行层
 
+> **历史/冻结（docs/archive/）**：仅作历史参考；当前实现以代码与 `README.md` 为准。
+
 > 依据：`nagi-v2/DESIGN.md`（M4 = 既定目标）、`sv-spec.md §10`（M4 执行层契约）、
 > 现有骨架 `nagi-v2/crates/nagi-hw`（当前仅 `main` 打印占位）与 `nagi-ipc::typed`（`Request`/`Push`/`FanSpeed`）。
 > 本文件是**计划**，未改 `nagi-v2` 任何代码。

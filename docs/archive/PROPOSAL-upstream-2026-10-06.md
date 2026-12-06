@@ -1,5 +1,7 @@
 # 上游贡献提案 — panafanpwr CF-SV1（2026-10-06）
 
+> **历史/冻结（docs/archive/）**：仅作历史参考；当前实现以代码与 `README.md` 为准。
+
 > 依据 `REVIEW-2026-10-06.md` §3：上游贡献**不在本仓（/root/sv1）修复**，
 > 本文件与 `panafanpwr/` 克隆里的改动只是**可复现证据 + 建议 patch**，供**由人撰写/署名**后发上游。
 > 改动**未提交、未推送**；上游渠道 = Sourcehut 邮件列表（`~szern/panafanpwr-devel@lists.sr.ht`），无 PR。
