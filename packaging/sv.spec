@@ -40,9 +40,10 @@ BuildRequires:  glibc-langpack-zh
 Requires:       systemd
 Requires:       python3
 Requires:       bash
-# acpi_call-dkms is supplied by COPR (1.2.2-1.fc45 on this machine), not by Fedora proper.
-# Configure the COPR before installing this package; the build itself is offline/vendored.
-Requires:       acpi_call-dkms
+# acpi_call-dkms is supplied by COPR (rhea/acpi_call), not by Fedora proper. A hard Requires
+# would make `dnf install sv` fail before the operator can enable that COPR, so recommend it:
+# %post prints the exact COPR + MOK commands (r219 S2). The build stays offline/vendored.
+Recommends:     acpi_call-dkms
 Requires:       dkms
 # The accounts are created by the %pre sysusers scriptlet, so declare them as provided.
 Provides:       user(sv) = %{version}-%{release}
@@ -108,6 +109,7 @@ done
 install -d -m 0755 %{buildroot}%{_libexecdir}/sv
 install -m 0755 scripts/sv-epp.sh %{buildroot}%{_libexecdir}/sv/sv-epp.sh
 install -m 0755 scripts/sv-acpi-guard.sh %{buildroot}%{_libexecdir}/sv/sv-acpi-guard.sh
+install -m 0755 scripts/sv-acpi-preflight.sh %{buildroot}%{_libexecdir}/sv/sv-acpi-preflight.sh
 install -m 0755 sentinel/sv-sentinel.sh %{buildroot}%{_libexecdir}/sv/sv-sentinel.sh
 install -m 0644 scripts/sv-paths.sh %{buildroot}%{_libexecdir}/sv/sv-paths.sh
 install -m 0755 scripts/soak-sample.py %{buildroot}%{_bindir}/sv-soak-sample
@@ -204,6 +206,12 @@ if [ "$1" -eq 1 ] && [ -d /run/systemd/system ]; then
     esac
 fi
 
+# r219 S2: read-only readiness hint (COPR acpi_call module / kernel headers / Secure Boot
+# MOK). It never installs, builds or modprobes, and always exits 0, so %post cannot fail.
+if [ -x %{_libexecdir}/sv/sv-acpi-preflight.sh ]; then
+    %{_libexecdir}/sv/sv-acpi-preflight.sh || :
+fi
+
 %preun
 %systemd_preun sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
 
@@ -226,6 +234,7 @@ fi
 %{_libexecdir}/sv/sv-epp.sh
 %{_libexecdir}/sv/sv-sentinel.sh
 %{_libexecdir}/sv/sv-acpi-guard.sh
+%{_libexecdir}/sv/sv-acpi-preflight.sh
 %{_libexecdir}/sv/sv-paths.sh
 %{_unitdir}/*.service
 %{_unitdir}/*.timer
