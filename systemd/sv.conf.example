@@ -36,7 +36,8 @@ reassert_quiet = 1800
 # r213 A-lite: fallback, not the main boot path (the first tick writes).
 # With the DEFAULT list, 45 is kept (early invisible-external-writer guard);
 # once 45 lands, later points (180) are marked done. A failed/manual/deferred/
-# dry-run 45 keeps 180. reset_bootstrap() restores both.
+# dry-run 45 keeps 180. reset_bootstrap() restores the configured points
+# (45/180 by default).
 # Changing this list (or `bootstrap_at =` = empty) changes that guarantee:
 # empty explicitly disables cold-boot compensation; validate() does not
 # require 45.

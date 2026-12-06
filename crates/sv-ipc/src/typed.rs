@@ -299,7 +299,7 @@ pub enum Reply {
         /// failure is reported separately as `ppd_local_error`).
         ppd: Option<String>,
         /// Why the last PPD read failed. **Constant `None` in v2** for the same reason as
-        /// [`Self::ppd`]; read the client's `ppd_local_error` instead.
+        /// `ppd`; read the client's `ppd_local_error` instead.
         ppd_error: Option<String>,
         /// The executor's **claim** about the EC's fan state, in the exact vocabulary the
         /// governor parses (`observe::parse_observed`): `auto:<curve>`, `override:<n>`, or

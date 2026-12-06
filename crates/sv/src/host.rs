@@ -26,7 +26,8 @@ pub struct FileHost {
     fan_source_file: PathBuf,
     fan_gate_file: PathBuf,
     /// r214 S3: last successful custom-PL re-assert (`boottime` + `boot_id`), next to
-    /// `fan-source`; soak/doctor read it because the journal filter drops `(heartbeat)`.
+    /// `fan-source`; a human/script can read it because the journal filter drops
+    /// `(heartbeat)` (soak/doctor do not consume it yet).
     pl_heartbeat_file: PathBuf,
     auto_tier_file: PathBuf,
     heartbeat: Option<PathBuf>,
@@ -365,7 +366,7 @@ impl Host for FileHost {
     fn write_pl_heartbeat(&self, boot_time: u64) -> Result<(), String> {
         // TASKS r214 S3: same provenance shape as fan-source (BOOTTIME + boot id) so a
         // reader can reject a record from an earlier boot. The routine journal line is
-        // filtered; this file is the low-frequency evidence soak/doctor can read.
+        // filtered; this file is the low-frequency evidence a human/script can read.
         if let Some(parent) = self.pl_heartbeat_file.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("{}: {err}", parent.display()))?;
