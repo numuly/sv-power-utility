@@ -1,6 +1,7 @@
 {
   "applies": [
     "quiet",
+    "quiet",
     "quiet"
   ],
   "clear_curves": [],
@@ -85,11 +86,15 @@
       "text": "temp=65C pl=17/17W (heartbeat)"
     },
     {
-      "at": 210,
-      "text": "temp=65C pl=17/17W (heartbeat)"
+      "at": 180,
+      "text": "temp=65C bootstrap@180s: forcing desired=quiet"
     },
     {
-      "at": 270,
+      "at": 180,
+      "text": "temp=65C pl=17/17W (with curve write)"
+    },
+    {
+      "at": 240,
       "text": "temp=65C pl=17/17W (heartbeat)"
     }
   ],

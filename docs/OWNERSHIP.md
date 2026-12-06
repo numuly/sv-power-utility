@@ -63,15 +63,6 @@ EC 写分三层，**只有前两层跨 `WAK`/`SEFM`/`SEPL` 存活**（机理已�
 - **不改变**：档位不驱动风扇（`SKIN-THERMAL §5.4`）——tier 仍只影响 PL 包络与 EPP；durable 曲线恒 cool。
 - **注意**：`mode_for()` 的 `MODE_ECO={sefm:1}` 是固件"eco→quiet"映射；**稳态路径不写 `SEFM(1)`**（钉 `CEFM=0` 只把现有事实显式化）。例外是协议请求 `reset`/`resume`/`apply-system-power-profile` 这些 legacy 镜像（`sv pl --reset` 仍可触发它；`resume` 没有 CLI 入口），它们按当前档位重放（`mode_for`），会写 `SEFM(1)`；释放/交还路径（`pl --clear`、`sv restore`、`mode=system`）不在此列，恒留 `SEFM(0)` + 有界 eco PL。
 - **短挂起（r209 S1）**：短于 `gap_reset` 的 s2idle 周期（本机实测 22 s vs 30 s）不再被漏掉——唤醒后当拍重贴 desired 曲线（`cause=resume`），机制与保证窗口见 §2.4 末条。
-- **bootstrap 兜底（r213 A-lite）**：`bootstrap_at=45/180` 是 **fallback**，不是冷启动主路径（正常开机第一拍就写）。
-  **默认列表下 45 s 保留**，作为不可见外部写者/own-duty 的早期兜底；**45 s 点真实写入成功后**，后续点（180）
-  直接标记完成，不再多写一次（正常开机曲线写 3 → 2 次）。首拍没写、写失败、manual 消费、own-duty defer、
-  dry-run 都**不**跳过 180。`reset_bootstrap`（EC 重连/生命周期）恢复**配置的** bootstrap 点
-  （默认即 45/180）。**不是 full A**：不会因为
-  首拍成功就跳过 45（实测 +11 s 的不可见外部写者只能靠 45 兜住）。
-  **口径边界**：该保证只对**默认/示例配置**成立；`bootstrap_at` 可被配置改成不含 45 的列表，
-  或显式清空（`bootstrap_at =` = 禁用冷启动补偿，`config.rs` 明确允许）。改列表/清空即改变此保证；
-  `validate` 只检查升序与 ≤3600 s，不强制含 45。
 
 ### 2.4 PL = 串行化（+ 漂移检测）
 

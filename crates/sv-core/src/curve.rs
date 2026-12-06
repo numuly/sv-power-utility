@@ -249,15 +249,6 @@ impl CurveController {
             .is_none_or(|at| now.saturating_since(at) >= crate::RETRY_BACKOFF_S)
     }
 
-    /// r213 A-lite: after a bootstrap point actually landed, the LATER configured points are
-    /// redundant: the machine has proven it can drive the curve, and the 45 s point (always
-    /// kept) already covers the invisible early external writer. Only a landed, non-dry-run
-    /// write may call this; `reset_bootstrap` restores the skipped points.
-    fn supersede_later_bootstrap(&mut self, at: u64) {
-        let points = self.gov.params.bootstrap_at.clone();
-        self.gov.ledger.bootstrap.mark_later_done(at, &points);
-    }
-
     pub fn set_desired(&mut self, curve: Curve) {
         self.gov.ledger.desired = curve;
     }
@@ -418,11 +409,6 @@ impl CurveController {
                     ));
                 }
                 self.gov.ledger.bootstrap.mark_done(at);
-                if !input.dry_run {
-                    // r213 A-lite: a LANDED point makes the later points redundant; 45 stays
-                    // (it is the early invisible-writer fallback), 180 is skipped.
-                    self.supersede_later_bootstrap(at);
-                }
                 self.last_reassert = input.now;
             } else {
                 self.last_failed_attempt = Some(input.now);
@@ -520,10 +506,6 @@ impl CurveController {
                             Self::apply(desired, WriteCause::Bootstrap, hw, journal, dry_run);
                         if outcome.ok {
                             self.gov.ledger.bootstrap.mark_done(at);
-                            if !dry_run {
-                                // r213 A-lite: only a landed point supersedes the later ones.
-                                self.supersede_later_bootstrap(at);
-                            }
                             true
                         } else {
                             self.last_failed_attempt = Some(now);

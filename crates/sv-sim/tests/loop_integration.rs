@@ -1216,11 +1216,7 @@ fn s1_full_lifecycle() {
         applies(&state)
     );
     assert!(log.contains("bootstrap@45s"), "{log}");
-    // r213 A-lite: the landed 45 supersedes 180, so the later bootstrap point is gone.
-    assert!(
-        !log.contains("bootstrap@180s"),
-        "180 must be skipped after a landed 45: {log}"
-    );
+    assert!(log.contains("bootstrap@180s"), "{log}");
     assert!(
         log.contains("reconcile: cur=cool -> desired=quiet"),
         "{log}"
@@ -1284,14 +1280,10 @@ fn s5_no_periodic_in_safe_direction() {
     s.state.lock().unwrap().skin_c = Some(30); // comfortable: the release state is quiet
     let (state, log) = drive(s);
     assert!(!log.contains("periodic re-assert"), "{log}");
-    // r213 A-lite: the first tick writes, the landed 45 supersedes 180 -> two writes.
+    // Only the two bootstrap points fire, and they stay quiet (closeout-4).
     assert!(
-        applies(&state).len() == 2 && applies(&state).iter().all(|c| *c == Curve::Quiet),
+        applies(&state).len() == 3 && applies(&state).iter().all(|c| *c == Curve::Quiet),
         "{log}"
-    );
-    assert!(
-        !log.contains("bootstrap@180s"),
-        "180 must be skipped after a landed 45: {log}"
     );
 }
 

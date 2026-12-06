@@ -231,6 +231,10 @@
     },
     {
       "at": 180,
+      "text": "temp=57C bootstrap@180s deferred: the continuous fan owns the fan (duty 29%)"
+    },
+    {
+      "at": 180,
       "text": "fan duty: 29% -> 31% (skin=Some(38.187675) die=57 trusted=true)"
     },
     {
