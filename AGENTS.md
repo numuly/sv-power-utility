@@ -93,15 +93,15 @@ hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步�
   不是时间基、不参与心跳/soak 窗口。
 
 - **`sv-ctl` 不是写权限**（round 31）：组成员能连 socket 读状态，但只有 root 和 `sv`
-  服务账号（uid 970）能发 EC 写请求；`sv-hw` 在 `plan()/run()` 之前拒绝其他 peer 并回
-  `Refused` 带原因。不要把“在 `sv-ctl` 组里”当成授权，也不要为调试放宽它。
+  服务账号（打包时动态分配，不要写死 uid）能发 EC 写请求；`sv-hw` 在 `plan()/run()` 之前
+  拒绝其他 peer 并回 `Refused` 带原因。不要把“在 `sv-ctl` 组里”当成授权，也不要为调试放宽它。
 
 ## 写代码的规矩
 
 - **不引入 `unsafe`**。生产构建全部 forbid（10 个 crate 根：6 个原样 `#![forbid(unsafe_code)]`，
   4 个是 `#![cfg_attr(not(test), forbid(unsafe_code))]`），只有 `cfg(test)` 放开；
-  60 处 unsafe 全是测试里的 env 写，依据是各 crate 的 env 锁 + 门禁 `--test-threads=1`
-  的**缓解**，不是形式化证明（见 `ec/evidence/r169-unsafe-audit-20261121.md`）。
+  当前 71 处 `unsafe {` 全是测试里的 env 写（生产构建会把它们挡在 `cfg(test)` 外），依据是
+  各 crate 的 env 锁 + 门禁 `--test-threads=1` 的**缓解**，不是形式化证明。
 - **新依赖等于事故**：离线 registry 没有就编不过，有也得回答「为什么非它不可」。要加先问。
 - **不开 async runtime**：执行层是「少量线程 + channel」。**特权执行器 `sv-hw` 不含任何
   zbus/tokio**（TASKS S6/F2）：PPD 只用于显示、不参与控制，已移到非特权侧用 `busctl` 读
@@ -116,7 +116,8 @@ hand-back/loop）。`engine::Daemon` 只做 `sv_core::engine::STEPS`（16）步�
 - lib crate 已 `deny(missing_debug_implementations)`：新增公开类型要 `Debug`。
 - edition 2024。三个数字分开说，别再混成“MSRV”：**编译契约 = `Cargo.toml` 的
   `rust-version = 1.89`**；**rustup 复现 pin = `rust-toolchain.toml` 的 1.100.0**；
-  **本机发行版 rustc = 1.100.0**。MSRV 与复现 pin 是两个概念，不要混，也不要顺手升。
+  **本机 rustup 实际 = 1.100.0（不带 override 的默认工具链 1.100.1）**。MSRV 与复现 pin
+  是两个概念，不要混，也不要顺手升。
 
 ## 真机部署（危险区）
 
