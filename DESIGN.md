@@ -49,7 +49,7 @@
 
 ## 1. 现状与硬约束
 
-### 1.1 现状（实测）
+### 1.1 当时现状（2026-10 实测；当前以代码与 `README.md` 为准）
 
 | 组件 | 路径 | 语言/规模 | 特权 | 资源 |
 |---|---|---|---|---|
@@ -434,7 +434,7 @@ CF-SV1-2 为唯一实现；QV9/SR4/FV4 的 SKU 表按上游移植（未测硬件
 
 ---
 
-## 5. 仓库 / crate 结构
+## 5. 仓库 / crate 结构（当时结构，2026-10；当前结构见 `AGENTS.md` 与 `README.md`）
 
 ```
 sv/                         # workspace
@@ -708,7 +708,7 @@ pub fn step(l: &mut Ledger, t: Option<i32>, now: BootTime) -> Vec<Transition> {
 ```
 （`desired`/`cold_since` 的变更与 `Transition` 日志同源；动作由 `plan_action` 决定，见 §4.2。）
 
-### B. status JSON 示例（`HwStatus` 序列化）
+### B. status JSON 示例（历史示例；`HwStatus` 已删除）
 
 ```json
 {"mode":"eco","spp":"balanced","observed":"Unknown",
@@ -734,7 +734,9 @@ WatchdogSec=30
 # 沙箱项在实现期用 systemd-analyze security 逐项收敛
 ```
 
-### D. 待确认决策（需你拍板）
+### D. 待确认决策（当时待办；2–5 的最终状态见 §13 与代码）
+
+> 本节保留当时的待办清单，不随后续决定改写；最终状态以 §13 和代码为准。
 
 1. **方案 A（双进程特权分离，推荐）** vs **方案 B（单 root 二进制，部署最简）**。
 2. 是否在 M4 真正替换上游 `panafanpwrd`（fork 上游、长期跟平台表）——**已决定：做**（2026-10-06，见 §13）。
@@ -835,7 +837,7 @@ WatchdogSec=30
 > 这一节不改变上面的设计史：它是 2026-12-06 从 `README.md` 首页迁入的“当前实现与本文的
 > 偏差”清单，内容按当时代码原样保留。与代码冲突时仍以代码为准。
 
-1. **`proptest`/`Kani` 用确定性随机游走替代**（离线依赖约束），见 `README.md`「测试」。
+1. **`proptest`/`Kani` 用确定性随机游走替代**：离线依赖不含这两个库，改用确定性的长随机游走覆盖同类不变量。
 2. **治理器不用 `libc`/`nix`**：`CLOCK_BOOTTIME` 改读 `/proc/uptime`；等待用
    `std::thread::sleep`（避免引入 `unsafe`，计时基准仍是 BOOTTIME）。执行器 `sv-hw` 用
    `nix` 的安全封装做 setuid/setgid（`libc` 是它的依赖），不是治理器。
