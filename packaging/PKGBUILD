@@ -1,8 +1,10 @@
 # Arch local package for SV v2 (Panasonic CF-SV1, CFSV1* only).
 # Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
 pkgname=(sv)
-pkgver=2.1.0
-pkgrel=2
+pkgver=2.1.1
+pkgrel=1
+# NOTE: the first sha256sums entry is sv-$pkgver.tar.gz; regenerate it on Arch
+# with `makepkg -g` after the release tag (the tarball is self-referential).
 pkgdesc='Temperature-driven fan and power governor for the Panasonic CF-SV1'
 arch=('x86_64')
 url='https://github.com/mint/sv'

@@ -1,6 +1,6 @@
 Name:           sv
-Version:        2.1.0
-Release:        3%{?dist}
+Version:        2.1.1
+Release:        1%{?dist}
 Summary:        Temperature-driven fan and power governor for Panasonic CF-SV1
 License:        MIT
 URL:            https://github.com/mint/sv
@@ -260,6 +260,13 @@ fi
 %{_mandir}/man1/sv.1*
 
 %changelog
+* Sun Dec 06 2026 sv v2 <sv@example.invalid> - 2.1.1-1
+- Install-and-use: recommend acpi_call-dkms (COPR hint in %post) and run the
+  read-only acpi_call preflight; no hard COPR dependency.
+- Fan release: clear the PI integral on a landed release (no 1-5% re-acquire).
+- Keep the 45/180 bootstrap pair (A-lite reverted after a real-machine A/B).
+- sv doctor: 15th pl-heartbeat check.
+
 * Sat Nov 28 2026 sv v2 <sv@example.invalid> - 2.1.0-3
 - Out-of-box install: preset enables the unit stack, fresh CFSV1* installs arm
   the closed loop, human users join sv-ctl, and an explicit switch in
