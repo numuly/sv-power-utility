@@ -1941,8 +1941,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
         );
         if ok {
             // TASKS r214 S3: a landed re-assert is recorded in a low-frequency file; the
-            // journal filter drops the routine `pl=... (heartbeat)` line, so soak/doctor
-            // need this to prove the heartbeat is alive. Best-effort.
+            // journal filter drops the routine `pl=... (heartbeat)` line; this file lets a
+            // human/script prove the heartbeat is alive (soak/doctor do not consume it yet).
+            // Best-effort.
             if let Err(err) = self.host.write_pl_heartbeat(now.0) {
                 self.journal
                     .warn(&format!("pl-heartbeat record not written: {err}"));
@@ -2472,6 +2473,70 @@ mod tests {
         /// silent old behaviour the task book warns about).
         fn cpu_busy_pct(&self) -> Option<u8> {
             Some(100)
+        }
+    }
+
+    /// r215 S2: records `Host::write_pl_heartbeat` calls so the engine's "only a landed,
+    /// non-dry-run PL re-assert records one" rule is pinned by a test.
+    #[derive(Clone, Default)]
+    struct PlHeartbeatHost {
+        calls: Arc<AtomicUsize>,
+        last_boot: Arc<std::sync::Mutex<Option<u64>>>,
+    }
+
+    impl Host for PlHeartbeatHost {
+        fn read_mode(&self) -> PolicyRead {
+            TestHost.read_mode()
+        }
+        fn read_intent(&self) -> PolicyRead {
+            TestHost.read_intent()
+        }
+        fn manual_fan(&self, now: u64) -> ManualFan {
+            TestHost.manual_fan(now)
+        }
+        fn clear_manual_fan(&self) -> Result<bool, String> {
+            TestHost.clear_manual_fan()
+        }
+        fn write_fan_source(&self, source: &str, duty: u8, boot_time: u64) -> Result<(), String> {
+            TestHost.write_fan_source(source, duty, boot_time)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_auto_tier(
+            &self,
+            tier: &str,
+            busy: Option<u8>,
+            busy_cores: Option<u8>,
+            ncpu: Option<u8>,
+            load: Option<f64>,
+            reason: &str,
+            boot_time: u64,
+            since: Option<u64>,
+            entry_since: Option<u64>,
+            exit_since: Option<u64>,
+        ) -> Result<(), String> {
+            TestHost.write_auto_tier(
+                tier,
+                busy,
+                busy_cores,
+                ncpu,
+                load,
+                reason,
+                boot_time,
+                since,
+                entry_since,
+                exit_since,
+            )
+        }
+        fn heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            TestHost.heartbeat(boot_time)
+        }
+        fn on_battery(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn write_pl_heartbeat(&self, boot_time: u64) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_boot.lock().expect("pl heartbeat lock") = Some(boot_time);
+            Ok(())
         }
     }
 
@@ -7842,5 +7907,70 @@ mod tests {
             "180 must still be due after a dry-run 45"
         );
         assert!(journal.has("bootstrap@180s"));
+    }
+
+    /// r215 S2: a landed PL re-assert records exactly one heartbeat, stamped with this tick's
+    /// BOOTTIME. Deleting the engine's `write_pl_heartbeat` call must fail this test.
+    #[test]
+    fn a_landed_pl_reassert_records_one_heartbeat() {
+        let hw = TestHw::default();
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let host = PlHeartbeatHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            TestJournal,
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        let limits = PowerLimits::new(10, 10).expect("valid limits");
+        daemon.reassert_pl(limits, crate::BootTime(1234), false);
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *host.last_boot.lock().expect("pl heartbeat lock"),
+            Some(1234)
+        );
+    }
+
+    /// r215 S2: a REFUSED PL write must not record a heartbeat (it would claim a re-assert
+    /// that never happened).
+    #[test]
+    fn a_refused_pl_reassert_records_no_heartbeat() {
+        let hw = TestHw::default(); // pl_ok defaults to false: the executor refuses
+        let host = PlHeartbeatHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            TestJournal,
+            host.clone(),
+            GovernorConfig::default(),
+        );
+        let limits = PowerLimits::new(10, 10).expect("valid limits");
+        daemon.reassert_pl(limits, crate::BootTime(1234), false);
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// r215 S2: a dry-run re-assert writes nothing, so it must not record a heartbeat either.
+    #[test]
+    fn a_dry_run_pl_reassert_records_no_heartbeat() {
+        let hw = TestHw::default();
+        hw.inner.pl_ok.store(true, Ordering::SeqCst);
+        let host = PlHeartbeatHost::default();
+        let mut daemon = Daemon::new(
+            TestClock,
+            TestTemps,
+            hw,
+            TestJournal,
+            host.clone(),
+            GovernorConfig {
+                dry_run: true,
+                ..GovernorConfig::default()
+            },
+        );
+        let limits = PowerLimits::new(10, 10).expect("valid limits");
+        daemon.reassert_pl(limits, crate::BootTime(1234), false);
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     }
 }
