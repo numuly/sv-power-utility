@@ -38,6 +38,8 @@ Output: stdout + sv/tests/bench/bench-ab-<timestamp>.{jsonl,md}
 """
 import argparse
 import json
+import os
+import shutil
 import signal
 import statistics
 import subprocess
@@ -56,22 +58,77 @@ CONF = Path("/etc/sv.conf")
 TMP = Path(tempfile.mkdtemp(prefix="bench-ab-"))
 BAK = TMP / "sv.conf.bak"
 GOVERNOR = "sv.service"
+def sv_bin() -> str:
+    """Resolve `sv` from SV_BINDIR, PATH, then the two install layouts (r217 S2).
+
+    The source tree defaults to /usr/local, but the Debian package installs /usr/bin; a
+    hardcoded path made this tool talk to a binary that does not exist on this host.
+    """
+    explicit = os.environ.get("SV_BINDIR")
+    if explicit:
+        candidate = Path(explicit) / "sv"
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("sv")
+    if found:
+        return found
+    for candidate in ("/usr/bin/sv", "/usr/local/bin/sv"):
+        if Path(candidate).is_file():
+            return candidate
+    sys.exit("error: cannot find `sv` (tried SV_BINDIR, PATH, /usr/bin, /usr/local/bin)")
+
+
+def ac_online():
+    """The Mains supply's `online` value ("1"/"0"), or None when unreadable."""
+    base = Path(os.environ.get("SV_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return None
+    for name in entries:
+        path = base / name
+        try:
+            kind = (path / "type").read_text().strip()
+        except OSError:
+            continue
+        if kind != "Mains":
+            continue
+        try:
+            return (path / "online").read_text().strip()
+        except OSError:
+            return None
+    return None
+
+
+def require_ac() -> str:
+    state = ac_online()
+    if state != "1":
+        sys.exit(f"error: AC is not online (Mains online={state!r}); the benchmark needs AC")
+    return state
+
+
 def _configured_socket() -> str:
     """The socket the governor is actually pointed at, from `sv policy` (TASKS C2).
 
     This used to scan /etc/sv.conf with a regex and fall back to the RETIRED Python
     executor's path (/run/panafanpwr.sock), so the bench kept talking to a socket that no
     longer exists. The snapshot is the one reader; the fallback is the current default.
+    A failed `sv policy --json` is said out loud (r217 S2), never silently "success".
     """
+    sv = sv_bin()
     try:
-        out = subprocess.run(
-            ["/usr/local/bin/sv", "policy", "--json"],
+        done = subprocess.run(
+            [sv, "policy", "--json"],
             capture_output=True,
             text=True,
             timeout=10,
-        ).stdout
-        return json.loads(out).get("socket") or "/run/sv/control.sock"
-    except (OSError, ValueError, subprocess.SubprocessError):
+        )
+        if done.returncode != 0:
+            raise RuntimeError(f"rc={done.returncode}: {done.stderr.strip()}")
+        return json.loads(done.stdout).get("socket") or "/run/sv/control.sock"
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as err:
+        print(f"warning: `{sv} policy --json` failed ({err}); using /run/sv/control.sock",
+              file=sys.stderr)
         return "/run/sv/control.sock"
 
 
@@ -85,6 +142,16 @@ ARMS = {
 
 def sh(cmd: str) -> str:
     return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def sh_checked(cmd: str) -> tuple[int, str]:
+    """Like sh(), but keeps the return code for side-effecting calls (r217 S2).
+
+    `sh()` must keep its old string-only contract: read-only probes such as
+    `journalctl | grep` legitimately return non-zero when nothing matches.
+    """
+    done = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    return done.returncode, (done.stdout + done.stderr).strip()
 
 
 def socket_cmd(payload: dict) -> dict:
@@ -130,7 +197,11 @@ def write_config(arm: str) -> None:
 
 
 def restart_governor() -> str:
-    sh(f"systemctl restart {GOVERNOR}")
+    rc, out = sh_checked(f"systemctl restart {GOVERNOR}")
+    if rc != 0:
+        raise SystemExit(
+            f"error: `systemctl restart {GOVERNOR}` failed (rc={rc}): {out}"
+        )
     time.sleep(6)
     line = sh(f"journalctl -u {GOVERNOR} -n 5 --no-pager | grep 'start:' | tail -1")
     return line
@@ -169,15 +240,18 @@ def loop_stats(since_epoch: int, window_s: int) -> dict:
     }
 
 
-def measure(label: str, secs: int, settle: int, cpu: int, raw: Path) -> dict:
+def measure(label: str, secs: int, settle: int, cpu: int, raw: Path, load: str) -> dict:
     """Run one measurement via bench-sv and return its record.
 
     `raw` is bench-sv's own JSONL; the caller enriches and re-archives the record.
+    `load` is passed through to bench-sv (r217 S2).
     """
-    out = sh(
+    rc, out = sh_checked(
         f"python3 {BENCH} measure --label {label} --secs {secs} --settle {settle} "
-        f"--cpu {cpu} --jsonl {raw}"
+        f"--cpu {cpu} --load {load} --jsonl {raw}"
     )
+    if rc != 0:
+        raise SystemExit(f"error: bench-sv measure failed (rc={rc}): {out}")
     print(f"    {out}", flush=True)
     last = None
     for line in raw.read_text().splitlines():
@@ -196,6 +270,9 @@ def main() -> int:
     ap.add_argument("--secs", type=int, default=25)
     ap.add_argument("--settle", type=int, default=20)
     ap.add_argument("--cpu", type=int, default=8)
+    ap.add_argument("--load", choices=["busy-loop", "stress-ng"], default="busy-loop",
+                    help="busy-loop is the historical LIGHT load; stress-ng is the "
+                         "calibrated 8-worker matrix load")
     ap.add_argument("--fast", action="store_true", help="~40 s smoke run")
     ap.add_argument("--from-archive", default=None,
                     help="re-aggregate an existing archive instead of measuring again")
@@ -268,15 +345,18 @@ def main() -> int:
             BAK.write_bytes(CONF.read_bytes())
             restore_needed = True
         for i, arm in enumerate(schedule, 1):
-            print(f"[{i}/{len(schedule)}] arm={arm}", flush=True)
+            on_ac = require_ac()
+            print(f"[{i}/{len(schedule)}] arm={arm} (AC online={on_ac})", flush=True)
             write_config(arm)
             arm_started = int(time.time())
             start_line = restart_governor()
             print(f"    governor: {start_line}", flush=True)
             claim = pin_curve()
-            rec = measure(f"{arm}-r{i}", args.secs, args.settle, args.cpu, raw)
+            rec = measure(f"{arm}-r{i}", args.secs, args.settle, args.cpu, raw, args.load)
             rec["arm"] = arm
             rec["rep"] = i
+            rec["on_ac"] = on_ac
+            rec["load_kind"] = args.load
             rec["fan_claim"] = claim
             rec["governor_start"] = start_line
             rec.update(loop_stats(arm_started, args.secs))
@@ -294,9 +374,17 @@ def main() -> int:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if restore_needed:
             CONF.write_bytes(BAK.read_bytes())
-            sh(f"systemctl restart {GOVERNOR}")
+            rc, out = sh_checked(f"systemctl restart {GOVERNOR}")
+            if rc != 0:
+                print(
+                    f"FAIL: `systemctl restart {GOVERNOR}` returned {rc}: {out}",
+                    file=sys.stderr,
+                )
             time.sleep(4)
-            sh("/usr/local/bin/sv pl --reset")
+            rc, out = sh_checked(f"{sv_bin()} pl --reset")
+            if rc != 0:
+                print(f"FAIL: `sv pl --reset` returned {rc}: {out}", file=sys.stderr)
+                raise SystemExit(1)
             print("restored /etc/sv.conf, restarted the governor, reset PL to firmware")
 
     # --- aggregate -------------------------------------------------------------
@@ -308,6 +396,11 @@ def main() -> int:
         vals = [path(r) for r in by_arm[arm]]
         return statistics.mean(vals), min(vals), max(vals)
 
+    loads = sorted({str(r.get("load_kind") or args.load) for r in records})
+    load_label = ", ".join(loads) if loads else args.load
+    if loads == ["busy-loop"]:
+        load_label += " (LIGHT LOAD; do not compare with stress-ng results)"
+    print(f"load: {load_label}")
     print()
     print(f"{'arm':<10} {'power W (mean/min/max)':<28} {'t_pkg C':<24} {'mhz':<20} duty%  moves/settle_s")
     summary = {}

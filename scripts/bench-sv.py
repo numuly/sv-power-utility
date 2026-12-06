@@ -33,7 +33,30 @@ EC = r"\_SB.PC00.LPCB.EC0"
 RAPL = "/sys/class/powercap/intel-rapl:0"
 ENERGY = f"{RAPL}/energy_uj"
 MAXRANGE = f"{RAPL}/max_energy_range_uj"
-COOLING = "/sys/class/thermal/cooling_device2"   # type == TFN1
+def find_tfn1() -> str:
+    """The EC fan cooling device (type TFN1), found dynamically (r217 S2).
+
+    The old hardcoded index (`cooling_device2`) is wrong on kernels where the TFN1
+    zone moved (this host: cooling_device8), so `fsl_pct` silently read another
+    device. The old index stays only as a last-resort fallback.
+    """
+    base = "/sys/class/thermal"
+    try:
+        for name in sorted(os.listdir(base)):
+            if not name.startswith("cooling_device"):
+                continue
+            path = f"{base}/{name}"
+            try:
+                if open(f"{path}/type").read().strip() == "TFN1":
+                    return path
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return "/sys/class/thermal/cooling_device2"
+
+
+COOLING = find_tfn1()
 
 
 def is_root():
@@ -126,15 +149,64 @@ def snapshot():
     }
 
 
-def spawn_load(n):
+def ac_online():
+    """The Mains supply's `online` value ("1"/"0"), or None when unreadable.
+
+    r217 S2: the benchmark needs AC; scanning by `type=Mains` avoids hardcoding this
+    machine's `AC` directory name.
+    """
+    base = os.environ.get("SV_POWER_SUPPLY_DIR", "/sys/class/power_supply")
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return None
+    for name in entries:
+        path = f"{base}/{name}"
+        try:
+            kind = open(f"{path}/type").read().strip()
+        except OSError:
+            continue
+        if kind != "Mains":
+            continue
+        try:
+            return open(f"{path}/online").read().strip()
+        except OSError:
+            return None
+    return None
+
+
+def spawn_load(n, kind="busy-loop", timeout_s=3600):
+    """Start the load. `busy-loop` is the historical (LIGHT) load; `stress-ng` is the
+    calibrated 8-worker matrix load (r217 S2)."""
+    if kind == "stress-ng":
+        return [
+            subprocess.Popen(
+                [
+                    "stress-ng",
+                    "--matrix",
+                    str(n),
+                    "--matrix-method",
+                    "prod",
+                    "--timeout",
+                    f"{timeout_s}s",
+                    "--metrics-brief",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        ]
     return [subprocess.Popen(["bash", "-c", "while :; do :; done"]) for _ in range(n)]
 
 
 def kill_load(pids):
     for p in pids:
-        p.kill()
+        p.terminate()
     for p in pids:
-        p.wait()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
 
 
 def sv_hw_active() -> bool:
@@ -178,7 +250,12 @@ def cmd_snapshot(_a):
 
 
 def cmd_measure(a):
-    pids = spawn_load(a.cpu)
+    online = ac_online()
+    if online != "1":
+        sys.exit(
+            f"error: AC is not online (Mains online={online!r}); the benchmark needs AC"
+        )
+    pids = spawn_load(a.cpu, a.load, a.settle + a.secs + 30)
     try:
         time.sleep(a.settle)
         e0 = int(open(ENERGY).read())
@@ -199,6 +276,7 @@ def cmd_measure(a):
                                        "min": min(v), "max": max(v)}
         rec = {"label": a.label, "at": datetime.now().isoformat(timespec="seconds"),
                "wall_secs": int(time.time()) - t, "cpu": a.cpu,
+               "load_kind": a.load, "on_ac": online,
                "power_w": round(d / 1e6 / (int(time.time()) - t), 2),
                "mhz": agg("mhz"), "t_pkg": agg("t_pkg"),
                "fsl_pct": agg("fsl_pct"), "t_ec_mem": agg("t_ec_mem"),
@@ -221,6 +299,9 @@ def main():
     ap_m.add_argument("--secs", type=int, default=60)
     ap_m.add_argument("--settle", type=int, default=20, help="加载后等待稳态的秒数")
     ap_m.add_argument("--cpu", type=int, default=8)
+    ap_m.add_argument("--load", choices=["busy-loop", "stress-ng"], default="busy-loop",
+                      help="busy-loop is the historical LIGHT load; stress-ng is the "
+                           "calibrated 8-worker matrix load")
     ap_m.add_argument("--jsonl", default=None)
     ap_m.set_defaults(func=cmd_measure)
 
