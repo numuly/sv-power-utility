@@ -591,6 +591,11 @@ impl FanController {
                 ));
             } else if self.duty > 0 && duty == 0 {
                 journal.event("_FSL released: the EC curve owns the fan again (duty -> 0%)");
+                // r217 S3: a landed release means the fan is off. Zero the PI integral with
+                // the duty (as `on_released` does): a residual wind-up would otherwise
+                // re-acquire 1-5 % on the next tick when the (estimate) error turns slightly
+                // positive while still below the target.
+                self.integral = 0;
             }
             journal.event(&format!(
                 "fan duty: {}% -> {duty}% (skin={:?} die={} trusted={})",
@@ -1194,5 +1199,105 @@ mod tests {
         assert!(fan.release_pending, "a failed write confirms nothing");
         fan.note_fallback(true, &mut journal);
         assert!(!fan.release_pending);
+    }
+
+    /// r217 S3: a LANDED release must clear the PI integral. Real path: a hot load winds
+    /// the integral up (target 28), a cold idle estimate (target 34) walks the duty to 0,
+    /// and one degree warmer on the next tick used to re-acquire 1-5 % from the residual
+    /// integral. Baseline (before the fix): the last write is a positive duty.
+    #[test]
+    fn a_landed_release_clears_the_integral_and_does_not_reacquire_when_cold() {
+        use std::sync::{Arc, Mutex};
+
+        struct Writes(Arc<Mutex<Vec<u8>>>);
+        struct Hw(Writes);
+        impl crate::port::HwClient for Hw {
+            fn status(&self) -> Option<crate::StatusView> {
+                None
+            }
+            fn apply_profile(&self, _curve: crate::Curve) -> crate::ApplyOutcome {
+                crate::ApplyOutcome::default()
+            }
+            fn set_power_limits(&self, _limits: crate::PowerLimits) -> crate::ApplyOutcome {
+                crate::ApplyOutcome::default()
+            }
+            fn set_fan_speed(&self, pct: u8) -> crate::ApplyOutcome {
+                self.0.0.lock().expect("writes").push(pct);
+                crate::ApplyOutcome {
+                    ok: true,
+                    warnings: Vec::new(),
+                }
+            }
+        }
+
+        let cfg = FanDutyCfg {
+            duty_min: 0,
+            duty_max: 100,
+            target_c: 28,
+            deadband_c: 1,
+            kp_pct_c: 6,
+            rate_pct: 5,
+            die_target_c: 88,
+            die_scale: 5,
+            ki_centi_pct_c: 20,
+            die_hard_wind_integral: true,
+            release_bleed_centi_pct: 500,
+        };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut hw = Hw(Writes(writes.clone()));
+        let mut journal = TestJournal;
+        let mut fan = FanController::default();
+        let mut now = 0u64;
+        let mut tick = |fan: &mut FanController, skin: f32, die: i32, target: i32| {
+            now += 5;
+            let cfg = FanDutyCfg {
+                target_c: target,
+                ..cfg
+            };
+            fan.step(
+                FanInput {
+                    fan_continuous: true,
+                    skin: Some(skin),
+                    die,
+                    envelope: false,
+                    trusted: false,
+                    applied: false,
+                    manual: false,
+                    now: BootTime(now),
+                    untrusted_for: None,
+                    reassert_cool: 300,
+                    dry_run: false,
+                    kick: None,
+                    duty_floor: None,
+                    cfg: &cfg,
+                },
+                &mut hw,
+                &mut journal,
+            );
+        };
+
+        // Hot load at the load target: wind the integral up and reach the cap.
+        for _ in 0..80 {
+            tick(&mut fan, 36.0, 60, 28);
+        }
+        assert_eq!(fan.duty(), 100, "the hot sequence reaches the cap");
+
+        // Cold idle estimate: the duty walks to 0 while the integral still has a residual.
+        let mut cold_ticks = 0;
+        while fan.duty() > 0 && cold_ticks < 60 {
+            tick(&mut fan, 25.0, 31, 34);
+            cold_ticks += 1;
+        }
+        assert_eq!(fan.duty(), 0, "the cold estimate released the fan");
+
+        // One degree warmer, still well below the idle target: a landed release may NOT
+        // re-acquire from a stale integral.
+        tick(&mut fan, 26.0, 32, 34);
+        assert_eq!(
+            fan.duty(),
+            0,
+            "a cold tick re-acquired from the residual integral: writes={:?}",
+            writes.lock().expect("writes")
+        );
     }
 }
