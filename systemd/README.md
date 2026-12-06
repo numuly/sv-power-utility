@@ -1,6 +1,6 @@
 # systemd 单元与 drop-in
 
-## 治理器（M1–M3，实际部署）
+## 治理器（实际部署）
 
 单元里的 `Documentation=man:sv(1)` 指向 `man sv`（`deploy.sh` 装到
 `/usr/local/share/man/man1/sv.1`）；没有这份手册页时 `systemd-analyze verify` 会报
@@ -136,7 +136,7 @@ tick 重试。停治理器时，`sv.service` 的 `ExecStopPost` 在 `sv` 还活�
 `deploy.sh` 会 `enable --now` `sv-epp.timer`、`sv-epp.path` 与 `sv-soak.timer`。
 `sv-soak-window-verdict.{service,timer}` 与 `sv-soak-window.conf.example` **已移除**（2026-11-07 C3）：
 `systemd/` 下没有这些文件，`deploy.sh` 也不再复制它们；verdict 只走手动
-`sv-soak-verdict --since <UTC>`，24 h 须 owner 明确批准，没有任何 timer 会触发。
+`sv-soak-verdict --since <UTC>`，没有任何 timer 会触发。
 
 ## 沙箱收紧（r66 T78，2026-11-14）
 

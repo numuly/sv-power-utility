@@ -1,9 +1,24 @@
-# r176 打包前置说明（不是打包文件）
+# 打包说明（DEB / RPM / Arch）
 
-本目录只放**打包前置**材料：路径覆盖入口、账号声明，以及“打包时必须替换的字面路径”清单。
-本轮**没有** `.spec`、`debian/`、mock/rpmbuild/debhelper 构建；那些是下一轮。
-本机默认行为保持不变：仍是 `/usr/local/bin`、`/usr/local/lib/sv`、
-`/usr/local/share/doc/sv`、`/root/sv1/ec/evidence`、`/usr/local/lib/sv/manifest.sha256`。
+本目录放三包共用的打包材料：RPM `sv.spec`、Arch `PKGBUILD`/`sv.install`/`.SRCINFO`、
+只读预检脚本的安装说明，以及路径覆盖入口、账号声明和“打包时必须替换的字面路径”清单。
+DEB 的 `debian/` 在仓库根目录。
+
+本机（源树）默认行为保持不变：仍是 `/usr/local/bin`、`/usr/local/lib/sv`、
+`/usr/local/share/doc/sv`、`/root/sv1/ec/evidence`、`/usr/local/lib/sv/manifest.sha256`；
+包构建时由 `debian/rules` / `sv.spec` / `PKGBUILD` 的 sed 改成 `/usr/bin`、`/usr/libexec/sv`
+（DEB）或 `/usr/lib/sv`（Arch）。
+
+## 发布资产（SV 2.1.1）
+
+| 平台 | 资产 | 构建 |
+|---|---|---|
+| Debian | `sv_2.1.1-1_amd64.deb` | Debian 13，`dpkg-buildpackage -b -us -uc` |
+| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | Fedora 45 的 `cargo-rpm-macros` / `systemd-rpm-macros` / `redhat-rpm-config`，完整 `rpmbuild -ba`（离线 vendored，无 `rpmlib(ShortCircuited)`） |
+| Arch | `sv-2.1.1-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`；源码 tarball 自引用，`sha256sums` 该项记 `SKIP`，vendor/aux 为真实校验和 |
+
+三包都从 tag `v2.1.1` 构建，发布在 Gitea `mint/sv` 与 GitHub `numuly/sv-power-utility`
+（Release `v2.1.1` + `SHA256SUMS`）。构建环境/命令见 `DEPLOYMENT.md`。
 
 ## 运行时覆盖入口与优先级
 
@@ -94,7 +109,7 @@ apt/dnf/pacman/dkms/modprobe。`sv doctor` 的 `executor` 一项附带同一段�
   ```
   这是真机实测配置（r74/r150），不是稳定性承诺；改控制律仍需走任务书。
 
-## 从 /usr/local 迁移后的 initrd 残留（r184 S5）
+## 从 /usr/local 迁移后的 initrd 残留（r184 S5，历史）
 
 旧 `/usr/local` 部署曾把 sv 的 tmpfiles/sysusers 声明打进 initramfs。卸载旧布局、安装本地包后，
 initramfs 里可能仍残留旧规则，开机早期产生假的 journal 错误，污染 soak 的 `journal_errors`
