@@ -95,8 +95,8 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 ## 局限（诚实声明）
 
 - **工具链与依赖仍是信任基**：`rustc`、`zbus`/`serde` 等 crate 内部可能含
-  `unsafe`；本仓库生产构建 forbid unsafe（测试构建有 60 处受控 unsafe，依据见
-  `ec/evidence/r169-unsafe-audit-20261121.md`），但复现构建可以证明“这个二进制
+  `unsafe`；本仓库生产构建 forbid unsafe（当前测试里的 71 处 `unsafe {` 全在 `cfg(test)`，
+  依据是各 crate 的 env 锁 + 门禁 `--test-threads=1` 的缓解），但复现构建可以证明“这个二进制
   是这个源码 + 这些固定依赖构建的”，**不能**证明 rustc 本身无问题。
 - 对照 CPython：现状 Python 栈同样信任带 `unsafe` 的 C 解释器与 C 扩展，
   此处接近平局（DESIGN.md §11.3(c)）。

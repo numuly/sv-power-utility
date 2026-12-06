@@ -14,7 +14,7 @@ DEB 的 `debian/` 在仓库根目录。
 | 平台 | 资产 | 构建 |
 |---|---|---|
 | Debian | `sv_2.1.1-1_amd64.deb` | Debian 13，`dpkg-buildpackage -b -uc -us -d`（rustup 工具链，跳过 dpkg 的 cargo/rustc 版本检查） |
-| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | Fedora 45 的 `cargo-rpm-macros` / `systemd-rpm-macros` / `redhat-rpm-config`，完整 `rpmbuild -ba`（离线 vendored，无 `rpmlib(ShortCircuited)`） |
+| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | 构建机 Debian 13 + Fedora 45 的 `cargo-rpm-macros` / `systemd-rpm-macros` / `redhat-rpm-config`，完整 `rpmbuild -ba`（离线 vendored，无 `rpmlib(ShortCircuited)`） |
 | Arch | `sv-2.1.1-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`；源码 tarball 自引用，`sha256sums` 该项记 `SKIP`，vendor/aux 为真实校验和 |
 
 三包都从 tag `v2.1.1` 构建，发布在 Gitea `mint/sv` 与 GitHub `numuly/sv-power-utility`

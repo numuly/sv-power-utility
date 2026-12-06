@@ -124,7 +124,9 @@ sudo pacman -U sv-*.pkg.tar.zst
 ```
 
 依赖差异：Debian/Arch 由包依赖自动拉 `acpi_call`（`acpi-call-dkms` / `acpi_call-dkms`）；
-Fedora 是 **`Recommends`** + 先启用上面的 COPR。Debian 的 `Recommends` 还带
+Fedora 是 **`Recommends`** + 先启用上面的 COPR。COPR 需要先有对应 Fedora 版本的构建；若
+`dnf copr enable` 后没有可用包，装 `kernel-devel-$(uname -r)` 与 `dkms` 后自行构建
+`acpi_call`，预检会给出提示。Debian 的 `Recommends` 还带
 `linux-headers-amd64` 与 `mokutil`；Arch 需要匹配当前内核的 headers（如 `linux-headers`
 或对应 flavour），预检会点名。三个包安装/升级后都会跑只读预检
 `sv-acpi-preflight`：缺模块/headers/MOK 时打印确切命令，但**不会**自动

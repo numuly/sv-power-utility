@@ -1,7 +1,7 @@
 # 部署、灰度与回滚（DESIGN.md §6）
 
-> **历史文档（2026-11-08 标注）**：下面的 Phase 1/2 讲的是已退役的 `sv.py` / `gen_oracle.py` /
-> `shadow_*` 流程，保留作迁移过程的记录。**现在的部署只有两条路**：`sudo scripts/deploy.sh
+> **Phase 1/2 是历史（2026-11-08 标注）**：它们讲的是已退役的 `sv.py` / `gen_oracle.py` /
+> `shadow_*` 流程，保留作迁移过程的记录；当前部署/包安装见下文。**现在的部署只有两条路**：`sudo scripts/deploy.sh
 > --build`（先 `--dry-run`）与 `sudo scripts/rollback.sh`；灰度/证据回放见 `README.md` 与
 > `scripts/run-all-tests.sh`。当前的档位/auto 行为以 `README.md`（`sv tier`）与**代码**为准；
 > `docs/ROADMAP.md` 是历史记录（`docs/README.md` 已这样定层级），本文不描述策略层。
@@ -12,7 +12,8 @@
 不是"默认值"。当前部署机（CF-SV1，2026-12-06）与 example 的 `vendor_perf` **不同**：
 
 - `vendor_perf = true` —— **2026-11-14（r74）owner 拍板恢复**，依据是
-  `ec/evidence/r74-vendor-20261114.md`（一次 ≤8 min、n=1 的真机进/出 0xFF 证据：负载下
+  `r74` 的 vendor 真机证据（一次 ≤8 min、n=1 的进/出 0xFF 记录，原件在归档仓
+  `mint/sv-legacy` 的 `ec/evidence/`：负载下
   36–39 W、VR 峰值 49.4 ℃、skin 峰值 29.6 ℃、die 峰值 85 ℃，全程在硬线内）。
   它需要同时 `pl_per_tier = true`（否则 `validate()` 拒绝启动）；手动 performance 档、
   或 auto 在高负载下升到 performance 时，会进固件的 0xFF（~28–37 W、风扇 100 %）。
@@ -138,7 +139,7 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 | 平台 | 资产 | 构建环境 |
 |---|---|---|
 | Debian | `sv_2.1.1-1_amd64.deb` | 构建机 Debian 13，`dpkg-buildpackage -b -uc -us -d` |
-| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | Fedora 45 宏 + 完整 `rpmbuild -ba`（离线 vendored） |
+| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | 构建机 Debian 13 + Fedora 45 宏 + 完整 `rpmbuild -ba`（离线 vendored） |
 | Arch | `sv-2.1.1-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`（源码 tarball 自引用，校验和 `SKIP`） |
 
 **Debian（构建机验证）**
@@ -152,15 +153,17 @@ sv doctor                                 # 15/0/0
   `acpi-call-dkms`；`apt-get -s install ./sv*.deb` 只应出现 sv。
 - 部署机（2026-12-06 核对）已装 `acpi-call-dkms 1.2.2-2.1`、headers 存在、Secure Boot 关闭 → 预检静默；条件不满足时预检会打印命令。
 
-**Fedora（COPR 构建）**
+**Fedora（COPR 安装 / RPM 构建）**
 
 ```sh
 sudo dnf copr enable rhea/acpi_call && sudo dnf install acpi_call-dkms
 sudo dnf install ./sv-2.1.1-1.fc45.x86_64.rpm   # acpi_call-dkms 是 Recommends，不是硬依赖
 ```
 
-`%post` 调用预检给出 COPR/MOK 命令；spec 不再硬依赖 COPR 包。RPM 必须在 Fedora/COPR 上构建
-（构建机 Debian 只用 `rpmspec`/`rpm -qp*` 做静态校验，不用假宏产出 RPM）。
+`%post` 调用预检给出 COPR/MOK 命令；spec 不再硬依赖 COPR 包。2.1.1 的 RPM 用 Fedora 45 的
+`cargo-rpm-macros` / `systemd-rpm-macros` / `redhat-rpm-config`，在**构建机 Debian 13** 上跑
+完整 `rpmbuild -ba`（离线 vendored，Build Host `debian`，无 `rpmlib(ShortCircuited)`）；
+不要求 Fedora 主机，但**不得伪造宏**。
 
 **Arch**
 
