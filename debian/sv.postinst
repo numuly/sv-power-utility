@@ -75,4 +75,11 @@ if [ "$1" = "configure" ]; then
     esac
 fi
 
+# r219 S1: read-only acpi_call readiness hint (module / DKMS headers / Secure Boot MOK).
+# Diagnostic only: the script never installs, builds or modprobes, and always exits 0, so
+# a missing module cannot fail the dpkg configure step.
+if [ "$1" = "configure" ] && [ -x /usr/libexec/sv/sv-acpi-preflight.sh ]; then
+    /usr/libexec/sv/sv-acpi-preflight.sh || true
+fi
+
 exit 0

@@ -54,8 +54,21 @@ sed 成 `%{_bindir}` / `%{_libexecdir}` / `%{_datadir}`，必要时用 `Environm
 - `crates/sv-tray/src/main.rs`: r176 后该函数已改为 `paths::installed_tray_bin()`，
   无字面路径；通过 `SV_TRAY_INSTALLED_BIN` 或 spec sed 用户 unit/desktop 文件。
 
-## 账号声明（sv.sysusers）
+## acpi_call 预检（r219）
 
+三个包共用 `scripts/sv-acpi-preflight.sh`（只读，始终 exit 0），安装到各自的 libexec：
+
+| 包 | 安装路径 | 调用点 |
+|---|---|---|
+| DEB | `/usr/libexec/sv/sv-acpi-preflight.sh` | `debian/sv.postinst`（configure） |
+| RPM | `%{_libexecdir}/sv/sv-acpi-preflight.sh` | `%post` |
+| Arch | `/usr/lib/sv/sv-acpi-preflight.sh` | `post_install` / `post_upgrade` |
+
+它只检查 `/proc/acpi/call`、`dkms status`、`/lib/modules/$(uname -r)/build` 与
+`mokutil --sb-state`，缺什么打印什么（模块/headers/MOK 的确切命令），**不**调用
+apt/dnf/pacman/dkms/modprobe。`sv doctor` 的 `executor` 一项附带同一段提示（不新增第 16 项）。
+
+## 账号声明（sv.sysusers）
 `packaging/sv.sysusers` 声明组 `sv-ctl`、用户 `sv` 和用户 `sv-hw`，全部动态分配 uid/gid，
 不写数字。`sv` 行用 `-:sv-ctl` **显式指定主组**为已声明的 `sv-ctl`（UID 动态分配）：
 这样不会隐式创建同名 `sv` 组，与本机 `id sv`（gid=sv-ctl）一致；`sv.service` 里的

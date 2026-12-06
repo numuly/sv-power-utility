@@ -13,6 +13,7 @@ systemd/sv-sentinel.service.d/*.conf usr/lib/systemd/system/sv-sentinel.service.
 systemd/64-sv-epp-power.rules usr/lib/udev/rules.d
 scripts/sv-epp.sh usr/libexec/sv
 scripts/sv-acpi-guard.sh usr/libexec/sv
+scripts/sv-acpi-preflight.sh usr/libexec/sv
 sentinel/sv-sentinel.sh usr/libexec/sv
 scripts/sv-paths.sh usr/libexec/sv
 scripts/soak_common.py usr/libexec/sv

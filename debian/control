@@ -10,6 +10,7 @@ Rules-Requires-Root: no
 Package: sv
 Architecture: amd64
 Depends: ${misc:Depends}, ${shlibs:Depends}, systemd, python3, bash (>= 5.2), acpi-call-dkms, dkms
+Recommends: linux-headers-amd64, mokutil
 Description: temperature-driven fan and power governor for CF-SV1
  SV v2 is the unprivileged governor and the single-writer EC executor for the
  Panasonic Let's Note CF-SV1. Only CFSV1* hardware is supported.

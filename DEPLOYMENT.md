@@ -114,6 +114,55 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 不做 Fedora 的缓存刷新，平时运行没问题；但下次升级再把 `/usr/src/acpi_call-*` 删掉时，
 自愈单元只能报错，不能重建。
 
+## 包安装与升级（r219：DEB / RPM / Arch）
+
+三个包共用同一份**只读预检** `scripts/sv-acpi-preflight.sh`（安装后分别在
+`/usr/libexec/sv/`、`%{_libexecdir}/sv/`、`/usr/lib/sv/`）。它只检查并打印：
+
+- `/proc/acpi/call` 缺失 → 按发行版给出模块安装命令（Debian `acpi-call-dkms`、Fedora
+  `dnf copr enable rhea/acpi_call`、Arch `acpi_call-dkms`），再查 `dkms status` 是否已为
+  当前内核构建；
+- `/lib/modules/$(uname -r)/build` 缺失 → 对应内核 headers 命令（Debian
+  `linux-headers-$(uname -r)`、Fedora `kernel-devel-$(uname -r)`、Arch 按内核 flavour 选
+  `linux-headers` / `linux-lts-headers` 等）；
+- Secure Boot 开 → `sudo dkms generate_mok && sudo mokutil --import /var/lib/dkms/mok.pub`
+  + 重启进 MOK 屏。
+
+它**不**调用 `apt`/`dnf`/`pacman`/`dkms`/`modprobe`，始终 exit 0；postinst/%post/post_install
+只是调用它，dpkg/rpm/pacman 不会因为它失败。`sv doctor` 在 `executor` 一项里附带同一段提示
+（缺模块/headers 时该项变 warn，不新增第 16 项）。
+
+**Debian（本机验证）**
+
+```sh
+sudo apt install ./sv_*.deb     # Depends: acpi-call-dkms, dkms；Recommends: linux-headers-amd64, mokutil
+sv doctor                       # 15/0/0
+```
+
+- 升级 sv 会 restart 栈（风扇/PL 短暂交还固件、soak 窗口作废），但不会重装/重建
+  `acpi-call-dkms`；`apt-get -s install ./sv*.deb` 只应出现 sv。
+- 本机已装 `acpi-call-dkms 1.2.2-2.1`、headers 存在、Secure Boot 关闭 → 预检静默。
+
+**Fedora（COPR 构建）**
+
+```sh
+sudo dnf copr enable rhea/acpi_call && sudo dnf install acpi_call-dkms
+sudo dnf install ./sv-*.rpm     # acpi_call-dkms/dkms 是 Recommends，不是硬依赖
+```
+
+`%post` 调用预检给出 COPR/MOK 命令；spec 不再硬依赖 COPR 包。RPM 必须在 Fedora/COPR 上构建
+（本机 Debian 只用 `rpmspec`/`rpm -qp*` 做静态校验，不用假宏产出 RPM）。
+
+**Arch**
+
+```sh
+sudo pacman -S acpi_call-dkms dkms linux-headers   # headers 按内核 flavour 选
+sudo pacman -U sv-*.pkg.tar.zst
+```
+
+`post_install`/`post_upgrade` 调用预检；`PKGBUILD` 仍 `depends=('acpi_call-dkms','dkms')`。
+本机只用 `makepkg --printsrcinfo` 做静态校验，实际构建在 Arch 环境。
+
 ## Phase 4 — 清理
 
 停用并删除旧 ppd drop-in（§11 R7）。执行层就是 `sv-hw`（唯一 EC 写者）。

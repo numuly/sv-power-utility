@@ -159,6 +159,21 @@ Python 执行器退役后，`sv-hw` 原生提供 `state`/`set-power-limits`，�
   （中文环境下是中文）；脚本不要解析这些人类可读输出，要机器数据请用 `--json`/`--kv`。
 - 需要中文的信息时，用 `sv overview` 或托盘，**不要解析 `sv help`**。
 
+## 安装（Debian 优先）
+
+```sh
+sudo apt install ./sv_*.deb        # acpi-call-dkms / dkms 是 Depends
+sv doctor                          # 15 项只读自检
+```
+
+`Recommends` 带 `linux-headers-amd64`（DKMS 在内核升级后重建模块）和 `mokutil`（Secure Boot）。
+安装/升级后包脚本会跑只读预检 `sv-acpi-preflight`：缺模块 / headers / MOK 时打印确切命令，
+但**不会**自动 `apt`/`dkms`/`modprobe`，也不会让 dpkg 失败。Secure Boot 开时 MOK 是一次性交互
+（`sudo dkms generate_mok && sudo mokutil --import /var/lib/dkms/mok.pub`，重启后登记）。
+
+升级 sv 会重启栈（风扇/PL 短暂交还固件、soak 窗口作废），但**不会**重装/重建
+`acpi-call-dkms`。RPM（Fedora/COPR）与 Arch 包的依赖/预检见 `DEPLOYMENT.md`。
+
 ## 上线 / 回滚
 
 ```sh

@@ -266,6 +266,10 @@ pub struct Snapshot {
     pub pl_reassert_s: u64,
     /// `config.pl_per_tier || config.pl_watts.is_some()` — the engine's `pl_authority`.
     pub pl_authority: bool,
+    /// r219 S1: non-empty output of the read-only `sv-acpi-preflight.sh` (missing module,
+    /// kernel headers or Secure Boot MOK), already joined into one line. `None` = healthy
+    /// or the script is not installed.
+    pub acpi_preflight: Option<String>,
 }
 
 /// TASKS r144 S1: the three values the `epp` check must show side by side.
@@ -360,6 +364,7 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         current_boot_id: sv_client::state::boot_id(),
         pl_reassert_s: config.params.pl_reassert,
         pl_authority: config.pl_per_tier || config.pl_watts.is_some(),
+        acpi_preflight: probe_acpi_preflight(),
     }
 }
 
@@ -719,6 +724,20 @@ fn writer_state(snap: &Snapshot) -> WriterState {
 }
 
 fn check_executor(snap: &Snapshot) -> Check {
+    let mut check = executor_check(snap);
+    if let Some(hint) = snap.acpi_preflight.as_deref() {
+        // r219 S1: the SAME commands the package preflight prints, so the operator can fix
+        // the module/headers/MOK from one place. A hint is a readiness warning, not a
+        // failure: the governor is still safely under firmware control without acpi_call.
+        check.detail = format!("{} · {hint}", check.detail);
+        if check.level == Level::Ok {
+            check.level = Level::Warn;
+        }
+    }
+    check
+}
+
+fn executor_check(snap: &Snapshot) -> Check {
     let Some(reply) = &snap.status else {
         // TASKS r129 T222: with no acpi_call there is no EC writer to miss -- fan and PL are
         // the firmware's, so this is the honest `warn`, not a failure.
@@ -1654,6 +1673,28 @@ fn probe_heartbeat(path: &Path) -> Option<u64> {
     Some(now.saturating_sub(beat))
 }
 
+/// r219 S1: run the installed read-only acpi_call preflight and return its output as one
+/// line. It prints nothing on a healthy machine, so `sv doctor` stays silent; it never
+/// installs, builds or loads anything, and a missing script is simply `None`.
+fn probe_acpi_preflight() -> Option<String> {
+    let script = sv_client::paths::libexecdir().join("sv-acpi-preflight.sh");
+    if !script.is_file() {
+        return None;
+    }
+    let output = Command::new(&script).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (!joined.is_empty()).then_some(joined)
+}
+
 fn boot_seconds() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/uptime").ok()?;
     let seconds: f64 = raw.split_whitespace().next()?.parse().ok()?;
@@ -2010,6 +2051,7 @@ mod tests {
             current_boot_id: Some("boot-a".to_owned()),
             pl_reassert_s: 60,
             pl_authority: true,
+            acpi_preflight: None,
         }
     }
 
@@ -2110,6 +2152,38 @@ mod tests {
     /// TASKS r129 T222: no mailbox at all is a WORKING machine, not a broken one. The
     /// executor line says why, the writer/socket lines are covered by the missing writer,
     /// and nothing fails (0 fail, exit 0) while the unit warnings stay factual.
+    /// r219 S1: the preflight's commands must be visible in the executor detail, and a
+    /// readiness hint turns an otherwise-ok executor into a warning (never a failure).
+    #[test]
+    fn the_executor_detail_carries_the_acpi_preflight_commands() {
+        let mut snap = healthy();
+        snap.acpi_preflight = Some(
+            "sv: /proc/acpi/call is missing · dkms: acpi_call is not registered ·              -> sudo apt install acpi-call-dkms dkms"
+                .to_owned(),
+        );
+        let executor = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "executor")
+            .expect("executor");
+        assert_eq!(executor.level, Level::Warn);
+        assert!(
+            executor
+                .detail
+                .contains("sudo apt install acpi-call-dkms dkms"),
+            "{}",
+            executor.detail
+        );
+        assert!(
+            executor.detail.contains("sv-hw answers"),
+            "{}",
+            executor.detail
+        );
+        // Still 15 items, 0 fail: the hint is guidance, not a broken stack.
+        let checks = diagnose(&snap);
+        assert_eq!(checks.len(), 15);
+        assert_eq!(counts(&checks).2, 0);
+    }
+
     #[test]
     fn a_dark_machine_has_no_failures() {
         let mut snap = healthy();
