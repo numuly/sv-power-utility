@@ -169,8 +169,9 @@ export LC_ALL=zh_CN.utf8
 %post
 %systemd_post sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
 systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
-# Out-of-box setup on a fresh install. %systemd_post already enabled our units
-# through 50-sv.preset (which wins over Fedora's 99-default disable-all).
+# Out-of-box setup on a fresh install. The systemd_post macro above already
+# enabled our units through 50-sv.preset (which wins over Fedora's 99-default
+# disable-all).
 if [ "$1" -eq 1 ] && [ -d /run/systemd/system ]; then
     AUTO_ENABLE_CLOSED_LOOP=yes
     [ -f %{_sysconfdir}/sysconfig/sv ] && . %{_sysconfdir}/sysconfig/sv
