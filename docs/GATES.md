@@ -69,3 +69,14 @@ shipped 文件；不要把两套值混在一条断言里。
 `scripts/check-gate-lines.sh` 只解析常量/配置/哨兵默认值并断言顺序与共享，**不改任何值**。
 它能挡住“把某条线改到别的层上面”的漂移，挡不住“层内逻辑写错”——那是各层自己的单测和真机
 证据。`--self-test` 把 die hard 线改成 80（低于哨兵 90）并要求失败。
+
+## 五、soak 证据的字段语义（r220 从 README 迁入）
+
+- `sv-soak.timer` 每 5 min 往 `ec/evidence/soak.jsonl` 追加一行；一行用**一个
+  `snapshot-lean` 请求**取状态 + EC 读数（7 个寄存器；托盘同样用它）。旧执行器会拒绝它，
+  此时回退 `snapshot`（11 读），再回退 `status`+`state` 两个请求；行里分别记
+  `read=snapshot-lean` / `snapshot` / `two-requests`（回退也用同一个 reducer，温度不会丢）。
+- `reachable`：这一行有没有拿到执行器的回答（`false` 是采集失败，不是机器故障）。
+- `journal_errors`：窗内 `sv`/`sv-hw` 的 **warning 及以上**日志行数（按 syslog priority，
+  不再用 `error|failed` 英文关键词）。
+- `trust_lost`：窗内 `skin trust lost` 的次数（安全方向，但必须计数）。
