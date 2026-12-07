@@ -56,15 +56,22 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 
 ## 校验“部署 == 构建”（`sv doctor` 的 `deploy` 项）
 
-- **构建机 / 有 checkout**：`sv doctor` 默认用**编译这个二进制时的 checkout** 的
-  `target/release/` 比对；checkout 换了位置时用
-  `SV_BUILD_DIR=<checkout> sudo sv doctor --all`（指向含 `target/` 的仓库根）。
-- **打包/无 checkout（非 root 也能用）**：`deploy.sh` 安装时会写
-  `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本），
-  `sv doctor` 用它真比对。没有 manifest 又读不到 checkout 时，`deploy` 是 **warn**
-  （“cannot verify the deployed set”），不是 `ok`。
-- 两处参考（checkout 与 manifest）不一致时：若安装的二进制仍等于 checkout → **warn**
-  （manifest 是旧的，重跑 `deploy.sh`）；若安装的二进制不等于 checkout → **fail**。
+- **两种拓扑，参照不同**（r223 S1）：
+
+| 拓扑 | 安装位置 / manifest | `deploy` 的参照 | 不一致时 |
+|---|---|---|---|
+| `deploy.sh` | `/usr/local/bin` + `/usr/local/lib/sv/manifest.sha256` | 编译时 checkout 的 `target/release`（强参照） | `installed != built` → **fail** |
+| deb/RPM/Arch 包 | `/usr/bin` + 包内 `/usr/share/sv/manifest.sha256` | 包内 manifest | `installed != manifest` → **fail**；checkout 构建不参与 |
+
+- 包安装以包内 manifest 为准：包构建会 sed 改写嵌入路径，包二进制与 dev 构建逐字节不同，
+  拿 checkout 比会假 fail。2026-12-07 本机实测（安装 `2.1.1-1`、旧 `target/release` 为 2.1.0）：
+  `deploy` = `ok ... deployed == package manifest (/usr/share/sv/manifest.sha256)`。
+- `deploy.sh` 安装时会写 `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本）；
+  checkout 换了位置时用 `SV_BUILD_DIR=<checkout> sudo sv doctor --all`（指向含 `target/` 的仓库根）。
+- 没有 manifest 又读不到 checkout 时，`deploy` 是 **warn**（“cannot verify the deployed set”），
+  不是 `ok`。
+- 开发部署下 manifest 与 checkout 不一致：若安装的二进制仍等于 checkout → **warn**（manifest
+  是旧的，重跑 `deploy.sh`）；若安装的二进制不等于 checkout → **fail**（r29 S5/S6）。
 
 ## 托盘依赖暴露（zbus / ksni）
 

@@ -61,18 +61,28 @@ systemctl status sv.service
 journalctl -u sv.service -f
 ```
 
-`deploy.sh` 还会写 `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本），
-`sv doctor` 用它让**非 root** 也能真比对“部署 == 构建”；没有 manifest 又读不到 checkout 时
-`deploy` 项是 `warn`，不再谎报 `ok`（round 28 S1）。有 checkout 时默认用**编译时的仓库根**，
-换位置后加 `SV_BUILD_DIR=<checkout>`（详见 `REPRODUCIBLE.md`）；manifest 与 checkout 不一致
-也会 warn，不再静默（round 29 S5/S6）。
+`deploy.sh` 还会写 `/usr/local/lib/sv/manifest.sha256`（0644，三个二进制的 sha256 + 版本）。
+`sv doctor` 的 `deploy` 项按拓扑选参照（r223 S1）：
+
+| 拓扑 | 安装位置 / manifest | 参照 | 不一致时 |
+|---|---|---|---|
+| `deploy.sh`（开发部署） | `/usr/local/bin` + `/usr/local/lib/sv/manifest.sha256` | checkout 的 `target/release`（强参照） | `installed != built` → **fail** |
+| deb/RPM/Arch 包 | `/usr/bin` + 包内 `/usr/share/sv/manifest.sha256` | 包内 manifest | `installed != manifest` → **fail**；checkout 里的另一份构建**不参与判定** |
+
+包构建在编译前会改写嵌入路径（`/usr/local/...` → `/usr/bin`、`/usr/share/sv/...`），所以包二进制
+与干净树的 dev 构建**不可能逐字节相同**；包安装下拿 checkout 当参照会产生假 fail。2026-12-07
+本机实测：安装 `2.1.1-1`、保留 12-06 16:50 的 `target/release`（2.1.0）时，`deploy` 为
+`ok ... deployed == package manifest (/usr/share/sv/manifest.sha256)`；修复前同一拓扑是 fail。
+没有 manifest 又读不到 checkout 时仍是 `warn`，不会谎报 `ok`（round 28 S1）；开发部署下
+manifest 与 checkout 不一致也会 warn（round 29 S5/S6）。
 
 ### 调试写权限（round 31）
 
 - socket 仍是 `0660 root:sv-ctl`：`sv-ctl` 组成员可以**读**（`sv status`、`sv sensors`、
   `sv pl`（无参数）、`sv policy`、`sv doctor`）。
 - **写**请求（`sv fan-profile <curve>`、`sv fan-speed`、`sv pl <n>`/`--reset`/`--clear`，
-  以及 `sv restore` 里的 EC 部分）只有 **root** 或 **`sv` 服务账号（uid 970）** 能发。
+  以及 `sv restore` 里的 EC 部分）只有 **root** 或 **`sv` 服务账号**（打包时动态分配，
+  不要写死 uid）能发。
   `sv-hw` 在 `plan()/run()` 之前拒绝其他 peer，回 `Refused` 并带原因；被拒绝的请求不产生
   任何 ACPI 动作，也不改 claim/limits。
 - 这不是新组、不是 polkit、也不是第二个 EC 写者：执行器仍是唯一写者，单写者锁不变。
