@@ -330,10 +330,11 @@ pub const COMMANDS: &[Command] = &[
                 problems (warn/fail) are printed, plus the summary; `--all` lists every \
                 check, and `--json` always carries all of them. Exit code 1 when any check \
                 fails; warnings do not change it. The `deploy` check compares the installed \
-                binaries with /usr/local/lib/sv/manifest.sha256 (written by deploy.sh) and, \
-                for root/dev, with the checkout's target/release; set SV_BUILD_DIR=<checkout> \
-                to point at a different build tree. It sends no write request, starts or \
-                stops nothing, and needs no root.",
+                binaries with the manifest written by the installer. A development deploy \
+                (`deploy.sh`) is judged against the checkout's target/release; a package \
+                install is judged against its own packaged manifest, and the checkout is not \
+                compared. Set SV_BUILD_DIR=<checkout> to point at a different build tree. It \
+                sends no write request, starts or stops nothing, and needs no root.",
         action: Action::Doctor,
         group: Group::Telemetry,
         hidden: false,
