@@ -168,7 +168,12 @@ check_live_facts() { # <root>; returns 1 on any mismatch
   # r224 S6: the man page's .TH version must equal Cargo.toml. "sv 2.0.0" survived two
   # releases because nothing compared the two.
   man="$root/docs/man/sv.1"
-  if [ -f "$man" ]; then
+  if [ ! -f "$man" ]; then
+    # r226 S1: a comparison that did not happen is not OK. The packaged builds would fail
+    # in dh_install/PKGBUILD, but the gate must not silently pass a missing man page.
+    echo "DOC TRUTH FAILED: $man is missing (cannot compare the .TH version)" >&2
+    fail=1
+  else
     cver=$(grep -m1 '^version = "' "$root/Cargo.toml" | awk -F'"' '{print $2}')
     mver=$(grep -m1 '^\.TH SV 1 ' "$man" | awk -F'"' '{print $4}' | sed 's/^sv //')
     if [ -z "$cver" ] || [ -z "$mver" ] || [ "$mver" != "$cver" ]; then
@@ -394,6 +399,11 @@ if [ "${1:-}" = "--self-test" ]; then
   printf '.TH SV 1 "2026-12-07" "sv 9.9.9" "User Commands"\n' > "$tmp/docs/man/sv.1"
   check_live_facts "$tmp" >/dev/null 2>&1 && {
     echo "SELF-TEST FAILED: a drifted man version passed" >&2; exit 1; }
+  printf '.TH SV 1 "2026-12-07" "sv 1.2.3" "User Commands"\n' > "$tmp/docs/man/sv.1"
+  # missing man page: an unperformed comparison must fail, not be skipped
+  rm -f "$tmp/docs/man/sv.1"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a missing man page passed" >&2; exit 1; }
   printf '.TH SV 1 "2026-12-07" "sv 1.2.3" "User Commands"\n' > "$tmp/docs/man/sv.1"
 
   # TASKS r147 S3: the platform truth must accept a correct tree and reject EACH drift.
