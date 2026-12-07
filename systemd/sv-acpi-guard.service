@@ -11,7 +11,7 @@
 # scripts/sv-acpi-guard.sh for the repair itself (local, no network).
 [Unit]
 Description=Ensure acpi_call is loaded (/proc/acpi/call) before the EC executor
-Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
+Documentation=man:sv(1)
 Before=sv-hw.service
 After=dkms.service
 # NO ConditionPathExists here (2026-11-05): it made the "module is loaded but the package's

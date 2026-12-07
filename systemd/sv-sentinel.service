@@ -1,7 +1,7 @@
 # Thermal sentinel — run the watchdog script once (DESIGN.md §11.3(a)).
 [Unit]
 Description=SV thermal sentinel (independent watchdog)
-Documentation=man:sv(1) file:/usr/local/share/doc/sv/DESIGN.md
+Documentation=man:sv(1)
 
 [Service]
 Type=oneshot
