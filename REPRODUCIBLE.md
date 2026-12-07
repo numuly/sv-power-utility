@@ -44,11 +44,12 @@ scripts/repro-build.sh --once   # 只构建 + 打印 REPRODUCIBLE: <sha256>
 ```
 
 构件落在**独立目标目录** `target/repro/`（可用 `CARGO_TARGET_DIR` 覆盖），不会改写
-`target/release/`。这一点很重要：`sv doctor` 的 `deploy` 项就是拿
-`target/release/` 和安装物比对；把带 `--remap-path-prefix` 的复现构建写进去，会让它
+`target/release/`。这一点很重要：**开发布局（`deploy.sh`）**下 `sv doctor` 的 `deploy`
+项拿 `target/release/` 和安装物比对；把带 `--remap-path-prefix` 的复现构建写进去，会让它
 误报 `deployed != built`（2026-11-17 实测：repro `85511ab7…` vs deploy `64e44820…`）。
+包安装不走这条比较（见下节拓扑表）。
 
-**repro 哈希 ≠ deploy 哈希**，两者不要直接比较。要看“部署 == 构建”，用普通
+**repro 哈希 ≠ deploy 哈希**，两者不要直接比较。开发布局下要看“部署 == 构建”，用普通
 `cargo build --release --offline --locked --all-features`（或 `deploy.sh --build`）
 产出 `target/release/` 后再跑 `sv doctor`。
 

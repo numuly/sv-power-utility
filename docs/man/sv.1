@@ -3,7 +3,7 @@
 .\" Deliberately small: the design history lives in DESIGN.md, the operator's rules in
 .\" README.md / AGENTS.md. This page only answers "what is this, what can I type, what does the
 .\" exit code mean, and what may I NOT assume".
-.TH SV 1 "2026-11-14" "sv 2.0.0" "User Commands"
+.TH SV 1 "2026-12-07" "sv 2.1.1" "User Commands"
 .SH NAME
 sv \- thermal/power governor and control CLI for the Panasonic CF-SV1
 .SH SYNOPSIS
@@ -104,4 +104,4 @@ hotter than the \fBcool\fR baseline.
 An unknown AC/power state is treated as "on battery" for control purposes (10 W cap,
 power-saver, no firmware performance policy), never as AC.
 .SH SEE ALSO
-\fBsv help\fR, \fBsv doctor\fR, /usr/local/share/doc/sv/DESIGN.md, /usr/local/share/doc/sv/README.md
+\fBsv help\fR, \fBsv help --all\fR, \fBsv doctor\fR, and \fBDESIGN.md\fR / \fBREADME.md\fR in the installed documentation directory
