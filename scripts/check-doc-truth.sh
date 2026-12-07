@@ -110,7 +110,7 @@ check_counts() { # <root>; returns 1 on any mismatch
 # doctor count, the command table, the unit list and the envelopes had the same exposure).
 check_live_facts() { # <root>; returns 1 on any mismatch
   local root="$1" fail=0 readme claimed checks commands cmd units_n want got steps
-  local f n
+  local f n man cver mver
   readme="$root/README.md"
 
   # README "N 项只读自检" == the number of check_* items in doctor::diagnose().
@@ -164,6 +164,18 @@ check_live_facts() { # <root>; returns 1 on any mismatch
       fail=1
     fi
   done
+
+  # r224 S6: the man page's .TH version must equal Cargo.toml. "sv 2.0.0" survived two
+  # releases because nothing compared the two.
+  man="$root/docs/man/sv.1"
+  if [ -f "$man" ]; then
+    cver=$(grep -m1 '^version = "' "$root/Cargo.toml" | awk -F'"' '{print $2}')
+    mver=$(grep -m1 '^\.TH SV 1 ' "$man" | awk -F'"' '{print $4}' | sed 's/^sv //')
+    if [ -z "$cver" ] || [ -z "$mver" ] || [ "$mver" != "$cver" ]; then
+      echo "DOC TRUTH FAILED: man .TH version '${mver:-?}' != Cargo.toml '${cver:-?}'" >&2
+      fail=1
+    fi
+  fi
   return "$fail"
 }
 
@@ -338,6 +350,9 @@ if [ "${1:-}" = "--self-test" ]; then
   printf '`STEPS`（15）步编排\n' > "$tmp/AGENTS.md"
   printf '`STEPS`（15）步编排器\n' > "$tmp/docs/README.md"
   printf '//! [`crate::engine::STEPS`], 15) order\n' > "$tmp/crates/sv-core/src/curve.rs"
+  mkdir -p "$tmp/docs/man"
+  printf 'version = "1.2.3"\n' > "$tmp/Cargo.toml"
+  printf '.TH SV 1 "2026-12-07" "sv 1.2.3" "User Commands"\n' > "$tmp/docs/man/sv.1"
   if ! check_live_facts "$tmp" >/dev/null 2>&1; then
     echo "SELF-TEST FAILED: a correct live-facts tree was rejected" >&2
     exit 1
@@ -375,6 +390,11 @@ if [ "${1:-}" = "--self-test" ]; then
   check_live_facts "$tmp" >/dev/null 2>&1 && {
     echo "SELF-TEST FAILED: a stale step count passed" >&2; exit 1; }
   printf '`STEPS`（15）步编排\n' > "$tmp/AGENTS.md"
+  # man .TH version
+  printf '.TH SV 1 "2026-12-07" "sv 9.9.9" "User Commands"\n' > "$tmp/docs/man/sv.1"
+  check_live_facts "$tmp" >/dev/null 2>&1 && {
+    echo "SELF-TEST FAILED: a drifted man version passed" >&2; exit 1; }
+  printf '.TH SV 1 "2026-12-07" "sv 1.2.3" "User Commands"\n' > "$tmp/docs/man/sv.1"
 
   # TASKS r147 S3: the platform truth must accept a correct tree and reject EACH drift.
   mkdir -p "$tmp/crates/sv-core/src" "$tmp/crates/sv-hw/src" "$tmp/systemd" "$tmp/docs"
@@ -411,7 +431,7 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "SELF-TEST FAILED: a roadmap-style sentence passed" >&2; exit 1; }
   cp "$tmp/keep/README.platform" "$tmp/README.md"
 
-  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts -> checked, platform -> checked"
+  echo "SELF-TEST PASSED: inject -> fail, clean -> pass, counts/paths -> checked, live facts (incl. man version) -> checked, platform -> checked"
   exit 0
 fi
 
