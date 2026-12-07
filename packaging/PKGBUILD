@@ -1,7 +1,7 @@
 # Arch local package for SV v2 (Panasonic CF-SV1, CFSV1* only).
 # Local build only: not submitted to AUR. acpi_call-dkms comes from [extra].
 pkgname=(sv)
-pkgver=2.1.1
+pkgver=2.1.2
 pkgrel=1
 # NOTE: the source tarball is a git archive of the release tag, and it contains this
 # PKGBUILD, so its own checksum cannot be embedded here (self-reference). SKIP it;

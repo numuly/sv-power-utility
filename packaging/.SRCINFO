@@ -1,6 +1,6 @@
 pkgbase = sv
 	pkgdesc = Temperature-driven fan and power governor for the Panasonic CF-SV1
-	pkgver = 2.1.1
+	pkgver = 2.1.2
 	pkgrel = 1
 	url = https://github.com/mint/sv
 	install = sv.install
@@ -16,7 +16,7 @@ pkgbase = sv
 	depends = dkms
 	optdepends = power-profiles-daemon: show the active PPD profile in sv status
 	options = !strip
-	source = sv-2.1.1.tar.gz
+	source = sv-2.1.2.tar.gz
 	source = vendor.tar.gz
 	source = 50-sv.preset
 	source = sv.env

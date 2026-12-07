@@ -1,5 +1,5 @@
 Name:           sv
-Version:        2.1.1
+Version:        2.1.2
 Release:        1%{?dist}
 Summary:        Temperature-driven fan and power governor for Panasonic CF-SV1
 License:        MIT
@@ -272,6 +272,13 @@ fi
 %{_mandir}/man1/sv.1*
 
 %changelog
+* Mon Dec 07 2026 sv v2 <sv@example.invalid> - 2.1.2-1
+- sv doctor: judge package installs against the packaged manifest (r223).
+- Help/man/units: topology-neutral deploy help, man 2.1.2 with no deploy.sh-only
+  doc path, Documentation=man:sv(1) (r224).
+- RPM: enable the stack only on CFSV1* (DMI gate like deb/Arch) (r224).
+- No control-law changes.
+
 * Sun Dec 06 2026 sv v2 <sv@example.invalid> - 2.1.1-1
 - Install-and-use: recommend acpi_call-dkms (COPR hint in %post) and run the
   read-only acpi_call preflight; no hard COPR dependency.

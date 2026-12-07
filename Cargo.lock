@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "sv"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "rustix",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "sv-client"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "serde_json",
  "sv-core",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "sv-core"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "sv-hw"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "nix",
  "serde_json",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "sv-ipc"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "sv-sim"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "serde_json",
  "sv-core",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "sv-tray"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "ksni",
  "sv-client",

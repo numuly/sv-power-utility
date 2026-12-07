@@ -125,7 +125,7 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 不做 Fedora 的缓存刷新，平时运行没问题；但下次升级再把 `/usr/src/acpi_call-*` 删掉时，
 自愈单元只能报错，不能重建。
 
-## 包安装与升级（SV 2.1.1：DEB / RPM / Arch）
+## 包安装与升级（SV 2.1.2：DEB / RPM / Arch）
 
 三个包共用同一份**只读预检** `scripts/sv-acpi-preflight.sh`（安装后分别在
 `/usr/libexec/sv/`、`%{_libexecdir}/sv/`、`/usr/lib/sv/`）。它只检查并打印：
@@ -143,19 +143,19 @@ sudo install -D -m0644 /tmp/acpi_call-dkms-*.rpm /var/lib/sv/packages/acpi_call-
 只是调用它，dpkg/rpm/pacman 不会因为它失败。`sv doctor` 在 `executor` 一项里附带同一段提示
 （缺模块/headers 时该项变 warn，不新增第 16 项）。
 
-三个包都已从 tag `v2.1.1` 构建并发布到 Gitea `mint/sv` 与 GitHub
-`numuly/sv-power-utility`（Release `v2.1.1`，附 `SHA256SUMS`）：
+三个包都已从 tag `v2.1.2` 构建并发布到 Gitea `mint/sv` 与 GitHub
+`numuly/sv-power-utility`（Release `v2.1.2`，附 `SHA256SUMS`）：
 
 | 平台 | 资产 | 构建环境 |
 |---|---|---|
-| Debian | `sv_2.1.1-1_amd64.deb` | 构建机 Debian 13，`dpkg-buildpackage -b -uc -us -d` |
-| Fedora | `sv-2.1.1-1.fc45.x86_64.rpm` | 构建机 Debian 13 + Fedora 45 宏 + 完整 `rpmbuild -ba`（离线 vendored） |
-| Arch | `sv-2.1.1-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`（源码 tarball 自引用，校验和 `SKIP`） |
+| Debian | `sv_2.1.2-1_amd64.deb` | 构建机 Debian 13，`dpkg-buildpackage -b -uc -us -d` |
+| Fedora | `sv-2.1.2-1.fc45.x86_64.rpm` | 构建机 Debian 13 + Fedora 45 宏 + 完整 `rpmbuild -ba`（离线 vendored） |
+| Arch | `sv-2.1.2-1-x86_64.pkg.tar.zst` | CachyOS VM，`makepkg`（源码 tarball 自引用，校验和 `SKIP`） |
 
 **Debian（构建机验证）**
 
 ```sh
-sudo apt install ./sv_2.1.1-1_amd64.deb   # Depends: acpi-call-dkms, dkms；Recommends: linux-headers-amd64, mokutil
+sudo apt install ./sv_2.1.2-1_amd64.deb   # Depends: acpi-call-dkms, dkms；Recommends: linux-headers-amd64, mokutil
 sv doctor                                 # 15/0/0
 ```
 
@@ -167,10 +167,10 @@ sv doctor                                 # 15/0/0
 
 ```sh
 sudo dnf copr enable rhea/acpi_call && sudo dnf install acpi_call-dkms
-sudo dnf install ./sv-2.1.1-1.fc45.x86_64.rpm   # acpi_call-dkms 是 Recommends，不是硬依赖
+sudo dnf install ./sv-2.1.2-1.fc45.x86_64.rpm   # acpi_call-dkms 是 Recommends，不是硬依赖
 ```
 
-`%post` 调用预检给出 COPR/MOK 命令；spec 不再硬依赖 COPR 包。2.1.1 的 RPM 用 Fedora 45 的
+`%post` 调用预检给出 COPR/MOK 命令；spec 不再硬依赖 COPR 包。RPM 用 Fedora 45 的
 `cargo-rpm-macros` / `systemd-rpm-macros` / `redhat-rpm-config`，在**构建机 Debian 13** 上跑
 完整 `rpmbuild -ba`（离线 vendored，Build Host `debian`，无 `rpmlib(ShortCircuited)`）；
 不要求 Fedora 主机，但**不得伪造宏**。
@@ -179,7 +179,7 @@ sudo dnf install ./sv-2.1.1-1.fc45.x86_64.rpm   # acpi_call-dkms 是 Recommends�
 
 ```sh
 sudo pacman -S acpi_call-dkms dkms linux-headers   # headers 按内核 flavour 选
-sudo pacman -U sv-2.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U sv-2.1.2-1-x86_64.pkg.tar.zst
 ```
 
 `post_install`/`post_upgrade` 调用预检；`PKGBUILD` 仍 `depends=('acpi_call-dkms','dkms')`。

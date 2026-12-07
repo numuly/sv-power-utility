@@ -1,3 +1,18 @@
+sv (2.1.2-1) unstable; urgency=medium
+
+  * Diagnostics: `sv doctor` judges a package install against its packaged
+    manifest, so a coexisting development checkout no longer causes a false
+    "deployed != built"; deploy.sh keeps the checkout as the strong reference.
+  * Help/docs: `sv help doctor` describes both deployment topologies; the man
+    page reports the real version and no longer points at a deploy.sh-only doc
+    path; the units document man:sv(1) only.
+  * Packaging: the RPM %post enables the unit stack only on CFSV1* hardware
+    (same DMI gate as deb/Arch); the three packages share the read-only
+    acpi_call preflight.
+  * Control behaviour (fan/PL/tick/bootstrap/EC) is unchanged.
+
+ -- sv v2 <sv@example.invalid>  Mon, 07 Dec 2026 12:00:00 +0800
+
 sv (2.1.1-1) unstable; urgency=medium
 
   * Install-and-use: Debian Recommends linux-headers-amd64/mokutil and runs a
