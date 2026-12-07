@@ -270,6 +270,14 @@ pub struct Snapshot {
     /// kernel headers or Secure Boot MOK), already joined into one line. `None` = healthy
     /// or the script is not installed.
     pub acpi_preflight: Option<String>,
+    /// r223 S1: true for the package layout (`bindir` is `/usr/bin`, manifest under
+    /// `/usr/share/sv`). A deb/RPM/Arch build is NOT byte-identical to a development build
+    /// (the packaging rewrites paths), so the checkout's `target/release` must not be the
+    /// reference there: the packaged manifest is the deployment record.
+    pub package_install: bool,
+    /// r223 S1: the manifest named in the deploy detail (`SV_DEPLOY_MANIFEST` already
+    /// applied). Only used to make the human/JSON text say which reference was used.
+    pub deploy_manifest: PathBuf,
 }
 
 /// TASKS r144 S1: the three values the `epp` check must show side by side.
@@ -316,6 +324,11 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
     let executor_ppd_flag = live_executor_asks_for_ppd();
     // r217 S1: the PL heartbeat record is next to fan-source and is written only after a
     // landed re-assert (r214 S3). Read it here so the check is pure.
+    // r223 S1: package topology. `deploy.sh` installs into `/usr/local/bin` and builds from
+    // this checkout, so its `target/release` is the deployment source. A package installs
+    // into `/usr/bin` and records `/usr/share/sv/manifest.sha256`; the checkout build is a
+    // different artifact by construction, so the manifest is authoritative there.
+    let package_install = sv_client::paths::bindir() == Path::new("/usr/bin");
     let pl_heartbeat_path = config.fan_source_file.with_file_name("pl-heartbeat");
     let now = sv_client::state::uptime_seconds();
     let (pl_heartbeat_boottime, pl_heartbeat_boot_id, pl_heartbeat_age) =
@@ -365,6 +378,8 @@ pub fn collect(config: &GovernorConfig, config_path: &Path, socket: &Path) -> Sn
         pl_reassert_s: config.params.pl_reassert,
         pl_authority: config.pl_per_tier || config.pl_watts.is_some(),
         acpi_preflight: probe_acpi_preflight(),
+        package_install,
+        deploy_manifest: sv_client::paths::deploy_manifest(),
     }
 }
 
@@ -1190,6 +1205,25 @@ fn check_deploy(snap: &Snapshot) -> Check {
             problems.push(format!("{} not installed", bin.name));
             continue;
         };
+        // r223 S1: a package install is judged against its own manifest. The packaged build
+        // and a dev `target/release` are different artifacts (debian/rules rewrites the
+        // embedded paths), so comparing the checkout there is a false negative. A manifest
+        // that no longer matches the installed file stays a FAILURE (r29 S5/S6).
+        if snap.package_install
+            && let Some(manifest) = &bin.manifest
+        {
+            if installed != manifest {
+                problems.push(format!(
+                    "{} deployed != manifest ({})",
+                    bin.name,
+                    snap.deploy_manifest.display()
+                ));
+            } else {
+                checked += 1;
+                checked_manifest += 1;
+            }
+            continue;
+        }
         match (&bin.built, &bin.manifest) {
             // Round 29 S5: a checkout and a manifest that disagree mean one of them is
             // stale. The installed binary decides the severity: a real deployed!=built is a
@@ -1285,12 +1319,17 @@ fn check_deploy(snap: &Snapshot) -> Check {
     }
     // Round 29 S2: describe the ACTUAL number of live writers; "one executor process" was a
     // lie when the executor was stopped and only a shadow was running.
-    let basis = if checked_built == 0 {
-        "deployed == manifest (build not compared)"
+    let basis = if snap.package_install && checked > 0 && checked_manifest == checked {
+        format!(
+            "deployed == package manifest ({})",
+            snap.deploy_manifest.display()
+        )
+    } else if checked_built == 0 {
+        "deployed == manifest (build not compared)".to_owned()
     } else if checked_manifest == 0 {
-        "deployed == built"
+        "deployed == built".to_owned()
     } else {
-        "deployed == built (some binaries only match the manifest)"
+        "deployed == built (some binaries only match the manifest)".to_owned()
     };
     let mut detail = format!("{basis} ({checked} binaries); ");
     match snap.executor_processes {
@@ -2052,6 +2091,8 @@ mod tests {
             pl_reassert_s: 60,
             pl_authority: true,
             acpi_preflight: None,
+            package_install: false,
+            deploy_manifest: PathBuf::from("/usr/local/lib/sv/manifest.sha256"),
         }
     }
 
@@ -2936,6 +2977,62 @@ mod tests {
         // All three agree -> ok.
         snap.binary_hashes[1] = hash("sv-hw", "a", Some("a"), Some("a"));
         assert_eq!(level(&snap, "deploy"), Level::Ok);
+    }
+
+    /// r223 S1: a package install (`/usr/bin` + packaged manifest) is judged against the
+    /// manifest. The checkout holds a DIFFERENT artifact by construction, so it must not
+    /// produce a false `deployed != built`; a stale manifest is still a failure.
+    #[test]
+    fn a_package_install_is_judged_against_its_manifest_not_the_checkout() {
+        let mut snap = healthy();
+        snap.package_install = true;
+        snap.deploy_manifest = PathBuf::from("/usr/share/sv/manifest.sha256");
+        // Package values ('pkg') in the manifest/installed; the old dev build differs.
+        snap.binary_hashes = vec![
+            hash("sv", "pkg", Some("pkg"), Some("dev")),
+            hash("sv-hw", "pkg", Some("pkg"), Some("dev")),
+            hash("sv-tray", "pkg", Some("pkg"), Some("dev")),
+        ];
+        snap.running[0].hash = Some("pkg".to_owned());
+        snap.running[1].hash = Some("pkg".to_owned());
+        snap.running[2].hash = Some("pkg".to_owned());
+        assert_eq!(level(&snap, "deploy"), Level::Ok);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert!(
+            check.detail.contains("/usr/share/sv/manifest.sha256"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("package manifest"),
+            "{}",
+            check.detail
+        );
+
+        // A manifest that no longer matches the installed file is still a real failure.
+        snap.binary_hashes[1] = hash("sv-hw", "pkg", Some("other"), Some("dev"));
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+        let check = diagnose(&snap)
+            .into_iter()
+            .find(|check| check.name == "deploy")
+            .expect("deploy check");
+        assert!(
+            check.detail.contains("deployed != manifest"),
+            "{}",
+            check.detail
+        );
+
+        // No packaged manifest: fall back to the build comparison, which fails here.
+        snap.binary_hashes[1] = hash("sv-hw", "pkg", None, Some("dev"));
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
+
+        // The same disagreement WITHOUT package_install is the dev layout: fail (r29 S5).
+        snap.package_install = false;
+        snap.binary_hashes[1] = hash("sv-hw", "pkg", Some("pkg"), Some("dev"));
+        assert_eq!(level(&snap, "deploy"), Level::Fail);
     }
 
     /// Round 28 S1: with no checkout, the manifest is a real comparison; with neither, the
