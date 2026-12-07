@@ -167,9 +167,20 @@ export LC_ALL=zh_CN.utf8
 %sysusers_create_package sv %{SOURCE2}
 
 %post
-%systemd_post sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
+# r224 S7: enable/preset the stack only on the supported hardware, matching debian/sv.postinst
+# and the Arch install scriptlet. On an unsupported host sv-hw refuses before any EC write;
+# enabling it here only produces failed units, so keep the unit cache fresh and stop there.
+product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+case "$product" in
+    CFSV1*)
+        %systemd_post sv.service sv-hw.service sv-epp.service sv-epp.timer sv-epp.path sv-sentinel.service sv-sentinel.timer sv-soak.service sv-soak.timer sv-acpi-guard.service
+        ;;
+    *)
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        ;;
+esac
 systemd-tmpfiles --create %{_tmpfilesdir}/sv-sentinel.conf >/dev/null 2>&1 || :
-# Out-of-box setup on a fresh install. The systemd_post macro above already
+# Out-of-box setup on a fresh install. On CFSV1 the systemd_post macro above
 # enabled our units through 50-sv.preset (which wins over Fedora's 99-default
 # disable-all).
 if [ "$1" -eq 1 ] && [ -d /run/systemd/system ]; then
