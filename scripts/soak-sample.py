@@ -190,6 +190,19 @@ def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
     return json.loads(data.decode())
 
 
+def cooling_cur_state() -> int | None:
+    """The EC fan's effective control state (`cooling_device8`), NOT the claim or an RPM.
+
+    TASKS r235 review: `claim=65` maps to `cur_state~32` on this machine; recording both lets
+    the evidence separate "what sv asked for" from "what the EC actually holds". A missing
+    file is `None`, never a guess.
+    """
+    try:
+        return int(Path("/sys/class/thermal/cooling_device8/cur_state").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def die_c() -> int | None:
     """The kernel's package die temperature, in °C: max(coretemp, TCPU).
 
@@ -325,6 +338,11 @@ def main() -> int:
         row["mode"] = status.get("mode")
         row["authoritative"] = status.get("authoritative")
         row["claim"] = status.get("fan")
+        # TASKS r235 review: record the EC's EFFECTIVE control state next to the governor's
+        # CLAIM. The claim and `cur_state` are different quantities (measured mapping is about
+        # claim x 0.5: claim 65 -> cur_state 32), and neither is fan RPM (no tach exists).
+        row["fan_duty"] = status.get("fan_duty")
+        row["fan_cur_state"] = cooling_cur_state()
         # TASKS r118 T195: the measured package power, so the verdict can tell a Load row
         # (the fan MUST follow) from an Idle one (duty 0 is the right answer).
         row["power_w"] = status.get("power_watts")

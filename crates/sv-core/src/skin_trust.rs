@@ -633,8 +633,11 @@ impl SkinTrust {
         // constant must have elapsed since the last out-of-domain sample so the lagged die
         // has unwound. This is a validity window, not a threshold relaxation: range, VR
         // corroboration, freeze, the 42 C skin gate and the die reflex all still run.
-        // TASKS r233 S1: hold off for TWO skin time constants (2 tau = ~95 % of the way the
-        // die/power lag has unwound), not one. The reviewer's requirement is explicit: a
+        // TASKS r233 S1: hold off for TWO skin time constants (2 tau), not one. For a first
+        // order lag the remaining initial offset is e^-2 = 13.5 %, i.e. 86.5 % settled (NOT
+        // 95 %: that is 3 tau). 2 tau is an engineering choice validated by the regression
+        // tests, not a "fully settled" claim; the true settling time of die and VR may differ
+        // from the skin's 137 s. The reviewer's requirement is explicit: a
         // re-entry "> 137 s after the spike with the lag still high" must not trip. This is a
         // physical settling time, not a threshold relaxation -- the thresholds and the
         // validity envelope are untouched, and a genuinely stuck sensor still trips once the
@@ -1622,8 +1625,33 @@ mod tests {
         );
     }
 
+    /// TASKS r235 review: the peak input must never be fabricated. Missing peak data uses the
+    /// average (no spike detection, but no invented value); a REAL sampled `0.0` stays `0.0`
+    /// and is a different state from "unavailable".
+    #[test]
+    fn the_domain_power_never_fabricates_a_peak() {
+        let mut s = s(Some(30), Some(30), Some(55), Some(45), Some(17.0));
+        assert_eq!(domain_power(&s), Some(17.0), "no peak data -> the average");
+        s.power_peak_w = Some(0.0);
+        assert_eq!(
+            domain_power(&s),
+            Some(17.0),
+            "a sampled 0 W peak is still 0 W"
+        );
+        s.power_peak_w = Some(28.0);
+        assert_eq!(domain_power(&s), Some(28.0), "the peak wins when higher");
+        s.power_w = None;
+        assert_eq!(
+            domain_power(&s),
+            Some(28.0),
+            "peak survives a missing average"
+        );
+        s.power_peak_w = None;
+        assert_eq!(domain_power(&s), None, "nothing known -> None, not 0");
+    }
+
     /// TASKS r235 S1: inside the validity domain a genuinely stuck-low skin must still trip
-    /// through the VR vote (the die envelope does not testify here: die 45 / 15 W bound 16.5).
+    /// through the VR vote (the die envelope does not testify: die 45 / 15 W gives bound 16.5).
     #[test]
     fn a_low_vr_stuck_skin_still_trips() {
         let mut tr = primed();

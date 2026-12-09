@@ -628,6 +628,44 @@ def measured_zero(rows: list[dict], key: str) -> tuple[bool | None, str]:
     return True, f"{len(present)}/{len(rows)} rows measured 0"
 
 
+def vr_domain_coverage(rows: list[dict], limit_c: float = 42.0) -> tuple[bool | None, str]:
+    """How much of the window the VR vote was actually IN its validity domain (r235 review).
+
+    `trust_lost=0` does not prove the VR path ran: above `VR_VALID_MAX_C` the vote is NOT
+    JUDGED. Report the valid/out-of-domain split (counts, fraction, the longest out-of-domain
+    run) so a window that is always above the limit cannot read as a full PASS.
+    """
+    samples: list[tuple[datetime, float]] = []
+    for row in rows:
+        temps = row.get("temps_c") or {}
+        value = temps.get("vr")
+        if isinstance(value, (int, float)):
+            try:
+                samples.append((datetime.fromisoformat(row["at"]), float(value)))
+            except (KeyError, ValueError):
+                continue
+    if not samples:
+        return None, "no VR samples in the window (pre-r235 sampler?)"
+    out = [(at, v) for at, v in samples if v > limit_c]
+    valid = len(samples) - len(out)
+    fraction = valid / len(samples)
+    # Longest consecutive out-of-domain run, in minutes (rows are ~5 min apart).
+    longest = 0.0
+    run_start: datetime | None = None
+    for at, v in samples:
+        if v > limit_c:
+            run_start = run_start or at
+            longest = max(longest, (at - run_start).total_seconds() / 60)
+        else:
+            run_start = None
+    detail = (
+        f"valid(<= {limit_c:g}C) {valid}/{len(samples)} ({fraction:.0%}), "
+        f"out {len(out)}, longest out run {longest:.0f} min"
+    )
+    # 20 % is a floor for "the path ran often enough to say something", not a thermal target.
+    return (fraction >= 0.20), detail
+
+
 def verdict_label(statuses: list[str]) -> str:
     """PASS only when every check passed; a not-exercised window is INCONCLUSIVE, not PASS."""
     if any(status == "FAIL" for status in statuses):
@@ -897,6 +935,21 @@ def _self_test() -> int:
         and manual_log_false_positive(3, 2) is None
     )
 
+    # TASKS r235 review: the VR coverage check must distinguish "never in validity" (NOT
+    # EXERCISED, not PASS) from a mixed window.
+    vr_hot = [
+        {"at": f"2026-01-01T00:0{i}:00+00:00", "temps_c": {"vr": 50.0}} for i in range(5)
+    ]
+    vr_mixed = [
+        {"at": f"2026-01-01T00:0{i}:00+00:00", "temps_c": {"vr": 30.0 if i % 2 else 50.0}}
+        for i in range(10)
+    ]
+    vr_coverage_ok = (
+        vr_domain_coverage([])[0] is None
+        and vr_domain_coverage(vr_hot)[0] is False
+        and vr_domain_coverage(vr_mixed)[0] is True
+    )
+
     # TASKS r228 S2: journal coverage guard, with a stub `journalctl` (no machine journal
     # needed). A journal that starts AFTER --since must be FAIL / NOT MEASURED, not a blind
     # PASS; a journalctl that cannot answer is NOT MEASURED too.
@@ -985,6 +1038,7 @@ def _self_test() -> int:
         and ownership_ok
         and fp_ok
         and journal_ok
+        and vr_coverage_ok
         and row_limits_ok
     )
     label_ok = (
@@ -1009,7 +1063,7 @@ def _self_test() -> int:
         f"released_transition={released_transition} released_mixed={released_mixed[0]} "
         f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} bare_auto={bare_auto[0]} "
         f"ownership={ownership_ok} manual_fp={fp_ok} journal={journal_ok} "
-        f"row_limits={row_limits_ok})"
+        f"vr_coverage={vr_coverage_ok} row_limits={row_limits_ok})"
     )
     return 0 if all_ok else 1
 
@@ -1154,6 +1208,11 @@ def main() -> int:
             else "no die samples (sampler predates die_c?)"
         ),
     )
+
+    # TASKS r235 review: a window with trust_lost=0 is not proof that the VR vote ran; report
+    # how often it was inside its validity domain (NOT EXERCISED if it rarely was).
+    vr_ok, vr_detail = vr_domain_coverage(rows)
+    check("VR vote domain coverage", vr_ok, vr_detail)
 
     intervals = [
         (datetime.fromisoformat(rows[i + 1]["at"]) - datetime.fromisoformat(rows[i]["at"])).total_seconds() / 60

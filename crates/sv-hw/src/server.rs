@@ -413,6 +413,10 @@ pub struct Server<A: Acpi, J: Journal> {
     /// `None` unless the real binary attaches it (`with_peak_sampler`): tests and the
     /// shadow/dry-run paths do not spawn a thread, and the field then reports `null`.
     peak: Option<std::sync::Arc<std::sync::Mutex<PeakState>>>,
+    /// Whether the "sampler attached but no valid 1 s sample this interval" warning has been
+    /// logged since the last successful interval (TASKS r235 review: invalid != 0 W, and the
+    /// degradation must be visible rather than silent).
+    peak_empty_warned: bool,
     /// The RAPL counter, opened while still privileged and held open.
     ///
     /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
@@ -485,6 +489,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             rapl_telemetry: None,
             rapl_last: None,
             peak: None,
+            peak_empty_warned: false,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
@@ -868,12 +873,30 @@ impl<A: Acpi, J: Journal> Server<A, J> {
 
     /// The interval's peak watts, resetting the interval (TASKS r233 S1). `None` when no
     /// sampler is attached or no 1 s sample landed in the interval.
-    fn take_peak_watts(&self) -> Option<f64> {
-        let state = self.peak.as_ref()?;
-        let mut guard = state.lock().ok()?;
+    /// Attach a prepared peak state (test-only): drives `take_peak_interval` without spawning
+    /// the 1 s thread, so "no data" can be asserted as `(None, 0)` and never as `Some(0.0)`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_peak_state(mut self, state: std::sync::Arc<std::sync::Mutex<PeakState>>) -> Self {
+        self.peak = Some(state);
+        self
+    }
+
+    /// The interval peak AND how many valid 1 s samples backed it (TASKS r235 review).
+    ///
+    /// `(None, 0)` means "no data" -- the sampler is not attached, or its thread produced no
+    /// valid rate in this interval. It is never turned into `Some(0.0)`.
+    fn take_peak_interval(&self) -> (Option<f64>, u32) {
+        let Some(state) = self.peak.as_ref() else {
+            return (None, 0);
+        };
+        let Ok(mut guard) = state.lock() else {
+            return (None, 0);
+        };
         let peak = guard.max_w.take();
+        let samples = std::mem::take(&mut guard.samples);
         guard.reset_at = boottime_seconds().unwrap_or(f64::INFINITY);
-        peak
+        (peak, samples)
     }
 
     /// Package power from RAPL, as a rate between status reads.
@@ -1022,7 +1045,18 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // TASKS r233 S1: only the governor's lean read carries the interval peak; the display
         // path keeps `power 3.4 W (avg 20s)` semantics and does not reset the interval.
         let power_peak_w = if telemetry {
-            self.take_peak_watts()
+            let (peak, samples) = self.take_peak_interval();
+            if samples == 0 && self.peak.is_some() && !self.peak_empty_warned {
+                // Not a zero-peak: the interval simply has no valid 1 s sample (thread
+                // stalled, RAPL unreadable). Say it once so the guard's degradation is visible.
+                self.peak_empty_warned = true;
+                self.journal.warn(
+                    "1 s power peak: no valid sample in this interval (peak unavailable, NOT 0 W)",
+                );
+            } else if samples > 0 {
+                self.peak_empty_warned = false;
+            }
+            peak
         } else {
             None
         };
@@ -1453,6 +1487,10 @@ pub fn parse_gid(etc_group: &str, group: &str) -> Option<u32> {
 pub struct PeakState {
     reset_at: f64,
     max_w: Option<f64>,
+    /// Valid 1 s rates counted in this interval. Zero is the "no data" case and is
+    /// deliberately distinguishable from a real 0 W peak (TASKS r235 review): the field is
+    /// `Option<f64>`, so a missing/failed sampler never becomes a fabricated zero.
+    samples: u32,
 }
 
 /// Read the RAPL counter from an already-open handle (shared by the sampler and the status).
@@ -1485,6 +1523,7 @@ fn peak_loop(mut file: std::fs::File, state: std::sync::Arc<std::sync::Mutex<Pea
             && now > guard.reset_at
         {
             guard.max_w = Some(guard.max_w.map_or(watts, |max| max.max(watts)));
+            guard.samples = guard.samples.saturating_add(1);
         }
         previous = Some((energy, now));
     }
@@ -1853,6 +1892,37 @@ mod tests {
             "shadow must not touch the transport for writes"
         );
         assert!(s.journal.lines()[0].contains("shadow: planned 5 write(s), none sent"));
+    }
+
+    /// TASKS r235 review: an interval with no valid 1 s sample is `(None, 0)` -- "peak
+    /// unavailable" -- and must never be fabricated into `Some(0.0)` (which would make the
+    /// skin-trust domain test silently fall back to the mean).
+    #[test]
+    fn an_empty_peak_interval_is_unavailable_not_zero_watts() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PeakState::default()));
+        let s = server(RunMode::Live, &[]).with_peak_state(std::sync::Arc::clone(&state));
+        let (peak, samples) = s.take_peak_interval();
+        assert_eq!(
+            (peak, samples),
+            (None, 0),
+            "no sample must be None/0, never Some(0.0)"
+        );
+        // A real interval with three valid samples reports the maximum and the count, then
+        // resets for the next window.
+        {
+            let mut guard = state.lock().expect("peak lock");
+            guard.max_w = Some(28.0);
+            guard.samples = 3;
+        }
+        assert_eq!(s.take_peak_interval(), (Some(28.0), 3));
+        assert_eq!(s.take_peak_interval(), (None, 0), "the interval resets");
+        // A genuinely sampled zero-watt interval is still distinguishable from "no data".
+        {
+            let mut guard = state.lock().expect("peak lock");
+            guard.max_w = Some(0.0);
+            guard.samples = 1;
+        }
+        assert_eq!(s.take_peak_interval(), (Some(0.0), 1));
     }
 
     #[test]

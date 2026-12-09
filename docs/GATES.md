@@ -104,6 +104,18 @@ shipped 文件；不要把两套值混在一条断言里。
   `systemctl restart systemd-journald`、不要手工 vacuum、不要在窗口内改日志容量。
   `soak-verdict.py --self-test` 用 stub `journalctl` 覆盖“system 覆盖但 sv 不覆盖”、
   “起点晚于 --since”和“读不到”三种形状。
+- **窗口还必须证明“检测路径真的跑过”**（r235 复核）：
+  - `VR vote domain coverage`：VR 票只在 `vr_lag <= 42 °C`（`VR_VALID_MAX_C`）内判，高于它
+    只是“未判”。verdict 按行里的 VR 统计 `valid/out`、占比与最长连续域外时长；有效占比
+    < 20 % 时该项 `NOT EXERCISED`，窗口不能算完整 PASS。
+  - `power_peak_w` 的失效语义：1 s 采样线程没启动或区间内无有效采样时字段为 `null`
+    （“不可用”），**不是 0 W**；此时域判定只用均值，降级会在 journal 打
+    `1 s power peak: no valid sample ... (peak unavailable, NOT 0 W)`。
+  - `claim` 与 `cur_state` 是两个量（实测 claim×0.5），soak 行同时记录 `claim`、
+    `fan_duty`、`fan_cur_state`；**都不等于 RPM**（无 tach）。
+- **开窗前跑** `sudo scripts/soak-preflight.sh --since <ISO>`：只读检查部署 hash 与
+  manifest、单 EC 写者、`mode=live`、1 s 峰值有效（带 4T 短负载）、热遥测可读、
+  `cur_state` 可读、两域 journal 起点、`SystemMaxUse=2G`，最后打印 `PREFLIGHT: OK`。
 - **判新窗口优先用仓库脚本**：`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl
   /var/lib/sv/evidence/soak.jsonl --since ... --until ...`。已安装的
   `/usr/bin/sv-soak-verdict` 只有 `--self-test` PASS 且输出含
