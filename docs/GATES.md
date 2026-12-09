@@ -81,22 +81,30 @@ shipped 文件；不要把两套值混在一条断言里。
   不再用 `error|failed` 英文关键词）。
 - `trust_lost`：窗内 `skin trust lost` 的次数（安全方向，但必须计数）。
 
-## 六、24 h 窗口的最低日志保留要求（r228 S2）
+## 六、24 h 窗口的最低日志保留要求（r228 S2 / r229 S2b）
 
 `soak.jsonl` 的 `journal_errors` / `trust_lost` 是**采样当时**测量的，事后重判不依赖 journal；
-但 `soak-verdict.py` 里另外两项是**事后**读 journal 的（`manual override` 误报行数、
-采样缺口对应的 suspend 数）。因此开窗的最低要求是：**判定当日仍保留窗口起点之前的
-系统 journal**，即 `journalctl --no-pager --reverse -n 1 -o short-iso` 的第一条不晚于
-`--since`（`journalctl --no-pager -o short-iso | head -1`；注意 `--reverse -n 1` 取的是
-**最新**一条，不是最早）。
+但 `soak-verdict.py` 里另外两项是**事后**读 journal 的：manual-override 误报行数用
+`journalctl --system -u sv.service`，采样缺口对应的 suspend 数用 `journalctl --system`。
+因此开窗的最低要求是：**判定当日这两个域各自都还保留窗口起点之前的日志**。最早一条的
+取法是 `journalctl --system [-u sv.service] -o short-iso | head -1`；
+`--reverse -n 1` 取的是**最新**一条，不能用。
 
 - 本机原 `SystemMaxUse=64M` 只留约 17 h（r227 实测），窗口前 16 h 57 m 的日志被 vacuum，
   两项事后检查读到 0 却报 PASS（**盲 PASS**）。2026-12-09 实测还有 ~130 MB/h 的
   `xwayland-satell` 日志风暴；已把 `zz-limits.conf` 提到 `SystemMaxUse=2G`（本机 `/`
   还有 303 G 空闲）。
-- **判定器守卫**：`soak-verdict.py` 先把 journal 第一条与 `--since` 比；起点晚于 `--since`
-  时，`journal covers the window start`、suspend 对齐、manual-override 三项一律 FAIL
-  并打印 `NOT MEASURED` 与缺失时长，不再静默 PASS。journalctl 读不到同样算 FAIL。
-- 开窗前自检：`journalctl --system -u sv --since '<24 h 前>' | head -1` 必须有输出；
-  开窗期间不要 `systemctl restart systemd-journald`、不要手工 vacuum、不要在窗口内改日志容量。
-  `soak-verdict.py --self-test` 用 stub `journalctl` 覆盖"起点晚于 --since"和"读不到"两种形状。
+- **判定器守卫**：两个域分别取最早一条并与 `--since` 比；任一域起点晚于 `--since`，
+  对应的 `journal covers the window start (system|sv.service)` 与依赖它的检查一律 FAIL
+  并打印 `NOT MEASURED` 和该域自己的缺失时长；journalctl 读不到同样算 FAIL。
+  两域不同步是常态（实测 system 首条 `23:11:02Z`、sv.service `23:13:45Z`，差 162.9 s），
+  不能共用一个覆盖结论。
+- 开窗前自检：`journalctl --system -u sv.service --since '<24 h 前>' | head -1` 和
+  `journalctl --system --since '<24 h 前>' | head -1` 都必须有输出；开窗期间不要
+  `systemctl restart systemd-journald`、不要手工 vacuum、不要在窗口内改日志容量。
+  `soak-verdict.py --self-test` 用 stub `journalctl` 覆盖“system 覆盖但 sv 不覆盖”、
+  “起点晚于 --since”和“读不到”三种形状。
+- **判新窗口必须用仓库脚本**：`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl
+  /var/lib/sv/evidence/soak.jsonl --since ... --until ...`。`/usr/bin/sv-soak-verdict`
+  是旧 apt 包（sha256 `9b72d494…`），没有域守卫和 `released + override:0` 修正，
+  **不得**用它判新窗口；部署新版前一律显式用仓库脚本。

@@ -385,6 +385,12 @@ pub struct SkinTrust {
     die_lag: Option<f64>,
     power_lag: Option<f64>,
     vr_lag: Option<f64>,
+    /// BOOTTIME of the last sample whose INSTANT power was above the fit's 21 W domain
+    /// (TASKS r229 S1b). After the power drops back inside, the die/power/VR lags still carry
+    /// the spike for about two skin time constants: judging a lagging die against the current
+    /// skin is a domain RE-ENTRY transient, not a stuck sensor. The steady-state votes stand
+    /// down for one `SKIN_LAG_TAU_S` after this time; range/freeze/hard lines still run.
+    last_out_of_domain: Option<BootTime>,
     reason: &'static str,
 }
 
@@ -415,6 +421,7 @@ impl SkinTrust {
             die_lag: None,
             power_lag: None,
             vr_lag: None,
+            last_out_of_domain: None,
             reason: "",
         }
     }
@@ -441,6 +448,9 @@ impl SkinTrust {
     /// Low-pass the die and the power with the skin's own time constant, so the steady-state
     /// envelope is compared against a lagging die rather than an instant one.
     fn observe(&mut self, s: &SkinSample, now: BootTime) {
+        if s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W) {
+            self.last_out_of_domain = Some(now);
+        }
         let dt = self
             .last_ts
             .map_or(f64::from(u32::MAX), |t0| now.saturating_since(t0) as f64);
@@ -553,8 +563,20 @@ impl SkinTrust {
         // (the vendor 0xFF path runs 28 W, VR 53, skin 31; both fits were calibrated at
         // 3-20 W / VR 45-52). The range check and the hard lines still protect.
         let in_domain = !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W);
+        // TASKS r229 S1b: the `in_domain` test above uses the INSTANT power (the lag needs
+        // ~2 tau to come back down, and the live false trip happened on the very first
+        // in-domain tick after a 28 W spike). Two more conditions make it a steady-state
+        // test: the low-passed power must be back in the domain too, and one skin time
+        // constant must have elapsed since the last out-of-domain sample so the lagged die
+        // has unwound. This is a validity window, not a threshold relaxation: range, VR
+        // corroboration, freeze, the 42 C skin gate and the die reflex all still run.
+        let lag_unwound = self
+            .last_out_of_domain
+            .is_none_or(|at| now.saturating_since(at) >= SKIN_LAG_TAU_S as u64);
+        let steady =
+            in_domain && lag_unwound && self.power_lag.is_none_or(|p| p <= SKIN_ENVELOPE_MAX_W);
         if !s.idle_released
-            && in_domain
+            && steady
             && let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag)
         {
             // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
@@ -564,7 +586,7 @@ impl SkinTrust {
             }
         }
 
-        if let (true, Some(vr_lag)) = (in_domain, self.vr_lag) {
+        if let (true, Some(vr_lag)) = (steady, self.vr_lag) {
             let expect = VR_A + VR_B * vr_lag;
             if f64::from(v) < expect - f64::from(VR_TOL_C) - f64::from(VR_VOTE_MARGIN_C) {
                 // TASKS S0: a lone VR disagreement is NOT a fault. The line is a steady-state
@@ -1356,6 +1378,52 @@ mod tests {
         assert!(
             trusted,
             "a lagging die after a power step is not a fault: {}",
+            tr.reason()
+        );
+    }
+
+    /// TASKS r229 S1b: after a >21 W vendor spike the INSTANT power is back inside the
+    /// envelope's domain while the die/power/VR lags still carry the spike. That is a domain
+    /// RE-ENTRY transient (live 2026-12-09 11:38:45: 28 W -> 11.7 W, die 50, skin 30.15,
+    /// `skin below the die envelope`), not a stuck sensor. The steady-state votes must stand
+    /// down until the lag has had a full skin time constant to unwind.
+    #[test]
+    fn a_domain_reentry_with_a_lagged_die_does_not_trip_the_steady_state_votes() {
+        let mut tr = primed();
+        hold(
+            &mut tr,
+            &s(Some(34), Some(34), Some(60), Some(45), Some(15.0)),
+            JUDGE,
+            JUDGE + 300,
+        );
+        assert!(
+            tr.trusted(),
+            "the in-domain warm-up is healthy: {}",
+            tr.reason()
+        );
+        // 8T/performance-shaped spike: outside the fit, so the vote is already skipped here.
+        hold(
+            &mut tr,
+            &s(Some(30), Some(30), Some(78), Some(51), Some(28.0)),
+            JUDGE + 300,
+            JUDGE + 540,
+        );
+        assert!(
+            tr.trusted(),
+            "the spike itself is out of domain: {}",
+            tr.reason()
+        );
+        // Back to ~15 W INSTANT; the lags still remember 28 W / die 78.
+        let mut trusted = true;
+        for i in 0..24u64 {
+            trusted &= tr.step(
+                &s(Some(30), Some(30), Some(55), Some(48), Some(15.0)),
+                t(JUDGE + 540 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "instant power inside the domain with a lagged die is re-entry, not a fault: {}",
             tr.reason()
         );
     }

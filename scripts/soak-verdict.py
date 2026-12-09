@@ -67,22 +67,21 @@ def suspends_since(since: str, until: str | None = None) -> int:
     return out.count("PM: suspend entry")
 
 
-def journal_first_entry() -> datetime | None:
+def journal_first_entry(sv_unit: bool = False) -> datetime | None:
     """The earliest RETAINED journal entry as a UTC instant, or None if unmeasurable.
 
-    A failed read is None -- never "the window start" -- so a missing journal cannot be
-    mistaken for a clean one (TASKS r228 S2).
+    `sv_unit=True` asks for the `sv.service` domain (`--system -u sv.service`), otherwise the
+    whole system domain. The two are measured SEPARATELY (TASKS r229 S2b): the post-hoc checks
+    that use them read different journal queries, so a shared answer can PASS on coverage that
+    the other domain does not have. A failed read is None -- never "the window start".
     """
     # `journalctl --reverse -n 1` gives the NEWEST entry (the -n tail is taken first, then
     # reversed), so do NOT use it here. Stream the journal in its default oldest-first order
     # and read ONE line, then stop: a 50 MB journal must not be buffered into memory.
-    cmd = [
-        "journalctl",
-        "--no-pager",
-        "-o",
-        "json",
-        "--output-fields=__REALTIME_TIMESTAMP",
-    ]
+    cmd = ["journalctl", "--system", "--no-pager"]
+    if sv_unit:
+        cmd += ["-u", "sv.service"]
+    cmd += ["-o", "json", "--output-fields=__REALTIME_TIMESTAMP"]
     try:
         with subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
@@ -109,31 +108,36 @@ def journal_first_entry() -> datetime | None:
         return None
 
 
-def journal_coverage(since: datetime, until: datetime | None = None) -> tuple[bool, str]:
-    """Whether the retained journal reaches back to `--since` (TASKS r228 S2).
+def journal_coverage(
+    since: datetime,
+    until: datetime | None = None,
+    sv_unit: bool = False,
+) -> tuple[bool, str]:
+    """Whether one journal DOMAIN reaches back to `--since` (TASKS r228 S2 / r229 S2b).
 
-    The verdict reads the journal AFTER the fact for manual-override lines and suspends. If
-    journald vacuumed the first part of the window, those counts return 0 and used to PASS a
-    check that was never measured. Every journal-dependent check must be FAIL / NOT MEASURED
-    in that case, and the summary must name the missing interval.
+    The verdict reads the journal AFTER the fact for manual-override lines (`-u sv.service`)
+    and suspends (`--system`). Each domain must cover the window on its own; otherwise the
+    corresponding count reads 0 for a check that was never measured. A failing domain is
+    FAIL / NOT MEASURED and the detail names its own missing interval.
     """
+    domain = "sv.service" if sv_unit else "system"
     if since.tzinfo is None:
         since = since.astimezone()
     if until is not None and until.tzinfo is None:
         until = until.astimezone()
-    first = journal_first_entry()
+    first = journal_first_entry(sv_unit)
     if first is None:
         return (
             False,
-            "journal start NOT MEASURED (journalctl could not report its earliest entry): "
-            "manual-override and suspend checks cannot PASS",
+            f"{domain} journal start NOT MEASURED (journalctl could not report its earliest "
+            "entry): manual-override and suspend checks cannot PASS",
         )
     if until is not None and until < since:
         return False, f"declared window ends before it starts ({since.isoformat()} .. {until.isoformat()})"
     if first <= since:
         return True, (
-            f"journal starts {first.isoformat()} (<= --since {since.isoformat()}): "
-            "post-hoc journal checks can be measured"
+            f"{domain} journal starts {first.isoformat()} (<= --since {since.isoformat()}): "
+            "its post-hoc journal checks can be measured"
         )
     end = until or datetime.now(tz=timezone.utc)
     if first > end:
@@ -142,9 +146,9 @@ def journal_coverage(since: datetime, until: datetime | None = None) -> tuple[bo
         missing_h = (first - since).total_seconds() / 3600
     return (
         False,
-        f"journal starts {first.isoformat()} AFTER --since {since.isoformat()}: "
-        f"{missing_h:.2f} h of the window is NOT in the journal; "
-        "manual-override and suspend checks are NOT MEASURED (FAIL)",
+        f"{domain} journal starts {first.isoformat()} AFTER --since {since.isoformat()}: "
+        f"{missing_h:.2f} h of the window is NOT in the {domain} journal; "
+        f"{'manual-override' if sv_unit else 'suspend'} check is NOT MEASURED (FAIL)",
     )
 
 
@@ -900,16 +904,20 @@ def _self_test() -> int:
 
     jsince = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
 
-    def with_stub_journal(us: str | None, fn):
+    def with_stub_journal(system_us: str | None, sv_us: str | None, fn):
         tmp = Path(tempfile.mkdtemp())
         bindir = tmp / "bin"
         bindir.mkdir()
         script = bindir / "journalctl"
-        if us is None:
-            script.write_text("#!/bin/sh\nexit 1\n")
-        else:
-            payload = json.dumps({"__REALTIME_TIMESTAMP": us})
-            script.write_text("#!/usr/bin/env python3\nprint(" + repr(payload) + ")\n")
+        body = ["#!/usr/bin/env python3", "import sys"]
+        for arg, marker, us in (("-u", '"-u" in sys.argv', sv_us),
+                                ("system", '"-u" not in sys.argv', system_us)):
+            if us is None:
+                body.append(f"if {marker}: sys.exit(1)")
+            else:
+                payload = json.dumps({"__REALTIME_TIMESTAMP": us})
+                body.append(f"if {marker}: print(" + repr(payload) + ")")
+        script.write_text("\n".join(body) + "\n")
         script.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
         old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
@@ -921,15 +929,23 @@ def _self_test() -> int:
             bindir.rmdir()
             tmp.rmdir()
 
-    early = with_stub_journal(
-        str(int((jsince.timestamp() - 3600) * 1_000_000)),
-        lambda: journal_coverage(jsince, None),
+    early_us = str(int((jsince.timestamp() - 3600) * 1_000_000))
+    late_us = str(int((jsince.timestamp() + 3600) * 1_000_000))
+    early = with_stub_journal(early_us, early_us, lambda: journal_coverage(jsince, None))
+    late = with_stub_journal(late_us, late_us, lambda: journal_coverage(jsince, None))
+    unmeasurable = with_stub_journal(None, None, lambda: journal_coverage(jsince, None))
+    # TASKS r229 S2b: system covered but sv.service NOT -- the manual-override check must be
+    # NOT MEASURED even though a shared-domain guard would have PASSed it. A failed sv query
+    # is NOT MEASURED too.
+    split = with_stub_journal(
+        early_us, late_us, lambda: journal_coverage(jsince, None, sv_unit=True)
     )
-    late = with_stub_journal(
-        str(int((jsince.timestamp() + 3600) * 1_000_000)),
-        lambda: journal_coverage(jsince, None),
+    sv_failed = with_stub_journal(
+        early_us, None, lambda: journal_coverage(jsince, None, sv_unit=True)
     )
-    unmeasurable = with_stub_journal(None, lambda: journal_coverage(jsince, None))
+    sv_early = with_stub_journal(
+        early_us, early_us, lambda: journal_coverage(jsince, None, sv_unit=True)
+    )
     journal_ok = (
         early[0] is True
         and late[0] is False
@@ -937,6 +953,14 @@ def _self_test() -> int:
         and "1.00 h" in late[1]
         and unmeasurable[0] is False
         and "NOT MEASURED" in unmeasurable[1]
+        and split[0] is False
+        and "sv.service" in split[1]
+        and "NOT MEASURED" in split[1]
+        and "1.00 h" in split[1]
+        and sv_failed[0] is False
+        and "sv.service" in sv_failed[1]
+        and "NOT MEASURED" in sv_failed[1]
+        and sv_early[0] is True
     )
 
     # TASKS r118 T195: the action line comes from the ROW, not from `/etc/sv.conf` at verdict
@@ -1034,11 +1058,13 @@ def main() -> int:
         status = "PASS" if ok is True else ("NOT EXERCISED" if ok is None else "FAIL")
         checks.append((label, status, detail))
 
-    # TASKS r228 S2: decide ONCE whether the retained journal reaches the window start. A
-    # vacuumed journal makes the two post-hoc journal counts below read 0; without this guard
-    # they PASS a check that was never measured.
-    journal_ok, journal_detail = journal_coverage(since, until)
-    check("journal covers the window start", journal_ok, journal_detail)
+    # TASKS r228 S2 / r229 S2b: measure coverage in EACH domain the post-hoc checks use.
+    # A vacuumed journal makes those counts read 0; without this guard they PASS a check that
+    # was never measured. The sv.service and system domains have different first entries.
+    system_ok, system_detail = journal_coverage(since, until, sv_unit=False)
+    sv_ok, sv_detail = journal_coverage(since, until, sv_unit=True)
+    check("journal covers the window start (system)", system_ok, system_detail)
+    check("journal covers the window start (sv.service)", sv_ok, sv_detail)
 
     check(f"soak length >= {args.min_hours:g} h", span_h >= args.min_hours, f"{span_h:.2f} h")
     check("every sample reached the executor",
@@ -1143,12 +1169,12 @@ def main() -> int:
         except ValueError:
             return stamp.replace("T", " ")[:19]
 
-    suspends = suspends_since(local_arg(first), local_arg(last)) if journal_ok else 0
+    suspends = suspends_since(local_arg(first), local_arg(last)) if system_ok else 0
     check(
         "every sampling gap is accounted for by a suspend",
-        (len(big) <= suspends) if journal_ok else False,
+        (len(big) <= suspends) if system_ok else False,
         f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal"
-        + ("" if journal_ok else "; NOT MEASURED: " + journal_detail),
+        + ("" if system_ok else "; NOT MEASURED: " + system_detail),
     )
 
     manual_auto, manual_zero, continuous_bad, released_override = ownership_conflicts(rows)
@@ -1161,22 +1187,21 @@ def main() -> int:
     )
 
     manual_rows = sum(1 for r in rows if r.get("fan_source") == "manual")
-    fp_lines = manual_override_lines(local_arg(first), local_arg(last)) if journal_ok else 0
-    fp_status = (
-        manual_log_false_positive(fp_lines, manual_rows) if journal_ok else False
-    )
+    fp_lines = manual_override_lines(local_arg(first), local_arg(last)) if sv_ok else 0
+    fp_status = manual_log_false_positive(fp_lines, manual_rows) if sv_ok else False
     check(
         "no false 'manual override' while nobody owned the fan",
         fp_status,
         f"{fp_lines} log line(s), {manual_rows} manual row(s)"
-        + ("" if journal_ok else "; NOT MEASURED: " + journal_detail),
+        + ("" if sv_ok else "; NOT MEASURED: " + sv_detail),
     )
 
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
     print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"
           f"  (of {len(all_rows)} rows in the file, {malformed} malformed skipped)")
-    print(f"journal coverage: {journal_detail}")
+    print(f"journal coverage (system): {system_detail}")
+    print(f"journal coverage (sv.service): {sv_detail}")
     # A single-sample window has no intervals and a zero span; print it rather than dividing by 0.
     largest_gap = max(intervals) if intervals else 0.0
     coverage = (len(rows) / (span_h * 12) * 100) if span_h > 0 else 0.0
