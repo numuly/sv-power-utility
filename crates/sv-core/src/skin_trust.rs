@@ -103,6 +103,36 @@ const VR_B: f64 = 1.117;
 /// 2026-10-10 (idle residual ~+5 C, right on a two-sided threshold).
 pub const VR_TOL_C: i32 = 6;
 
+/// The highest VR lag at which the VR-envelope vote is trusted, in °C (TASKS r235 S1).
+///
+/// The fit `skin ~= VR_A + VR_B*vr` is a steady-state relation measured with the fan holding
+/// the skin; at load (VR 45-52) it is systematically HIGH, and `SKIN-THERMAL` §9.1 records the
+/// measured residual: 48-52 band median -2.63 °C, up to -11.7 °C at vr >= 52. Our own r234a
+/// data (17 W, duty 41 %) has vr 44.7-45.8 with skin 29.15 against a fit line of 36.7-37.9:
+/// a ~7.5 °C bias. Below 42 the residual stays inside the existing 3 °C closed-loop allowance
+/// (idle VR 30-40), so that is the validity domain. ABOVE it the vote is NOT JUDGED (counted in
+/// `vr_out_of_domain_ticks`), never turned into a silent pass; the die envelope, range, freeze,
+/// the 42 °C gate and the die reflex all still run.
+pub const VR_VALID_MAX_C: f64 = 42.0;
+
+/// The measured closed-loop bias of the VR fit at `vr_lag`, in °C (TASKS r235 S1).
+///
+/// Positive = the fit sits LOW (safe: a real skin reads above the line anyway). The
+/// `SKIN-THERMAL §9.1` residual table only records NEGATIVE bias above the validity domain
+/// (48-52: -2.63; >= 52: up to -11.7), and our r234a points at 44.7-45.8 are ~-7.5. Inside
+/// the domain (<= 42) the measured residual is within the existing 3 °C allowance, so the
+/// correction there is zero -- this is NOT a blanket margin, it is a band table that is empty
+/// below the domain boundary.
+fn vr_residual_c(vr_lag: f64) -> f64 {
+    if vr_lag <= VR_VALID_MAX_C {
+        0.0
+    } else {
+        // Not reached by the vote (the domain test above skips first); kept explicit so the
+        // table can never be mistaken for "no known bias".
+        2.63
+    }
+}
+
 /// Allowance on the die-envelope vote, in °C (TASKS S1, round 24, option B).
 ///
 /// The vote compares an INSTANT skin reading against a LOW-PASSED die (τ = 137 s) and against
@@ -409,6 +439,10 @@ pub struct SkinTrust {
     /// skin is a domain RE-ENTRY transient, not a stuck sensor. The steady-state votes stand
     /// down for one `SKIN_LAG_TAU_S` after this time; range/freeze/hard lines still run.
     last_out_of_domain: Option<BootTime>,
+    /// Ticks whose VR lag was ABOVE [`VR_VALID_MAX_C`], i.e. the VR vote was skipped because
+    /// the fit has no resolution there (TASKS r235 S1). A counter, not a boolean: the point
+    /// is to prove high-VR ticks are NOT JUDGED rather than silently passed.
+    vr_out_of_domain_ticks: u64,
     reason: &'static str,
 }
 
@@ -440,6 +474,7 @@ impl SkinTrust {
             power_lag: None,
             vr_lag: None,
             last_out_of_domain: None,
+            vr_out_of_domain_ticks: 0,
             reason: "",
         }
     }
@@ -454,6 +489,13 @@ impl SkinTrust {
     #[must_use]
     pub const fn reason(&self) -> &'static str {
         self.reason
+    }
+
+    /// How many ticks skipped the VR vote because the VR lag was above [`VR_VALID_MAX_C`]
+    /// (TASKS r235 S1). Monotonic; used by tests and evidence to show "not judged".
+    #[must_use]
+    pub const fn vr_out_of_domain_ticks(&self) -> u64 {
+        self.vr_out_of_domain_ticks
     }
 
     /// How long trust has been lost, or `None` while it is held.
@@ -563,7 +605,7 @@ impl SkinTrust {
         any && max - min >= SKIN_FREEZE_DUTY_DELTA_PCT
     }
 
-    fn vote(&self, s: &SkinSample, now: BootTime) -> Option<&'static str> {
+    fn vote(&mut self, s: &SkinSample, now: BootTime) -> Option<&'static str> {
         let skin = s.skin_max();
         match skin {
             None => return Some("skin unreadable"),
@@ -613,8 +655,17 @@ impl SkinTrust {
             }
         }
 
-        if let (true, Some(vr_lag)) = (steady, self.vr_lag) {
-            let expect = VR_A + VR_B * vr_lag;
+        if let Some(vr_lag) = self.vr_lag
+            && vr_lag > VR_VALID_MAX_C
+        {
+            // TASKS r235 S1: outside the fit's measured validity the VR vote is NOT JUDGED.
+            // Counting it (rather than returning "pass") is what keeps the distinction visible.
+            self.vr_out_of_domain_ticks = self.vr_out_of_domain_ticks.saturating_add(1);
+        }
+        if let (true, Some(vr_lag)) = (steady, self.vr_lag)
+            && vr_lag <= VR_VALID_MAX_C
+        {
+            let expect = VR_A + VR_B * vr_lag + vr_residual_c(vr_lag);
             if f64::from(v) < expect - f64::from(VR_TOL_C) - f64::from(VR_VOTE_MARGIN_C) {
                 // TASKS S0: a lone VR disagreement is NOT a fault. The line is a steady-state
                 // fit of a variable our own fan controls, so a load window crosses it
@@ -1020,9 +1071,14 @@ mod tests {
         let mut tr = primed();
         // Long enough for `move_since` to be set and then age past VR_STILL_S: the first
         // judged tick only starts the still window.
+        // TASKS r235 S1: the VR vote is only judged inside its measured validity (VR <= 42).
+        // The historical live shape was VR 60, which is now correctly NOT judged (see
+        // `a_high_vr_below_the_fit_validity_is_skipped`); this test pins the in-validity
+        // behaviour: a skin stuck low at VR 40 must still trip, and the die envelope must not
+        // be doing the work (die 45 at 15 W gives bound 16.5, so skin 20 passes that vote).
         drive(
             &mut tr,
-            &s(Some(36), Some(36), Some(45), Some(60), Some(8.0)),
+            &s(Some(20), Some(20), Some(45), Some(40), Some(15.0)),
             JUDGE,
             SKIN_DEBOUNCE_TICKS + 3,
         );
@@ -1520,6 +1576,82 @@ mod tests {
             "past one tau the lag is still unwinding, not a fault: {}",
             tr.reason()
         );
+    }
+
+    /// TASKS r235 S1: the r234a shape. VR 45.8 / skin 29.15 / die 55 / 17 W. The die envelope
+    /// says the skin is consistent (bound 25.6); the VR fit is out of its measured validity at
+    /// this VR, so it must be SKIPPED (not a pass, not a trip) and trust must hold.
+    #[test]
+    fn the_r234a_domain_shape_skips_the_vr_vote_outside_its_validity() {
+        let mut tr = primed();
+        let before = tr.vr_out_of_domain_ticks();
+        let mut trusted = true;
+        for i in 0..12u64 {
+            trusted &= tr.step(
+                &s(Some(29), Some(29), Some(55), Some(46), Some(17.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a high-VR load shape is outside the fit's validity, not a fault: {}",
+            tr.reason()
+        );
+        assert!(
+            tr.vr_out_of_domain_ticks() > before + 10,
+            "the high-VR ticks must be counted as NOT JUDGED, not silently passed"
+        );
+    }
+
+    /// TASKS r235 S1: the r227-like shape (VR 48.95 / skin 27.25 / die 37 / 3.87 W). Same
+    /// reason: high VR is outside the fit's validity; the die envelope is consistent here.
+    #[test]
+    fn the_r227_shape_skips_the_vr_vote_outside_its_validity() {
+        let mut tr = primed();
+        let mut trusted = true;
+        for i in 0..12u64 {
+            trusted &= tr.step(
+                &s(Some(27), Some(27), Some(37), Some(49), Some(4.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "the r227 re-entry shape must not trip on the high-VR fit: {}",
+            tr.reason()
+        );
+    }
+
+    /// TASKS r235 S1: inside the validity domain a genuinely stuck-low skin must still trip
+    /// through the VR vote (the die envelope does not testify here: die 45 / 15 W bound 16.5).
+    #[test]
+    fn a_low_vr_stuck_skin_still_trips() {
+        let mut tr = primed();
+        let mut trusted = true;
+        for i in 0..8u64 {
+            trusted &= tr.step(
+                &s(Some(20), Some(20), Some(45), Some(40), Some(15.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(!trusted, "a stuck-low skin at low VR must trip");
+        assert_eq!(tr.reason(), "skin below the VR envelope");
+    }
+
+    /// TASKS r235 S1: high VR + a hot die. The VR vote is skipped, but the die envelope must
+    /// still catch the stuck-low skin; skipping VR must never disable the safety net.
+    #[test]
+    fn a_high_vr_stuck_skin_still_trips_on_the_die_envelope() {
+        let mut tr = primed();
+        let mut trusted = true;
+        for i in 0..8u64 {
+            trusted &= tr.step(
+                &s(Some(30), Some(30), Some(70), Some(49), Some(15.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(!trusted, "the die envelope must still catch this");
+        assert_eq!(tr.reason(), "skin below the die envelope");
     }
 
     #[test]

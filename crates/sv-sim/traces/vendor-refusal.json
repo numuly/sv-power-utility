@@ -504,14 +504,6 @@
       "text": "fan duty: 100% -> 100% (skin=Some(28.70814) die=54 trusted=true)"
     },
     {
-      "at": 870,
-      "text": "skin trust lost (skin below the VR envelope): driving the fan from the die envelope"
-    },
-    {
-      "at": 870,
-      "text": "skin-first: skin=Some(33)C die=53C trusted=false: quiet -> cool"
-    },
-    {
       "at": 875,
       "text": "warn: enter-vendor-perf refused (sim)"
     },
@@ -521,7 +513,7 @@
     },
     {
       "at": 875,
-      "text": "fan duty: 100% -> 100% (skin=Some(33.0) die=53 trusted=false)"
+      "text": "fan duty: 100% -> 100% (skin=Some(28.272585) die=53 trusted=true)"
     },
     {
       "at": 885,
