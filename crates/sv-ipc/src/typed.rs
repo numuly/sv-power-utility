@@ -332,6 +332,16 @@ pub enum Reply {
         /// an unprivileged UI cannot read it at all. A rate needs two samples and a time
         /// delta, which a long-lived process has and a one-shot client does not.
         power_watts: Option<f64>,
+        /// The PEAK package power inside the interval `power_watts` was averaged over, in watts
+        /// (TASKS r233 S1, additive).
+        ///
+        /// `energy_uj` is a counter sampled once per request, so `power_watts` is a MEAN over
+        /// the whole gap (5 s for a governor tick) and a 1-2 s vendor excursion to 22-28 W
+        /// averages down to ~18 W. The executor keeps a 1 s RAPL sampler and reports the
+        /// interval's maximum here, so the skin-trust domain guard can see the spike.
+        /// `None` on an executor that predates the field, and on a window with no samples.
+        #[serde(default)]
+        power_peak_w: Option<f64>,
         /// The window `power_watts` was averaged over, in seconds (TASKS S4, F7).
         ///
         /// `energy_uj` is a cumulative counter, so every rate is an average since the previous
@@ -495,6 +505,7 @@ mod tests {
                 pl_mode: None,
                 power_mode: None,
                 power_watts: Some(3.5),
+                power_peak_w: None,
                 power_window_s: None,
                 effective_tier: None,
                 limits_known: false,

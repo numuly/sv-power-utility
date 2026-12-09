@@ -194,6 +194,15 @@ pub fn delta_hi_c(p_w: f64) -> f64 {
     interp(&DELTA_HI, p_w)
 }
 
+/// The power the domain test uses: the tick's average OR its short-window peak, whichever is
+/// higher (TASKS r233 S1). `None` only when neither is known.
+fn domain_power(s: &SkinSample) -> Option<f64> {
+    match (s.power_w, s.power_peak_w) {
+        (Some(avg), Some(peak)) => Some(avg.max(peak)),
+        (avg, peak) => avg.or(peak),
+    }
+}
+
 /// The conservative surface estimate used by L1 when the skin cannot be trusted.
 ///
 /// A missing power reading falls back to the lowest sampled power, whose `Delta` is the
@@ -305,6 +314,15 @@ pub struct SkinSample {
     pub vr_c: Option<i32>,
     /// Package power in watts from the executor's RAPL sampling, if available.
     pub power_w: Option<f64>,
+    /// The PEAK package power seen inside this tick's interval, in watts (TASKS r233 S1).
+    ///
+    /// `power_w` is an average over the whole gap since the previous sample (5 s for a
+    /// governor tick), so a 1-2 s vendor excursion to 22-28 W averages down to ~18 W and is
+    /// INVISIBLE to the domain test. That is the hole the r232 field data exposed: a 1 s
+    /// 22-28 W spike with `sv` still printing ~17 W tripped `skin below the die envelope`.
+    /// The executor samples RAPL at 1 s in the background and reports the interval's maximum
+    /// here; the trust vote uses `max(power_w, power_peak_w)` for the domain test only.
+    pub power_peak_w: Option<f64>,
     /// The continuous fan's duty in percent that was in force during this tick.
     ///
     /// `None` only when the continuous fan is NOT configured (the EC curve owns the fan), so
@@ -448,7 +466,10 @@ impl SkinTrust {
     /// Low-pass the die and the power with the skin's own time constant, so the steady-state
     /// envelope is compared against a lagging die rather than an instant one.
     fn observe(&mut self, s: &SkinSample, now: BootTime) {
-        if s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W) {
+        // TASKS r233 S1: the EQUIVALENT power for the domain test is the tick's average OR
+        // its peak. A 1-2 s vendor excursion to 22-28 W averaged into a 5 s tick reads ~18 W,
+        // so the average alone lets the hold-off miss the spike (r232 field data).
+        if domain_power(s).is_some_and(|p| p > SKIN_ENVELOPE_MAX_W) {
             self.last_out_of_domain = Some(now);
         }
         let dt = self
@@ -562,7 +583,7 @@ impl SkinTrust {
         // TASKS r40 S1: above the measured power envelope NEITHER steady-state fit is valid
         // (the vendor 0xFF path runs 28 W, VR 53, skin 31; both fits were calibrated at
         // 3-20 W / VR 45-52). The range check and the hard lines still protect.
-        let in_domain = !s.power_w.is_some_and(|p| p > SKIN_ENVELOPE_MAX_W);
+        let in_domain = !domain_power(s).is_some_and(|p| p > SKIN_ENVELOPE_MAX_W);
         // TASKS r229 S1b: the `in_domain` test above uses the INSTANT power (the lag needs
         // ~2 tau to come back down, and the live false trip happened on the very first
         // in-domain tick after a 28 W spike). Two more conditions make it a steady-state
@@ -570,9 +591,15 @@ impl SkinTrust {
         // constant must have elapsed since the last out-of-domain sample so the lagged die
         // has unwound. This is a validity window, not a threshold relaxation: range, VR
         // corroboration, freeze, the 42 C skin gate and the die reflex all still run.
+        // TASKS r233 S1: hold off for TWO skin time constants (2 tau = ~95 % of the way the
+        // die/power lag has unwound), not one. The reviewer's requirement is explicit: a
+        // re-entry "> 137 s after the spike with the lag still high" must not trip. This is a
+        // physical settling time, not a threshold relaxation -- the thresholds and the
+        // validity envelope are untouched, and a genuinely stuck sensor still trips once the
+        // lag has settled.
         let lag_unwound = self
             .last_out_of_domain
-            .is_none_or(|at| now.saturating_since(at) >= SKIN_LAG_TAU_S as u64);
+            .is_none_or(|at| now.saturating_since(at) >= (SKIN_LAG_TAU_S * 2.0) as u64);
         let steady =
             in_domain && lag_unwound && self.power_lag.is_none_or(|p| p <= SKIN_ENVELOPE_MAX_W);
         if !s.idle_released
@@ -714,6 +741,7 @@ mod tests {
             die_c: die,
             vr_c: vr,
             power_w: pw,
+            power_peak_w: None,
             fan_duty_pct: None,
             fan_source: None,
             idle_released: false,
@@ -1424,6 +1452,72 @@ mod tests {
         assert!(
             trusted,
             "instant power inside the domain with a lagged die is re-entry, not a fault: {}",
+            tr.reason()
+        );
+    }
+
+    /// TASKS r233 S1: a 1-2 s vendor excursion that the 5 s AVERAGE hides (r232: 1 s RAPL
+    /// 22-28 W, `sv` power ~17 W) must still arm the domain hold-off. Without the peak the
+    /// lagged die (from the 16 W load) trips `skin below the die envelope` ~50 s later.
+    #[test]
+    fn a_short_spike_hidden_by_the_average_still_holds_off_the_steady_state_votes() {
+        let mut tr = primed();
+        // 16 W load, warm skin, lagged die settles high.
+        hold(
+            &mut tr,
+            &s(Some(34), Some(34), Some(60), Some(45), Some(16.0)),
+            JUDGE,
+            JUDGE + 300,
+        );
+        assert!(tr.trusted(), "the 16 W warm-up is healthy: {}", tr.reason());
+        // One tick carries the 1 s peak of a 28 W excursion but an average of 16 W.
+        let mut spike = s(Some(34), Some(34), Some(60), Some(45), Some(16.0));
+        spike.power_peak_w = Some(28.0);
+        assert!(
+            tr.step(&spike, t(JUDGE + 300)),
+            "the spike tick itself must not trip: {}",
+            tr.reason()
+        );
+        // Load ends; the skin cools under the fan while die/power lags still carry the heat.
+        let mut trusted = true;
+        for i in 0..30u64 {
+            trusted &= tr.step(
+                &s(Some(30), Some(30), Some(58), Some(45), Some(16.0)),
+                t(JUDGE + 305 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a spike the average hid is a re-entry transient, not a stuck skin: {}",
+            tr.reason()
+        );
+    }
+
+    /// TASKS r233 S1: the hold-off covers the whole lag settling, not just one tau. Even
+    /// past 137 s the lagged die can still be high; a slow re-entry must not trip.
+    #[test]
+    fn a_spike_reentry_past_one_tau_still_does_not_trip_on_a_lagged_die() {
+        let mut tr = primed();
+        hold(
+            &mut tr,
+            &s(Some(34), Some(34), Some(62), Some(46), Some(16.0)),
+            JUDGE,
+            JUDGE + 300,
+        );
+        let mut spike = s(Some(34), Some(34), Some(62), Some(46), Some(16.0));
+        spike.power_peak_w = Some(28.0);
+        tr.step(&spike, t(JUDGE + 300));
+        // 200 s (> one tau) of a still-high lagged die and a cooled skin.
+        let mut trusted = true;
+        for i in 0..40u64 {
+            trusted &= tr.step(
+                &s(Some(29), Some(29), Some(56), Some(44), Some(15.0)),
+                t(JUDGE + 305 + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "past one tau the lag is still unwinding, not a fault: {}",
             tr.reason()
         );
     }

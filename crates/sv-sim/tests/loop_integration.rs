@@ -459,6 +459,7 @@ impl HwClient for FakeHw {
         Some(Telemetry {
             status: StatusView::new(state.fan.clone(), state.profile_config.clone()),
             power_watts: state.power_w,
+            power_peak_w: None,
             skin1: state.skin_c,
             skin2: state.skin_c,
             skin_raw_c: state.skin_c.map(|c| c as f32),

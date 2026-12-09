@@ -254,6 +254,9 @@ fn main() -> ExitCode {
             None
         }
     };
+    // TASKS r233 S1: a SECOND handle for the 1 s peak sampler, opened HERE -- still privileged,
+    // for the same reason as the first (a later open fails with EACCES after the drop).
+    let rapl_peak = std::fs::File::open(RAPL).ok();
 
     // TASKS r66 T72: the single-ACCESSOR invariant, ENFORCED at startup for EVERY mode.
     // `/proc/acpi/call` is one write-then-read mailbox, so a live writer and a shadow reader
@@ -350,6 +353,13 @@ fn main() -> ExitCode {
         .with_trace_ec(trace_ec);
     if let Some(file) = rapl {
         server = server.with_rapl(file);
+        // TASKS r233 S1: the handle opened BEFORE the privilege drop drives the 1 s sampler,
+        // so a sub-tick vendor excursion (22-28 W for 1-2 s) is visible to the skin-trust
+        // domain guard even though the governor's `power_watts` is a 5 s mean.
+        match rapl_peak {
+            Some(peak_file) => server = server.with_peak_sampler(peak_file),
+            None => eprintln!("sv-hw: no 1 s power peak ({RAPL}); using the average only"),
+        }
     }
     // TASKS r125 T217: a restarted executor's first `status` must not say "nothing decided"
     // while the EC is still in 0xFF -- one EPLE read seeds the regime (live only).

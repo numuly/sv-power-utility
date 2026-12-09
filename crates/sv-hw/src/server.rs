@@ -408,6 +408,11 @@ pub struct Server<A: Acpi, J: Journal> {
     /// `snapshot`, `snapshot-lean` and the tray's 5 s refresh + menu-open all share the display
     /// baseline); the display now repeats this value instead. Never used by the telemetry path.
     rapl_last: Option<(f64, f64)>,
+    /// The rolling 1 s RAPL peak shared with the background sampler thread (r233 S1).
+    ///
+    /// `None` unless the real binary attaches it (`with_peak_sampler`): tests and the
+    /// shadow/dry-run paths do not spawn a thread, and the field then reports `null`.
+    peak: Option<std::sync::Arc<std::sync::Mutex<PeakState>>>,
     /// The RAPL counter, opened while still privileged and held open.
     ///
     /// `energy_uj` is `0400 root:root`, and the executor drops privileges on purpose, so it
@@ -479,6 +484,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             rapl: None,
             rapl_telemetry: None,
             rapl_last: None,
+            peak: None,
             rapl_file: None,
             profile_config: std::collections::BTreeMap::new(),
             power_state: None,
@@ -836,6 +842,40 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         self
     }
 
+    /// Attach a SECOND RAPL handle and start the 1 s peak sampler (TASKS r233 S1).
+    ///
+    /// The governor ticks every 5 s, so its `power_watts` is a 5 s MEAN: a 1-2 s vendor
+    /// excursion to 22-28 W averages down to ~18 W and the skin-trust domain guard never sees
+    /// it (r232 field data). `energy_uj` is `0400 root:root`, so only the executor can sample
+    /// it; the thread reads its own held handle once a second and keeps the interval maximum.
+    /// Only the real binary calls this -- tests keep `peak: None` and no thread.
+    #[must_use]
+    pub fn with_peak_sampler(mut self, file: std::fs::File) -> Self {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PeakState::default()));
+        let shared = std::sync::Arc::clone(&state);
+        let spawned = std::thread::Builder::new()
+            .name("rapl-peak".to_owned())
+            .spawn(move || peak_loop(file, shared));
+        if let Err(err) = spawned {
+            // No sampler is a degraded (average-only) guard, never a reason to refuse to run.
+            eprintln!("sv-hw: 1 s power-peak sampler did not start: {err}");
+            self.peak = None;
+        } else {
+            self.peak = Some(state);
+        }
+        self
+    }
+
+    /// The interval's peak watts, resetting the interval (TASKS r233 S1). `None` when no
+    /// sampler is attached or no 1 s sample landed in the interval.
+    fn take_peak_watts(&self) -> Option<f64> {
+        let state = self.peak.as_ref()?;
+        let mut guard = state.lock().ok()?;
+        let peak = guard.max_w.take();
+        guard.reset_at = boottime_seconds().unwrap_or(f64::INFINITY);
+        peak
+    }
+
     /// Package power from RAPL, as a rate between status reads.
     ///
     /// Sampled here rather than in the client: `energy_uj` is `0400 root:root`, so an
@@ -979,6 +1019,13 @@ impl<A: Acpi, J: Journal> Server<A, J> {
             Some((watts, window)) => (Some(watts), Some(window)),
             None => (None, None),
         };
+        // TASKS r233 S1: only the governor's lean read carries the interval peak; the display
+        // path keeps `power 3.4 W (avg 20s)` semantics and does not reset the interval.
+        let power_peak_w = if telemetry {
+            self.take_peak_watts()
+        } else {
+            None
+        };
         Reply::Status {
             mode: match self.mode {
                 RunMode::Shadow => "shadow".to_owned(),
@@ -1020,6 +1067,7 @@ impl<A: Acpi, J: Journal> Server<A, J> {
                 self.applied_mode.map(|spp| spp.name().to_owned())
             },
             power_watts,
+            power_peak_w,
             // TASKS S4 (F7): the window the number was averaged over. The governor's lean
             // read skips it (it reads `power_watts` only); the display says `avg Ns`.
             power_window_s,
@@ -1397,6 +1445,51 @@ pub fn parse_gid(etc_group: &str, group: &str) -> Option<u32> {
     })
 }
 
+/// The rolling state of the 1 s RAPL peak sampler (TASKS r233 S1).
+///
+/// `reset_at` is the instant the last telemetry read took its value; the sampler only raises
+/// `max_w` for samples after it, so each governor tick gets exactly its own interval's peak.
+#[derive(Clone, Debug, Default)]
+pub struct PeakState {
+    reset_at: f64,
+    max_w: Option<f64>,
+}
+
+/// Read the RAPL counter from an already-open handle (shared by the sampler and the status).
+fn read_energy(file: &mut std::fs::File) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = [0u8; 32];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let n = file.read(&mut buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
+}
+
+/// The 1 s sampler: a rate per second, keeping the interval maximum (TASKS r233 S1).
+///
+/// Runs for the life of the executor; a failed read or clock just skips that second. This
+/// only ever READS the RAPL counter -- it never touches the EC, so the single-writer rule is
+/// unaffected.
+fn peak_loop(mut file: std::fs::File, state: std::sync::Arc<std::sync::Mutex<PeakState>>) {
+    let mut previous: Option<(u64, f64)> = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let Some(now) = boottime_seconds() else {
+            continue;
+        };
+        let Some(energy) = read_energy(&mut file) else {
+            continue;
+        };
+        if let Some((prev_uj, prev_at)) = previous
+            && let Some((watts, _)) = rapl_rate(prev_uj, prev_at, energy, now)
+            && let Ok(mut guard) = state.lock()
+            && now > guard.reset_at
+        {
+            guard.max_w = Some(guard.max_w.map_or(watts, |max| max.max(watts)));
+        }
+        previous = Some((energy, now));
+    }
+}
+
 /// The shortest interval a RAPL rate is computed over, in seconds (TASKS S15).
 const RAPL_MIN_INTERVAL_S: f64 = 0.5;
 
@@ -1767,7 +1860,7 @@ mod tests {
         let mut s = server(RunMode::Shadow, &[]);
         assert_eq!(
             s.handle_line(r#"{"command":"status"}"#),
-            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_window_s":null,"effective_tier":null,"pl_mode":null,"limits_known":false}"#
+            r#"{"reply":"status","mode":"shadow","authoritative":false,"ppd":null,"ppd_error":null,"fan":"auto","profile_config":{},"limits":null,"power_mode":null,"power_watts":null,"power_peak_w":null,"power_window_s":null,"effective_tier":null,"pl_mode":null,"limits_known":false}"#
         );
         let mut live = server(RunMode::Live, &[]);
         assert!(

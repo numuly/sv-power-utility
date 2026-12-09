@@ -89,6 +89,7 @@ fn status_with(
         pl_mode: None,
         power_mode: None,
         power_watts: None,
+        power_peak_w: None,
         effective_tier: None,
         power_window_s: None,
         limits_known,

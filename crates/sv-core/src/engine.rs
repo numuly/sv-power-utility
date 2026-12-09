@@ -839,6 +839,9 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             die_c: Some(t),
             vr_c: telemetry.vr_c,
             power_w: telemetry.power_watts,
+            // TASKS r233 S1: the 1 s peak the executor saw inside this tick's interval, so a
+            // short vendor excursion the 5 s average hides still arms the domain hold-off.
+            power_peak_w: telemetry.power_peak_w,
             // TASKS r41 S3: ALWAYS pass the duty while the continuous fan is configured.
             // Gating it on `fan_source == Continuous` made the "fan re-acquired" edge
             // unreachable in production: at idle the duty is 0 and the source is `Released`
@@ -3421,6 +3424,7 @@ mod tests {
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
                 power_watts: Some(25.0),
+                power_peak_w: None,
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -3481,6 +3485,7 @@ mod tests {
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("override:10", BTreeMap::new()),
                 power_watts: power,
+                power_peak_w: None,
                 skin1: Some(29),
                 skin2: Some(29),
                 skin_raw_c: Some(29.65),
@@ -3630,6 +3635,7 @@ mod tests {
                 telemetry: crate::Telemetry {
                     status: crate::StatusView::new("override:10", BTreeMap::new()),
                     power_watts: power,
+                    power_peak_w: None,
                     skin1: Some(skin.round() as i32),
                     skin2: Some(skin.round() as i32),
                     skin_raw_c: Some(skin),
@@ -3726,6 +3732,7 @@ mod tests {
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("override:10", BTreeMap::new()),
                 power_watts: Some(3.0),
+                power_peak_w: None,
                 skin1: Some(29),
                 skin2: Some(29),
                 skin_raw_c: Some(29.65),
@@ -3793,6 +3800,7 @@ mod tests {
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:quiet", BTreeMap::new()),
                 power_watts: Some(power),
+                power_peak_w: None,
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -3857,6 +3865,7 @@ mod tests {
             telemetry: crate::Telemetry {
                 status: crate::StatusView::new("auto:cool", BTreeMap::new()),
                 power_watts: Some(25.0),
+                power_peak_w: None,
                 skin1: Some(30),
                 skin2: Some(30),
                 skin_raw_c: Some(30.0),
@@ -4387,6 +4396,7 @@ mod tests {
         let telemetry = crate::Telemetry {
             status: crate::StatusView::new("auto:cool", BTreeMap::new()),
             power_watts: Some(25.0),
+            power_peak_w: None,
             skin1: Some(30),
             skin2: Some(30),
             skin_raw_c: Some(30.0),
@@ -4758,6 +4768,7 @@ mod tests {
         *hw.inner.telemetry.lock().expect("telemetry lock") = Some(crate::Telemetry {
             status: crate::StatusView::new("auto:cool", BTreeMap::new()).with_pl(None, false),
             power_watts: None,
+            power_peak_w: None,
             skin1: None,
             skin2: None,
             skin_raw_c: None,
@@ -4833,6 +4844,7 @@ mod tests {
         *hw.inner.telemetry.lock().expect("telemetry lock") = Some(crate::Telemetry {
             status: crate::StatusView::new("auto:cool", BTreeMap::new()).with_pl(None, false),
             power_watts: None,
+            power_peak_w: None,
             skin1: None,
             skin2: None,
             skin_raw_c: None,
@@ -4888,6 +4900,7 @@ mod tests {
         crate::Telemetry {
             status,
             power_watts: None,
+            power_peak_w: None,
             skin1: None,
             skin2: None,
             skin_raw_c: None,

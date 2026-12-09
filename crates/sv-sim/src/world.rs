@@ -735,6 +735,8 @@ impl HwClient for SimHw {
         Some(Telemetry {
             status: StatusView::new(world.claim.clone(), world.profile_config.clone()),
             power_watts: (!world.power_none).then(|| world.plant.power_w()),
+            // The plant model has no sub-tick excursions; peak equals the average.
+            power_peak_w: (!world.power_none).then(|| world.plant.power_w()),
             skin1: Some(skin1),
             skin2: Some(skin2),
             skin_raw_c: Some(world.plant.skin1_c.max(world.plant.skin2_c) as f32),

@@ -204,6 +204,8 @@ impl HwClient for ReplayHw {
         Some(Telemetry {
             status: StatusView::new(rec.claim.clone(), rec.profile_config.clone()),
             power_watts: Some(row.power_w),
+            // Replay has no 1 s sampler; the average is all it can honestly offer.
+            power_peak_w: Some(row.power_w),
             skin1: Some(row.skin1.round() as i32),
             skin2: Some(row.skin2.round() as i32),
             skin_raw_c: Some(row.skin1.max(row.skin2) as f32),

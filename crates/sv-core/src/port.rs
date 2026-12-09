@@ -33,6 +33,11 @@ pub struct Telemetry {
     pub status: StatusView,
     /// Package power in watts (RAPL), from the same status reply.
     pub power_watts: Option<f64>,
+    /// The PEAK package power the executor saw inside this tick's interval, in watts
+    /// (TASKS r233 S1). The average above smooths a 1-2 s vendor excursion (22-28 W) down to
+    /// ~18 W, which hid the spike from the skin-trust domain guard; the executor's 1 s RAPL
+    /// sampler reports the interval maximum here. Used only by the trust vote.
+    pub power_peak_w: Option<f64>,
     /// First skin sensor (SEN2).
     pub skin1: Option<i32>,
     /// Second skin sensor (SEN3).

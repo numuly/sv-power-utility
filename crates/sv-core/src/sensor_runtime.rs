@@ -283,6 +283,7 @@ mod tests {
             die_c: Some(die),
             vr_c: Some(45),
             power_w: Some(power),
+            power_peak_w: None,
             fan_duty_pct: Some(50.0),
             fan_source: Some(crate::FanSource::Continuous),
             idle_released: false,

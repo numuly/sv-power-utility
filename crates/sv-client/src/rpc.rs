@@ -333,6 +333,7 @@ pub fn telemetry_from(status: Reply, state: EcState) -> Option<Telemetry> {
         fan,
         profile_config,
         power_watts,
+        power_peak_w,
         pl_mode,
         limits_known,
         ..
@@ -347,6 +348,7 @@ pub fn telemetry_from(status: Reply, state: EcState) -> Option<Telemetry> {
     Some(Telemetry {
         status: StatusView::new(fan, profile_config).with_pl(pl_mode, limits_known),
         power_watts,
+        power_peak_w,
         skin1: get("skin1"),
         skin2: get("skin2"),
         skin_raw_c,
@@ -450,6 +452,7 @@ mod tests {
             pl_mode: None,
             power_mode: None,
             power_watts: Some(4.0),
+            power_peak_w: None,
             power_window_s: None,
             effective_tier: None,
             limits_known: true,
