@@ -80,3 +80,23 @@ shipped 文件；不要把两套值混在一条断言里。
 - `journal_errors`：窗内 `sv`/`sv-hw` 的 **warning 及以上**日志行数（按 syslog priority，
   不再用 `error|failed` 英文关键词）。
 - `trust_lost`：窗内 `skin trust lost` 的次数（安全方向，但必须计数）。
+
+## 六、24 h 窗口的最低日志保留要求（r228 S2）
+
+`soak.jsonl` 的 `journal_errors` / `trust_lost` 是**采样当时**测量的，事后重判不依赖 journal；
+但 `soak-verdict.py` 里另外两项是**事后**读 journal 的（`manual override` 误报行数、
+采样缺口对应的 suspend 数）。因此开窗的最低要求是：**判定当日仍保留窗口起点之前的
+系统 journal**，即 `journalctl --no-pager --reverse -n 1 -o short-iso` 的第一条不晚于
+`--since`（`journalctl --no-pager -o short-iso | head -1`；注意 `--reverse -n 1` 取的是
+**最新**一条，不是最早）。
+
+- 本机原 `SystemMaxUse=64M` 只留约 17 h（r227 实测），窗口前 16 h 57 m 的日志被 vacuum，
+  两项事后检查读到 0 却报 PASS（**盲 PASS**）。2026-12-09 实测还有 ~130 MB/h 的
+  `xwayland-satell` 日志风暴；已把 `zz-limits.conf` 提到 `SystemMaxUse=2G`（本机 `/`
+  还有 303 G 空闲）。
+- **判定器守卫**：`soak-verdict.py` 先把 journal 第一条与 `--since` 比；起点晚于 `--since`
+  时，`journal covers the window start`、suspend 对齐、manual-override 三项一律 FAIL
+  并打印 `NOT MEASURED` 与缺失时长，不再静默 PASS。journalctl 读不到同样算 FAIL。
+- 开窗前自检：`journalctl --system -u sv --since '<24 h 前>' | head -1` 必须有输出；
+  开窗期间不要 `systemctl restart systemd-journald`、不要手工 vacuum、不要在窗口内改日志容量。
+  `soak-verdict.py --self-test` 用 stub `journalctl` 覆盖"起点晚于 --since"和"读不到"两种形状。

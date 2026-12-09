@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import select
 import statistics
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # TASKS r118 T196: one vocabulary for both soak tools; the installed copies sit side by side
@@ -63,6 +65,87 @@ def suspends_since(since: str, until: str | None = None) -> int:
         cmd = ["journalctl", "--since", since, "--until", until, "--no-pager"]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
     return out.count("PM: suspend entry")
+
+
+def journal_first_entry() -> datetime | None:
+    """The earliest RETAINED journal entry as a UTC instant, or None if unmeasurable.
+
+    A failed read is None -- never "the window start" -- so a missing journal cannot be
+    mistaken for a clean one (TASKS r228 S2).
+    """
+    # `journalctl --reverse -n 1` gives the NEWEST entry (the -n tail is taken first, then
+    # reversed), so do NOT use it here. Stream the journal in its default oldest-first order
+    # and read ONE line, then stop: a 50 MB journal must not be buffered into memory.
+    cmd = [
+        "journalctl",
+        "--no-pager",
+        "-o",
+        "json",
+        "--output-fields=__REALTIME_TIMESTAMP",
+    ]
+    try:
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        ) as proc:
+            ready = (
+                select.select([proc.stdout], [], [], 20)[0]
+                if proc.stdout is not None
+                else []
+            )
+            line = proc.stdout.readline() if ready and proc.stdout else ""
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not line.strip():
+        return None
+    try:
+        raw = json.loads(line).get("__REALTIME_TIMESTAMP")
+        return datetime.fromtimestamp(int(raw) / 1_000_000, tz=timezone.utc)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def journal_coverage(since: datetime, until: datetime | None = None) -> tuple[bool, str]:
+    """Whether the retained journal reaches back to `--since` (TASKS r228 S2).
+
+    The verdict reads the journal AFTER the fact for manual-override lines and suspends. If
+    journald vacuumed the first part of the window, those counts return 0 and used to PASS a
+    check that was never measured. Every journal-dependent check must be FAIL / NOT MEASURED
+    in that case, and the summary must name the missing interval.
+    """
+    if since.tzinfo is None:
+        since = since.astimezone()
+    if until is not None and until.tzinfo is None:
+        until = until.astimezone()
+    first = journal_first_entry()
+    if first is None:
+        return (
+            False,
+            "journal start NOT MEASURED (journalctl could not report its earliest entry): "
+            "manual-override and suspend checks cannot PASS",
+        )
+    if until is not None and until < since:
+        return False, f"declared window ends before it starts ({since.isoformat()} .. {until.isoformat()})"
+    if first <= since:
+        return True, (
+            f"journal starts {first.isoformat()} (<= --since {since.isoformat()}): "
+            "post-hoc journal checks can be measured"
+        )
+    end = until or datetime.now(tz=timezone.utc)
+    if first > end:
+        missing_h = (end - since).total_seconds() / 3600
+    else:
+        missing_h = (first - since).total_seconds() / 3600
+    return (
+        False,
+        f"journal starts {first.isoformat()} AFTER --since {since.isoformat()}: "
+        f"{missing_h:.2f} h of the window is NOT in the journal; "
+        "manual-override and suspend checks are NOT MEASURED (FAIL)",
+    )
 
 
 def ownership_conflicts(rows: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -470,8 +553,17 @@ def _segment_status(segment: dict) -> tuple[bool | None, str]:
         # is still the governor's and is judged as a curve (2026-11-07 H2).
         return _curve_status(segment)
     if kind in ("released", "ec"):
-        # A positive override under `released`/`ec` contradicts the published source. Do not
-        # quietly call it idle: report it as unknown and judge nothing.
+        # TASKS r228 S4: `override:0` is the NORMAL released shape -- the summary's
+        # `ownership_conflicts` already treats it as clean. A one-row transition segment must
+        # not be labelled "source and claim disagree"; mark it as an excluded transition row
+        # instead. A POSITIVE override under `released`/`ec` is still a contradiction: report
+        # it as unknown and judge nothing.
+        if values == ["override:0"]:
+            return (
+                None,
+                f"{kind} segment ({len(claims)} rows) carries ['override:0']: "
+                "released/idle transition row, excluded from judgement",
+            )
         return (
             None,
             f"{kind} segment ({len(claims)} rows) carries {values}: "
@@ -691,6 +783,11 @@ def _self_test() -> int:
     )
     ec_hot = window_verdict([row("auto:quiet", 43, 60, "ec")])
     released_override = window_verdict([row("override:50", 36, 60, "released")])
+    # TASKS r228 S4: `released` + `override:0` is the normal release transition, not a
+    # source/claim disagreement. It is excluded from judgement, consistently with the
+    # summary's ownership_conflicts; a positive override stays unknown (case above).
+    released_zero = window_verdict([row("override:0", 30, 60, "released", power=3.0)])
+    released_transition = "transition row" in released_zero[1]
     released_mixed = window_verdict(
         [
             row("auto:quiet", 43, 60, "released"),
@@ -739,6 +836,8 @@ def _self_test() -> int:
         and released_moved[0] is True
         and ec_hot[0] is False
         and released_override[0] is None
+        and released_zero[0] is None
+        and released_transition
         and released_mixed[0] is False
         and mixed_hot[0] is False
         and mixed_sat[0] is True
@@ -794,6 +893,52 @@ def _self_test() -> int:
         and manual_log_false_positive(3, 2) is None
     )
 
+    # TASKS r228 S2: journal coverage guard, with a stub `journalctl` (no machine journal
+    # needed). A journal that starts AFTER --since must be FAIL / NOT MEASURED, not a blind
+    # PASS; a journalctl that cannot answer is NOT MEASURED too.
+    import stat
+
+    jsince = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+
+    def with_stub_journal(us: str | None, fn):
+        tmp = Path(tempfile.mkdtemp())
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        script = bindir / "journalctl"
+        if us is None:
+            script.write_text("#!/bin/sh\nexit 1\n")
+        else:
+            payload = json.dumps({"__REALTIME_TIMESTAMP": us})
+            script.write_text("#!/usr/bin/env python3\nprint(" + repr(payload) + ")\n")
+        script.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
+        try:
+            return fn()
+        finally:
+            os.environ["PATH"] = old_path
+            script.unlink()
+            bindir.rmdir()
+            tmp.rmdir()
+
+    early = with_stub_journal(
+        str(int((jsince.timestamp() - 3600) * 1_000_000)),
+        lambda: journal_coverage(jsince, None),
+    )
+    late = with_stub_journal(
+        str(int((jsince.timestamp() + 3600) * 1_000_000)),
+        lambda: journal_coverage(jsince, None),
+    )
+    unmeasurable = with_stub_journal(None, lambda: journal_coverage(jsince, None))
+    journal_ok = (
+        early[0] is True
+        and late[0] is False
+        and "NOT MEASURED" in late[1]
+        and "1.00 h" in late[1]
+        and unmeasurable[0] is False
+        and "NOT MEASURED" in unmeasurable[1]
+    )
+
     # TASKS r118 T195: the action line comes from the ROW, not from `/etc/sv.conf` at verdict
     # time. The same window is judged identically whether today's config says 34 or 28.
     row34 = row(
@@ -809,7 +954,15 @@ def _self_test() -> int:
         and fan_line(legacy_row) is None
     )
 
-    all_ok = ok and window_ok and tri_ok and ownership_ok and fp_ok and row_limits_ok
+    all_ok = (
+        ok
+        and window_ok
+        and tri_ok
+        and ownership_ok
+        and fp_ok
+        and journal_ok
+        and row_limits_ok
+    )
     label_ok = (
         verdict_label(["PASS", "PASS"]) == "PASS"
         and verdict_label(["PASS", "NOT EXERCISED"]) == "INCONCLUSIVE"
@@ -828,9 +981,11 @@ def _self_test() -> int:
         f"over_hot={over_hot[0]} over_cool={over_cool[0]} manual={manual[0]} "
         f"released={released[0]} released_idle={released_idle[0]} "
         f"released_moved={released_moved[0]} ec_hot={ec_hot[0]} "
-        f"released_override={released_override[0]} released_mixed={released_mixed[0]} "
+        f"released_override={released_override[0]} released_zero={released_zero[0]} "
+        f"released_transition={released_transition} released_mixed={released_mixed[0]} "
         f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} bare_auto={bare_auto[0]} "
-        f"ownership={ownership_ok} manual_fp={fp_ok} row_limits={row_limits_ok})"
+        f"ownership={ownership_ok} manual_fp={fp_ok} journal={journal_ok} "
+        f"row_limits={row_limits_ok})"
     )
     return 0 if all_ok else 1
 
@@ -878,6 +1033,12 @@ def main() -> int:
     def check(label: str, ok: bool | None, detail: str = "") -> None:
         status = "PASS" if ok is True else ("NOT EXERCISED" if ok is None else "FAIL")
         checks.append((label, status, detail))
+
+    # TASKS r228 S2: decide ONCE whether the retained journal reaches the window start. A
+    # vacuumed journal makes the two post-hoc journal counts below read 0; without this guard
+    # they PASS a check that was never measured.
+    journal_ok, journal_detail = journal_coverage(since, until)
+    check("journal covers the window start", journal_ok, journal_detail)
 
     check(f"soak length >= {args.min_hours:g} h", span_h >= args.min_hours, f"{span_h:.2f} h")
     check("every sample reached the executor",
@@ -982,9 +1143,13 @@ def main() -> int:
         except ValueError:
             return stamp.replace("T", " ")[:19]
 
-    suspends = suspends_since(local_arg(first), local_arg(last))
-    check("every sampling gap is accounted for by a suspend",
-          len(big) <= suspends, f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal")
+    suspends = suspends_since(local_arg(first), local_arg(last)) if journal_ok else 0
+    check(
+        "every sampling gap is accounted for by a suspend",
+        (len(big) <= suspends) if journal_ok else False,
+        f"{len(big)} gap(s) > 6 min, {suspends} suspend(s) in the journal"
+        + ("" if journal_ok else "; NOT MEASURED: " + journal_detail),
+    )
 
     manual_auto, manual_zero, continuous_bad, released_override = ownership_conflicts(rows)
     check(
@@ -996,17 +1161,22 @@ def main() -> int:
     )
 
     manual_rows = sum(1 for r in rows if r.get("fan_source") == "manual")
-    fp_lines = manual_override_lines(local_arg(first), local_arg(last))
+    fp_lines = manual_override_lines(local_arg(first), local_arg(last)) if journal_ok else 0
+    fp_status = (
+        manual_log_false_positive(fp_lines, manual_rows) if journal_ok else False
+    )
     check(
         "no false 'manual override' while nobody owned the fan",
-        manual_log_false_positive(fp_lines, manual_rows),
-        f"{fp_lines} log line(s), {manual_rows} manual row(s)",
+        fp_status,
+        f"{fp_lines} log line(s), {manual_rows} manual row(s)"
+        + ("" if journal_ok else "; NOT MEASURED: " + journal_detail),
     )
 
 
     print(f"samples {len(rows)}  span {span_h:.2f} h  ({first} .. {last})")
     print(f"window: since={args.since or '<file start>'} until={args.until or '<file end>'}"
           f"  (of {len(all_rows)} rows in the file, {malformed} malformed skipped)")
+    print(f"journal coverage: {journal_detail}")
     # A single-sample window has no intervals and a zero span; print it rather than dividing by 0.
     largest_gap = max(intervals) if intervals else 0.0
     coverage = (len(rows) / (span_h * 12) * 100) if span_h > 0 else 0.0
