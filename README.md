@@ -166,9 +166,12 @@ scripts/run-all-tests.sh              # Rust 测试 + clippy + rustfmt + 移植�
 
 `run-all-tests.sh` 最后一行必须是 `ALL GATES PASSED`；缺工具会打印 `SKIPPED`，不会谎报。
 门禁细节（分层红线、soak 字段语义、24 h 窗口最低日志保留）见 `docs/GATES.md`。
-判 24 h 窗口必须显式用仓库脚本
-`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl /var/lib/sv/evidence/soak.jsonl --since ... --until ...`；
-`/usr/bin/sv-soak-verdict` 是旧 apt 包，没有 journal 域覆盖守卫，不得用来判新窗口。
+判 24 h 窗口优先用仓库脚本
+`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl /var/lib/sv/evidence/soak.jsonl --since ... --until ...`。
+已安装的 `/usr/bin/sv-soak-verdict` 只有在 `--self-test` PASS 且输出含
+`journal coverage (system)` 与 `journal coverage (sv.service)` 两项时才可用
+（r229 包 `9df5d6c0…` 满足）；旧 `9b72d494…` 没有域守卫，不得用。仓库脚本是权威，
+未来安装包可能滞后。
 
 ## 运行时状态（避免高估）
 

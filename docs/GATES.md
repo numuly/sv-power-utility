@@ -104,7 +104,9 @@ shipped 文件；不要把两套值混在一条断言里。
   `systemctl restart systemd-journald`、不要手工 vacuum、不要在窗口内改日志容量。
   `soak-verdict.py --self-test` 用 stub `journalctl` 覆盖“system 覆盖但 sv 不覆盖”、
   “起点晚于 --since”和“读不到”三种形状。
-- **判新窗口必须用仓库脚本**：`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl
-  /var/lib/sv/evidence/soak.jsonl --since ... --until ...`。`/usr/bin/sv-soak-verdict`
-  是旧 apt 包（sha256 `9b72d494…`），没有域守卫和 `released + override:0` 修正，
-  **不得**用它判新窗口；部署新版前一律显式用仓库脚本。
+- **判新窗口优先用仓库脚本**：`python3 /root/sv1/sv/scripts/soak-verdict.py --jsonl
+  /var/lib/sv/evidence/soak.jsonl --since ... --until ...`。已安装的
+  `/usr/bin/sv-soak-verdict` 只有 `--self-test` PASS 且输出含
+  `journal coverage (system)` 与 `journal coverage (sv.service)` 两项时才可用
+  （r229 包 `9df5d6c0…` 满足）；旧 `9b72d494…` 没有域守卫和
+  `released + override:0` 修正，**不得**用它判新窗口。仓库脚本是权威，未来包可能滞后。
