@@ -886,17 +886,19 @@ impl<A: Acpi, J: Journal> Server<A, J> {
     ///
     /// `(None, 0)` means "no data" -- the sampler is not attached, or its thread produced no
     /// valid rate in this interval. It is never turned into `Some(0.0)`.
-    fn take_peak_interval(&self) -> (Option<f64>, u32) {
+    fn take_peak_interval(&self) -> (Option<f64>, u32, f64) {
         let Some(state) = self.peak.as_ref() else {
-            return (None, 0);
+            return (None, 0, 0.0);
         };
         let Ok(mut guard) = state.lock() else {
-            return (None, 0);
+            return (None, 0, 0.0);
         };
+        let now = boottime_seconds().unwrap_or(f64::INFINITY);
+        let elapsed = (now - guard.reset_at).max(0.0);
         let peak = guard.max_w.take();
         let samples = std::mem::take(&mut guard.samples);
-        guard.reset_at = boottime_seconds().unwrap_or(f64::INFINITY);
-        (peak, samples)
+        guard.reset_at = now;
+        (peak, samples, elapsed)
     }
 
     /// Package power from RAPL, as a rate between status reads.
@@ -1045,15 +1047,17 @@ impl<A: Acpi, J: Journal> Server<A, J> {
         // TASKS r233 S1: only the governor's lean read carries the interval peak; the display
         // path keeps `power 3.4 W (avg 20s)` semantics and does not reset the interval.
         let power_peak_w = if telemetry {
-            let (peak, samples) = self.take_peak_interval();
-            if samples == 0 && self.peak.is_some() && !self.peak_empty_warned {
+            let (peak, samples, elapsed) = self.take_peak_interval();
+            // Only a REAL interval can be missing its samples: two telemetry reads closer than
+            // one 1 s sample split an interval by construction and must not warn.
+            if samples == 0 && elapsed >= 2.0 && self.peak.is_some() && !self.peak_empty_warned {
                 // Not a zero-peak: the interval simply has no valid 1 s sample (thread
                 // stalled, RAPL unreadable). Say it once so the guard's degradation is visible.
                 self.peak_empty_warned = true;
                 self.journal.warn(
                     "1 s power peak: no valid sample in this interval (peak unavailable, NOT 0 W)",
                 );
-            } else if samples > 0 {
+            } else if samples > 0 || elapsed < 2.0 {
                 self.peak_empty_warned = false;
             }
             peak
@@ -1901,7 +1905,7 @@ mod tests {
     fn an_empty_peak_interval_is_unavailable_not_zero_watts() {
         let state = std::sync::Arc::new(std::sync::Mutex::new(PeakState::default()));
         let s = server(RunMode::Live, &[]).with_peak_state(std::sync::Arc::clone(&state));
-        let (peak, samples) = s.take_peak_interval();
+        let (peak, samples, _elapsed) = s.take_peak_interval();
         assert_eq!(
             (peak, samples),
             (None, 0),
@@ -1914,15 +1918,18 @@ mod tests {
             guard.max_w = Some(28.0);
             guard.samples = 3;
         }
-        assert_eq!(s.take_peak_interval(), (Some(28.0), 3));
-        assert_eq!(s.take_peak_interval(), (None, 0), "the interval resets");
+        let (peak, samples, _) = s.take_peak_interval();
+        assert_eq!((peak, samples), (Some(28.0), 3));
+        let (peak, samples, _) = s.take_peak_interval();
+        assert_eq!((peak, samples), (None, 0), "the interval resets");
         // A genuinely sampled zero-watt interval is still distinguishable from "no data".
         {
             let mut guard = state.lock().expect("peak lock");
             guard.max_w = Some(0.0);
             guard.samples = 1;
         }
-        assert_eq!(s.take_peak_interval(), (Some(0.0), 1));
+        let (peak, samples, _) = s.take_peak_interval();
+        assert_eq!((peak, samples), (Some(0.0), 1));
     }
 
     #[test]

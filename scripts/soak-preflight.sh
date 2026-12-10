@@ -53,16 +53,22 @@ def ask(cmd):
         buf += chunk
     s.close()
     return json.loads(buf)
-p = subprocess.Popen(["stress-ng", "--cpu", "4", "--timeout", "6s", "--quiet"])
-time.sleep(5)
-rep = ask("state-telemetry").get("status", {})
+p = subprocess.Popen(["stress-ng", "--cpu", "4", "--timeout", "14s", "--quiet"])
+time.sleep(3)
+# A single read can land in a sub-second interval split by another reader (the governor
+# ticks every 5 s and also resets the interval); retry a few intervals before judging.
+peak = avg = None
+for _ in range(6):
+    rep = ask("state-telemetry").get("status", {})
+    peak, avg = rep.get("power_peak_w"), rep.get("power_watts")
+    if isinstance(peak, (int, float)) and isinstance(avg, (int, float)):
+        break
+    time.sleep(2)
 p.wait()
-peak = rep.get("power_peak_w")
-avg = rep.get("power_watts")
 if isinstance(peak, (int, float)) and isinstance(avg, (int, float)):
     print(f"PASS  1 s peak valid on the governor's telemetry read (peak={peak:.2f} W, avg={avg:.2f} W)")
 else:
-    print(f"FAIL  1 s peak unavailable (peak={peak!r}); the short-spike guard is degraded")
+    print(f"FAIL  1 s peak unavailable (peak={peak!r}) after 6 intervals; the short-spike guard is degraded")
     raise SystemExit(1)
 PY
 
