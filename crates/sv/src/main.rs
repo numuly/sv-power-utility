@@ -540,6 +540,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                         if let Some(object) = value.as_object_mut() {
                             object.insert("platform".to_owned(), cli::platform_json(&platform));
                             cli::add_fan_gate_fields(object, &policy.fan_gate_read());
+                            cli::add_die_vote_fields(object, &policy.die_vote_read());
                             object.insert(
                                 "auto_busy".to_owned(),
                                 policy
@@ -575,6 +576,8 @@ fn dispatch(args: &[String]) -> Result<ExitCode, CliError> {
                     object.insert("platform".to_owned(), cli::platform_json(&platform));
                     // TASKS r164 S4: the idle/load decision and the target it used.
                     cli::add_fan_gate_fields(object, &policy.fan_gate_read());
+                    // TASKS r237 S1: the die-vote coverage counters (eligible/skipped/judged).
+                    cli::add_die_vote_fields(object, &policy.die_vote_read());
                     // TASKS r151 S1: the threshold the auto controller actually used.
                     object.insert(
                         "auto_busy".to_owned(),

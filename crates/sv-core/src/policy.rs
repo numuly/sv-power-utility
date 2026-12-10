@@ -185,6 +185,96 @@ impl Default for FanGateRead {
     }
 }
 
+/// The die-envelope vote coverage record (TASKS r237 S1).
+///
+/// All three counters are additive and `None` on a record that predates them, so a reader must
+/// degrade to "not measured" rather than to "0 judged".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DieVoteRead {
+    pub eligible: Option<u64>,
+    pub skipped: Option<u64>,
+    pub judged: Option<u64>,
+    pub source: PolicySource,
+    pub error: Option<String>,
+}
+
+impl Default for DieVoteRead {
+    fn default() -> Self {
+        Self {
+            eligible: None,
+            skipped: None,
+            judged: None,
+            source: PolicySource::Missing,
+            error: None,
+        }
+    }
+}
+
+/// Interpret a die-vote read: same freshness rules as the fan source (boot id + BOOTTIME).
+#[must_use]
+pub fn classify_die_vote_read(
+    read: PolicyRead,
+    current_boot_id: Option<&str>,
+    now: Option<u64>,
+    max_age: Option<u64>,
+) -> DieVoteRead {
+    match read {
+        PolicyRead::Missing => DieVoteRead::default(),
+        PolicyRead::Invalid(reason) => DieVoteRead {
+            source: PolicySource::Invalid,
+            error: Some(format!("die vote file invalid: {reason}")),
+            ..DieVoteRead::default()
+        },
+        PolicyRead::Value(text) => {
+            let mut eligible = None;
+            let mut skipped = None;
+            let mut judged = None;
+            let mut boottime: Option<Result<u64, ()>> = None;
+            let mut boot_id = None;
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("eligible=") {
+                    eligible = value.trim().parse::<u64>().ok();
+                } else if let Some(value) = line.strip_prefix("skipped=") {
+                    skipped = value.trim().parse::<u64>().ok();
+                } else if let Some(value) = line.strip_prefix("judged=") {
+                    judged = value.trim().parse::<u64>().ok();
+                } else if let Some(value) = line.strip_prefix("boottime=") {
+                    boottime = Some(value.trim().parse::<u64>().map_err(|_| ()));
+                } else if let Some(value) = line.strip_prefix("boot_id=") {
+                    let value = value.trim();
+                    boot_id = (!value.is_empty()).then(|| value.to_owned());
+                }
+            }
+            let invalid = |reason: &str| DieVoteRead {
+                source: PolicySource::Invalid,
+                error: Some(format!("die vote file invalid: {reason}")),
+                ..DieVoteRead::default()
+            };
+            let Some(Ok(boottime)) = boottime else {
+                return invalid("missing/invalid boottime");
+            };
+            let Some(file_boot) = boot_id else {
+                return invalid("missing boot_id");
+            };
+            if current_boot_id.is_some_and(|boot| boot != file_boot) {
+                return invalid("record is from an earlier boot");
+            }
+            if let (Some(now), Some(max_age)) = (now, max_age)
+                && now.saturating_sub(boottime) > max_age
+            {
+                return invalid("record is stale");
+            }
+            DieVoteRead {
+                eligible,
+                skipped,
+                judged,
+                source: PolicySource::File,
+                error: None,
+            }
+        }
+    }
+}
+
 /// Interpret a fan-gate read. The freshness rules are deliberately the fan source's:
 /// `boottime` present and not in the future, `boot_id` from this boot, age <= `max_age`.
 #[must_use]
@@ -961,6 +1051,10 @@ pub struct PolicySnapshot {
     pub fan_gate_duty: Option<u8>,
     pub fan_gate_source: PolicySource,
     pub fan_gate_error: Option<String>,
+    /// TASKS r237 S1: the die-vote coverage record (eligible/skipped/judged), raw so the
+    /// CLI can add it to `sv status --json` without inventing values.
+    pub die_vote: DieVoteRead,
+
     /// `None` = unknown. TASKS r66 T73: the CONTROL path treats unknown as battery (10 W,
     /// power-saver, no vendor 0xFF) and the lever falls to the battery one; the field itself
     /// stays `None` so the display never claims the machine is on battery.
@@ -1072,6 +1166,12 @@ impl PolicySnapshot {
             source: self.fan_source_source,
             error: self.fan_source_error.clone(),
         }
+    }
+
+    /// TASKS r237 S1: the die-vote coverage record for the additive status fields.
+    #[must_use]
+    pub fn die_vote_read(&self) -> DieVoteRead {
+        self.die_vote.clone()
     }
 
     /// The fan-gate half, TASKS r164 S4.
@@ -2031,6 +2131,7 @@ mod tests {
             fan_gate_duty: None,
             fan_gate_source: PolicySource::Missing,
             fan_gate_error: None,
+            die_vote: DieVoteRead::default(),
             on_ac: Some(true),
             epp_applied: Some(EppApplied::Ok),
             epp_actual_no_turbo: Some("1".to_owned()),
@@ -2145,6 +2246,7 @@ mod tests {
             fan_gate_duty: None,
             fan_gate_source: PolicySource::Missing,
             fan_gate_error: None,
+            die_vote: DieVoteRead::default(),
             on_ac: None,
             epp_applied: None,
             epp_actual_no_turbo: None,
@@ -2213,6 +2315,7 @@ mod tests {
             fan_gate_duty: None,
             fan_gate_source: PolicySource::Missing,
             fan_gate_error: None,
+            die_vote: DieVoteRead::default(),
             on_ac: None,
             epp_applied: None,
             epp_actual_no_turbo: None,

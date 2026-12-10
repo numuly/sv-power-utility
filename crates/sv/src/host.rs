@@ -25,6 +25,7 @@ pub struct FileHost {
     manual_fan_file: PathBuf,
     fan_source_file: PathBuf,
     fan_gate_file: PathBuf,
+    die_vote_file: PathBuf,
     /// r214 S3: last successful custom-PL re-assert (`boottime` + `boot_id`), next to
     /// `fan-source`; doctor reads it (r217 S1) because the journal filter drops
     /// `(heartbeat)` (soak does not consume it yet).
@@ -157,6 +158,7 @@ impl FileHost {
             manual_fan_file: config.manual_fan_file.clone(),
             fan_source_file: config.fan_source_file.clone(),
             fan_gate_file: config.fan_gate_file.clone(),
+            die_vote_file: config.die_vote_file.clone(),
             pl_heartbeat_file: config.fan_source_file.with_file_name("pl-heartbeat"),
             auto_tier_file: config.auto_tier_file.clone(),
             heartbeat: config.heartbeat.clone(),
@@ -308,6 +310,23 @@ impl Host for FileHost {
         );
         sv_client::policy::write_policy_file(&self.fan_gate_file, &text)
             .map_err(|err| format!("{}: {err}", self.fan_gate_file.display()))
+    }
+
+    fn write_die_vote(
+        &self,
+        eligible: u64,
+        skipped: u64,
+        judged: u64,
+        boot_time: u64,
+    ) -> Result<(), String> {
+        // TASKS r237 S1: same provenance as the fan source (boot id + BOOTTIME), so a reader
+        // never counts a dead governor's last coverage as current.
+        let boot_id = self.boot_id().unwrap_or_default();
+        let text = format!(
+            "eligible={eligible}\nskipped={skipped}\njudged={judged}\nboottime={boot_time}\nboot_id={boot_id}"
+        );
+        sv_client::policy::write_policy_file(&self.die_vote_file, &text)
+            .map_err(|err| format!("{}: {err}", self.die_vote_file.display()))
     }
 
     #[allow(clippy::too_many_arguments)]

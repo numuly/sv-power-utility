@@ -46,6 +46,9 @@ pub const DEFAULT_FAN_SOURCE_FILE: &str = "/run/sv-sentinel/fan-source";
 /// `sv status` can show the decision instead of letting an operator infer it from the duty
 /// timeline. Same directory and write rules as the fan source.
 pub const DEFAULT_FAN_GATE_FILE: &str = "/run/sv-sentinel/fan-gate";
+/// TASKS r237 S1: the die-envelope vote coverage counters (eligible/skipped/judged) the
+/// governor publishes for `sv status`, the soak sampler and the verdict.
+pub const DEFAULT_DIE_VOTE_FILE: &str = "/run/sv-sentinel/die-vote";
 
 /// Where `sv fan-speed` records a manual override (2026-11-07 H3).
 ///
@@ -184,6 +187,8 @@ pub struct GovernorConfig {
     /// TASKS r164 S4: where the governor publishes the idle/load gate + the target in force
     /// (`/run/sv-sentinel/fan-gate`). Not an INI key; tests override it.
     pub fan_gate_file: PathBuf,
+    /// TASKS r237 S1: the die vote coverage record.
+    pub die_vote_file: PathBuf,
     /// Where the governor publishes the auto tier it selected (round 33 S3), read by
     /// `sv policy`/`sv-epp`. Not an INI key; tests override it.
     pub auto_tier_file: PathBuf,
@@ -299,6 +304,7 @@ impl Default for GovernorConfig {
             turbo_file: PathBuf::from(DEFAULT_TURBO_FILE),
             fan_source_file: PathBuf::from(DEFAULT_FAN_SOURCE_FILE),
             fan_gate_file: PathBuf::from(DEFAULT_FAN_GATE_FILE),
+            die_vote_file: PathBuf::from(DEFAULT_DIE_VOTE_FILE),
             auto_tier_file: PathBuf::from(crate::policy::AUTO_TIER_FILE),
             manual_fan_file: PathBuf::from(DEFAULT_MANUAL_FAN_FILE),
             dry_run: false,

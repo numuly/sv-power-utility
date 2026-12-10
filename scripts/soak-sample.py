@@ -190,6 +190,38 @@ def ask(path: str, payload: str, timeout: float = 10.0) -> dict:
     return json.loads(data.decode())
 
 
+DIE_VOTE_FILE = "/run/sv-sentinel/die-vote"
+
+
+def die_vote(boot: str | None) -> dict:
+    """The governor's die-envelope vote coverage counters (TASKS r237 S1).
+
+    Returns `{eligible, skipped, judged, source}`. A missing/foreign-boot/unparsable record
+    is `source != "file"` with `None` counters -- never a fabricated zero.
+    """
+    try:
+        text = Path(DIE_VOTE_FILE).read_text()
+    except OSError:
+        return {"source": "missing", "eligible": None, "skipped": None, "judged": None}
+    values: dict[str, int | None] = {"eligible": None, "skipped": None, "judged": None}
+    boot_id = None
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, raw = line.partition("=")
+        key, raw = key.strip(), raw.strip()
+        if key in values:
+            try:
+                values[key] = int(raw)
+            except ValueError:
+                values[key] = None
+        elif key == "boot_id":
+            boot_id = raw
+    if boot and boot_id and boot_id != boot:
+        return {"source": "foreign-boot", "eligible": None, "skipped": None, "judged": None}
+    return {"source": "file", **values}
+
+
 def cooling_cur_state() -> int | None:
     """The EC fan's effective control state (`cooling_device8`), NOT the claim or an RPM.
 
@@ -343,6 +375,12 @@ def main() -> int:
         # claim x 0.5: claim 65 -> cur_state 32), and neither is fan RPM (no tach exists).
         row["fan_duty"] = status.get("fan_duty")
         row["fan_cur_state"] = cooling_cur_state()
+        # TASKS r237 S1: the governor's die-vote coverage counters (None = not measured).
+        vote = die_vote(row.get("boot_id"))
+        row["die_vote_source"] = vote["source"]
+        row["die_vote_eligible"] = vote["eligible"]
+        row["die_vote_skipped"] = vote["skipped"]
+        row["die_vote_judged"] = vote["judged"]
         # TASKS r118 T195: the measured package power, so the verdict can tell a Load row
         # (the fan MUST follow) from an Idle one (duty 0 is the right answer).
         row["power_w"] = status.get("power_watts")

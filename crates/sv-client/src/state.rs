@@ -132,6 +132,13 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         now,
         Some(FAN_SOURCE_MAX_AGE_S),
     );
+    // TASKS r237 S1: the die-envelope vote coverage, same provenance rules as the fan gate.
+    let die_vote = sv_core::policy::classify_die_vote_read(
+        read(&config.die_vote_file),
+        boot.as_deref(),
+        now,
+        Some(FAN_SOURCE_MAX_AGE_S),
+    );
     let power = on_battery();
     let intent_value = intent.effective();
     let control_mode = control.effective();
@@ -212,6 +219,7 @@ pub fn read_policy_snapshot(config: &GovernorConfig) -> PolicySnapshot {
         fan_gate_duty: fan_gate.duty,
         fan_gate_source: fan_gate.source,
         fan_gate_error: fan_gate.error,
+        die_vote,
         on_ac: power.map(|on_battery| !on_battery),
         epp_applied,
         epp_actual_no_turbo,

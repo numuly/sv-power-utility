@@ -18,6 +18,9 @@ pub struct PublishState {
     /// `sv status` can show the decision without a record rewritten every 5 s.
     last_fan_gate: Option<(&'static str, i32, u8)>,
     last_fan_gate_at: Option<BootTime>,
+    /// TASKS r237 S1: last published die vote coverage `(eligible, skipped, judged)`.
+    last_die_vote: Option<(u64, u64, u64)>,
+    last_die_vote_at: Option<BootTime>,
     /// The last heartbeat write error, so a broken beacon is named once.
     last_heartbeat_error: Option<String>,
     /// The last published auto tier `(tier, reason)`, so the file is rewritten on change or
@@ -143,6 +146,41 @@ impl PublishState {
                 self.last_auto_at = Some(now);
             }
             Err(err) => journal.warn(&format!("cannot publish the auto tier: {err}")),
+        }
+    }
+
+    /// TASKS r237 S1: publish the die-envelope vote coverage counters.
+    ///
+    /// Same dedup/refresh rules as the fan source: write on change, and refresh an unchanged
+    /// record before a reader would call it stale. The counters are monotonic, so "changed"
+    /// is exactly "eligible/skipped/judged moved".
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_die_vote<H: Host, J: Journal>(
+        &mut self,
+        eligible: u64,
+        skipped: u64,
+        judged: u64,
+        now: BootTime,
+        host: &H,
+        journal: &mut J,
+        dry_run: bool,
+    ) {
+        if dry_run {
+            return;
+        }
+        let changed = self.last_die_vote != Some((eligible, skipped, judged));
+        let due = self
+            .last_die_vote_at
+            .is_none_or(|at| now.saturating_since(at) >= crate::FAN_SOURCE_REFRESH_S);
+        if !changed && !due {
+            return;
+        }
+        match host.write_die_vote(eligible, skipped, judged, now.0) {
+            Ok(()) => {
+                self.last_die_vote = Some((eligible, skipped, judged));
+                self.last_die_vote_at = Some(now);
+            }
+            Err(err) => journal.warn(&format!("cannot publish the die vote coverage: {err}")),
         }
     }
 

@@ -61,7 +61,7 @@ shipped 文件；不要把两套值混在一条断言里。
 
 | 层 | 值 | 说明 | 代码 |
 |---|---|---|---|
-| 皮肤信任投票 | HI margin 2 ℃；VR margin 3 ℃ / still 15 s / tol 6 ℃；die margin 2 ℃；settle 120 s | 读数不可信时曲线走 die 包络，风扇用原始值 | `skin_trust.rs` |
+| 皮肤信任投票 | HI margin 2 ℃；VR margin 3 ℃ / still 15 s / tol 6 ℃；die margin 2 ℃；settle 120 s；`VR_VALID_MAX_C=42`；`DIE_STEADY_SPREAD_C=12`（τ 内 die 跨度） | 读数不可信时曲线走 die 包络；高 VR / die 非稳态时对应票**未判**（不是通过），并计入 eligible/skipped/judged 覆盖 | `skin_trust.rs` |
 | soak 判读 | 每行自己的红线：skin gate 42 / die reflex 92；风扇线 = 行内 target + deadband | **独立实现**，不 import 治理器；旧行没有行内配置就 `NOT EXERCISED` | `scripts/soak-verdict.py` |
 
 ## 四、契约测试能证明什么
@@ -108,6 +108,13 @@ shipped 文件；不要把两套值混在一条断言里。
   - `VR vote domain coverage`：VR 票只在 `vr_lag <= 42 °C`（`VR_VALID_MAX_C`）内判，高于它
     只是“未判”。verdict 按行里的 VR 统计 `valid/out`、占比与最长连续域外时长；有效占比
     < 20 % 时该项 `NOT EXERCISED`，窗口不能算完整 PASS。
+  - `die vote domain coverage`：governor 发布 `eligible/skipped/judged`（`/run/sv-sentinel/die-vote`，
+    行字段 `die_vote_*`）。verdict 取窗口差值算 `judged/(judged+skipped)`，< 20 % →
+    `NOT EXERCISED`；无字段（旧采样器）同样 `NOT EXERCISED`。`DIE_STEADY_SPREAD_C=12`
+    决定“skipped”：τ 内 die 跨度 >12 ℃ 时 die 包络票未判（r236 现场 trip 的形状）。
+  - **stuck-fan 判定用 journal 证伪**（r237 S2）：同一 claim 的采样行若在 journal 里
+    有 `fan duty:` 变化落在该段内（±一个采样间隔），判 `ramp artifact, NOT JUDGED`，
+    而不是 `stuck`；真实卡死（≥15 min 无变化、皮肤持续超线）仍 FAIL。
   - `power_peak_w` 的失效语义：1 s 采样线程没启动或区间内无有效采样时字段为 `null`
     （“不可用”），**不是 0 W**；此时域判定只用均值，降级会在 journal 打
     `1 s power peak: no valid sample ... (peak unavailable, NOT 0 W)`。

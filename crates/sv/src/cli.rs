@@ -1576,6 +1576,29 @@ pub fn add_fan_gate_fields(
     object.insert("fan_gate_error".to_owned(), text(gate.error.as_deref()));
 }
 
+/// TASKS r237 S1: the die-vote coverage counters in `sv status --json` (additive). All
+/// nullable: a missing/stale/old record is `null`, never a fabricated `0`.
+pub fn add_die_vote_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    vote: &sv_core::policy::DieVoteRead,
+) {
+    let number =
+        |value: Option<u64>| value.map_or(serde_json::Value::Null, serde_json::Value::from);
+    object.insert("die_vote_eligible".to_owned(), number(vote.eligible));
+    object.insert("die_vote_skipped".to_owned(), number(vote.skipped));
+    object.insert("die_vote_judged".to_owned(), number(vote.judged));
+    object.insert(
+        "die_vote_source".to_owned(),
+        serde_json::Value::String(vote.source.as_str().to_owned()),
+    );
+    object.insert(
+        "die_vote_error".to_owned(),
+        vote.error.as_deref().map_or(serde_json::Value::Null, |e| {
+            serde_json::Value::String(e.to_owned())
+        }),
+    );
+}
+
 pub fn add_status_policy_fields(
     value: &mut serde_json::Value,
     control: &ControlRead,

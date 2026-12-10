@@ -289,6 +289,22 @@ pub trait Host: Send + Sync {
         exit_since: Option<u64>,
     ) -> Result<(), String>;
 
+    /// Publish the die-envelope vote coverage counters (TASKS r237 S1): `eligible`, of which
+    /// `skipped` had a non-steady die and `judged` a steady one. Additive: a mock that writes
+    /// no files inherits the no-op.
+    ///
+    /// # Errors
+    /// The file could not be written (the caller journals a warning).
+    fn write_die_vote(
+        &self,
+        _eligible: u64,
+        _skipped: u64,
+        _judged: u64,
+        _boot_time: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Touch the liveness beacon with the current BOOTTIME, when one is configured.
     ///
     /// # Errors

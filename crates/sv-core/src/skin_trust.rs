@@ -453,9 +453,15 @@ pub struct SkinTrust {
     /// the fit has no resolution there (TASKS r235 S1). A counter, not a boolean: the point
     /// is to prove high-VR ticks are NOT JUDGED rather than silently passed.
     vr_out_of_domain_ticks: u64,
-    /// Ticks whose die was NOT steady (its spread over one skin time constant exceeded
-    /// [`DIE_STEADY_SPREAD_C`]), so the die-envelope vote -- a steady-state relation -- was
-    /// skipped (TASKS r236). Counted, never silently passed.
+    /// Coverage counters for the die-envelope vote (TASKS r237 S1). The old counter below was
+    /// ambiguous (it also moved on idle/out-of-power-domain ticks), so coverage is measured
+    /// on exactly three classes: a tick is ELIGIBLE when `!idle_released && steady`; of the
+    /// eligible ones, `judged` had a steady die and `skipped` did not.
+    die_eligible_ticks: u64,
+    die_skipped_ticks: u64,
+    die_judged_ticks: u64,
+    /// Legacy counter (r236): eligible && !die_steady. Kept so the old evidence still maps;
+    /// NOT a coverage measure on its own (`die_skipped_ticks` is the coverage half).
     die_out_of_domain_ticks: u64,
     /// Recent `(timestamp, die)` samples for the steady-state test, at most one tau long.
     die_hist: VecDeque<(BootTime, i32)>,
@@ -491,6 +497,9 @@ impl SkinTrust {
             vr_lag: None,
             last_out_of_domain: None,
             vr_out_of_domain_ticks: 0,
+            die_eligible_ticks: 0,
+            die_skipped_ticks: 0,
+            die_judged_ticks: 0,
             die_out_of_domain_ticks: 0,
             die_hist: VecDeque::new(),
             reason: "",
@@ -516,11 +525,19 @@ impl SkinTrust {
         self.vr_out_of_domain_ticks
     }
 
-    /// How many ticks skipped the die-envelope vote because the die was not steady
-    /// (TASKS r236). Monotonic; proves the skip is "not judged", not a silent pass.
+    /// `(eligible, skipped, judged)` for the die-envelope vote (TASKS r237 S1).
+    ///
+    /// ELIGIBLE is `!idle_released && steady` -- the ticks where the vote *could* run. Of
+    /// those, `judged` had a steady die and `skipped` did not. Coverage is
+    /// `judged / (judged + skipped)`; a window with almost no judged ticks cannot claim the
+    /// die path was exercised.
     #[must_use]
-    pub const fn die_out_of_domain_ticks(&self) -> u64 {
-        self.die_out_of_domain_ticks
+    pub const fn die_vote_counts(&self) -> (u64, u64, u64) {
+        (
+            self.die_eligible_ticks,
+            self.die_skipped_ticks,
+            self.die_judged_ticks,
+        )
     }
 
     /// The die's spread (max - min) over the last skin time constant, in °C, or `None` with
@@ -693,8 +710,16 @@ impl SkinTrust {
         let die_steady = self
             .die_spread_c()
             .is_none_or(|spread| spread <= DIE_STEADY_SPREAD_C);
-        if !die_steady {
-            self.die_out_of_domain_ticks = self.die_out_of_domain_ticks.saturating_add(1);
+        // TASKS r237 S1: coverage is counted ONLY on ticks where the vote could have run.
+        let die_eligible = !s.idle_released && steady;
+        if die_eligible {
+            self.die_eligible_ticks = self.die_eligible_ticks.saturating_add(1);
+            if die_steady {
+                self.die_judged_ticks = self.die_judged_ticks.saturating_add(1);
+            } else {
+                self.die_skipped_ticks = self.die_skipped_ticks.saturating_add(1);
+                self.die_out_of_domain_ticks = self.die_out_of_domain_ticks.saturating_add(1);
+            }
         }
         if !s.idle_released
             && steady
@@ -1642,6 +1667,69 @@ mod tests {
         );
     }
 
+    /// TASKS r237 S1: coverage counters must describe only ticks where the die vote COULD run.
+    #[test]
+    fn die_vote_coverage_counts_only_eligible_ticks() {
+        // Idle + released: never eligible.
+        let mut tr = primed();
+        let mut idle = s(Some(30), Some(30), Some(40), Some(40), Some(2.0));
+        idle.idle_released = true;
+        for i in 0..10u64 {
+            tr.step(&idle, t(JUDGE + i * 5));
+        }
+        assert_eq!(
+            tr.die_vote_counts(),
+            (0, 0, 0),
+            "idle ticks are not eligible"
+        );
+
+        // Outside the power domain (28 W): not eligible either.
+        let mut tr = primed();
+        for i in 0..10u64 {
+            tr.step(
+                &s(Some(30), Some(30), Some(70), Some(50), Some(28.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert_eq!(
+            tr.die_vote_counts(),
+            (0, 0, 0),
+            "out-of-power-domain ticks are not eligible"
+        );
+
+        // Eligible + steady die -> judged.
+        let mut tr = primed();
+        for i in 0..10u64 {
+            tr.step(
+                &s(Some(33), Some(33), Some(55), Some(45), Some(15.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        let (eligible, skipped, judged) = tr.die_vote_counts();
+        assert!(
+            eligible >= 8 && judged >= 8 && skipped == 0,
+            "{eligible}/{skipped}/{judged}"
+        );
+
+        // Eligible + bursty die -> skipped (and trust holds).
+        let mut tr = primed();
+        let mut trusted = true;
+        for i in 0..20u64 {
+            let die = if i % 2 == 0 { 45 } else { 80 };
+            trusted &= tr.step(
+                &s(Some(32), Some(32), Some(die), Some(45), Some(16.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        let (eligible, skipped, judged) = tr.die_vote_counts();
+        assert!(trusted, "bursty die must not trip: {}", tr.reason());
+        // The very first sample has only one die point (spread 0), so at most one judged tick.
+        assert!(
+            eligible >= 15 && skipped >= 15 && judged <= 1,
+            "{eligible}/{skipped}/{judged}"
+        );
+    }
+
     /// TASKS r236 field trip (2026-12-10 06:27:22, real use): at 16-17 W the die burst
     /// between ~44 and ~81 C every few seconds (PL never exceeded 17 W), the fan held the
     /// skin at ~32 C, and the die envelope -- a STEADY-STATE relation -- judged the bursty
@@ -1650,7 +1738,7 @@ mod tests {
     #[test]
     fn a_bursty_die_skips_the_die_envelope_vote() {
         let mut tr = primed();
-        let before = tr.die_out_of_domain_ticks();
+        let before = tr.die_vote_counts().1;
         let mut trusted = true;
         for i in 0..40u64 {
             // die swings between 45 and 80 every tick; skin is held by the fan at 32.
@@ -1666,7 +1754,7 @@ mod tests {
             tr.reason()
         );
         assert!(
-            tr.die_out_of_domain_ticks() > before + 30,
+            tr.die_vote_counts().1 > before + 30,
             "bursty-die ticks must be counted as NOT JUDGED"
         );
     }

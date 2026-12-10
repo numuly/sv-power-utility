@@ -36,7 +36,7 @@ import select
 import statistics
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # TASKS r118 T196: one vocabulary for both soak tools; the installed copies sit side by side
@@ -222,6 +222,53 @@ def manual_override_lines(since: str, until: str | None = None) -> int:
         cmd = ["journalctl", "-u", "sv.service", "--since", since, "--until", until, "--no-pager"]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
     return out.count("manual override active")
+
+
+def fan_duty_change_times(since: str, until: str | None = None) -> list[datetime]:
+    """When the GOVERNOR moved the continuous fan duty, from the journal (TASKS r237 S2).
+
+    The soak sampler sees one claim per 5 min, so a PI ramp between two samples looks like a
+    constant duty. The journal's `fan duty: X% -> Y%` lines are the evidence that the fan was
+    actually being moved; a segment with a change inside it must not be judged "stuck".
+    A failed journal read returns an empty list (the caller then judges as before).
+    """
+    cmd = ["journalctl", "-u", "sv.service", "--since", since, "--no-pager", "-o", "short-iso"]
+    if until:
+        cmd += ["--until", until]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    times: list[datetime] = []
+    for line in proc.stdout.splitlines():
+        if "fan duty:" not in line:
+            continue
+        stamp = line.split(" ", 2)[0]
+        try:
+            times.append(datetime.fromisoformat(stamp))
+        except ValueError:
+            continue
+    times.sort()
+    return times
+
+
+def _duty_ramping(segment: dict, duty_changes: list[datetime], margin_s: float = 300.0) -> bool:
+    """Whether a duty change lands inside the segment's span (+/- one sampling interval)."""
+    if not duty_changes:
+        return False
+    stamps: list[datetime] = []
+    for sample in segment["samples"]:
+        try:
+            stamps.append(datetime.fromisoformat(sample["row"]["at"]))
+        except (KeyError, ValueError):
+            continue
+    if not stamps:
+        return False
+    lo = min(stamps) - timedelta(seconds=margin_s)
+    hi = max(stamps) + timedelta(seconds=margin_s)
+    return any(lo <= at <= hi for at in duty_changes)
 
 
 def in_window(row: dict, since: datetime | None, until: datetime | None) -> bool:
@@ -484,7 +531,9 @@ def _curve_status(segment: dict) -> tuple[bool | None, str]:
     )
 
 
-def _fan_status(segment: dict) -> tuple[bool | None, str]:
+def _fan_status(
+    segment: dict, duty_changes: list[datetime] | None = None
+) -> tuple[bool | None, str]:
     """Judge a continuous-fan claim (`override:<n>`) by the fan action line, on LOAD only.
 
     TASKS r118 T194: duty 0 at idle is the CORRECT answer, so an Idle-gated segment is
@@ -528,6 +577,15 @@ def _fan_status(segment: dict) -> tuple[bool | None, str]:
             "no power/gate or action line in the rows (pre-r118): NOT EXERCISED"
         )
     if breaches:
+        # TASKS r237 S2: the 5 min sample shows the claim at the instant, not the ramp. If the
+        # journal moved the duty inside this segment, the constant claim is a sampling
+        # artifact -- NOT JUDGED, and never a FAIL. A genuinely stuck fan has no change.
+        if _duty_ramping(segment, duty_changes or []):
+            return (
+                None,
+                f"duty {duty}% held at the samples but the journal moved the fan inside the "
+                "segment: ramp artifact, not judged",
+            )
         return (
             False,
             f"stuck fan: duty {duty}% while the load crossed the action line "
@@ -540,7 +598,9 @@ def _fan_status(segment: dict) -> tuple[bool | None, str]:
     return None, f"fan steady at {duty}% on load; never crossed the action line"
 
 
-def _segment_status(segment: dict) -> tuple[bool | None, str]:
+def _segment_status(
+    segment: dict, duty_changes: list[datetime] | None = None
+) -> tuple[bool | None, str]:
     kind = segment["kind"]
     claims = segment["claims"]
     values = sorted(set(claims))
@@ -573,10 +633,12 @@ def _segment_status(segment: dict) -> tuple[bool | None, str]:
             f"{kind} segment ({len(claims)} rows) carries {values}: "
             "source and claim disagree, unknown",
         )
-    return _fan_status(segment)
+    return _fan_status(segment, duty_changes)
 
 
-def window_verdict(rows: list[dict]) -> tuple[bool | None, str]:
+def window_verdict(
+    rows: list[dict], duty_changes: list[datetime] | None = None
+) -> tuple[bool | None, str]:
     """Judge every segment, not the whole window as one claim set (2026-11-07 R1/R2).
 
     Any FAIL wins; a PASS in any judged segment makes the window PASS (it was exercised and
@@ -591,7 +653,7 @@ def window_verdict(rows: list[dict]) -> tuple[bool | None, str]:
     details: list[str] = []
     manual_rows = 0
     for segment in segments:
-        status, detail = _segment_status(segment)
+        status, detail = _segment_status(segment, duty_changes)
         statuses.append(status)
         details.append(detail)
         if segment["kind"] == "manual":
@@ -663,6 +725,46 @@ def vr_domain_coverage(rows: list[dict], limit_c: float = 42.0) -> tuple[bool | 
         f"out {len(out)}, longest out run {longest:.0f} min"
     )
     # 20 % is a floor for "the path ran often enough to say something", not a thermal target.
+    return (fraction >= 0.20), detail
+
+
+def die_vote_coverage(rows: list[dict]) -> tuple[bool | None, str]:
+    """Did the die-envelope vote actually RUN inside the window (TASKS r237 S1)?
+
+    Uses the governor's cumulative `(eligible, skipped, judged)` counters recorded per row and
+    takes the window DELTA (last - first). Coverage is `judged / (judged + skipped)`; a window
+    where the die was almost always non-steady is NOT EXERCISED, never PASS. Missing fields
+    (an old sampler) are NOT EXERCISED too.
+    """
+    def counters(row: dict) -> tuple[int, int, int] | None:
+        vals = [row.get(k) for k in ("die_vote_eligible", "die_vote_skipped", "die_vote_judged")]
+        if any(not isinstance(v, int) for v in vals):
+            return None
+        return (vals[0], vals[1], vals[2])
+
+    first: tuple[int, int, int] | None = None
+    last: tuple[int, int, int] | None = None
+    for row in rows:
+        now = counters(row)
+        if now is None:
+            continue
+        if first is None:
+            first = now
+        last = now
+    if first is None or last is None:
+        return None, "no die-vote counters in the window (pre-r237 sampler?)"
+    eligible = max(0, last[0] - first[0])
+    skipped = max(0, last[1] - first[1])
+    judged = max(0, last[2] - first[2])
+    total = skipped + judged
+    if total == 0:
+        return None, f"eligible {eligible} but judged+skipped = 0: nothing to measure"
+    fraction = judged / total
+    detail = (
+        f"judged {judged}/{total} ({fraction:.0%}), skipped {skipped}, "
+        f"eligible ticks in window {eligible}"
+    )
+    # 20 % is the same floor as the VR check: "the path ran often enough to say something".
     return (fraction >= 0.20), detail
 
 
@@ -950,6 +1052,35 @@ def _self_test() -> int:
         and vr_domain_coverage(vr_mixed)[0] is True
     )
 
+    # TASKS r237 S2: a constant sampled claim over the action line is STUCK only when the
+    # journal did not move the fan inside the segment. The same shape WITH a journal change is
+    # a ramp artifact -> NOT JUDGED. Two consecutive rows behave the same way.
+    ramp = row("override:15", 31, 60, "continuous", power=15.0, at="2026-01-01T00:10:00+00:00")
+    ramp2 = row("override:15", 31, 60, "continuous", power=15.0, at="2026-01-01T00:15:00+00:00")
+    change = [datetime.fromisoformat("2026-01-01T00:12:00+00:00")]
+    ramp3 = row("override:15", 31, 60, "continuous", power=15.0, at="2026-01-01T00:20:00+00:00")
+    ramp4 = row("override:15", 31, 60, "continuous", power=15.0, at="2026-01-01T00:25:00+00:00")
+    # >= 15 min of an unchanged claim, no journal change -> a real stuck fan must FAIL.
+    stuck_still = window_verdict([ramp, ramp2, ramp3, ramp4])
+    stuck_ramping = window_verdict([ramp, ramp2, ramp3, ramp4], change)
+    stuck_fan_ok = stuck_still[0] is False and stuck_ramping[0] is None
+
+    # TASKS r237 S1: the die coverage check must say NOT EXERCISED when the die path almost
+    # never ran, PASS on a mixed window, and NOT EXERCISED without counters.
+    die_rows = lambda seq: [
+        {"at": f"2026-01-01T00:{i:02d}:00+00:00",
+         "die_vote_eligible": e, "die_vote_skipped": sk, "die_vote_judged": j}
+        for i, (e, sk, j) in enumerate(seq)
+    ]
+    die_skip_all = die_vote_coverage(die_rows([(0, 0, 0), (100, 99, 1)]))
+    die_mixed = die_vote_coverage(die_rows([(0, 0, 0), (100, 40, 60)]))
+    die_missing = die_vote_coverage([{"at": "2026-01-01T00:00:00+00:00"}])
+    die_coverage_ok = (
+        die_skip_all[0] is False
+        and die_mixed[0] is True
+        and die_missing[0] is None
+    )
+
     # TASKS r228 S2: journal coverage guard, with a stub `journalctl` (no machine journal
     # needed). A journal that starts AFTER --since must be FAIL / NOT MEASURED, not a blind
     # PASS; a journalctl that cannot answer is NOT MEASURED too.
@@ -1039,6 +1170,8 @@ def _self_test() -> int:
         and fp_ok
         and journal_ok
         and vr_coverage_ok
+        and die_coverage_ok
+        and stuck_fan_ok
         and row_limits_ok
     )
     label_ok = (
@@ -1063,7 +1196,9 @@ def _self_test() -> int:
         f"released_transition={released_transition} released_mixed={released_mixed[0]} "
         f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} bare_auto={bare_auto[0]} "
         f"ownership={ownership_ok} manual_fp={fp_ok} journal={journal_ok} "
-        f"vr_coverage={vr_coverage_ok} row_limits={row_limits_ok})"
+        f"vr_coverage={vr_coverage_ok} die_coverage={die_coverage_ok} "
+        f"stuck_fan={stuck_fan_ok} "
+        f"row_limits={row_limits_ok})"
     )
     return 0 if all_ok else 1
 
@@ -1105,6 +1240,14 @@ def main() -> int:
         return 1
 
     first, last = rows[0]["at"], rows[-1]["at"]
+    # journalctl interprets its arguments as LOCAL time; the rows carry UTC. One helper for
+    # every journal query in this run (TASKS r237 S2 needs it before the claim judgement too).
+    def local_arg(stamp: str) -> str:
+        try:
+            return datetime.fromisoformat(stamp).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return stamp.replace("T", " ")[:19]
+
     span_h = (datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() / 3600
     checks: list[tuple[str, str, str]] = []
 
@@ -1173,7 +1316,8 @@ def main() -> int:
     # TASKS r118 T194/T195: every row brings its own skin/line pairing, its own power gate and
     # its own config, so this call takes no "today's limits". A row that carries none (pre-r118)
     # is NOT EXERCISED -- never measured against constants that were not in force then.
-    claim_ok, claim_detail = window_verdict(rows)
+    duty_changes = fan_duty_change_times(local_arg(first), local_arg(last))
+    claim_ok, claim_detail = window_verdict(rows, duty_changes)
     check(
         "the governor moved the curve/fan when called upon",
         claim_ok,
@@ -1213,6 +1357,10 @@ def main() -> int:
     # how often it was inside its validity domain (NOT EXERCISED if it rarely was).
     vr_ok, vr_detail = vr_domain_coverage(rows)
     check("VR vote domain coverage", vr_ok, vr_detail)
+    # TASKS r237 S1: same idea for the die envelope -- a bursty die can skip it for a whole
+    # window; trust_lost=0 must not be read as "the die path was exercised".
+    die_ok, die_detail = die_vote_coverage(rows)
+    check("die vote domain coverage", die_ok, die_detail)
 
     intervals = [
         (datetime.fromisoformat(rows[i + 1]["at"]) - datetime.fromisoformat(rows[i]["at"])).total_seconds() / 60
@@ -1222,11 +1370,6 @@ def main() -> int:
     # `first`/`last` are UTC timestamps (the sampler writes +00:00) and journalctl interprets
     # its arguments as LOCAL time, so passing them raw shifted the window by the UTC offset
     # (CST: 8 h) and counted suspends from before the soak -- masking real sampling gaps.
-    def local_arg(stamp: str) -> str:
-        try:
-            return datetime.fromisoformat(stamp).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return stamp.replace("T", " ")[:19]
 
     suspends = suspends_since(local_arg(first), local_arg(last)) if system_ok else 0
     check(

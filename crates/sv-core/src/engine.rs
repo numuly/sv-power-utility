@@ -1774,6 +1774,18 @@ impl<C: Clock, T: TempSource, H: HwClient, J: Journal, Hs: Host> Daemon<C, T, H,
             ),
         };
         self.publish_fan_source(source, ctx.now, self.fan.duty());
+        // TASKS r237 S1: the die-vote coverage counters go to their own record, so a window
+        // verdict can tell "judged" from "skipped" instead of trusting a unit-test count.
+        let (eligible, skipped, judged) = self.sensor.die_vote_counts();
+        self.publish.publish_die_vote(
+            eligible,
+            skipped,
+            judged,
+            ctx.now,
+            &self.host,
+            &mut self.journal,
+            self.config.dry_run,
+        );
         // TASKS r164 S4: the gate decision next to the source, so a reader sees WHICH target
         // the duty is following (and whether the boot decision was idle or load).
         if let (Some(gate), Some(target_c)) = (self.fan_gate, self.fan_target_c) {

@@ -134,6 +134,13 @@ impl SensorRuntime {
         self.down
     }
 
+    /// `(eligible, skipped, judged)` for the die-envelope vote (TASKS r237 S1), forwarded from
+    /// the trust state so the engine can publish the coverage record.
+    #[must_use]
+    pub fn die_vote_counts(&self) -> (u64, u64, u64) {
+        self.trust.die_vote_counts()
+    }
+
     #[must_use]
     pub fn untrusted_for(&self, now: BootTime) -> Option<u64> {
         self.trust.untrusted_for(now)
