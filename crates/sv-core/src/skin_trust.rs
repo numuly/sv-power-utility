@@ -115,6 +115,16 @@ pub const VR_TOL_C: i32 = 6;
 /// the 42 °C gate and the die reflex all still run.
 pub const VR_VALID_MAX_C: f64 = 42.0;
 
+/// The largest die spread (max - min over one skin time constant) still treated as STEADY
+/// for the die-envelope vote, in °C (TASKS r236).
+///
+/// The envelope is a steady-state relation. On this machine `die` bursts between ~44 and ~81 C
+/// at 16-17 W (turbo bursts) while the fan holds the skin at ~32 C; judging the bursty lagged
+/// die against the steady line produced the field trip at 2026-12-10 06:27:22. A 12 C spread
+/// separates ordinary wobble (idle ~7 C) from those bursts, and a genuinely stuck-low sensor
+/// has a steady die (spread ~0), so it still trips.
+pub const DIE_STEADY_SPREAD_C: i32 = 12;
+
 /// The measured closed-loop bias of the VR fit at `vr_lag`, in °C (TASKS r235 S1).
 ///
 /// Positive = the fit sits LOW (safe: a real skin reads above the line anyway). The
@@ -443,6 +453,12 @@ pub struct SkinTrust {
     /// the fit has no resolution there (TASKS r235 S1). A counter, not a boolean: the point
     /// is to prove high-VR ticks are NOT JUDGED rather than silently passed.
     vr_out_of_domain_ticks: u64,
+    /// Ticks whose die was NOT steady (its spread over one skin time constant exceeded
+    /// [`DIE_STEADY_SPREAD_C`]), so the die-envelope vote -- a steady-state relation -- was
+    /// skipped (TASKS r236). Counted, never silently passed.
+    die_out_of_domain_ticks: u64,
+    /// Recent `(timestamp, die)` samples for the steady-state test, at most one tau long.
+    die_hist: VecDeque<(BootTime, i32)>,
     reason: &'static str,
 }
 
@@ -475,6 +491,8 @@ impl SkinTrust {
             vr_lag: None,
             last_out_of_domain: None,
             vr_out_of_domain_ticks: 0,
+            die_out_of_domain_ticks: 0,
+            die_hist: VecDeque::new(),
             reason: "",
         }
     }
@@ -496,6 +514,28 @@ impl SkinTrust {
     #[must_use]
     pub const fn vr_out_of_domain_ticks(&self) -> u64 {
         self.vr_out_of_domain_ticks
+    }
+
+    /// How many ticks skipped the die-envelope vote because the die was not steady
+    /// (TASKS r236). Monotonic; proves the skip is "not judged", not a silent pass.
+    #[must_use]
+    pub const fn die_out_of_domain_ticks(&self) -> u64 {
+        self.die_out_of_domain_ticks
+    }
+
+    /// The die's spread (max - min) over the last skin time constant, in °C, or `None` with
+    /// fewer than two samples.
+    #[must_use]
+    fn die_spread_c(&self) -> Option<i32> {
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        let mut any = false;
+        for &(_, die) in &self.die_hist {
+            any = true;
+            lo = lo.min(die);
+            hi = hi.max(die);
+        }
+        any.then(|| hi - lo)
     }
 
     /// How long trust has been lost, or `None` while it is held.
@@ -647,8 +687,18 @@ impl SkinTrust {
             .is_none_or(|at| now.saturating_since(at) >= (SKIN_LAG_TAU_S * 2.0) as u64);
         let steady =
             in_domain && lag_unwound && self.power_lag.is_none_or(|p| p <= SKIN_ENVELOPE_MAX_W);
+        // TASKS r236: the envelope only describes a STEADY machine. A die that bursts by more
+        // than DIE_STEADY_SPREAD_C inside one skin time constant is not a steady-state sample,
+        // so the die vote is NOT JUDGED (counted) rather than compared against the line.
+        let die_steady = self
+            .die_spread_c()
+            .is_none_or(|spread| spread <= DIE_STEADY_SPREAD_C);
+        if !die_steady {
+            self.die_out_of_domain_ticks = self.die_out_of_domain_ticks.saturating_add(1);
+        }
         if !s.idle_released
             && steady
+            && die_steady
             && let (Some(die_lag), Some(power_lag)) = (self.die_lag, self.power_lag)
         {
             // TASKS S1: the allowance is what makes the INSTANT-skin vs LAGGED-die
@@ -720,6 +770,17 @@ impl SkinTrust {
         self.track_duty(s, now);
         self.track_die_move(s, now);
 
+        // TASKS r236: keep one skin time constant of die samples for the steady-state test.
+        if let Some(die) = s.die_c {
+            self.die_hist.push_back((now, die));
+            while let Some(&(at, _)) = self.die_hist.front() {
+                if now.saturating_since(at) > SKIN_LAG_TAU_S as u64 {
+                    self.die_hist.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
         let settle_since = *self.settle_since.get_or_insert(now);
         if now.saturating_since(settle_since) < SKIN_SETTLE_S {
             self.bad_streak = 0;
@@ -1579,6 +1640,51 @@ mod tests {
             "past one tau the lag is still unwinding, not a fault: {}",
             tr.reason()
         );
+    }
+
+    /// TASKS r236 field trip (2026-12-10 06:27:22, real use): at 16-17 W the die burst
+    /// between ~44 and ~81 C every few seconds (PL never exceeded 17 W), the fan held the
+    /// skin at ~32 C, and the die envelope -- a STEADY-STATE relation -- judged the bursty
+    /// lagged die anyway. A non-steady die must skip the die envelope vote (NOT JUDGED),
+    /// exactly like an out-of-domain VR does.
+    #[test]
+    fn a_bursty_die_skips_the_die_envelope_vote() {
+        let mut tr = primed();
+        let before = tr.die_out_of_domain_ticks();
+        let mut trusted = true;
+        for i in 0..40u64 {
+            // die swings between 45 and 80 every tick; skin is held by the fan at 32.
+            let die = if i % 2 == 0 { 45 } else { 80 };
+            trusted &= tr.step(
+                &s(Some(32), Some(32), Some(die), Some(45), Some(16.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(
+            trusted,
+            "a bursty die is not a steady-state envelope test: {}",
+            tr.reason()
+        );
+        assert!(
+            tr.die_out_of_domain_ticks() > before + 30,
+            "bursty-die ticks must be counted as NOT JUDGED"
+        );
+    }
+
+    /// The same skin with a STEADY hot die must still trip: the skip above must not become a
+    /// blind spot for a genuinely stuck-low sensor.
+    #[test]
+    fn a_bursty_die_skip_still_trips_on_a_steady_hot_die() {
+        let mut tr = primed();
+        let mut trusted = true;
+        for i in 0..8u64 {
+            trusted &= tr.step(
+                &s(Some(30), Some(30), Some(70), Some(45), Some(15.0)),
+                t(JUDGE + i * 5),
+            );
+        }
+        assert!(!trusted, "a steady hot die must still trip");
+        assert_eq!(tr.reason(), "skin below the die envelope");
     }
 
     /// TASKS r235 S1: the r234a shape. VR 45.8 / skin 29.15 / die 55 / 17 W. The die envelope

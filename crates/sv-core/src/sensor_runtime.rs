@@ -365,7 +365,10 @@ mod tests {
             assert!(out.trusted, "the warm-up itself is a healthy reading ({i})");
         }
         let mut trusted = true;
-        for i in 0..6u64 {
+        // TASKS r236: the die-envelope vote now requires a STEADY die (spread <= 12 C over one
+        // skin time constant). Hold the hot die for longer than tau so this is the steady
+        // fault the envelope describes, not a 60 -> 90 C burst.
+        for i in 0..40u64 {
             let out = rt.observe(&sample(25, 90, 10.0), BootTime(200 + i * 5));
             assert!(
                 !out.load_edge,
