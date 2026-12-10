@@ -112,9 +112,10 @@ shipped 文件；不要把两套值混在一条断言里。
     行字段 `die_vote_*`）。verdict 取窗口差值算 `judged/(judged+skipped)`，< 20 % →
     `NOT EXERCISED`；无字段（旧采样器）同样 `NOT EXERCISED`。`DIE_STEADY_SPREAD_C=12`
     决定“skipped”：τ 内 die 跨度 >12 ℃ 时 die 包络票未判（r236 现场 trip 的形状）。
-  - **stuck-fan 判定用 journal 证伪**（r237 S2）：同一 claim 的采样行若在 journal 里
-    有 `fan duty:` 变化落在该段内（±一个采样间隔），判 `ramp artifact, NOT JUDGED`，
-    而不是 `stuck`；真实卡死（≥15 min 无变化、皮肤持续超线）仍 FAIL。
+  - **stuck-fan 判定用 journal 证伪**（r237 S2，r238 S1 修正）：**单行段**（一个 5 min
+    采样）→ `NOT EXERCISED`（一个采样不能证明“保持”）；**≥2 行段**只在
+    `(首行 + 一个 tick, 末行)` 之间找 `fan duty:` 变化——**进入该段的那次变化不算 ramp**，
+    段内确有变化才 `ramp artifact, NOT JUDGED`；≥2 行、段内无变化、皮肤持续超线 → FAIL。
   - `power_peak_w` 的失效语义：1 s 采样线程没启动或区间内无有效采样时字段为 `null`
     （“不可用”），**不是 0 W**；此时域判定只用均值，降级会在 journal 打
     `1 s power peak: no valid sample ... (peak unavailable, NOT 0 W)`。

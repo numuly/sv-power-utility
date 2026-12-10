@@ -711,7 +711,10 @@ impl SkinTrust {
             .die_spread_c()
             .is_none_or(|spread| spread <= DIE_STEADY_SPREAD_C);
         // TASKS r237 S1: coverage is counted ONLY on ticks where the vote could have run.
-        let die_eligible = !s.idle_released && steady;
+        // TASKS r238 S2: the vote itself needs BOTH lags; without them `judged` would claim a
+        // comparison that never happened.
+        let die_eligible =
+            !s.idle_released && steady && self.die_lag.is_some() && self.power_lag.is_some();
         if die_eligible {
             self.die_eligible_ticks = self.die_eligible_ticks.saturating_add(1);
             if die_steady {
@@ -1664,6 +1667,25 @@ mod tests {
             trusted,
             "past one tau the lag is still unwinding, not a fault: {}",
             tr.reason()
+        );
+    }
+
+    /// TASKS r238 S2: a tick without a power sample has no `power_lag`, so the envelope
+    /// comparison cannot happen; it must not count as `judged` (nor as `eligible`).
+    #[test]
+    fn die_vote_counts_need_both_lags() {
+        // A FRESH trust: the very first samples already have no power, so `power_lag` is
+        // never seeded (a warm-up with power would leave a persistent lag behind).
+        let mut tr = SkinTrust::new();
+        let mut no_power = s(Some(33), Some(33), Some(55), Some(45), None);
+        no_power.fan_duty_pct = Some(30.0);
+        for i in 0..40u64 {
+            tr.step(&no_power, t(i * 5));
+        }
+        assert_eq!(
+            tr.die_vote_counts(),
+            (0, 0, 0),
+            "without a power lag nothing was judged"
         );
     }
 

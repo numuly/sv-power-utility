@@ -254,8 +254,14 @@ def fan_duty_change_times(since: str, until: str | None = None) -> list[datetime
     return times
 
 
-def _duty_ramping(segment: dict, duty_changes: list[datetime], margin_s: float = 300.0) -> bool:
-    """Whether a duty change lands inside the segment's span (+/- one sampling interval)."""
+def _duty_ramping(segment: dict, duty_changes: list[datetime], tick_s: float = 5.0) -> bool:
+    """Whether the journal moved the duty INSIDE a multi-row segment (TASKS r238 S1).
+
+    The change that ENTERS the segment happened before its first sample and is not a ramp: it
+    is how the segment began. Only changes after `first + one tick` and up to `last` count.
+    A single-sample segment cannot prove a hold at all, so it is never "stuck" (the caller
+    returns NOT EXERCISED before asking).
+    """
     if not duty_changes:
         return False
     stamps: list[datetime] = []
@@ -264,10 +270,10 @@ def _duty_ramping(segment: dict, duty_changes: list[datetime], margin_s: float =
             stamps.append(datetime.fromisoformat(sample["row"]["at"]))
         except (KeyError, ValueError):
             continue
-    if not stamps:
+    if len(stamps) < 2:
         return False
-    lo = min(stamps) - timedelta(seconds=margin_s)
-    hi = max(stamps) + timedelta(seconds=margin_s)
+    lo = min(stamps) + timedelta(seconds=tick_s)
+    hi = max(stamps)
     return any(lo <= at <= hi for at in duty_changes)
 
 
@@ -551,6 +557,10 @@ def _fan_status(
         return None, f"{claim}: not a duty, not judged"
     if duty >= 100:
         return True, f"saturated at {duty}% (fan already at max)"
+    # TASKS r238 S1: one 5 min sample cannot distinguish "held" from "moving"; a stuck claim
+    # must be seen on at least two consecutive samples before it can FAIL.
+    if len(segment["samples"]) < 2:
+        return None, f"single-sample segment (duty {duty}%): one sample cannot prove a hold"
 
     judged = 0
     on_load = False
@@ -901,8 +911,13 @@ def _self_test() -> int:
     curve_cool_31 = window_verdict([row("auto:cool", 31, 60)])
     # TASKS r119 T206: low power + HOT skin is the governor's Load gate (skin > idle + 2).
     # A zero/steady duty there is a stuck fan, not an idle one.
-    hot_low_power_duty0 = window_verdict([row("override:0", 40, 60, "continuous", power=3.0)])
-    hot_low_power_duty50 = window_verdict([row("override:50", 40, 60, "continuous", power=3.0)])
+    # TASKS r238 S1: a stuck judgement needs >= 2 consecutive samples.
+    hot_low_power_duty0 = window_verdict(
+        [row("override:0", 40, 60, "continuous", power=3.0) for _ in range(2)]
+    )
+    hot_low_power_duty50 = window_verdict(
+        [row("override:50", 40, 60, "continuous", power=3.0) for _ in range(2)]
+    )
     # A pre-r118 row (no in-row targets/gate/power) cannot be judged at all.
     legacy_row = {
         key: value
@@ -916,7 +931,9 @@ def _self_test() -> int:
         [row("override:20", 31, 37, "continuous"), row("override:30", 31, 37, "continuous")]
     )
     sat = window_verdict([row("override:100", 36, 60, "continuous")])
-    over_hot = window_verdict([row("override:50", 36, 60, "continuous")])
+    over_hot = window_verdict(
+        [row("override:50", 36, 60, "continuous") for _ in range(2)]
+    )
     over_cool = window_verdict([row("override:50", 31, 37, "continuous", power=3.0)])
     manual = window_verdict([row("override:50", 36, 60, "manual")])
     # H2: a released/ec segment still carries the governor's curve choice.
@@ -1062,6 +1079,20 @@ def _self_test() -> int:
     ramp4 = row("override:15", 31, 60, "continuous", power=15.0, at="2026-01-01T00:25:00+00:00")
     # >= 15 min of an unchanged claim, no journal change -> a real stuck fan must FAIL.
     stuck_still = window_verdict([ramp, ramp2, ramp3, ramp4])
+    # TASKS r238 S1: the ENTRY change (09:57, just before the first 10:00 sample) is not a
+    # ramp; 15 min of an unchanged claim over the line is a real stuck fan.
+    entry = [datetime.fromisoformat("2026-01-01T00:07:00+00:00")]
+    stuck_entry = window_verdict([ramp, ramp2, ramp3, ramp4], entry)
+    # ... while a change INSIDE the segment is a ramp and must not FAIL.
+    inside = [datetime.fromisoformat("2026-01-01T00:17:00+00:00")]
+    stuck_entry_and_inside = window_verdict([ramp, ramp2, ramp3, ramp4], entry + inside)
+    # A single sample cannot prove a hold.
+    stuck_one_row = window_verdict([ramp], inside)
+    stuck_fan_v2_ok = (
+        stuck_entry[0] is False
+        and stuck_entry_and_inside[0] is None
+        and stuck_one_row[0] is None
+    )
     stuck_ramping = window_verdict([ramp, ramp2, ramp3, ramp4], change)
     stuck_fan_ok = stuck_still[0] is False and stuck_ramping[0] is None
 
@@ -1172,6 +1203,7 @@ def _self_test() -> int:
         and vr_coverage_ok
         and die_coverage_ok
         and stuck_fan_ok
+        and stuck_fan_v2_ok
         and row_limits_ok
     )
     label_ok = (
@@ -1197,7 +1229,7 @@ def _self_test() -> int:
         f"mixed_hot={mixed_hot[0]} mixed_sat={mixed_sat[0]} bare_auto={bare_auto[0]} "
         f"ownership={ownership_ok} manual_fp={fp_ok} journal={journal_ok} "
         f"vr_coverage={vr_coverage_ok} die_coverage={die_coverage_ok} "
-        f"stuck_fan={stuck_fan_ok} "
+        f"stuck_fan={stuck_fan_ok} stuck_fan_v2={stuck_fan_v2_ok} "
         f"row_limits={row_limits_ok})"
     )
     return 0 if all_ok else 1
