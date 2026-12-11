@@ -17,11 +17,14 @@
 //! reads without writing (a safety mode for experiments); the deployed unit runs `--live`,
 //! so this binary is the authoritative EC writer.
 
+use std::fs::File;
+use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 use sv_hw::acpi::ProcAcpi;
 use sv_hw::config::{self, Config, Overrides};
 use sv_hw::executor::RunMode;
@@ -246,17 +249,20 @@ fn main() -> ExitCode {
     // energy_uj is 0400 root:root and the drop below is permanent, so a later open would
     // fail with EACCES. (Placing this after the drop is exactly the mistake that broke the
     // mailbox open the first time.)
+    //
+    // TASKS r239: the powercap attribute is created by the RAPL module later than this unit's
+    // default start (measured on the 2026-12-11 19:56 and 2026-12-12 05:46 boots: "No such
+    // file or directory"), so a single open lost package power for the whole boot. Wait for
+    // it while still privileged; a permanent error still logs and continues with None.
     const RAPL: &str = "/sys/class/powercap/intel-rapl:0/energy_uj";
-    let rapl = match std::fs::File::open(RAPL) {
-        Ok(file) => Some(file),
-        Err(err) => {
-            eprintln!("sv-hw: no package power ({RAPL}: {err})");
-            None
-        }
-    };
+    let rapl = open_rapl_when_present(
+        Path::new(RAPL),
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+    );
     // TASKS r233 S1: a SECOND handle for the 1 s peak sampler, opened HERE -- still privileged,
     // for the same reason as the first (a later open fails with EACCES after the drop).
-    let rapl_peak = std::fs::File::open(RAPL).ok();
+    let rapl_peak = rapl.as_ref().and_then(|_| File::open(RAPL).ok());
 
     // TASKS r66 T72: the single-ACCESSOR invariant, ENFORCED at startup for EVERY mode.
     // `/proc/acpi/call` is one write-then-read mailbox, so a live writer and a shadow reader
@@ -423,4 +429,78 @@ fn prepare_socket(path: &Path) -> Result<(), String> {
     }
     std::fs::remove_file(path)
         .map_err(|err| format!("cannot reclaim stale socket {}: {err}", path.display()))
+}
+
+/// Open a sysfs attribute that the kernel/udev may create after this process starts
+/// (TASKS r239).
+///
+/// `sv-hw` is ordered after the acpi_call module (`sv-acpi-guard`), but NOT after the RAPL
+/// powercap device: at a cold boot the unit can run before `intel-rapl:0/energy_uj` exists.
+/// A single open at startup then left package power `None` for the whole boot (measured
+/// 2026-12-11 19:56 and 2026-12-12 05:46: "No such file or directory"). Retry while still
+/// privileged: `energy_uj` is 0400 root:root and the drop below is permanent, so the handle
+/// must be opened before it. A permanent error is logged once and yields `None` as before.
+fn open_rapl_when_present(path: &Path, timeout: Duration, interval: Duration) -> Option<File> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match File::open(path) {
+            Ok(file) => return Some(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(interval);
+            }
+            Err(err) => {
+                eprintln!("sv-hw: no package power ({}: {err})", path.display());
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_rapl_when_present;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn unique(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("sv-rapl-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_late_rapl_attribute_is_opened_after_a_short_wait() {
+        let path = unique("late");
+        let _ = std::fs::remove_file(&path);
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                std::fs::write(&path, "1\n").expect("write the test attribute");
+            })
+        };
+        let opened =
+            open_rapl_when_present(&path, Duration::from_secs(2), Duration::from_millis(20));
+        writer.join().expect("the writer thread");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            opened.is_some(),
+            "a late sysfs attribute must be opened after the retry"
+        );
+    }
+
+    #[test]
+    fn a_missing_rapl_attribute_gives_up_after_the_timeout() {
+        let path = unique("missing");
+        let _ = std::fs::remove_file(&path);
+        let started = Instant::now();
+        let opened =
+            open_rapl_when_present(&path, Duration::from_millis(120), Duration::from_millis(20));
+        assert!(
+            opened.is_none(),
+            "nothing appeared, so there is nothing to open"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "the helper must use the whole timeout before giving up"
+        );
+    }
 }
