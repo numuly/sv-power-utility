@@ -402,7 +402,35 @@ pub fn diagnose(snap: &Snapshot) -> Vec<Check> {
         check_config(snap),
         check_turbo_guard(snap),
         check_platform(snap),
+        check_power(snap),
     ]
+}
+
+/// TASKS r239 S6: package power is an OBSERVATION the governor's guards depend on.
+///
+/// `sv-hw` opens `intel-rapl:0/energy_uj` before dropping privileges; if the powercap
+/// attribute is created later, that boot has no package power (measured 2026-12-11/12). The
+/// r239 fix retries for 10 s, but a late/absent attribute is still possible, so say it out
+/// loud instead of letting the degraded guards be silent.
+fn check_power(snap: &Snapshot) -> Check {
+    let Some(reply) = &snap.status else {
+        // No executor answer is already reported by the executor check; do not double-report.
+        return ok("power", "not checked (no executor reply)");
+    };
+    let Reply::Status { power_watts, .. } = reply else {
+        return ok("power", "not checked (no status reply)");
+    };
+    match power_watts {
+        Some(watts) if watts.is_finite() && *watts >= 0.0 => {
+            ok("power", format!("package power {watts:.1} W (RAPL)"))
+        }
+        _ => warn(
+            "power",
+            "package power unavailable: intel-rapl:0/energy_uj was not readable at start or \
+             the RAPL attribute appeared late; the >21 W domain guard and the 1 s peak guard \
+             are inactive this boot",
+        ),
+    }
 }
 
 /// TASKS r147 S1: the platform line. `supported=yes` is ok; a supported model started with
@@ -1915,7 +1943,7 @@ mod tests {
             "limits": null,
             "limits_known": true,
             "power_mode": null,
-            "power_watts": null,
+            "power_watts": 3.5,
             "effective_tier": effective,
         })
         .to_string();
@@ -2172,10 +2200,10 @@ mod tests {
     #[test]
     fn a_healthy_machine_is_all_ok() {
         let checks = diagnose(&healthy());
-        assert_eq!(checks.len(), 15);
+        assert_eq!(checks.len(), 16);
         assert!(checks.iter().all(|check| check.level == Level::Ok));
-        assert_eq!(counts(&checks), (15, 0, 0));
-        assert!(render(&checks, true).ends_with("15 ok · 0 warn · 0 fail\n"));
+        assert_eq!(counts(&checks), (16, 0, 0));
+        assert!(render(&checks, true).ends_with("16 ok · 0 warn · 0 fail\n"));
     }
 
     #[test]
@@ -2183,7 +2211,7 @@ mod tests {
         let mut snap = healthy();
         snap.status = None;
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 15);
+        assert_eq!(checks.len(), 16);
         assert_eq!(level(&snap, "executor"), Level::Fail);
         // The rest still runs: that is the point of doctor.
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -2221,7 +2249,7 @@ mod tests {
         );
         // Still 15 items, 0 fail: the hint is guidance, not a broken stack.
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 15);
+        assert_eq!(checks.len(), 16);
         assert_eq!(counts(&checks).2, 0);
     }
 
@@ -2232,7 +2260,7 @@ mod tests {
         snap.acpi_writer_present = false;
         snap.units.get_mut("sv-hw.service").expect("sv-hw").active = "inactive".to_owned();
         let checks = diagnose(&snap);
-        assert_eq!(checks.len(), 15);
+        assert_eq!(checks.len(), 16);
         assert_eq!(level(&snap, "executor"), Level::Warn);
         assert_eq!(level(&snap, "writer"), Level::Ok);
         assert_eq!(level(&snap, "socket"), Level::Ok);
@@ -2481,7 +2509,7 @@ mod tests {
             serde_json::from_str(&render_json(&checks)).expect("valid json");
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["summary"]["fail"], serde_json::json!(0));
-        assert_eq!(value["checks"].as_array().expect("array").len(), 15);
+        assert_eq!(value["checks"].as_array().expect("array").len(), 16);
         assert_eq!(value["checks"][0]["check"], serde_json::json!("executor"));
     }
 
@@ -2632,28 +2660,59 @@ mod tests {
         assert_eq!(level(&snap, "turbo guard"), Level::Ok);
     }
 
+    /// TASKS r239 S6: the RAPL race must be visible in `sv doctor`, not silent.
+    #[test]
+    fn a_missing_package_power_is_a_warning() {
+        let mut snap = healthy();
+        let raw = serde_json::json!({
+            "reply": "status",
+            "mode": "live",
+            "authoritative": true,
+            "ppd": "balanced",
+            "ppd_error": null,
+            "fan": "auto:quiet",
+            "profile_config": {},
+            "limits": null,
+            "limits_known": true,
+            "power_mode": null,
+            "power_watts": null,
+            "effective_tier": serde_json::Value::Null,
+        })
+        .to_string();
+        snap.status = Some(serde_json::from_str(&raw).expect("a status reply"));
+        let checks = diagnose(&snap);
+        let power = checks
+            .iter()
+            .find(|check| check.name == "power")
+            .expect("a power check");
+        assert_eq!(power.level, Level::Warn, "{}", power.detail);
+        assert!(power.detail.contains("package power unavailable"));
+        let human = render(&checks, false);
+        assert!(human.contains("warn  power"), "{human}");
+    }
+
     /// The default view is "what is wrong", not "what exists": a healthy machine is one line.
     #[test]
     fn the_default_view_only_shows_problems_and_always_the_summary() {
         let checks = diagnose(&healthy());
         let quiet = render(&checks, false);
-        assert_eq!(quiet, "15 ok · 0 warn · 0 fail\n");
+        assert_eq!(quiet, "16 ok · 0 warn · 0 fail\n");
         assert_eq!(quiet.lines().count(), 1);
         // Round 33.2: the units detail now also names the EPP path trigger, so the --all
         // view wraps it to one more line.
-        assert_eq!(render(&checks, true).lines().count(), 17);
+        assert_eq!(render(&checks, true).lines().count(), 18);
 
         let mut snap = healthy();
         snap.socket = None;
         snap.config_warnings = vec!["unknown key `high`".to_owned()];
         let checks = diagnose(&snap);
-        assert_eq!(counts(&checks), (13, 1, 1));
+        assert_eq!(counts(&checks), (14, 1, 1));
         let human = render(&checks, false);
         assert_eq!(human.lines().count(), 3, "{human}");
         assert!(human.contains("warn  config"));
         assert!(human.contains("fail  socket"));
         assert!(!human.contains("ok    executor"));
-        assert!(human.ends_with("13 ok · 1 warn · 1 fail\n"));
+        assert!(human.ends_with("14 ok · 1 warn · 1 fail\n"));
     }
 
     /// A 200-column detail is wrapped, never cut: continuation lines start at the detail
@@ -2836,7 +2895,7 @@ mod tests {
         // The default (problems-only) view stays empty apart from the summary.
         let out = render(&diagnose(&snap), false);
         assert!(!out.lines().any(|line| line.starts_with("warn ")), "{out}");
-        assert!(out.contains("15 ok · 0 warn · 0 fail"), "{out}");
+        assert!(out.contains("16 ok · 0 warn · 0 fail"), "{out}");
     }
 
     /// Round 29 S2: the detail must describe the actual live count, including zero.

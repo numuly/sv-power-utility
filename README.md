@@ -62,7 +62,7 @@ sv restore                 # 真跑交还；不停服务、不改 autostart、�
 sv off / sv on             # 停/起整套（off 不改 turbo；autostart 不动）
 sv autostart status        # 六个系统单元 + 托盘 user unit 的 enablement
 sv config --json           # 有效配置
-sv doctor [--all|--json]   # 15 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
+sv doctor [--all|--json]   # 16 项只读自检；默认只报异常；非 root 也能跑（运行哈希标 unverified）
 ```
 
 `sv intent` / `sv mode` 只是隐藏兼容别名，不是主入口。`sv --dry-run --once` 影子跑一拍

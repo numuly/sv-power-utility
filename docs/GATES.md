@@ -81,7 +81,25 @@ shipped 文件；不要把两套值混在一条断言里。
   不再用 `error|failed` 英文关键词）。
 - `trust_lost`：窗内 `skin trust lost` 的次数（安全方向，但必须计数）。
 
-## 六、24 h 窗口的最低日志保留要求（r228 S2 / r229 S2b）
+## 六、RAPL / watchdog 的观测边界（r239）
+
+- **RAPL 开机竞态**：`sv-hw` 在降权前打开 `intel-rapl:0/energy_uj`；冷启动时 powercap
+  属性可能还没出现。r239 起 `open_rapl_when_present` 只对 `NotFound` 重试 10 s，仍失败
+  才记录一次并继续。`sv status --json` 的 `power_watts=None` 含义是**本 boot 没有 package
+  power**：`>21 W` 域守卫与 1 s 峰值守卫都失效。`sv doctor` 的 `power` 行会把它降为
+  **warn**（不再是静默降级）。
+- **死机取证配置**（r239 S2，owner 授权）：`RuntimeWatchdogSec=30s`（systemd 占用
+  `/dev/watchdog`，本机是 `intel_oc_wdt`，timeout 30 s；`iTCO_wdt` 在 `/dev/watchdog1`，
+  未启用）、`kernel.panic=10`、`kernel.hardlockup_panic=1`、`kernel.softlockup_panic=1`、
+  `kernel.panic_on_oops=1`；`kdump-tools` + `crashkernel=256M`（systemd-boot 的 entry
+  `options` 与 `/etc/kernel/cmdline` 都写了，备份 `*.bak-r239`）。
+- **边界**：SMI/EC 固件挂死时 CPU 不响应 NMI，`hardlockup_panic` 与 `intel_oc_wdt`
+  都可能不触发；`iTCO_wdt`（PCH）理论上更可靠，但 systemd 只用 `/dev/watchdog`。
+  这条限制必须写进死机证据，不能把"配置已开"当成"下次一定有 vmcore"。
+- 受控 crash（`sysrq c`）已验证：kdump 生成 `/var/crash/<stamp>/{dump,dmesg}`，
+  `panic=10` 自动重启；`last -x` 把上一 boot 标为 `crash`。
+
+## 七、24 h 窗口的最低日志保留要求（r228 S2 / r229 S2b）
 
 `soak.jsonl` 的 `journal_errors` / `trust_lost` 是**采样当时**测量的，事后重判不依赖 journal；
 但 `soak-verdict.py` 里另外两项是**事后**读 journal 的：manual-override 误报行数用
